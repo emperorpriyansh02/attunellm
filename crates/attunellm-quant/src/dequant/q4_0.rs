@@ -15,7 +15,22 @@ impl Dequantize for Q4_0Dequant {
     }
 
     fn dequantize(&self, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
-        todo!("step 6: Q4_0")
+        check_lengths(self.format(), src, dst)?;
+        let info = self.format().info();
+        for (bytes, out) in src
+            .chunks_exact(info.block_bytes)
+            .zip(dst.chunks_exact_mut(info.block_values))
+            {
+                let block: BlockQ4_0 = bytemuck::pod_read_unaligned(bytes);
+                let d = f16_to_f32(u16::from_le(block.d));
+                for (j, &byte) in block.qs.iter().enumerate() {
+                    let low = (byte & 0x0F) as i32 - 8;
+                    let high = (byte >> 4) as i32 - 8;
+                    out[j] = low as f32 * d;
+                    out[j + 16] = high as f32 *d;
+                }
+            }
+            Ok(())
     }
 }
 
