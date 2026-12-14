@@ -16,7 +16,23 @@ impl Dequantize for Nvfp4Dequant {
     }
 
     fn dequantize(&self, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
-        todo!("step 8: NVFP4")
+        check_lengths(self.format(), src, dst)?;
+        let info = self.format().info();
+        for (bytes, out) in src
+            .chunks_exact(info.block_bytes)
+            .zip(dst.chunks_exact_mut(info.block_values))
+        {
+            let block: BlockNvfp4 = bytemuck::pod_read_unaligned(bytes);
+            for (s, sub_out) in out.chunks_exact_mut(16).enumerate() {
+                let scale = e4m3_to_f32(block.d[s]);
+                let sub_qs = &block.qs[s * 8..s * 8 + 8];
+                for (j, &byte) in sub_qs.iter().enumerate() {
+                    sub_out[j] = e2m1_to_f32(byte & 0x0F) * scale;
+                    sub_out[j + 8] = e2m1_to_f32(byte >> 4) * scale;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
