@@ -32,7 +32,23 @@ pub(crate) fn check_lengths(
     src: &[u8],
     dst: &[f32],
 ) -> Result<usize, QuantError> {
-    todo!("step 3: shared length check")
+    let info = format.info();
+    if !src.len().is_multiple_of(info.block_bytes) {
+        return Err(QuantError::PartialBlock {
+            format,
+            len: src.len(),
+            block_bytes: info.block_bytes,
+        });
+    }
+    let blocks = src.len() / info.block_bytes;
+    let expected = blocks * info.block_values;
+    if dst.len() != expected {
+        return Err(QuantError::LengthMismatch {
+            expected,
+            got: dst.len(),
+        });
+    }
+    Ok(blocks)
 }
 
 #[cfg(test)]
