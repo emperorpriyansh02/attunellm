@@ -34,7 +34,7 @@ impl NumberFormat {
         NumberFormat::Nvfp4,
     ];
 
-        pub const fn info(self) -> FormatInfo {
+    pub const fn info(self) -> FormatInfo {
         let (block_values, block_bytes) = match self {
             NumberFormat::F32 => (1, 4),
             NumberFormat::F16 => (1, 2),
