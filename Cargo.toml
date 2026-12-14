@@ -10,3 +10,8 @@ edition = "2024"
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"
 thiserror = "2"
+attunellm-core = { path = "crates/attunellm-core" }
+attunellm-quant = { path = "crates/attunellm-quant" }
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,162 @@
+//! The `WeightSource` port: anything that can list a model's tensors and hand
+//! over their encoded bytes. Safetensors and GGUF files are two adapters.
+
+use attunellm_quant::{DequantRegistry, NumberFormat, QuantError};
+
+/// What the engine knows about one tensor, whatever file it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorInfo {
+    pub name: String,
+    pub format: NumberFormat,
+    /// Row-major, outermost dimension first (PyTorch order).
+    pub shape: Vec<usize>,
+}
+
+impl TensorInfo {
+    /// How many values the tensor holds: the product of its dimensions.
+    /// A tensor with no dimensions is a single value.
+    pub fn n_values(&self) -> usize {
+        todo!("step 1: product of the shape")
+    }
+}
+
+/// Everything that can go wrong while reading weights.
+#[derive(Debug, thiserror::Error)]
+pub enum WeightError {
+    #[error("tensor `{0}` not found")]
+    NotFound(String),
+
+    #[error("tensor `{tensor}` is stored as `{kind}`, which AttuneLLM cannot read yet")]
+    Unsupported { tensor: String, kind: String },
+
+    #[error("malformed weight file: {0}")]
+    Malformed(String),
+
+    #[error(transparent)]
+    Quant(#[from] QuantError),
+
+    #[error("cannot read weight file: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// The port. Adapters implement it; the engine depends only on it.
+pub trait WeightSource {
+    /// Every tensor, in the order its data appears in the file.
+    fn tensors(&self) -> &[TensorInfo];
+
+    /// The encoded bytes of one tensor, exactly as stored.
+    fn tensor_bytes(&self, name: &str) -> Result<&[u8], WeightError>;
+
+    /// The info for one tensor. The default searches `tensors()`;
+    /// adapters with an index can override it with a faster lookup.
+    fn tensor_info(&self, name: &str) -> Result<&TensorInfo, WeightError> {
+        todo!("step 1: find a tensor by name")
+    }
+}
+
+/// Use case: read one tensor from any source and decode it to `f32`.
+pub fn load_f32(
+    source: &dyn WeightSource,
+    registry: &DequantRegistry,
+    name: &str,
+) -> Result<Vec<f32>, WeightError> {
+    todo!("step 1: read and decode one tensor")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake adapter for tests: tensors held in memory, no files.
+    struct FakeSource {
+        infos: Vec<TensorInfo>,
+        data: Vec<Vec<u8>>,
+    }
+
+    impl WeightSource for FakeSource {
+        fn tensors(&self) -> &[TensorInfo] {
+            &self.infos
+        }
+
+        fn tensor_bytes(&self, name: &str) -> Result<&[u8], WeightError> {
+            let i = self
+                .infos
+                .iter()
+                .position(|info| info.name == name)
+                .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
+            Ok(&self.data[i])
+        }
+    }
+
+    fn info(name: &str, format: NumberFormat, shape: &[usize]) -> TensorInfo {
+        TensorInfo {
+            name: name.to_string(),
+            format,
+            shape: shape.to_vec(),
+        }
+    }
+
+    fn fake() -> FakeSource {
+        let mut f32_bytes = Vec::new();
+        for v in [1.5f32, -2.0, 0.25, 4.0] {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut q8 = vec![0x00, 0x38]; // Q8_0 block, d = 0.5
+        q8.extend((0..32).map(|j| j as u8)); // q = 0..31
+        FakeSource {
+            infos: vec![
+                info("plain", NumberFormat::F32, &[2, 2]),
+                info("quant", NumberFormat::Q8_0, &[1, 32]),
+            ],
+            data: vec![f32_bytes, q8],
+        }
+    }
+
+    #[test]
+    fn n_values_is_the_product_of_the_shape() {
+        assert_eq!(info("a", NumberFormat::F32, &[4, 8]).n_values(), 32);
+        assert_eq!(info("b", NumberFormat::F32, &[2, 3, 5]).n_values(), 30);
+        assert_eq!(info("scalar", NumberFormat::F32, &[]).n_values(), 1);
+    }
+
+    #[test]
+    fn tensor_info_finds_by_name() {
+        let source = fake();
+        assert_eq!(source.tensor_info("quant").unwrap().shape, vec![1, 32]);
+    }
+
+    #[test]
+    fn tensor_info_reports_a_missing_name() {
+        let source = fake();
+        assert!(matches!(
+            source.tensor_info("nope"),
+            Err(WeightError::NotFound(name)) if name == "nope"
+        ));
+    }
+
+    #[test]
+    fn load_f32_decodes_a_plain_tensor() {
+        let registry = DequantRegistry::with_defaults();
+        let values = load_f32(&fake(), &registry, "plain").unwrap();
+        assert_eq!(values, vec![1.5, -2.0, 0.25, 4.0]);
+    }
+
+    #[test]
+    fn load_f32_decodes_a_quantized_tensor() {
+        let registry = DequantRegistry::with_defaults();
+        let values = load_f32(&fake(), &registry, "quant").unwrap();
+        assert_eq!(values.len(), 32);
+        assert_eq!(values[31], 15.5);
+    }
+
+    #[test]
+    fn load_f32_reports_an_unregistered_format() {
+        let registry = DequantRegistry::new();
+        assert!(matches!(
+            load_f32(&fake(), &registry, "plain"),
+            Err(WeightError::Quant(QuantError::Unsupported(
+                NumberFormat::F32
+            )))
+        ));
+    }
+}

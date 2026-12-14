@@ -1,0 +1,12 @@
+[package]
+name = "attunellm-loader"
+description = "AttuneLLM weight-file adapters: safetensors and GGUF behind the WeightSource port"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+attunellm-core.workspace = true
+attunellm-quant.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
