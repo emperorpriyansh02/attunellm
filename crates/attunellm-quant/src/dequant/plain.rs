@@ -45,7 +45,7 @@ impl Dequantize for Bf16Dequant {
     fn dequantize(&self, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
         check_lengths(self.format(), src, dst)?;
         for (bytes, out) in src.chunk_exact(2).zip(dst.iter_mut()) {
-            *out = bf16_to_f32(u16::from_le_bytes([bytes[0]],[bytes[1]]));
+            *out = bf16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
         }
         Ok(())
     }
