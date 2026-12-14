@@ -13,7 +13,6 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
 /// The eight magnitudes FP4 E2M1 can hold, indexed by its low 3 bits.
 const E2M1_MAGNITUDES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
 
-
 /// FP4 E2M1: bit 3 is the sign, bits 0 to 2 index the magnitude table.
 /// Bits 4 to 7 are ignored, so a caller can pass a whole byte.
 pub fn e2m1_to_f32(nibble: u8) -> f32 {
