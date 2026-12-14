@@ -27,7 +27,7 @@ impl Dequantize for Q4_0Dequant {
                     let low = (byte & 0x0F) as i32 - 8;
                     let high = (byte >> 4) as i32 - 8;
                     out[j] = low as f32 * d;
-                    out[j + 16] = high as f32 *d;
+                    out[j + 16] = high as f32 * d;
                 }
             }
             Ok(())
