@@ -17,22 +17,35 @@ pub struct DequantRegistry {
 impl DequantRegistry {
     /// An empty registry.
     pub fn new() -> Self {
-        todo!("step 9: empty registry")
+        Self {
+            by_format: HashMap::new(),
+        }
     }
 
     /// A registry with every built-in dequantizer.
     pub fn with_defaults() -> Self {
-        todo!("step 9: register all seven")
+        let mut registry = Self::new();
+        registry.register(Box::new(F32Dequant));
+        registry.register(Box::new(F16Dequant));
+        registry.register(Box::new(Bf16Dequant));
+        registry.register(Box::new(Q8_0Dequant));
+        registry.register(Box::new(Q4_0Dequant));
+        registry.register(Box::new(Mxfp4Dequant));
+        registry.register(Box::new(Nvfp4Dequant));
+        registry
     }
 
     /// Adds a dequantizer, replacing any already registered for its format.
     pub fn register(&mut self, dequantizer: Box<dyn Dequantize>) {
-        todo!("step 9: insert by format")
+        self.by_format.insert(dequantizer.format(), dequantizer);
     }
 
     /// The dequantizer for `format`.
     pub fn get(&self, format: NumberFormat) -> Result<&dyn Dequantize, QuantError> {
-        todo!("step 9: look up by format")
+        self.by_format
+            .get(&format)
+            .map(|dequantizer| dequantizer.as_ref())
+            .ok_or(QuantError::Unsupported(format))
     }
 }
 
