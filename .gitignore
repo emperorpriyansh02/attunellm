@@ -1,0 +1,11 @@
+# Rust build output
+/target/
+
+# Model weights and downloads: never commit these
+/models/
+*.safetensors
+*.gguf
+
+# Claude Code: local skills and personal settings stay out of git
+.claude/skills/
+.claude/settings.local.json
