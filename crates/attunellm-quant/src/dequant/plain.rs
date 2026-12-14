@@ -15,7 +15,11 @@ impl Dequantize for F32Dequant {
     }
 
     fn dequantize(&self, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
-        todo!("step 4: F32")
+        check_lengths(self.format(), src, dst)?;
+        for (bytes, out) in src.chunks_exact(4).zip(dst.iter_mut()) {
+            *out = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        Ok(())
     }
 }
 
@@ -25,7 +29,11 @@ impl Dequantize for F16Dequant {
     }
 
     fn dequantize(&self, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
-        todo!("step 4: F16")
+        check_lengths(self.format(), src, dst)?;
+        for (bytes, out) in src.chunks_exact(2).zip(dst.iter_mut()) {
+            *out = f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]));
+        }
+        Ok(())
     }
 }
 
@@ -35,7 +43,11 @@ impl Dequantize for Bf16Dequant {
     }
 
     fn dequantize(&self, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
-        todo!("step 4: BF16")
+        check_lengths(self.format(), src, dst)?;
+        for (bytes, out) in src.chunk_exact(2).zip(dst.iter_mut()) {
+            *out = bf16_to_f32(u16::from_le_bytes([bytes[0]],[bytes[1]]));
+        }
+        Ok(())
     }
 }
 
