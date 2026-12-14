@@ -17,7 +17,7 @@ impl Dequantize for Q8_0Dequant {
         check_lengths(self.format(), src, dst)?;
         let info = self.format().info();
         for (bytes, out) in src
-            .chunk_exact(into.block_bytes)
+            .chunks_exact(info.block_bytes)
             .zip(dst.chunks_exact_mut(info.block_values))
             {
                 let block: BlockQ8_0 = bytemuck::pod_read_unaligned(bytes);
