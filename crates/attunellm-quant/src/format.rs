@@ -64,7 +64,7 @@ impl NumberFormat {
             return None;
         }
         Some(n_values / info.block_values * info.block_bytes)
-    }}
+    }
 }
 
 #[cfg(test)]
