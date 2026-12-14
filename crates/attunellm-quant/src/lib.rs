@@ -6,8 +6,6 @@
 //!
 //! It is part of the hexagonal core: no files, no GPU, no network.
 
-// Slice 1 skeleton: delete this line once every todo!() is filled in.
-
 pub mod block;
 pub mod codec;
 pub mod dequant;
