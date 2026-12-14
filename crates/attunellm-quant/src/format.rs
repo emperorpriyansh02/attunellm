@@ -34,21 +34,37 @@ impl NumberFormat {
         NumberFormat::Nvfp4,
     ];
 
-    pub const fn info(self) -> FormatInfo {
-        // step 2: block shape per format (a const fn cannot take a todo! message)
-        todo!()
+        pub const fn info(self) -> FormatInfo {
+        let (block_values, block_bytes) = match self {
+            NumberFormat::F32 => (1, 4),
+            NumberFormat::F16 => (1, 2),
+            NumberFormat::Bf16 => (1, 2),
+            NumberFormat::Q8_0 => (32, 34),
+            NumberFormat::Q4_0 => (32, 18),
+            NumberFormat::Mxfp4 => (32, 17),
+            NumberFormat::Nvfp4 => (64, 36),
+        };
+        FormatInfo {
+            block_values,
+            block_bytes,
+        }
     }
 
     /// Average storage cost per value, scales included.
     pub fn bits_per_value(self) -> f64 {
-        todo!("step 2: bits per value")
+        let info = self.info();
+        (info.block_bytes * 8) as f64 / info.block_values as f64
     }
 
     /// Bytes needed to store `n_values` values, or `None` if that is not a
     /// whole number of blocks.
     pub fn bytes_for(self, n_values: usize) -> Option<usize> {
-        todo!("step 2: bytes for n values")
-    }
+        let info = self.info();
+        if !n_values.is_multiple_of(info.block_values) {
+            return None;
+        }
+        Some(n_values / info.block_values * info.block_bytes)
+    }}
 }
 
 #[cfg(test)]
