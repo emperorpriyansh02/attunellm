@@ -1,0 +1,10 @@
+[package]
+name = "attunellm-quant"
+description = "AttuneLLM number formats: what each weight format means, and CPU reference decoders"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+half.workspace = true
+thiserror.workspace = true
