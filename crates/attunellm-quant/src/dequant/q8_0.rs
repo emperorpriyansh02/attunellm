@@ -19,14 +19,14 @@ impl Dequantize for Q8_0Dequant {
         for (bytes, out) in src
             .chunks_exact(info.block_bytes)
             .zip(dst.chunks_exact_mut(info.block_values))
-            {
-                let block: BlockQ8_0 = bytemuck::pod_read_unaligned(bytes);
-                let d = f16_to_f32(u16::from_le(block.d));
-                for (value, &q) in out.iter_mut().zip(block.qs.iter()) {
-                    *value = q as f32 * d;
-                }
+        {
+            let block: BlockQ8_0 = bytemuck::pod_read_unaligned(bytes);
+            let d = f16_to_f32(u16::from_le(block.d));
+            for (value, &q) in out.iter_mut().zip(block.qs.iter()) {
+                *value = q as f32 * d;
             }
-            Ok(())
+        }
+        Ok(())
     }
 }
 
