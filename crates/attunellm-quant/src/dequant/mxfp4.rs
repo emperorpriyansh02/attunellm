@@ -15,7 +15,20 @@ impl Dequantize for Mxfp4Dequant {
     }
 
     fn dequantize(&self, src: &[u8], dst: &mut [f32]) -> Result<(), QuantError> {
-        todo!("step 7: MXFP4")
+        check_lengths(self.format(), src, dst)?;
+        let info = self.format().info();
+        for (bytes, out) in src
+            .chunks_exact(info.block_bytes)
+            .zip(dst.chunks_exact_mut(info.block_values))
+        {
+            let block: BlockMxfp4 = bytemuck::pod_read_unaligned(bytes);
+            let scale = e8m0_to_f32(block.e);
+            for (j, &byte) in block.qs.iter().enumerate() {
+                out[j] = e2m1_to_f32(byte & 0x0F) * scale;
+                out[j + 16] = e2m1_to_f32(byte >> 4) * scale;
+            }
+        }
+        Ok(())
     }
 }
 
