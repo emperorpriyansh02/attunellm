@@ -10,7 +10,7 @@ pub struct ByteReader<'a> {
 
 impl<'a> ByteReader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self {bytes, pos: 0}
+        Self {bytes, pos: 0 }
     }
 
     /// How many bytes have been read so far.
