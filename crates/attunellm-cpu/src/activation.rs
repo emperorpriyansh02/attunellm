@@ -3,12 +3,33 @@
 /// Turns scores into probabilities that sum to 1. The maximum is subtracted
 /// first so `exp` never overflows; the result is the same.
 pub fn softmax_in_place(x: &mut [f32]) {
-    todo!("step 4: subtract the max, exp, divide by the sum")
+    assert!(!x.is_empty(), "softmax_in_place: empty input");
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in x.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
+    }
+    for v in x.iter_mut() {
+        *v /= sum;
+    }
 }
 
 /// SwiGLU: `out[i] = silu(gate[i]) * up[i]`, where `silu(g) = g / (1 + e^-g)`.
 pub fn silu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
-    todo!("step 4: silu(gate) * up")
+    assert_eq!(
+        gate.len(),
+        up.len(),
+        "silu_mul: gate and up differ in length"
+    );
+    assert_eq!(
+        gate.len(),
+        out.len(),
+        "silu_mul: gate and out differ in length"
+    );
+    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
+        *o = g / (1.0 + (-g).exp()) * u;
+    }
 }
 
 #[cfg(test)]
