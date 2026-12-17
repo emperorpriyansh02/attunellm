@@ -4,7 +4,15 @@
 /// `out[r] = sum over c of w[r * x.len() + c] * x[c]`, for every row `r`.
 /// `w` must hold `out.len()` rows of `x.len()` values.
 pub fn matvec(w: &[f32], x: &[f32], out: &mut [f32]) {
-    todo!("step 2: one dot product per row")
+    let cols = x.len();
+    assert_eq!(
+        w.len(),
+        out.len() * cols,
+        "matvec: w is not out.len() rows of x.len()"
+    );
+    for (o, row) in out.iter_mut().zip(w.chunks_exact(cols)) {
+        *o = row.iter().zip(x).map(|(a, b)| a * b).sum();
+    }
 }
 
 #[cfg(test)]
