@@ -16,7 +16,7 @@ impl TensorInfo {
     /// How many values the tensor holds: the product of its dimensions.
     /// A tensor with no dimensions is a single value.
     pub fn n_values(&self) -> usize {
-        todo!("step 1: product of the shape")
+        self.shape.iter().product()
     }
 }
 
@@ -50,7 +50,10 @@ pub trait WeightSource {
     /// The info for one tensor. The default searches `tensors()`;
     /// adapters with an index can override it with a faster lookup.
     fn tensor_info(&self, name: &str) -> Result<&TensorInfo, WeightError> {
-        todo!("step 1: find a tensor by name")
+        self.tensors()
+            .iter()
+            .find(|info| info.name == name)
+            .ok_or_else(|| WeightError::NotFound(name.to_string()))
     }
 }
 
@@ -60,7 +63,12 @@ pub fn load_f32(
     registry: &DequantRegistry,
     name: &str,
 ) -> Result<Vec<f32>, WeightError> {
-    todo!("step 1: read and decode one tensor")
+    let info = source.tensor_info(name)?;
+    let bytes = source.tensor_bytes(name)?;
+    let decoder = registry.get(info.format)?;
+    let mut values = vec![0.0; info.n_values()];
+    decoder.dequantize(bytes, &mut values)?;
+    Ok(values)
 }
 
 #[cfg(test)]
