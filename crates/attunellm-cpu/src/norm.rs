@@ -2,12 +2,25 @@
 
 /// Llama's RMSNorm: `out[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`.
 pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
-    todo!("step 1: divide by the root mean square, times the weight")
+    assert_eq!(
+        x.len(),
+        weight.len(),
+        "rms_norm: x and weight differ in length"
+    );
+    assert_eq!(x.len(), out.len(), "rms_norm: x and out differ in length");
+    let mean_square = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let scale = 1.0 / (mean_square + eps).sqrt();
+    for ((o, &v), &w) in out.iter_mut().zip(x).zip(weight) {
+        *o = v * scale * w;
+    }
 }
 
 /// The residual connection: `x[i] += y[i]`.
 pub fn add_in_place(x: &mut [f32], y: &[f32]) {
-    todo!("step 1: add y into x")
+    assert_eq!(x.len(), y.len(), "add_in_place: lengths differ");
+    for (a, &b) in x.iter_mut().zip(y) {
+        *a += b;
+    }
 }
 
 #[cfg(test)]
