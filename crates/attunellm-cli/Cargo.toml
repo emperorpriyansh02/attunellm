@@ -8,8 +8,14 @@ edition.workspace = true
 name = "attunellm"
 path = "src/main.rs"
 
+[features]
+# Adds `--device cuda`: builds attunellm-cuda's kernels (needs nvcc and a GPU).
+cuda = ["dep:attunellm-cuda", "attunellm-cuda/cuda"]
+
 [dependencies]
 attunellm-core.workspace = true
+attunellm-cpu.workspace = true
+attunellm-cuda = { workspace = true, optional = true }
 attunellm-loader.workspace = true
 attunellm-model.workspace = true
 attunellm-quant.workspace = true

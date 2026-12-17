@@ -1,6 +1,6 @@
 //! Errors from building or running a model.
 
-use attunellm_core::{GenerateError, WeightError};
+use attunellm_core::{BackendError, GenerateError, WeightError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
@@ -19,6 +19,9 @@ pub enum ModelError {
 
     #[error(transparent)]
     Weights(#[from] WeightError),
+
+    #[error(transparent)]
+    Backend(#[from] BackendError),
 
     #[error("token {token} is outside the vocabulary of {vocab}")]
     TokenOutOfRange { token: u32, vocab: usize },

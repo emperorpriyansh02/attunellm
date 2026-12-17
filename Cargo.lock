@@ -54,6 +54,8 @@ name = "attunellm-cli"
 version = "0.1.0"
 dependencies = [
  "attunellm-core",
+ "attunellm-cpu",
+ "attunellm-cuda",
  "attunellm-loader",
  "attunellm-model",
  "attunellm-quant",
@@ -73,6 +75,22 @@ dependencies = [
 [[package]]
 name = "attunellm-cpu"
 version = "0.1.0"
+dependencies = [
+ "attunellm-core",
+]
+
+[[package]]
+name = "attunellm-cuda"
+version = "0.1.0"
+dependencies = [
+ "attunellm-core",
+ "attunellm-cpu",
+ "attunellm-loader",
+ "attunellm-model",
+ "attunellm-quant",
+ "cc",
+ "serde_json",
+]
 
 [[package]]
 name = "attunellm-loader"

@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use attunellm_core::{generate, load_f32};
+use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
 use attunellm_model::{Llama, LlamaConfig, ModelError};
 use attunellm_quant::DequantRegistry;
@@ -20,13 +21,14 @@ fn fixture(name: &str) -> PathBuf {
         .collect()
 }
 
-fn tiny(max_context: usize) -> Llama {
+fn tiny(max_context: usize) -> Llama<CpuBackend> {
     let config = LlamaConfig::from_json(
         &std::fs::read_to_string(fixture("tiny_llama/config.json")).unwrap(),
     )
     .unwrap();
     let file = WeightFile::open(fixture("tiny_llama/model.safetensors")).unwrap();
     Llama::load(
+        CpuBackend,
         &file,
         &DequantRegistry::with_defaults(),
         config,
@@ -94,7 +96,7 @@ fn final_hidden_state_matches_transformers() {
     for (pos, &token) in r.input_ids.iter().enumerate() {
         model.forward(token, pos).unwrap();
         let expected = &r.hidden[(2 * 8 + pos) * 32..(2 * 8 + pos + 1) * 32];
-        let diff = max_difference(model.final_hidden(), expected);
+        let diff = max_difference(&model.final_hidden().unwrap(), expected);
         assert!(
             diff < TOLERANCE,
             "position {pos}: largest difference {diff}"

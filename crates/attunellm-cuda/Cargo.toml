@@ -1,0 +1,23 @@
+[package]
+name = "attunellm-cuda"
+description = "AttuneLLM CUDA backend: GPU kernels in CUDA C++ behind a C ABI, served through the Backend port"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Off by default: the crate is empty without it, so machines without CUDA
+# still build the workspace. Turn it on where nvcc and a GPU exist.
+cuda = ["dep:attunellm-core"]
+
+[dependencies]
+attunellm-core = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+attunellm-cpu.workspace = true
+attunellm-loader.workspace = true
+attunellm-model.workspace = true
+attunellm-quant.workspace = true
+serde_json.workspace = true

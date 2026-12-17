@@ -1,16 +1,16 @@
 [package]
 name = "attunellm-model"
-description = "AttuneLLM model architectures: Llama, run one token at a time on the CPU kernels"
+description = "AttuneLLM model architectures: Llama, run one token at a time on any backend"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 attunellm-core.workspace = true
-attunellm-cpu.workspace = true
 attunellm-quant.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+attunellm-cpu.workspace = true
 attunellm-loader.workspace = true

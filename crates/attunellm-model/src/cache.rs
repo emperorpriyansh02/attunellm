@@ -1,24 +1,26 @@
 //! The KV cache: every past token's keys and values, per layer, so each new
-//! token only computes its own. One flat buffer per layer, allocated once.
+//! token only computes its own. One flat buffer per layer on the backend,
+//! allocated once.
 
-pub struct KvCache {
-    keys: Vec<Vec<f32>>,
-    values: Vec<Vec<f32>>,
+use attunellm_core::{Backend, BackendError};
+
+pub struct KvCache<B: Backend> {
+    keys: Vec<B::Buffer>,
+    values: Vec<B::Buffer>,
     kv_dim: usize,
     capacity: usize,
     len: usize,
 }
 
-impl KvCache {
+impl<B: Backend> KvCache<B> {
     /// Room for `capacity` tokens of `kv_dim` values in each of `n_layers` layers.
-    pub fn new(n_layers: usize, capacity: usize, kv_dim: usize) -> Self {
-        Self {
-            keys: vec![vec![0.0; capacity * kv_dim]; n_layers],
-            values: vec![vec![0.0; capacity * kv_dim]; n_layers],
-            kv_dim,
-            capacity,
-            len: 0,
-        }
+    pub fn new(
+        backend: &B,
+        n_layers: usize,
+        capacity: usize,
+        kv_dim: usize,
+    ) -> Result<Self, BackendError> {
+        todo!("step 4: one zeroed buffer per layer on the backend")
     }
 
     pub fn capacity(&self) -> usize {
@@ -35,14 +37,15 @@ impl KvCache {
     }
 
     /// Stores one token's key and value for `layer` at position `pos`.
-    pub fn store(&mut self, layer: usize, pos: usize, key: &[f32], value: &[f32]) {
-        assert!(
-            pos < self.capacity,
-            "KvCache::store: position past capacity"
-        );
-        let at = pos * self.kv_dim..(pos + 1) * self.kv_dim;
-        self.keys[layer][at.clone()].copy_from_slice(key);
-        self.values[layer][at].copy_from_slice(value);
+    pub fn store(
+        &mut self,
+        backend: &B,
+        layer: usize,
+        pos: usize,
+        key: &B::Buffer,
+        value: &B::Buffer,
+    ) -> Result<(), BackendError> {
+        todo!("step 4: copy key and value into their slot on the backend")
     }
 
     /// Records that positions `0..len` now hold tokens.
@@ -56,11 +59,11 @@ impl KvCache {
         self.len = 0;
     }
 
-    pub fn keys(&self, layer: usize) -> &[f32] {
+    pub fn keys(&self, layer: usize) -> &B::Buffer {
         &self.keys[layer]
     }
 
-    pub fn values(&self, layer: usize) -> &[f32] {
+    pub fn values(&self, layer: usize) -> &B::Buffer {
         &self.values[layer]
     }
 }
@@ -68,11 +71,15 @@ impl KvCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use attunellm_cpu::CpuBackend;
 
     #[test]
     fn stores_each_position_in_its_own_slot() {
-        let mut cache = KvCache::new(2, 3, 2);
-        cache.store(1, 2, &[1.0, 2.0], &[3.0, 4.0]);
+        let b = CpuBackend;
+        let mut cache = KvCache::new(&b, 2, 3, 2).unwrap();
+        cache
+            .store(&b, 1, 2, &vec![1.0, 2.0], &vec![3.0, 4.0])
+            .unwrap();
         assert_eq!(&cache.keys(1)[4..6], &[1.0, 2.0]);
         assert_eq!(&cache.values(1)[4..6], &[3.0, 4.0]);
         assert_eq!(cache.keys(0), &[0.0; 6]);
@@ -80,7 +87,7 @@ mod tests {
 
     #[test]
     fn clear_resets_the_length_only() {
-        let mut cache = KvCache::new(1, 4, 1);
+        let mut cache = KvCache::new(&CpuBackend, 1, 4, 1).unwrap();
         cache.set_len(3);
         cache.clear();
         assert!(cache.is_empty());
@@ -90,7 +97,15 @@ mod tests {
     #[test]
     #[should_panic(expected = "past capacity")]
     fn storing_past_capacity_panics() {
-        let mut cache = KvCache::new(1, 2, 1);
-        cache.store(0, 2, &[1.0], &[1.0]);
+        let b = CpuBackend;
+        let mut cache = KvCache::new(&b, 1, 2, 1).unwrap();
+        cache.store(&b, 0, 2, &vec![1.0], &vec![1.0]).unwrap();
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_size_is_an_error() {
+        let b = CpuBackend;
+        let mut cache = KvCache::new(&b, 1, 2, 2).unwrap();
+        assert!(cache.store(&b, 0, 1, &vec![1.0], &vec![1.0]).is_err());
     }
 }

@@ -13,6 +13,7 @@ thiserror = "2"
 tokenizers = "1"
 attunellm-core = { path = "crates/attunellm-core" }
 attunellm-cpu = { path = "crates/attunellm-cpu" }
+attunellm-cuda = { path = "crates/attunellm-cuda" }
 attunellm-loader = { path = "crates/attunellm-loader" }
 attunellm-model = { path = "crates/attunellm-model" }
 attunellm-quant = { path = "crates/attunellm-quant" }

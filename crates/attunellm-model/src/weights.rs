@@ -1,6 +1,9 @@
 //! A Llama model's weights, read through the `WeightSource` port and decoded
 //! to `f32` once at load. Every tensor's shape is checked against the config,
 //! so a mismatched file fails at load, not halfway through a forward pass.
+//!
+//! The structs are generic over what holds a tensor: `Vec<f32>` on the host
+//! after loading, a backend's buffer once `map` has uploaded them.
 
 use attunellm_core::{WeightSource, load_f32};
 use attunellm_quant::DequantRegistry;
@@ -9,24 +12,24 @@ use crate::config::LlamaConfig;
 use crate::error::ModelError;
 
 /// One transformer layer. Matrices keep PyTorch's `[out, in]` layout.
-pub struct LayerWeights {
-    pub attn_norm: Vec<f32>,
-    pub wq: Vec<f32>,
-    pub wk: Vec<f32>,
-    pub wv: Vec<f32>,
-    pub wo: Vec<f32>,
-    pub mlp_norm: Vec<f32>,
-    pub w_gate: Vec<f32>,
-    pub w_up: Vec<f32>,
-    pub w_down: Vec<f32>,
+pub struct LayerWeights<T = Vec<f32>> {
+    pub attn_norm: T,
+    pub wq: T,
+    pub wk: T,
+    pub wv: T,
+    pub wo: T,
+    pub mlp_norm: T,
+    pub w_gate: T,
+    pub w_up: T,
+    pub w_down: T,
 }
 
-pub struct LlamaWeights {
-    pub embed: Vec<f32>,
-    pub layers: Vec<LayerWeights>,
-    pub final_norm: Vec<f32>,
+pub struct LlamaWeights<T = Vec<f32>> {
+    pub embed: T,
+    pub layers: Vec<LayerWeights<T>>,
+    pub final_norm: T,
     /// `None` when the output layer shares the embedding table (tied).
-    pub lm_head: Option<Vec<f32>>,
+    pub lm_head: Option<T>,
 }
 
 /// Loads one tensor after checking its shape.
@@ -137,9 +140,52 @@ impl LlamaWeights {
             lm_head,
         })
     }
+}
 
+impl<T> LlamaWeights<T> {
     /// The output layer: its own matrix, or the embedding table when tied.
-    pub fn output(&self) -> &[f32] {
-        self.lm_head.as_deref().unwrap_or(&self.embed)
+    pub fn output(&self) -> &T {
+        todo!("step 3: lm_head, or the embedding when tied")
+    }
+
+    /// Applies `f` to every tensor and keeps the structure. This is how host
+    /// weights become device buffers: `weights.map(|t| backend.upload(t))`.
+    pub fn map<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<LlamaWeights<U>, E> {
+        todo!("step 3: apply f to every tensor, keep the structure")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(v: f32) -> LayerWeights {
+        let t = vec![v];
+        LayerWeights {
+            attn_norm: t.clone(),
+            wq: t.clone(),
+            wk: t.clone(),
+            wv: t.clone(),
+            wo: t.clone(),
+            mlp_norm: t.clone(),
+            w_gate: t.clone(),
+            w_up: t.clone(),
+            w_down: t,
+        }
+    }
+
+    #[test]
+    fn map_keeps_the_structure_and_tied_output() {
+        let w = LlamaWeights {
+            embed: vec![1.0, 2.0, 3.0],
+            layers: vec![layer(4.0), layer(5.0)],
+            final_norm: vec![6.0],
+            lm_head: None,
+        };
+        let sums = w.map(|t| Ok::<f32, ()>(t.iter().sum())).unwrap();
+        assert_eq!(sums.embed, 6.0);
+        assert_eq!((sums.layers[0].wq, sums.layers[1].w_down), (4.0, 5.0));
+        assert_eq!(*sums.output(), 6.0); // tied: the embedding
+        assert_eq!(w.map(|_| Err::<f32, &str>("full")).err(), Some("full"));
     }
 }

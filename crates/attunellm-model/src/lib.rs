@@ -3,7 +3,11 @@
 //!
 //! A model reads its config, loads its weights through the core's
 //! `WeightSource` port, and implements the core's `LanguageModel` port.
-//! The arithmetic lives in `attunellm-cpu`.
+//! The arithmetic runs on a `Backend` (the core's compute port): the CPU
+//! kernels of `attunellm-cpu`, or CUDA kernels on a GPU.
+
+// Slice 4 skeleton: delete this comment and the next line once every todo!() is filled in.
+#![allow(unused)]
 
 pub mod cache;
 pub mod config;
