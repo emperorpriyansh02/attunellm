@@ -1,0 +1,120 @@
+{
+ "versions": {
+  "torch": "2.11.0+cpu",
+  "transformers": "5.20.2",
+  "tokenizers": "0.23.3"
+ },
+ "vocab_size": 300,
+ "samples": [
+  {
+   "text": "The quick brown fox",
+   "ids": [
+    265,
+    292,
+    293,
+    289
+   ],
+   "decoded": "The quick brown fox"
+  },
+  {
+   "text": "def add(a, b):\n    return a + b",
+   "ids": [
+    294,
+    70,
+    259,
+    68,
+    68,
+    8,
+    65,
+    12,
+    260,
+    296,
+    199,
+    279,
+    221,
+    221,
+    276,
+    84,
+    85,
+    82,
+    78,
+    259,
+    221,
+    11,
+    260
+   ],
+   "decoded": "def add(a, b):\n    return a + b"
+  },
+  {
+   "text": "Once upon a time,",
+   "ids": [
+    297,
+    67,
+    69,
+    221,
+    85,
+    80,
+    79,
+    78,
+    259,
+    284,
+    77,
+    69,
+    12
+   ],
+   "decoded": "Once upon a time,"
+  },
+  {
+   "text": "na\u00efve caf\u00e9 \u2014 \u6771\u4eac",
+   "ids": [
+    78,
+    65,
+    128,
+    108,
+    86,
+    69,
+    221,
+    67,
+    65,
+    70,
+    128,
+    103,
+    221,
+    159,
+    223,
+    243,
+    221,
+    163,
+    252,
+    110,
+    161,
+    119,
+    106
+   ],
+   "decoded": "na\u00efve caf\u00e9 \u2014 \u6771\u4eac"
+  },
+  {
+   "text": "   spaces   and\ttabs",
+   "ids": [
+    279,
+    221,
+    83,
+    80,
+    65,
+    67,
+    69,
+    83,
+    279,
+    259,
+    78,
+    68,
+    198,
+    84,
+    65,
+    66,
+    83
+   ],
+   "decoded": "   spaces   and\ttabs"
+  }
+ ]
+}

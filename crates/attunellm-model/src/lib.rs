@@ -1,0 +1,21 @@
+//! Model architectures for AttuneLLM. Slice 3 has one: Llama (SmolLM2,
+//! Llama 2 and 3, Qwen2-style models without biases share this layout).
+//!
+//! A model reads its config, loads its weights through the core's
+//! `WeightSource` port, and implements the core's `LanguageModel` port.
+//! The arithmetic lives in `attunellm-cpu`.
+
+// Slice 3 skeleton: delete this comment and the next line once every todo!() is filled in.
+#![allow(unused)]
+
+pub mod cache;
+pub mod config;
+pub mod error;
+pub mod llama;
+pub mod weights;
+
+pub use cache::KvCache;
+pub use config::LlamaConfig;
+pub use error::ModelError;
+pub use llama::Llama;
+pub use weights::{LayerWeights, LlamaWeights};

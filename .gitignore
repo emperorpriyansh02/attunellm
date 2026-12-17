@@ -7,6 +7,7 @@
 *.gguf
 # ...except the tiny test fixtures, written by the official libraries
 !crates/*/tests/fixtures/*.safetensors
+!crates/*/tests/fixtures/*/*.safetensors
 !crates/*/tests/fixtures/*.gguf
 
 # Claude Code: local skills and personal settings stay out of git

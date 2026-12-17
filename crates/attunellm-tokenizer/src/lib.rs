@@ -1,0 +1,107 @@
+//! Tokenizer adapter for AttuneLLM: wraps Hugging Face's own Rust tokenizer
+//! (the `tokenizers` crate, the same code behind `transformers`' fast
+//! tokenizers) and serves it through the core's `TextTokenizer` port.
+
+// Slice 3 skeleton: delete this comment and the next line once every todo!() is filled in.
+#![allow(unused)]
+
+use std::path::Path;
+
+use attunellm_core::{TextTokenizer, TokenizerError};
+use tokenizers::{DecodeOptions, EncodeOptions};
+
+pub struct HfTokenizer {
+    inner: tokenizers::Tokenizer,
+}
+
+impl HfTokenizer {
+    /// Loads a `tokenizer.json`.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenizerError> {
+        todo!("step 10: load tokenizer.json")
+    }
+
+    /// The id of a token written exactly as in the vocabulary, such as `<|endoftext|>`.
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        todo!("step 10: look a token up by name")
+    }
+}
+
+impl TextTokenizer for HfTokenizer {
+    /// Encodes like `transformers`: special tokens are added only if the
+    /// tokenizer's own template adds them.
+    fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        todo!("step 10: text to ids, like transformers")
+    }
+
+    /// Decodes like `transformers`, which keeps special tokens by default (this
+    /// crate drops them by default, so the option is set explicitly).
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        todo!("step 10: ids to text, keeping special tokens")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture(name: &str) -> PathBuf {
+        [env!("CARGO_MANIFEST_DIR"), "tests", "fixtures", name]
+            .iter()
+            .collect()
+    }
+
+    /// The tiny tokenizer, trained by the `tokenizers` Python library, with the
+    /// ids and decodings it produced (see attunellm-model's make_fixtures.py).
+    fn samples() -> Vec<(String, Vec<u32>, String)> {
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("tiny_tokenizer_ref.json")).unwrap(),
+        )
+        .unwrap();
+        json["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let ids = s["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as u32);
+                (
+                    s["text"].as_str().unwrap().to_string(),
+                    ids.collect(),
+                    s["decoded"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn encodes_exactly_like_the_python_library() {
+        let tok = HfTokenizer::from_file(fixture("tiny_tokenizer.json")).unwrap();
+        for (text, ids, _) in samples() {
+            assert_eq!(tok.encode(&text).unwrap(), ids, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn decodes_back_to_the_same_text() {
+        let tok = HfTokenizer::from_file(fixture("tiny_tokenizer.json")).unwrap();
+        for (_, ids, decoded) in samples() {
+            assert_eq!(tok.decode(&ids).unwrap(), decoded);
+        }
+    }
+
+    #[test]
+    fn finds_special_tokens_by_name() {
+        let tok = HfTokenizer::from_file(fixture("tiny_tokenizer.json")).unwrap();
+        assert_eq!(tok.token_id("<|endoftext|>"), Some(0));
+        assert_eq!(tok.token_id("not a token"), None);
+    }
+
+    #[test]
+    fn a_missing_file_is_an_error() {
+        assert!(HfTokenizer::from_file("no/such/tokenizer.json").is_err());
+    }
+}

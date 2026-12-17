@@ -1,0 +1,18 @@
+[package]
+name = "attunellm-cli"
+description = "The attunellm command: load a model folder and generate text"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "attunellm"
+path = "src/main.rs"
+
+[dependencies]
+attunellm-core.workspace = true
+attunellm-loader.workspace = true
+attunellm-model.workspace = true
+attunellm-quant.workspace = true
+attunellm-tokenizer.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

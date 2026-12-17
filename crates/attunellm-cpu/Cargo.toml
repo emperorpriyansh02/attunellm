@@ -1,0 +1,7 @@
+[package]
+name = "attunellm-cpu"
+description = "AttuneLLM CPU reference kernels: plain f32 loops that define what each operation computes"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

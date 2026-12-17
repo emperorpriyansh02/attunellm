@@ -10,8 +10,13 @@ edition = "2024"
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"
 thiserror = "2"
+tokenizers = "1"
 attunellm-core = { path = "crates/attunellm-core" }
+attunellm-cpu = { path = "crates/attunellm-cpu" }
+attunellm-loader = { path = "crates/attunellm-loader" }
+attunellm-model = { path = "crates/attunellm-model" }
 attunellm-quant = { path = "crates/attunellm-quant" }
+attunellm-tokenizer = { path = "crates/attunellm-tokenizer" }
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

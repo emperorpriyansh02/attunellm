@@ -1,0 +1,46 @@
+{
+ "versions": {
+  "torch": "2.11.0+cpu",
+  "transformers": "5.20.2",
+  "tokenizers": "0.23.3"
+ },
+ "input_ids": [
+  1,
+  5,
+  17,
+  42,
+  9,
+  63,
+  3,
+  30
+ ],
+ "greedy_16": [
+  61,
+  87,
+  88,
+  24,
+  89,
+  49,
+  49,
+  52,
+  41,
+  74,
+  92,
+  68,
+  4,
+  28,
+  40,
+  5
+ ],
+ "argmax_per_position": [
+  0,
+  55,
+  51,
+  36,
+  73,
+  24,
+  71,
+  61
+ ],
+ "notes": "hidden_states[0] is the embedding output; hidden_states[2] is after the final norm"
+}

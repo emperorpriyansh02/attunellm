@@ -1,0 +1,12 @@
+[package]
+name = "attunellm-tokenizer"
+description = "AttuneLLM tokenizer adapter: Hugging Face tokenizer.json files behind the TextTokenizer port"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+attunellm-core.workspace = true
+tokenizers.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
