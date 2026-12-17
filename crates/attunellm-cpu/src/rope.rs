@@ -4,7 +4,22 @@
 /// position. Within a head, value `i` is paired with value `i + head_dim / 2`
 /// and the pair is rotated by the angle `pos * theta^(-2i / head_dim)`.
 pub fn rope(x: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32) {
-    todo!("step 3: rotate each (i, i + head_dim/2) pair")
+    assert_eq!(
+        x.len(),
+        n_heads * head_dim,
+        "rope: x is not n_heads * head_dim"
+    );
+    assert!(head_dim.is_multiple_of(2), "rope: head_dim must be even");
+    let half = head_dim / 2;
+    for head in x.chunks_exact_mut(head_dim) {
+        for i in 0..half {
+            let inv_freq = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
+            let (sin, cos) = (pos as f32 * inv_freq).sin_cos();
+            let (a, b) = (head[i], head[i + half]);
+            head[i] = a * cos - b * sin;
+            head[i + half] = b * cos + a * sin;
+        }
+    }
 }
 
 #[cfg(test)]
