@@ -6,9 +6,6 @@
 //! token (a vector), because the model processes one token at a time.
 //! Lengths are checked with `assert!`: a mismatch is a programming error.
 
-// Slice 3 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 pub mod activation;
 pub mod attention;
 pub mod matvec;
