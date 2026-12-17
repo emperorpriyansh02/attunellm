@@ -20,7 +20,11 @@ impl Container {
     /// GGUF files start with the bytes `GGUF`; anything else is treated as
     /// safetensors, whose parser rejects it if the header is not valid.
     pub fn detect(bytes: &[u8]) -> Container {
-        todo!("step 8: GGUF magic or safetensors")
+        if bytes.starts_with(b"GGUF") {
+            Container::Gguf
+        } else {
+            Container::Safetensors
+        }
     }
 }
 
@@ -33,34 +37,44 @@ pub struct WeightFile {
 impl WeightFile {
     /// Memory-maps and indexes a weight file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WeightError> {
-        todo!("step 8: map then index")
+        Self::from_storage(Storage::map(path.as_ref())?)
     }
 
     /// Indexes a weight file already held in memory.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, WeightError> {
-        todo!("step 8: owned bytes then index")
+        Self::from_storage(Storage::Owned(bytes))
     }
 
     fn from_storage(storage: Storage) -> Result<Self, WeightError> {
-        todo!("step 8: detect, parse, build")
+        let container = Container::detect(&storage);
+        let index = match container {
+            Container::Gguf => gguf::parse(&storage)?,
+            Container::Safetensors => safetensors::parse(&storage)?,
+        };
+        Ok(Self {
+            storage,
+            index,
+            container,
+        })
     }
 
     pub fn container(&self) -> Container {
-        todo!("step 8: which container")
+        self.container
     }
 }
 
 impl WeightSource for WeightFile {
     fn tensors(&self) -> &[TensorInfo] {
-        todo!("step 8: all infos")
+        self.index.infos()
     }
 
     fn tensor_bytes(&self, name: &str) -> Result<&[u8], WeightError> {
-        todo!("step 8: slice of the storage")
+        let (_, range) = self.index.get(name)?;
+        Ok(&self.storage[range])
     }
 
     fn tensor_info(&self, name: &str) -> Result<&TensorInfo, WeightError> {
-        todo!("step 8: index lookup")
+        Ok(self.index.get(name)?.0)
     }
 }
 
