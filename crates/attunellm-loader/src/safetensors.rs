@@ -21,12 +21,50 @@ struct Entry {
 
 /// Maps a safetensors dtype name to a number format.
 fn format_of(dtype: &str) -> Option<NumberFormat> {
-    todo!("step 5: dtype name to format")
+    match dtype {
+        "F32" => Some(NumberFormat::F32),
+        "F16" => Some(NumberFormat::F16),
+        "BF16" => Some(NumberFormat::Bf16),
+        _ => None,
+    }
 }
 
 /// Reads the header of a safetensors file and indexes every tensor.
 pub fn parse(bytes: &[u8]) -> Result<TensorIndex, WeightError> {
-    todo!("step 5: header to index")
+    let mut reader = ByteReader::new(bytes);
+    let header_len = to_usize(reader.u64()?)?;
+    let header = reader.take(header_len)?;
+    let data_start = reader.position();
+
+    let mut json: BTreeMap<String, serde_json::Value> = serde_json::from_slice(header)
+        .map_err(|e| WeightError::Malformed(format!("bad safetensors header: {e}")))?;
+    json.remove("__metadata__");
+
+    let mut entries = Vec::new();
+    for (name, value) in json {
+        let entry: Entry = serde_json::from_value(value)
+            .map_err(|e| WeightError::Malformed(format!("bad entry for `{name}`: {e}")))?;
+        entries.push((name, entry));
+    }
+    // Index tensors in the order their data appears in the file.
+    entries.sort_by_key(|(_, entry)| entry.data_offsets[0]);
+
+    let mut index = TensorIndex::new();
+    for (name, entry) in entries {
+        let format = format_of(&entry.dtype).ok_or_else(|| WeightError::Unsupported {
+            tensor: name.clone(),
+            kind: entry.dtype.clone(),
+        })?;
+        let [begin, end] = entry.data_offsets;
+        let range = data_start.saturating_add(begin)..data_start.saturating_add(end);
+        let info = TensorInfo {
+            name,
+            format,
+            shape: entry.shape,
+        };
+        index.push(info, range, bytes.len())?;
+    }
+    Ok(index)
 }
 
 #[cfg(test)]
