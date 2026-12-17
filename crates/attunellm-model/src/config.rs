@@ -58,7 +58,7 @@ struct RopeParameters {
 
 impl LlamaConfig {
     /// Parses and checks a `config.json`.
-        pub fn from_json(text: &str) -> Result<Self, ModelError> {
+    pub fn from_json(text: &str) -> Result<Self, ModelError> {
         let raw: RawConfig =
             serde_json::from_str(text).map_err(|e| ModelError::Config(e.to_string()))?;
         if raw.model_type != "llama" {
