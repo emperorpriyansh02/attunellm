@@ -4,9 +4,6 @@
 //! and served through the core's `WeightSource` port by `WeightFile`.
 //! The engine never needs to know which container a model came in.
 
-// Slice 2 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 pub mod file;
 pub mod gguf;
 pub mod index;
