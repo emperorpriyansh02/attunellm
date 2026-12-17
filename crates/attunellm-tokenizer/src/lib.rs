@@ -2,9 +2,6 @@
 //! (the `tokenizers` crate, the same code behind `transformers`' fast
 //! tokenizers) and serves it through the core's `TextTokenizer` port.
 
-// Slice 3 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 use std::path::Path;
 
 use attunellm_core::{TextTokenizer, TokenizerError};
