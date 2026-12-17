@@ -32,7 +32,13 @@ pub trait LanguageModel {
 /// The index of the largest logit: greedy decoding. On a tie the first wins,
 /// as in PyTorch's `argmax`. NaN never wins.
 pub fn argmax(logits: &[f32]) -> u32 {
-    todo!("step 6: index of the largest logit")
+    let mut best = 0;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > logits[best] || logits[best].is_nan() {
+            best = i;
+        }
+    }
+    best as u32
 }
 
 /// Greedy generation: feeds the prompt, then repeatedly picks the most likely
@@ -44,7 +50,25 @@ pub fn generate(
     max_new: usize,
     stop: &[u32],
 ) -> Result<Vec<u32>, GenerateError> {
-    todo!("step 6: prefill the prompt, then pick tokens greedily")
+    if prompt.is_empty() {
+        return Err(GenerateError::EmptyPrompt);
+    }
+    model.reset();
+    let mut next = 0;
+    for (pos, &token) in prompt.iter().enumerate() {
+        next = argmax(model.forward(token, pos)?);
+    }
+    let mut generated = Vec::new();
+    let mut pos = prompt.len();
+    while generated.len() < max_new {
+        generated.push(next);
+        if stop.contains(&next) || generated.len() == max_new {
+            break;
+        }
+        next = argmax(model.forward(next, pos)?);
+        pos += 1;
+    }
+    Ok(generated)
 }
 
 #[cfg(test)]
