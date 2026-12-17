@@ -10,37 +10,53 @@ pub struct ByteReader<'a> {
 
 impl<'a> ByteReader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        todo!("step 2: start at offset 0")
+        Self {bytes, pos: 0}
     }
 
     /// How many bytes have been read so far.
     pub fn position(&self) -> usize {
-        todo!("step 2: bytes read so far")
+        self.pos
     }
 
     /// The next `n` bytes, borrowed from the input.
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], WeightError> {
-        todo!("step 2: next n bytes, checked")
+        if n > self.bytes.len() - self.pos {
+            return Err(WeightError::Malformed(format!(
+                "unexpected end of file: needed {n} bytes at offset {}",
+                self.pos
+            )));
+        }
+        let slice = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
     }
 
     pub fn u32(&mut self) -> Result<u32, WeightError> {
-        todo!("step 2: little-endian u32")
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     pub fn u64(&mut self) -> Result<u64, WeightError> {
-        todo!("step 2: little-endian u64")
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 
     /// A length-prefixed UTF-8 string: a u64 byte count, then the bytes.
     pub fn string(&mut self) -> Result<&'a str, WeightError> {
-        todo!("step 2: length-prefixed UTF-8")
+        let len = to_usize(self.u64()?)?;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes)
+            .map_err(|_| WeightError::Malformed("string is not valid UTF-8".to_string()))
     }
 }
 
 /// Converts a length read from a file into a `usize`, refusing values that
 /// do not fit on this machine.
 pub fn to_usize(value: u64) -> Result<usize, WeightError> {
-    todo!("step 2: u64 to usize, checked")
+    usize::try_from(value)
+        .map_err(|_| WeightError::Malformed(format!("length {value} is too large")))
 }
 
 #[cfg(test)]
