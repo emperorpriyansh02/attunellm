@@ -24,7 +24,44 @@ pub fn attention(
     scores: &mut [f32],
     out: &mut [f32],
 ) {
-    todo!("step 5: scores, softmax, weighted sum of values, per head")
+    let kv_dim = n_kv_heads * head_dim;
+    assert!(seq_len > 0, "attention: no positions");
+    assert!(
+        n_heads.is_multiple_of(n_kv_heads),
+        "attention: heads do not group evenly"
+    );
+    assert_eq!(q.len(), n_heads * head_dim, "attention: q size");
+    assert_eq!(out.len(), n_heads * head_dim, "attention: out size");
+    assert!(
+        k_cache.len() >= seq_len * kv_dim,
+        "attention: k_cache too short"
+    );
+    assert!(
+        v_cache.len() >= seq_len * kv_dim,
+        "attention: v_cache too short"
+    );
+    assert!(scores.len() >= seq_len, "attention: scores too short");
+
+    let group = n_heads / n_kv_heads;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let scores = &mut scores[..seq_len];
+    for h in 0..n_heads {
+        let kv_offset = (h / group) * head_dim;
+        let q_head = &q[h * head_dim..(h + 1) * head_dim];
+        for (t, s) in scores.iter_mut().enumerate() {
+            let k = &k_cache[t * kv_dim + kv_offset..][..head_dim];
+            *s = q_head.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale;
+        }
+        softmax_in_place(scores);
+        let out_head = &mut out[h * head_dim..(h + 1) * head_dim];
+        out_head.fill(0.0);
+        for (t, &p) in scores.iter().enumerate() {
+            let v = &v_cache[t * kv_dim + kv_offset..][..head_dim];
+            for (o, &vv) in out_head.iter_mut().zip(v) {
+                *o += p * vv;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
