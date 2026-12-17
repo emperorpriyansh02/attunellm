@@ -31,20 +31,74 @@ fn format_of(ggml_type: u32) -> Option<NumberFormat> {
     todo!("step 7: ggml type to format")
 }
 
+/// Real GGUF files nest arrays one level deep. A limit stops a hostile file
+/// from recursing until the stack overflows and the engine crashes.
+const MAX_NESTING: u32 = 8;
+
 /// Reads past one metadata value of type `value_type` without keeping it.
-fn skip_value(reader: &mut ByteReader, value_type: u32) -> Result<(), WeightError> {
-    todo!("step 6: skip one metadata value")
+/// `depth` counts how many arrays this value sits inside.
+fn skip_value(reader: &mut ByteReader, value_type: u32, depth: u32) -> Result<(), WeightError> {
+    match value_type {
+        TYPE_UINT8 | TYPE_INT8 | TYPE_BOOL => {
+            reader.take(1)?;
+        }
+        TYPE_UINT16 | TYPE_INT16 => {
+            reader.take(2)?;
+        }
+        TYPE_UINT32 | TYPE_INT32 | TYPE_FLOAT32 => {
+            reader.take(4)?;
+        }
+        TYPE_UINT64 | TYPE_INT64 | TYPE_FLOAT64 => {
+            reader.take(8)?;
+        }
+        TYPE_STRING => {
+            reader.string()?;
+        }
+        TYPE_ARRAY => {
+            if depth >= MAX_NESTING {
+                return Err(WeightError::Malformed(
+                    "metadata arrays are nested too deeply".to_string(),
+                ));
+            }
+            let element_type = reader.u32()?;
+            let count = reader.u64()?;
+            for _ in 0..count {
+                skip_value(reader, element_type, depth + 1)?;
+            }
+        }
+        other => {
+            return Err(WeightError::Malformed(format!(
+                "unknown metadata value type {other}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Rounds `offset` up to the next multiple of `alignment`.
 fn align_up(offset: usize, alignment: usize) -> usize {
-    todo!("step 6: round up to alignment")
+    offset.div_ceil(alignment) * alignment
 }
 
 /// Reads `kv_count` metadata pairs, keeping only `general.alignment`.
 /// Returns the alignment, 32 if the file does not set one.
 fn read_metadata(reader: &mut ByteReader, kv_count: u64) -> Result<usize, WeightError> {
-    todo!("step 6: metadata, keep alignment")
+    let mut alignment = DEFAULT_ALIGNMENT;
+    for _ in 0..kv_count {
+        let key = reader.string()?;
+        let value_type = reader.u32()?;
+        if key == "general.alignment" && value_type == TYPE_UINT32 {
+            alignment = reader.u32()? as usize;
+        } else {
+            skip_value(reader, value_type, 0)?;
+        }
+    }
+    if alignment == 0 || !alignment.is_multiple_of(8) {
+        return Err(WeightError::Malformed(format!(
+            "alignment {alignment} is not a positive multiple of 8"
+        )));
+    }
+    Ok(alignment)
 }
 
 /// Reads the header and tensor descriptions of a GGUF file and indexes every tensor.
@@ -144,6 +198,26 @@ mod tests {
     fn metadata_rejects_a_bad_alignment() {
         let mut meta = Vec::new();
         u32_pair(&mut meta, "general.alignment", 12);
+        let mut reader = ByteReader::new(&meta);
+        assert!(matches!(
+            read_metadata(&mut reader, 1),
+            Err(WeightError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn metadata_rejects_arrays_nested_too_deeply() {
+        let mut meta = Vec::new();
+        string(&mut meta, "a.deep");
+        meta.extend_from_slice(&TYPE_ARRAY.to_le_bytes());
+        // 99 arrays, each holding one array...
+        for _ in 0..99 {
+            meta.extend_from_slice(&TYPE_ARRAY.to_le_bytes());
+            meta.extend_from_slice(&1u64.to_le_bytes());
+        }
+        // ...and the innermost holds zero bytes, so the file is otherwise valid.
+        meta.extend_from_slice(&TYPE_UINT8.to_le_bytes());
+        meta.extend_from_slice(&0u64.to_le_bytes());
         let mut reader = ByteReader::new(&meta);
         assert!(matches!(
             read_metadata(&mut reader, 1),
