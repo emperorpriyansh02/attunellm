@@ -5,9 +5,6 @@
 //! `WeightSource` port, and implements the core's `LanguageModel` port.
 //! The arithmetic lives in `attunellm-cpu`.
 
-// Slice 3 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 pub mod cache;
 pub mod config;
 pub mod error;
