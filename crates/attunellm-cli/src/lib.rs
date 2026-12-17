@@ -2,9 +2,6 @@
 //! tokenizer) and turns a prompt into text. It wires the adapters to the
 //! core's use cases; the `attunellm` command and the tests drive it.
 
-// Slice 3 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 use std::path::Path;
 use std::time::Instant;
 
