@@ -28,7 +28,16 @@ const TYPE_FLOAT64: u32 = 12;
 
 /// Maps a ggml tensor type number (`enum ggml_type` in ggml.h) to a format.
 fn format_of(ggml_type: u32) -> Option<NumberFormat> {
-    todo!("step 7: ggml type to format")
+    match ggml_type {
+        0 => Some(NumberFormat::F32),
+        1 => Some(NumberFormat::F16),
+        2 => Some(NumberFormat::Q4_0),
+        8 => Some(NumberFormat::Q8_0),
+        30 => Some(NumberFormat::Bf16),
+        39 => Some(NumberFormat::Mxfp4),
+        40 => Some(NumberFormat::Nvfp4),
+        _ => None,
+    }
 }
 
 /// Real GGUF files nest arrays one level deep. A limit stops a hostile file
@@ -103,7 +112,66 @@ fn read_metadata(reader: &mut ByteReader, kv_count: u64) -> Result<usize, Weight
 
 /// Reads the header and tensor descriptions of a GGUF file and indexes every tensor.
 pub fn parse(bytes: &[u8]) -> Result<TensorIndex, WeightError> {
-    todo!("step 7: header and tensors to index")
+    let mut reader = ByteReader::new(bytes);
+    if reader.take(4)? != MAGIC {
+        return Err(WeightError::Malformed("missing GGUF magic".to_string()));
+    }
+    let version = reader.u32()?;
+    if version != 2 && version != 3 {
+        return Err(WeightError::Malformed(format!(
+            "GGUF version {version} is not supported"
+        )));
+    }
+    let tensor_count = reader.u64()?;
+    let kv_count = reader.u64()?;
+    let alignment = read_metadata(&mut reader, kv_count)?;
+
+    // Untrusted counts are never used to pre-allocate: a bad file runs out of
+    // bytes and errors instead of exhausting memory.
+    let mut described = Vec::new();
+    for _ in 0..tensor_count {
+        let name = reader.string()?.to_string();
+        let n_dims = reader.u32()?;
+        let mut dims = Vec::new();
+        for _ in 0..n_dims {
+            dims.push(to_usize(reader.u64()?)?);
+        }
+        // GGUF lists the innermost dimension first; the engine uses PyTorch order.
+        dims.reverse();
+        let ggml_type = reader.u32()?;
+        let offset = to_usize(reader.u64()?)?;
+        let format = format_of(ggml_type).ok_or_else(|| WeightError::Unsupported {
+            tensor: name.clone(),
+            kind: format!("ggml type {ggml_type}"),
+        })?;
+        if !offset.is_multiple_of(alignment) {
+            return Err(WeightError::Malformed(format!(
+                "tensor `{name}` starts at offset {offset}, not a multiple of {alignment}"
+            )));
+        }
+        described.push((
+            TensorInfo {
+                name,
+                format,
+                shape: dims,
+            },
+            offset,
+        ));
+    }
+
+    let data_start = align_up(reader.position(), alignment);
+    let mut index = TensorIndex::new();
+    for (info, offset) in described {
+        let len = info.format.bytes_for(info.n_values()).ok_or_else(|| {
+            WeightError::Malformed(format!(
+                "tensor `{}` is not a whole number of {:?} blocks",
+                info.name, info.format
+            ))
+        })?;
+        let start = data_start.saturating_add(offset);
+        index.push(info, start..start.saturating_add(len), bytes.len())?;
+    }
+    Ok(index)
 }
 
 #[cfg(test)]
