@@ -17,12 +17,14 @@ pub struct HfTokenizer {
 impl HfTokenizer {
     /// Loads a `tokenizer.json`.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenizerError> {
-        todo!("step 10: load tokenizer.json")
+        let inner =
+            tokenizers::from_file(path.as_ref()).map_err(|e| TokenizerError(e.to_string()))?;
+        Ok(Self { inner })
     }
 
     /// The id of a token written exactly as in the vocabulary, such as `<|endoftext|>`.
     pub fn token_id(&self, token: &str) -> Option<u32> {
-        todo!("step 10: look a token up by name")
+        self.inner.token_to_id(token)
     }
 }
 
@@ -30,13 +32,25 @@ impl TextTokenizer for HfTokenizer {
     /// Encodes like `transformers`: special tokens are added only if the
     /// tokenizer's own template adds them.
     fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
-        todo!("step 10: text to ids, like transformers")
+        let encodings = self
+            .inner
+            .encode(text, &EncodeOptions::default())
+            .wait()
+            .map_err(|e| TokenizerError(e.to_string()))?;
+        let first = encodings
+            .first()
+            .ok_or_else(|| TokenizerError("the tokenizer returned no encoding".to_string()))?;
+        Ok(first.ids().to_vec())
     }
 
     /// Decodes like `transformers`, which keeps special tokens by default (this
     /// crate drops them by default, so the option is set explicitly).
     fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
-        todo!("step 10: ids to text, keeping special tokens")
+        let mut options = DecodeOptions::default();
+        options.skip_special_tokens = false;
+        self.inner
+            .decode(ids, &options)
+            .map_err(|e| TokenizerError(e.to_string()))
     }
 }
 
