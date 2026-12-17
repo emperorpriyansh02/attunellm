@@ -2,9 +2,6 @@
 //!
 //! Generates text from a Hugging Face model folder on the CPU.
 
-// Slice 3 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 use std::process::ExitCode;
 
 use attunellm_cli::Engine;
