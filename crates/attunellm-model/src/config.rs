@@ -58,18 +58,75 @@ struct RopeParameters {
 
 impl LlamaConfig {
     /// Parses and checks a `config.json`.
-    pub fn from_json(text: &str) -> Result<Self, ModelError> {
-        todo!("step 7: parse, check and convert config.json")
+        pub fn from_json(text: &str) -> Result<Self, ModelError> {
+        let raw: RawConfig =
+            serde_json::from_str(text).map_err(|e| ModelError::Config(e.to_string()))?;
+        if raw.model_type != "llama" {
+            return Err(ModelError::Unsupported(format!(
+                "model_type `{}`",
+                raw.model_type
+            )));
+        }
+        if raw.hidden_act != "silu" {
+            return Err(ModelError::Unsupported(format!(
+                "activation `{}`",
+                raw.hidden_act
+            )));
+        }
+        if raw.attention_bias || raw.mlp_bias {
+            return Err(ModelError::Unsupported("bias terms".to_string()));
+        }
+        if raw.rope_scaling.as_ref().is_some_and(|v| !v.is_null()) {
+            return Err(ModelError::Unsupported("RoPE scaling".to_string()));
+        }
+        let rope_theta = match raw.rope_parameters {
+            Some(p) => {
+                if p.rope_type.as_deref().is_some_and(|t| t != "default") {
+                    return Err(ModelError::Unsupported(format!(
+                        "RoPE type `{:?}`",
+                        p.rope_type
+                    )));
+                }
+                p.rope_theta
+            }
+            None => raw.rope_theta.unwrap_or(10_000.0),
+        };
+        let n_heads = raw.num_attention_heads;
+        let n_kv_heads = raw.num_key_value_heads.unwrap_or(n_heads);
+        if n_heads == 0 || n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+            return Err(ModelError::Config(format!(
+                "{n_heads} query heads cannot be shared evenly by {n_kv_heads} key/value heads"
+            )));
+        }
+        let head_dim = raw.head_dim.unwrap_or(raw.hidden_size / n_heads);
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(ModelError::Config(format!(
+                "head_dim {head_dim} must be even"
+            )));
+        }
+        Ok(Self {
+            vocab_size: raw.vocab_size,
+            hidden_size: raw.hidden_size,
+            intermediate_size: raw.intermediate_size,
+            n_layers: raw.num_hidden_layers,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rms_norm_eps: raw.rms_norm_eps,
+            rope_theta,
+            max_position_embeddings: raw.max_position_embeddings,
+            tie_word_embeddings: raw.tie_word_embeddings,
+        })
     }
 
     /// Values per token in one layer's key (or value) cache.
     pub fn kv_dim(&self) -> usize {
-        todo!("step 7: n_kv_heads * head_dim")
+        self.n_kv_heads * self.head_dim
     }
 
     /// Values per token in the queries (and the attention output).
     pub fn q_dim(&self) -> usize {
-        todo!("step 7: n_heads * head_dim")
+        self.n_heads * self.head_dim
     }
 }
 
