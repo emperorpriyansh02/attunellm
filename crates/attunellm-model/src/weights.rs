@@ -36,7 +36,15 @@ fn tensor(
     name: &str,
     shape: &[usize],
 ) -> Result<Vec<f32>, ModelError> {
-    todo!("step 8: check the shape, then load_f32")
+    let info = source.tensor_info(name)?;
+    if info.shape != shape {
+        return Err(ModelError::Shape {
+            name: name.to_string(),
+            expected: shape.to_vec(),
+            got: info.shape.clone(),
+        });
+    }
+    Ok(load_f32(source, registry, name)?)
 }
 
 impl LlamaWeights {
@@ -46,11 +54,92 @@ impl LlamaWeights {
         registry: &DequantRegistry,
         c: &LlamaConfig,
     ) -> Result<Self, ModelError> {
-        todo!("step 8: read every tensor by its Hugging Face name")
+        let (d, q, kv, ff) = (c.hidden_size, c.q_dim(), c.kv_dim(), c.intermediate_size);
+        let mut layers = Vec::with_capacity(c.n_layers);
+        for i in 0..c.n_layers {
+            let p = format!("model.layers.{i}");
+            layers.push(LayerWeights {
+                attn_norm: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.input_layernorm.weight"),
+                    &[d],
+                )?,
+                wq: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.self_attn.q_proj.weight"),
+                    &[q, d],
+                )?,
+                wk: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    &[kv, d],
+                )?,
+                wv: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.self_attn.v_proj.weight"),
+                    &[kv, d],
+                )?,
+                wo: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    &[d, q],
+                )?,
+                mlp_norm: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    &[d],
+                )?,
+                w_gate: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.mlp.gate_proj.weight"),
+                    &[ff, d],
+                )?,
+                w_up: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.mlp.up_proj.weight"),
+                    &[ff, d],
+                )?,
+                w_down: tensor(
+                    source,
+                    registry,
+                    &format!("{p}.mlp.down_proj.weight"),
+                    &[d, ff],
+                )?,
+            });
+        }
+        let lm_head = if c.tie_word_embeddings {
+            None
+        } else {
+            Some(tensor(
+                source,
+                registry,
+                "lm_head.weight",
+                &[c.vocab_size, d],
+            )?)
+        };
+        Ok(Self {
+            embed: tensor(
+                source,
+                registry,
+                "model.embed_tokens.weight",
+                &[c.vocab_size, d],
+            )?,
+            layers,
+            final_norm: tensor(source, registry, "model.norm.weight", &[d])?,
+            lm_head,
+        })
     }
 
     /// The output layer: its own matrix, or the embedding table when tied.
     pub fn output(&self) -> &[f32] {
-        todo!("step 8: lm_head, or the embedding table when tied")
+        self.lm_head.as_deref().unwrap_or(&self.embed)
     }
 }
