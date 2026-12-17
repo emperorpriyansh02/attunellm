@@ -15,7 +15,7 @@ pub struct TensorIndex {
 
 impl TensorIndex {
     pub fn new() -> Self {
-        todo!("step 3: empty index")
+        Self::default()
     }
 
     /// Adds a tensor whose bytes are `range` within a file of `file_len` bytes.
@@ -25,16 +25,48 @@ impl TensorIndex {
         range: Range<usize>,
         file_len: usize,
     ) -> Result<(), WeightError> {
-        todo!("step 3: validate and add")
+        if self.by_name.contains_key(&info.name) {
+            return Err(WeightError::Malformed(format!(
+                "tensor `{}` appears twice",
+                info.name
+            )));
+        }
+        if range.start > range.end || range.end > file_len {
+            return Err(WeightError::Malformed(format!(
+                "tensor `{}` lies outside the file",
+                info.name
+            )));
+        }
+        let expected = info.format.bytes_for(info.n_values()).ok_or_else(|| {
+            WeightError::Malformed(format!(
+                "tensor `{}` is not a whole number of {:?} blocks",
+                info.name, info.format
+            ))
+        })?;
+        if range.len() != expected {
+            return Err(WeightError::Malformed(format!(
+                "tensor `{}` has {} bytes but its shape needs {expected}",
+                info.name,
+                range.len()
+            )));
+        }
+        self.by_name.insert(info.name.clone(), self.infos.len());
+        self.infos.push(info);
+        self.ranges.push(range);
+        Ok(())
     }
 
     pub fn infos(&self) -> &[TensorInfo] {
-        todo!("step 3: all infos")
+        &self.infos
     }
 
     /// The info and byte range of one tensor.
     pub fn get(&self, name: &str) -> Result<(&TensorInfo, Range<usize>), WeightError> {
-        todo!("step 3: look up by name")
+        let i = *self
+            .by_name
+            .get(name)
+            .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
+        Ok((&self.infos[i], self.ranges[i].clone()))
     }
 }
 
