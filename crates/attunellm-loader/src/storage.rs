@@ -17,7 +17,11 @@ impl Storage {
     /// Maps a file into memory: nothing is copied, and the operating system
     /// loads only the pages that are actually read.
     pub fn map(path: &Path) -> Result<Self, WeightError> {
-        todo!("step 4: memory-map a file")
+        let file = File::open(path)?;
+        // SAFETY: the map stays valid as long as no other program changes or
+        // shortens the file while the engine runs. Model files are only read.
+        let map = unsafe { Mmap::map(&file)? };
+        Ok(Self::Mapped(map))
     }
 }
 
@@ -25,7 +29,10 @@ impl Deref for Storage {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        todo!("step 4: the bytes")
+        match self {
+            Storage::Owned(bytes) => bytes,
+            Storage::Mapped(map) => map,
+        }
     }
 }
 
