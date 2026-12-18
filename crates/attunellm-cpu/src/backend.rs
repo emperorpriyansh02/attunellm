@@ -1,12 +1,17 @@
-//! `CpuBackend`: the kernels of this crate behind the core's `Backend` port.
+//! `CpuBackend`: this crate's kernels behind the core's `Backend` port.
 //!
-//! Buffers are plain `Vec<f32>`. Sizes are checked with the core's `check_*`
-//! functions first, so a wrong size is an error here, never a panic.
+//! Buffers are plain `Vec<f32>`, indices `HostIndices`. Sizes and index
+//! limits are checked with the core's `check_*` functions first, so a wrong
+//! size is an error here, never a panic.
 
-use attunellm_core::backend::{check_attention, check_copy, check_matvec, check_rope, check_same};
-use attunellm_core::{AttentionParams, Backend, BackendError};
+use attunellm_core::backend::{
+    check_argmax, check_copy, check_gather, check_indices, check_matmul, check_paged_attention,
+    check_rope, check_rows, check_write_kv,
+};
+use attunellm_core::{Backend, BackendError, DeviceIndices, HostIndices, PagedAttention};
 
-use crate::{add_in_place, attention, matvec, rms_norm, rope, silu_mul};
+use crate::batch;
+use crate::{add_in_place, silu_mul};
 
 /// The CPU, running the reference kernels on host memory.
 #[derive(Clone, Copy, Debug, Default)]
@@ -14,6 +19,7 @@ pub struct CpuBackend;
 
 impl Backend for CpuBackend {
     type Buffer = Vec<f32>;
+    type Indices = HostIndices;
 
     fn name(&self) -> String {
         "cpu".to_string()
@@ -23,13 +29,34 @@ impl Backend for CpuBackend {
         Ok(vec![0.0; len])
     }
 
+    fn alloc_indices(&self, capacity: usize) -> Result<HostIndices, BackendError> {
+        Ok(HostIndices::new(capacity))
+    }
+
     fn upload(&self, data: &[f32]) -> Result<Vec<f32>, BackendError> {
         Ok(data.to_vec())
     }
 
     fn download(&self, buf: &Vec<f32>, out: &mut [f32]) -> Result<(), BackendError> {
-        check_same("download", &[buf.len(), out.len()])?;
-        out.copy_from_slice(buf);
+        check_rows("download", 1, out.len(), &[buf.len()])?;
+        out.copy_from_slice(&buf[..out.len()]);
+        Ok(())
+    }
+
+    fn write_indices(
+        &self,
+        src: &[u32],
+        limit: u32,
+        dst: &mut HostIndices,
+    ) -> Result<(), BackendError> {
+        check_indices(src, limit, dst.capacity())?;
+        dst.set(src, limit);
+        Ok(())
+    }
+
+    fn read_indices(&self, src: &HostIndices, out: &mut [u32]) -> Result<(), BackendError> {
+        check_rows("read_indices", 1, out.len(), &[src.count()])?;
+        out.copy_from_slice(&src.values()[..out.len()]);
         Ok(())
     }
 
@@ -46,21 +73,41 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn gather_rows(
+        &self,
+        table: &Vec<f32>,
+        row_len: usize,
+        ids: &HostIndices,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_gather(table.len(), row_len, ids.count(), ids.limit(), out.len())?;
+        batch::gather_rows(table, row_len, ids.values(), out);
+        Ok(())
+    }
+
     fn rms_norm(
         &self,
         x: &Vec<f32>,
         weight: &Vec<f32>,
         eps: f32,
+        rows: usize,
         out: &mut Vec<f32>,
     ) -> Result<(), BackendError> {
-        check_same("rms_norm", &[x.len(), weight.len(), out.len()])?;
-        rms_norm(x, weight, eps, out);
+        check_rows("rms_norm", rows, weight.len(), &[x.len(), out.len()])?;
+        batch::rms_norm_rows(x, weight, eps, rows, out);
         Ok(())
     }
 
-    fn matvec(&self, w: &Vec<f32>, x: &Vec<f32>, out: &mut Vec<f32>) -> Result<(), BackendError> {
-        check_matvec(w.len(), x.len(), out.len())?;
-        matvec(w, x, out);
+    fn matmul(
+        &self,
+        w: &Vec<f32>,
+        x: &Vec<f32>,
+        rows: usize,
+        cols: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_matmul(w.len(), x.len(), out.len(), rows, cols)?;
+        batch::matmul(w, x, rows, cols, out);
         Ok(())
     }
 
@@ -69,11 +116,11 @@ impl Backend for CpuBackend {
         x: &mut Vec<f32>,
         n_heads: usize,
         head_dim: usize,
-        pos: usize,
+        positions: &HostIndices,
         theta: f32,
     ) -> Result<(), BackendError> {
-        check_rope(x.len(), n_heads, head_dim)?;
-        rope(x, n_heads, head_dim, pos, theta);
+        check_rope(x.len(), n_heads, head_dim, positions.count())?;
+        batch::rope_rows(x, n_heads, head_dim, positions.values(), theta);
         Ok(())
     }
 
@@ -81,47 +128,87 @@ impl Backend for CpuBackend {
         &self,
         gate: &Vec<f32>,
         up: &Vec<f32>,
+        n: usize,
         out: &mut Vec<f32>,
     ) -> Result<(), BackendError> {
-        check_same("silu_mul", &[gate.len(), up.len(), out.len()])?;
-        silu_mul(gate, up, out);
+        check_rows("silu_mul", 1, n, &[gate.len(), up.len(), out.len()])?;
+        silu_mul(&gate[..n], &up[..n], &mut out[..n]);
         Ok(())
     }
 
-    fn add_in_place(&self, x: &mut Vec<f32>, y: &Vec<f32>) -> Result<(), BackendError> {
-        check_same("add_in_place", &[x.len(), y.len()])?;
-        add_in_place(x, y);
+    fn add_in_place(&self, x: &mut Vec<f32>, y: &Vec<f32>, n: usize) -> Result<(), BackendError> {
+        check_rows("add_in_place", 1, n, &[x.len(), y.len()])?;
+        add_in_place(&mut x[..n], &y[..n]);
         Ok(())
     }
 
-    fn attention(
+    fn write_kv(
+        &self,
+        k: &Vec<f32>,
+        v: &Vec<f32>,
+        kv_dim: usize,
+        slots: &HostIndices,
+        k_cache: &mut Vec<f32>,
+        v_cache: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_write_kv(
+            k.len(),
+            v.len(),
+            kv_dim,
+            slots.count(),
+            slots.limit(),
+            k_cache.len(),
+            v_cache.len(),
+        )?;
+        batch::write_kv(k, v, kv_dim, slots.values(), k_cache, v_cache);
+        Ok(())
+    }
+
+    fn paged_attention(
         &self,
         q: &Vec<f32>,
         k_cache: &Vec<f32>,
         v_cache: &Vec<f32>,
-        p: &AttentionParams,
+        p: &PagedAttention,
+        page_table: &HostIndices,
+        seq_lens: &HostIndices,
         scores: &mut Vec<f32>,
         out: &mut Vec<f32>,
     ) -> Result<(), BackendError> {
-        check_attention(
+        check_paged_attention(
             q.len(),
             k_cache.len(),
             v_cache.len(),
             p,
+            page_table.count(),
+            page_table.limit(),
+            seq_lens.count(),
+            seq_lens.limit(),
             scores.len(),
             out.len(),
         )?;
-        attention(
+        batch::paged_attention(
             q,
             k_cache,
             v_cache,
-            p.n_heads,
-            p.n_kv_heads,
-            p.head_dim,
-            p.seq_len,
+            p,
+            page_table.values(),
+            seq_lens.values(),
             scores,
             out,
         );
+        Ok(())
+    }
+
+    fn argmax_rows(
+        &self,
+        logits: &Vec<f32>,
+        vocab: usize,
+        rows: usize,
+        out: &mut HostIndices,
+    ) -> Result<(), BackendError> {
+        let limit = check_argmax(logits.len(), vocab, rows, out.capacity())?;
+        batch::argmax_rows(logits, vocab, rows, out.write(rows, limit));
         Ok(())
     }
 }
@@ -131,48 +218,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upload_and_download_round_trip() {
+    fn upload_download_and_indices_round_trip() {
         let b = CpuBackend;
         let buf = b.upload(&[1.0, 2.0, 3.0]).unwrap();
-        let mut out = [0.0; 3];
+        let mut out = [0.0; 2];
         b.download(&buf, &mut out).unwrap();
-        assert_eq!(out, [1.0, 2.0, 3.0]);
-        assert_eq!(b.alloc(4).unwrap(), vec![0.0; 4]);
+        assert_eq!(out, [1.0, 2.0]);
+        let mut ids = b.alloc_indices(4).unwrap();
+        b.write_indices(&[3, 1], 5, &mut ids).unwrap();
+        let mut back = [0; 2];
+        b.read_indices(&ids, &mut back).unwrap();
+        assert_eq!(back, [3, 1]);
+        assert!(b.write_indices(&[5], 5, &mut ids).is_err());
     }
 
     #[test]
-    fn copy_moves_a_slice_between_buffers() {
-        let b = CpuBackend;
-        let src = b.upload(&[1.0, 2.0, 3.0, 4.0]).unwrap();
-        let mut dst = b.alloc(5).unwrap();
-        b.copy(&src, 1, &mut dst, 3, 2).unwrap();
-        assert_eq!(dst, [0.0, 0.0, 0.0, 2.0, 3.0]);
-    }
-
-    #[test]
-    fn operations_match_the_kernels() {
+    fn operations_use_only_the_rows_in_use() {
         let b = CpuBackend;
         let w = b.upload(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
-        let x = b.upload(&[1.0, 0.0, -1.0]).unwrap();
-        let mut out = b.alloc(2).unwrap();
-        b.matvec(&w, &x, &mut out).unwrap();
-        assert_eq!(out, [-2.0, -2.0]);
-
-        let mut y = b.upload(&[1.0, 2.0]).unwrap();
-        b.add_in_place(&mut y, &out).unwrap();
-        assert_eq!(y, [-1.0, 0.0]);
+        let x = b.upload(&[1.0, 0.0, -1.0, 7.0, 7.0, 7.0]).unwrap();
+        let mut out = b.alloc(4).unwrap();
+        b.matmul(&w, &x, 1, 3, &mut out).unwrap();
+        assert_eq!(out, [-2.0, -2.0, 0.0, 0.0]);
+        let mut y = b.upload(&[1.0, 2.0, 3.0]).unwrap();
+        b.add_in_place(&mut y, &out, 2).unwrap();
+        assert_eq!(y, [-1.0, 0.0, 3.0]);
     }
 
     #[test]
-    fn a_wrong_size_is_an_error_not_a_panic() {
+    fn a_wrong_size_or_stray_index_is_an_error_not_a_panic() {
         let b = CpuBackend;
-        let w = b.alloc(5).unwrap();
-        let x = b.alloc(3).unwrap();
+        let (w, x) = (b.alloc(5).unwrap(), b.alloc(3).unwrap());
         let mut out = b.alloc(2).unwrap();
         assert!(matches!(
-            b.matvec(&w, &x, &mut out),
-            Err(BackendError::Shape { op: "matvec", .. })
+            b.matmul(&w, &x, 1, 3, &mut out),
+            Err(BackendError::Shape { op: "matmul", .. })
         ));
-        assert!(b.copy(&x, 2, &mut out, 0, 2).is_err());
+        let table = b.alloc(6).unwrap();
+        let mut ids = b.alloc_indices(2).unwrap();
+        b.write_indices(&[3], 4, &mut ids).unwrap(); // valid for limit 4, but the table has 3 rows
+        assert!(b.gather_rows(&table, 2, &ids, &mut out).is_err());
+    }
+
+    #[test]
+    fn argmax_rows_writes_indices_below_the_vocab() {
+        let b = CpuBackend;
+        let logits = b.upload(&[0.0, 5.0, 1.0, 9.0, 0.0, 0.0]).unwrap();
+        let mut ids = b.alloc_indices(2).unwrap();
+        b.argmax_rows(&logits, 3, 2, &mut ids).unwrap();
+        assert_eq!((ids.values(), ids.limit()), (&[1u32, 0][..], 3));
     }
 }
