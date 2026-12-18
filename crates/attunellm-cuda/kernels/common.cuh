@@ -12,10 +12,6 @@
 constexpr int BLOCK = 256;
 constexpr int WARP = 32;
 
-// Slice 4 skeleton: what a launcher returns until it is written. 801 is CUDA's
-// "operation not supported". Delete this once every TODO is filled in.
-constexpr int ATL_TODO = 801;
-
 // The status of the kernel just launched: 0, or why it could not start.
 inline int launch_status() { return static_cast<int>(cudaGetLastError()); }
 
