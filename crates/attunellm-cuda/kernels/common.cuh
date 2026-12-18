@@ -27,25 +27,55 @@ inline int blocks_for(int n) {
 
 // Sum of `v` across the 32 lanes of a warp; lane 0 holds the result.
 __device__ inline float warp_sum(float v) {
-    // TODO step 7: add (or max) across the 32 lanes with __shfl_down_sync.
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+        v += __shfl_down_sync(0xffffffff, v, offset);
+    }
     return v;
 }
 
 __device__ inline float warp_max(float v) {
-    // TODO step 7: add (or max) across the 32 lanes with __shfl_down_sync.
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+        v = fmaxf(v, __shfl_down_sync(0xffffffff, v, offset));
+    }
     return v;
 }
 
 // Sum of `v` across the whole block; every thread gets the result.
 // Every thread of the block must call it.
 __device__ inline float block_sum(float v) {
-    // TODO step 7: warp results into shared memory, then one warp combines them.
-    return v;
+    __shared__ float partial[BLOCK / WARP];
+    int lane = threadIdx.x % WARP;
+    int warp = threadIdx.x / WARP;
+    v = warp_sum(v);
+    if (lane == 0) partial[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < BLOCK / WARP ? partial[lane] : 0.0f;
+        v = warp_sum(v);
+        if (lane == 0) partial[0] = v;
+    }
+    __syncthreads();
+    float total = partial[0];
+    __syncthreads();  // `partial` may be reused by the next call
+    return total;
 }
 
 __device__ inline float block_max(float v) {
-    // TODO step 7: warp results into shared memory, then one warp combines them.
-    return v;
+    __shared__ float partial[BLOCK / WARP];
+    int lane = threadIdx.x % WARP;
+    int warp = threadIdx.x / WARP;
+    v = warp_max(v);
+    if (lane == 0) partial[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < BLOCK / WARP ? partial[lane] : -INFINITY;
+        v = warp_max(v);
+        if (lane == 0) partial[0] = v;
+    }
+    __syncthreads();
+    float total = partial[0];
+    __syncthreads();
+    return total;
 }
 
 #endif
