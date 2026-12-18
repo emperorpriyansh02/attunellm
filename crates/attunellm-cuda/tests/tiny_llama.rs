@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use attunellm_core::{SeqStep, generate, generate_batch, load_f32};
+use attunellm_core::{SeqChunk, generate, generate_batch, load_f32};
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::CudaBackend;
 use attunellm_loader::WeightFile;
@@ -113,15 +113,16 @@ fn a_batch_on_the_gpu_matches_the_cpu() {
         page_size: 4,
         pages: 12,
         max_batch: 3,
+        max_tokens: 3,
         max_context: 64,
     };
     let mut on_gpu = gpu(layout);
     let mut on_cpu = tiny(CpuBackend, layout);
     for pos in 0..10 {
-        let batch: Vec<SeqStep> = (0..3)
+        let batch: Vec<SeqChunk> = (0..3)
             .filter(|&s| pos < prompts[s].len())
-            .map(|s| SeqStep {
-                token: prompts[s][pos],
+            .map(|s| SeqChunk {
+                tokens: &prompts[s][pos..pos + 1],
                 pos,
                 pages: pages[s],
             })
@@ -148,4 +149,38 @@ fn batched_generation_on_the_gpu_matches_the_cpu() {
         generate_batch(&mut on_gpu, &prompts, 12, &[]).unwrap(),
         expected
     );
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn prompt_chunks_on_the_gpu_match_the_cpu() {
+    // A 10-token prompt read as chunks of 4, 4 and 2 next to a generating
+    // sequence: each chunk is many rows through cuBLAS and paged attention.
+    let a: &[u32] = &[1, 5, 9, 13, 17, 21, 25, 29, 33, 37];
+    let b: &[u32] = &[90, 80, 70, 60, 50];
+    let (pages_a, pages_b): (&[u32], &[u32]) = (&[6, 1, 3], &[0, 4]);
+    let layout = KvLayout::for_batch(2, 32, 4);
+    let mut on_gpu = gpu(layout);
+    let mut on_cpu = tiny(CpuBackend, layout);
+    let steps = [(0, 4), (4, 8), (8, 10)];
+    for (k, &(start, end)) in steps.iter().enumerate() {
+        let chunks = [
+            SeqChunk {
+                tokens: &a[start..end],
+                pos: start,
+                pages: pages_a,
+            },
+            SeqChunk {
+                tokens: &b[k..k + 1],
+                pos: k,
+                pages: pages_b,
+            },
+        ];
+        let expected = on_cpu.step_logits(&chunks).unwrap().to_vec();
+        let diff = max_difference(on_gpu.step_logits(&chunks).unwrap(), &expected);
+        assert!(
+            diff < TOLERANCE,
+            "chunk {start}..{end}: largest difference {diff}"
+        );
+    }
 }

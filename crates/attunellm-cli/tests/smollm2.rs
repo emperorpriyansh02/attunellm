@@ -6,7 +6,7 @@
 //! `ATTUNELLM_MODEL_DIR=/path/to/SmolLM2-135M cargo test --release -p attunellm-cli -- --ignored`
 //! On a GPU, add `--features cuda` to run the CUDA test too.
 
-use attunellm_cli::{Device, Engine, Limits};
+use attunellm_cli::{Device, Engine, GenOptions, Limits};
 
 #[test]
 #[ignore = "needs SmolLM2-135M in ATTUNELLM_MODEL_DIR"]
@@ -50,9 +50,9 @@ fn model_dir() -> String {
     std::env::var("ATTUNELLM_MODEL_DIR").expect("set ATTUNELLM_MODEL_DIR")
 }
 
-/// Every reference prompt at once, three times over, at most four in a step:
-/// the batch fills, shrinks and refills, and every request must still get
-/// exactly transformers' tokens.
+/// Every reference prompt at once, three times over, at most four in a step,
+/// in chunks, with too few KV pages: the batch fills, shrinks, refills and
+/// preempts, and every request must still get exactly transformers' tokens.
 fn check_batch(device: Device) {
     let reference = reference();
     let items = reference["items"].as_array().unwrap();
@@ -63,19 +63,30 @@ fn check_batch(device: Device) {
                 .map(|i| i["prompt"].as_str().unwrap().to_string())
         })
         .collect();
+    // Steps of 8 tokens, so the 11-token prompt is read in chunks; 24 pages
+    // of 4 tokens, while 4 requests of up to 43 tokens need 44, so some are
+    // preempted and computed again.
     let limits = Limits {
-        max_context: 256,
+        max_context: 64,
         max_batch: 4,
-        page_size: 16,
+        max_tokens: 8,
+        page_size: 4,
+        kv_pages: Some(24),
     };
     let mut engine = Engine::open(model_dir(), limits, device).unwrap();
-    let done = engine.complete_batch(&prompts, 32, false).unwrap();
+    let options = GenOptions {
+        max_new: 32,
+        ..GenOptions::default()
+    };
+    let done = engine.complete_batch(&prompts, &options).unwrap();
     println!(
-        "{} requests: {:.1} tokens/s on {}",
+        "{} requests: {:.1} tokens/s on {}, {} preemptions",
         prompts.len(),
-        done.tokens() as f64 / done.seconds,
-        engine.device()
+        done.report.tokens_per_second,
+        engine.device(),
+        done.report.preemptions
     );
+    assert!(done.report.preemptions > 0);
     for (n, c) in done.completions.iter().enumerate() {
         let item = &items[n % items.len()];
         assert_eq!(c.ids, ids(&item["generated_ids"]), "request {n}");

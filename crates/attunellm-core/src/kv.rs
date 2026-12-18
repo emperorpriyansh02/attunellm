@@ -79,6 +79,11 @@ impl SeqPages {
             pool.release(page);
         }
     }
+
+    /// Keeps the first `len` pages and gives the rest back to `pool`.
+    pub fn truncate(&mut self, len: usize, pool: &mut PagePool) {
+        todo!("step 2: keep the first len pages, release the rest")
+    }
 }
 
 #[cfg(test)]
@@ -108,6 +113,17 @@ mod tests {
         seq.release(&mut pool);
         assert!(seq.pages().is_empty());
         assert_eq!(pool.free_pages(), 10);
+    }
+
+    #[test]
+    fn truncate_keeps_the_first_pages_and_returns_the_rest() {
+        let mut pool = PagePool::new(4);
+        let mut seq = SeqPages::new();
+        assert!(seq.ensure(11, 4, &mut pool));
+        seq.truncate(1, &mut pool);
+        assert_eq!((seq.pages(), pool.free_pages()), (&[0u32][..], 3));
+        seq.truncate(5, &mut pool); // more than it has: nothing changes
+        assert_eq!(seq.pages(), &[0]);
     }
 
     #[test]

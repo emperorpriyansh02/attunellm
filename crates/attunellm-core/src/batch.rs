@@ -1,23 +1,22 @@
 //! Many sequences at once: the `BatchLanguageModel` port and the
-//! continuous-batching `generate_batch` use case.
+//! `generate_batch` use case.
 //!
-//! Each step feeds one token for every sequence in the batch (its next prompt
-//! token, or the token it generated last) and returns each sequence's greedy
-//! next token. A sequence leaves the batch as soon as it finishes and gives
-//! its KV pages back, and a waiting one takes its place in the next step.
-
-use std::collections::VecDeque;
+//! Each step feeds a chunk of tokens for every sequence in the batch: one
+//! token for a sequence that is generating, several for a prompt being read
+//! in (chunked prefill). The model returns one result per chunk, for the
+//! position after its last token.
 
 use crate::generate::GenerateError;
-use crate::kv::{PagePool, SeqPages};
+use crate::sampling::SamplingParams;
+use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
 
-/// One sequence's part in a step.
+/// One sequence's part in a step: `tokens` at positions `pos, pos + 1, …`.
 #[derive(Clone, Copy, Debug)]
-pub struct SeqStep<'a> {
-    pub token: u32,
-    /// The token's position in its sequence.
+pub struct SeqChunk<'a> {
+    pub tokens: &'a [u32],
+    /// The position of the first token in its sequence.
     pub pos: usize,
-    /// The sequence's KV pages; they must cover `pos`.
+    /// The sequence's KV pages; they must cover every position of the chunk.
     pub pages: &'a [u32],
 }
 
@@ -31,138 +30,82 @@ pub trait BatchLanguageModel {
     /// KV pages in the whole cache.
     fn total_pages(&self) -> usize;
 
-    /// The most sequences in one step.
+    /// The most chunks (sequences) in one step.
     fn max_batch(&self) -> usize;
+
+    /// The most tokens in one step, all chunks together.
+    fn max_tokens(&self) -> usize;
 
     /// The most tokens one sequence can hold.
     fn max_context(&self) -> usize;
 
-    /// Feeds each sequence's token and returns each one's greedy next token,
-    /// in the same order.
-    fn step(&mut self, batch: &[SeqStep<'_>]) -> Result<&[u32], GenerateError>;
+    /// Feeds every chunk and returns, for each, the greedy token after its
+    /// last token, in the same order.
+    fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError>;
+
+    /// Like `step`, but returns each chunk's logits for the position after
+    /// its last token: one row of `vocab_size` per chunk.
+    fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError>;
 }
 
-/// One request in flight.
-struct Active {
-    index: usize,
-    fed: usize,
-    last: u32,
-    out: Vec<u32>,
-    pages: SeqPages,
-}
-
-/// Greedy generation for every prompt, many at a time (continuous batching).
-/// Returns each prompt's new tokens, in the order of `prompts`.
+/// Greedy generation for every prompt, many at a time (continuous batching
+/// with chunked prefill). Returns each prompt's new tokens, in the order of
+/// `prompts`.
 pub fn generate_batch(
     model: &mut dyn BatchLanguageModel,
     prompts: &[Vec<u32>],
     max_new: usize,
     stop: &[u32],
 ) -> Result<Vec<Vec<u32>>, GenerateError> {
-    let max = model.max_context();
-    for p in prompts {
-        if p.is_empty() {
-            return Err(GenerateError::EmptyPrompt);
-        }
-        if p.len() + max_new > max {
-            return Err(GenerateError::ContextFull { max });
-        }
-    }
-    let mut results = vec![Vec::new(); prompts.len()];
-    if max_new == 0 {
-        return Ok(results);
-    }
-    let page_size = model.page_size();
-    let mut pool = PagePool::new(model.total_pages());
-    let mut waiting: VecDeque<usize> = (0..prompts.len()).collect();
-    let mut active: Vec<Active> = Vec::with_capacity(model.max_batch());
-    let mut next = Vec::with_capacity(model.max_batch());
-    loop {
-        while active.len() < model.max_batch() {
-            let Some(index) = waiting.pop_front() else {
-                break;
-            };
-            active.push(Active {
-                index,
-                fed: 0,
-                last: 0,
-                out: Vec::with_capacity(max_new),
-                pages: SeqPages::new(),
-            });
-        }
-        if active.is_empty() {
-            return Ok(results);
-        }
-        for a in &mut active {
-            if !a.pages.ensure(a.fed, page_size, &mut pool) {
-                return Err(GenerateError::Model(
-                    "the KV cache has no free page left".to_string(),
-                ));
-            }
-        }
-        let steps: Vec<SeqStep<'_>> = active
-            .iter()
-            .map(|a| {
-                let prompt = &prompts[a.index];
-                SeqStep {
-                    token: if a.fed < prompt.len() {
-                        prompt[a.fed]
-                    } else {
-                        a.last
-                    },
-                    pos: a.fed,
-                    pages: a.pages.pages(),
-                }
-            })
-            .collect();
-        next.clear();
-        next.extend_from_slice(model.step(&steps)?);
-        drop(steps);
-        for (a, &token) in active.iter_mut().zip(&next) {
-            a.fed += 1;
-            if a.fed >= prompts[a.index].len() {
-                a.out.push(token);
-                a.last = token;
-            }
-        }
-        // Retire every finished sequence and give its pages back.
-        let mut i = 0;
-        while i < active.len() {
-            let a = &active[i];
-            let done = a.out.len() == max_new || a.out.last().is_some_and(|t| stop.contains(t));
-            if done {
-                let mut a = active.swap_remove(i);
-                a.pages.release(&mut pool);
-                results[a.index] = a.out;
-            } else {
-                i += 1;
-            }
-        }
-    }
+    todo!("step 6: submit every prompt, step until idle, collect Finished events")
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// A fake batched model: after token t it always predicts (t + 1) mod
-    /// vocab, and it checks that every sequence's pages cover its position.
-    struct Counter {
-        vocab: usize,
-        max_batch: usize,
-        pages: usize,
-        biggest_batch: usize,
+    /// A fake batched model: after token t it predicts (t + 1) mod vocab. It
+    /// checks every chunk's pages, and that positions arrive in order.
+    pub(crate) struct Counter {
+        pub vocab: usize,
+        pub max_batch: usize,
+        pub max_tokens: usize,
+        pub pages: usize,
+        pub biggest_batch: usize,
+        pub biggest_step: usize,
+        pub steps: usize,
         out: Vec<u32>,
+        logits: Vec<f32>,
     }
 
     impl Counter {
-        fn new(max_batch: usize, pages: usize) -> Self {
+        pub fn new(max_batch: usize, pages: usize) -> Self {
             Self {
                 vocab: 100,
                 max_batch,
+                max_tokens: max_batch.max(8),
                 pages,
                 biggest_batch: 0,
+                biggest_step: 0,
+                steps: 0,
                 out: Vec::new(),
+                logits: Vec::new(),
+            }
+        }
+
+        fn run(&mut self, chunks: &[SeqChunk<'_>]) {
+            let tokens: usize = chunks.iter().map(|c| c.tokens.len()).sum();
+            assert!(chunks.len() <= self.max_batch, "batch too large");
+            assert!(tokens <= self.max_tokens, "step too large");
+            self.biggest_batch = self.biggest_batch.max(chunks.len());
+            self.biggest_step = self.biggest_step.max(tokens);
+            self.steps += 1;
+            self.out.clear();
+            for c in chunks {
+                let last = c.pos + c.tokens.len() - 1;
+                assert!(c.pages.len() > last / 4, "pages do not cover {last}");
+                self.out
+                    .push((c.tokens[c.tokens.len() - 1] + 1) % self.vocab as u32);
             }
         }
     }
@@ -180,22 +123,26 @@ mod tests {
         fn max_batch(&self) -> usize {
             self.max_batch
         }
+        fn max_tokens(&self) -> usize {
+            self.max_tokens
+        }
         fn max_context(&self) -> usize {
             64
         }
-        fn step(&mut self, batch: &[SeqStep<'_>]) -> Result<&[u32], GenerateError> {
-            assert!(batch.len() <= self.max_batch, "batch too large");
-            self.biggest_batch = self.biggest_batch.max(batch.len());
-            self.out.clear();
-            for s in batch {
-                assert!(
-                    s.pages.len() > s.pos / 4,
-                    "pages do not cover position {}",
-                    s.pos
-                );
-                self.out.push((s.token + 1) % self.vocab as u32);
-            }
+        fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
+            self.run(chunks);
             Ok(&self.out)
+        }
+        fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError> {
+            self.run(chunks);
+            // Logits that all but certainly pick the token `step` would.
+            self.logits.clear();
+            for &t in &self.out {
+                let mut row = vec![0.0; self.vocab];
+                row[t as usize] = 100.0;
+                self.logits.extend(row);
+            }
+            Ok(&self.logits)
         }
     }
 
@@ -224,20 +171,14 @@ mod tests {
     }
 
     #[test]
-    fn pages_are_shared_as_sequences_come_and_go() {
-        // 2 pages of 4 tokens: each sequence (2 prompt + 4 new tokens) needs
-        // both, so they can only run one after another, each reusing the
-        // pages the previous one gave back.
-        let mut m = Counter::new(1, 2);
-        let prompts = vec![vec![1, 2], vec![3, 4], vec![5, 6]];
-        assert!(generate_batch(&mut m, &prompts, 4, &[]).is_ok());
-    }
-
-    #[test]
-    fn running_out_of_pages_is_an_error() {
-        let mut m = Counter::new(4, 1);
-        let r = generate_batch(&mut m, &[vec![1], vec![2]], 2, &[]);
-        assert!(matches!(r, Err(GenerateError::Model(_))));
+    fn a_prompt_is_read_in_chunks_not_one_token_per_step() {
+        // 20 prompt tokens in steps of at most 8: 3 steps of prefill (the
+        // last gives the first new token), then 2 more steps for 3 tokens.
+        let mut m = Counter::new(1, 16);
+        let prompt: Vec<u32> = (0..20).collect();
+        let out = generate_batch(&mut m, &[prompt], 3, &[]).unwrap();
+        assert_eq!(out, vec![vec![20, 21, 22]]);
+        assert_eq!((m.steps, m.biggest_step), (5, 8));
     }
 
     #[test]
@@ -251,6 +192,6 @@ mod tests {
             generate_batch(&mut m, &[vec![1; 60]], 8, &[]),
             Err(GenerateError::ContextFull { max: 64 })
         );
-        assert_eq!(m.biggest_batch, 0);
+        assert_eq!(m.steps, 0);
     }
 }

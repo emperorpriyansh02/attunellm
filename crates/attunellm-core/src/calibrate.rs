@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use crate::batch::{BatchLanguageModel, SeqStep};
+use crate::batch::{BatchLanguageModel, SeqChunk};
 use crate::generate::GenerateError;
 use crate::kv::{PagePool, SeqPages};
 
@@ -82,6 +82,13 @@ impl StepModel {
     pub fn balanced_batch(&self) -> f64 {
         self.t0 / self.a
     }
+
+    /// The largest batch whose step takes at most `seconds`: each user then
+    /// gets a token at least every `seconds`. At least 1, even when one
+    /// sequence alone is slower than that.
+    pub fn batch_for_step_time(&self, seconds: f64) -> usize {
+        todo!("step 7: floor((seconds - t0) / a), at least 1")
+    }
 }
 
 /// Times one step with each batch size: every sequence first fills `context`
@@ -93,43 +100,24 @@ pub fn measure_steps(
     context: usize,
     steps: usize,
 ) -> Result<Vec<(usize, f64)>, GenerateError> {
-    let page_size = model.page_size();
-    let mut out = Vec::with_capacity(batch_sizes.len());
-    for &b in batch_sizes {
-        let mut pool = PagePool::new(model.total_pages());
-        let mut seqs: Vec<SeqPages> = (0..b).map(|_| SeqPages::new()).collect();
-        let mut seconds = 0.0;
-        for pos in 0..context + steps {
-            for s in &mut seqs {
-                if !s.ensure(pos, page_size, &mut pool) {
-                    return Err(GenerateError::Model(format!(
-                        "{b} sequences of {} tokens do not fit the KV cache",
-                        context + steps
-                    )));
-                }
-            }
-            let batch: Vec<SeqStep<'_>> = seqs
-                .iter()
-                .map(|s| SeqStep {
-                    token: 1,
-                    pos,
-                    pages: s.pages(),
-                })
-                .collect();
-            let start = Instant::now();
-            model.step(&batch)?;
-            if pos >= context {
-                seconds += start.elapsed().as_secs_f64();
-            }
-        }
-        out.push((b, seconds / steps as f64));
-    }
-    Ok(out)
+    todo!("step 7: slice 5's loop with SeqChunk")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_batch_for_a_step_time_comes_from_the_line() {
+        // The T4 fit of slice 5: 5.06 ms + 0.201 ms per sequence.
+        let m = StepModel {
+            t0: 5.06e-3,
+            a: 0.201e-3,
+        };
+        assert_eq!(m.batch_for_step_time(10e-3), 24);
+        assert_eq!(m.batch_for_step_time(4e-3), 1); // slower than asked even alone
+        assert_eq!(m.batch_for_step_time(1.0), 4949);
+    }
 
     #[test]
     fn an_exact_line_is_recovered() {

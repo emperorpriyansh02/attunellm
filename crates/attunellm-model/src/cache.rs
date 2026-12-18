@@ -13,19 +13,22 @@ pub struct KvLayout {
     pub pages: usize,
     /// The most sequences in one step.
     pub max_batch: usize,
+    /// The most tokens in one step, all sequences together: one per
+    /// generating sequence, more for prompts read in chunks.
+    pub max_tokens: usize,
     /// The most tokens one sequence can hold.
     pub max_context: usize,
 }
 
+/// The step budget `for_batch` gives when the batch is smaller: room for a
+/// 256-token prompt chunk.
+pub const DEFAULT_STEP_TOKENS: usize = 256;
+
 impl KvLayout {
-    /// Enough pages for `max_batch` sequences of `max_context` tokens each.
+    /// Enough pages for `max_batch` sequences of `max_context` tokens each,
+    /// and a step budget of `max_batch` or 256 tokens, whichever is larger.
     pub fn for_batch(max_batch: usize, max_context: usize, page_size: usize) -> Self {
-        Self {
-            page_size,
-            pages: max_batch * max_context.div_ceil(page_size),
-            max_batch,
-            max_context,
-        }
+        todo!("step 10: pages for max_batch full sequences, max_tokens at least 256")
     }
 }
 
@@ -101,5 +104,7 @@ mod tests {
     fn a_layout_for_a_batch_rounds_each_sequence_up_to_whole_pages() {
         let layout = KvLayout::for_batch(4, 10, 4);
         assert_eq!(layout.pages, 12); // 10 tokens need 3 pages of 4, times 4 sequences
+        assert_eq!(layout.max_tokens, 256);
+        assert_eq!(KvLayout::for_batch(300, 10, 4).max_tokens, 300);
     }
 }

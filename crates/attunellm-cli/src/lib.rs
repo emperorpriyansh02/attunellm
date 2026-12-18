@@ -1,16 +1,22 @@
 //! The `Engine`: one object that opens a model folder (config, weights,
 //! tokenizer) and turns prompts into text on a chosen device, one at a time
-//! or many at once (continuous batching over a paged KV cache). It also
-//! measures the device's step time against the batch size. It wires the
-//! adapters to the core's use cases; the `attunellm` command and the tests
-//! drive it.
+//! or many at once: continuous batching with chunked prefill over a paged KV
+//! cache, greedy or sampled, all at once or arriving over time (a load
+//! test). It also measures the device's step time against the batch size and
+//! can choose the batch size from it. It wires the adapters to the core's
+//! use cases; the `attunellm` command and the tests drive it.
+
+// Slice 6 skeleton: delete this comment and the next line once every todo!() is filled in.
+#![allow(unused)]
 
 use std::path::Path;
 use std::time::Instant;
 
 use attunellm_core::{
-    Backend, BackendError, BatchLanguageModel, GenerateError, LanguageModel, LineFit, StepModel,
-    TextTokenizer, TokenizerError, WeightError, fit_line, generate, generate_batch, measure_steps,
+    Arrival, Backend, BackendError, BatchLanguageModel, GenerateError, LanguageModel, LineFit,
+    LoadReport, Request, RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock,
+    TextTokenizer, TokenizerError, WeightError, fit_line, generate, measure_steps,
+    poisson_arrivals, serve,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -60,30 +66,56 @@ impl std::str::FromStr for Device {
     }
 }
 
-/// How much the engine holds: the KV cache is sized for `max_batch`
-/// sequences of `max_context` tokens each, in pages of `page_size` tokens.
+/// How much the engine holds. The KV cache is in pages of `page_size`
+/// tokens: `kv_pages` of them, or by default enough for `max_batch`
+/// sequences of `max_context` tokens each. A step feeds at most `max_tokens`
+/// tokens (at least one per sequence).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_context: usize,
     pub max_batch: usize,
+    pub max_tokens: usize,
     pub page_size: usize,
+    pub kv_pages: Option<usize>,
 }
 
 impl Default for Limits {
-    /// One sequence of 2,048 tokens, in pages of 16.
+    /// One sequence of 2,048 tokens, in pages of 16, steps of 256 tokens.
     fn default() -> Self {
         Self {
             max_context: 2048,
             max_batch: 1,
+            max_tokens: 256,
             page_size: 16,
+            kv_pages: None,
         }
     }
 }
 
 impl Limits {
     fn layout(&self) -> KvLayout {
-        KvLayout::for_batch(self.max_batch, self.max_context, self.page_size)
+        todo!("step 12: KvLayout from the limits")
     }
+}
+
+/// How to generate: the most new tokens, whether to stop at end-of-sequence,
+/// and how to pick each token.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GenOptions {
+    pub max_new: usize,
+    /// Always generate `max_new` tokens (for benchmarks).
+    pub ignore_eos: bool,
+    /// Request `i` samples with seed `sampling.seed + i`.
+    pub sampling: SamplingParams,
+}
+
+/// A load test: `requests` requests arriving at `rate` per second on average
+/// (Poisson; 0 means all at once), their times drawn from `seed`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoadSpec {
+    pub requests: usize,
+    pub rate: f64,
+    pub seed: u64,
 }
 
 /// The result of one prompt.
@@ -94,17 +126,24 @@ pub struct Completion {
     pub seconds: f64,
 }
 
-/// The result of many prompts served together.
+/// The result of many requests served together.
 pub struct BatchCompletion {
-    /// One per prompt, in order. `seconds` is the whole batch's time.
+    /// One per request, in order. `seconds` is each request's latency.
     pub completions: Vec<Completion>,
-    pub seconds: f64,
+    /// How each request was served: arrival, first token, finish.
+    pub stats: Vec<RequestStats>,
+    pub report: LoadReport,
 }
 
 impl BatchCompletion {
-    /// New tokens across every prompt.
+    /// New tokens across every request.
     pub fn tokens(&self) -> usize {
-        self.completions.iter().map(|c| c.ids.len()).sum()
+        self.report.tokens
+    }
+
+    /// From the first arrival to the last finish.
+    pub fn seconds(&self) -> f64 {
+        self.report.seconds
     }
 }
 
@@ -133,6 +172,9 @@ pub struct Engine {
     device: String,
     stop: Vec<u32>,
     limits: Limits,
+    /// The most sequences the scheduler runs at once: `limits.max_batch`, or
+    /// fewer when chosen from the step-time line.
+    batch: usize,
 }
 
 /// Loads the weights onto `backend`. Generic over the backend, boxed behind
@@ -211,12 +253,18 @@ impl Engine {
             model,
             device,
             stop: stop_tokens(&raw),
+            batch: limits.max_batch,
             limits,
         })
     }
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// The most sequences served at once.
+    pub fn batch(&self) -> usize {
+        self.batch
     }
 
     /// The device the model runs on, as its backend names it.
@@ -239,39 +287,25 @@ impl Engine {
         })
     }
 
-    /// Serves every prompt together: up to `max_batch` at a time, each
-    /// waiting one taking the place of one that finishes. With `ignore_eos`
-    /// every prompt gets exactly `max_new` tokens (for benchmarks).
+    /// Serves every prompt at once: up to `batch()` at a time, each waiting
+    /// one taking the place of one that finishes.
     pub fn complete_batch(
         &mut self,
         prompts: &[String],
-        max_new: usize,
-        ignore_eos: bool,
+        options: &GenOptions,
     ) -> Result<BatchCompletion, EngineError> {
-        let prompt_ids = prompts
-            .iter()
-            .map(|p| self.tokenizer.encode(p))
-            .collect::<Result<Vec<_>, _>>()?;
-        let stop: &[u32] = if ignore_eos { &[] } else { &self.stop };
-        let start = Instant::now();
-        let outputs = generate_batch(self.model.as_mut(), &prompt_ids, max_new, stop)?;
-        let seconds = start.elapsed().as_secs_f64();
-        let completions = prompt_ids
-            .into_iter()
-            .zip(outputs)
-            .map(|(prompt_ids, ids)| {
-                Ok(Completion {
-                    text: self.tokenizer.decode(&ids)?,
-                    prompt_ids,
-                    ids,
-                    seconds,
-                })
-            })
-            .collect::<Result<Vec<_>, EngineError>>()?;
-        Ok(BatchCompletion {
-            completions,
-            seconds,
-        })
+        todo!("step 12: serve_load with every request at time 0")
+    }
+
+    /// A load test: `load.requests` requests, cycling through `prompts`,
+    /// arriving over time as `load` says, served as they come.
+    pub fn serve_load(
+        &mut self,
+        prompts: &[String],
+        load: &LoadSpec,
+        options: &GenOptions,
+    ) -> Result<BatchCompletion, EngineError> {
+        todo!("step 12: encode, arrivals, serve, decode")
     }
 
     /// Times one decoding step at each batch size, with every sequence
@@ -290,6 +324,17 @@ impl Engine {
             points,
         })
     }
+
+    /// Chooses the batch size: calibrates up to `limits.max_batch` sequences
+    /// of `context` tokens, then takes the largest batch whose step stays
+    /// within `step_seconds`, so every user gets a token at least that often.
+    pub fn auto_batch(
+        &mut self,
+        step_seconds: f64,
+        context: usize,
+    ) -> Result<Calibration, EngineError> {
+        todo!("step 12: calibrate, then batch_for_step_time")
+    }
 }
 
 #[cfg(test)]
@@ -307,6 +352,24 @@ mod tests {
             vec![2, 7]
         );
         assert!(stop_tokens(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn limits_give_the_kv_pages_and_at_least_one_token_per_sequence() {
+        let limits = Limits {
+            max_context: 100,
+            max_batch: 300,
+            max_tokens: 64,
+            page_size: 16,
+            kv_pages: None,
+        };
+        let layout = limits.layout();
+        assert_eq!((layout.pages, layout.max_tokens), (300 * 7, 300));
+        let fewer = Limits {
+            kv_pages: Some(50),
+            ..limits
+        };
+        assert_eq!(fewer.layout().pages, 50);
     }
 
     #[test]

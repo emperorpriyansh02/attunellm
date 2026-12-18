@@ -6,13 +6,16 @@
 //! The arithmetic runs on a `Backend` (the core's compute port): the CPU
 //! kernels of `attunellm-cpu`, or CUDA kernels on a GPU.
 
+// Slice 6 skeleton: delete this comment and the next line once every todo!() is filled in.
+#![allow(unused)]
+
 pub mod cache;
 pub mod config;
 pub mod error;
 pub mod llama;
 pub mod weights;
 
-pub use cache::{KvLayout, PagedKvCache};
+pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
 pub use config::LlamaConfig;
 pub use error::ModelError;
 pub use llama::Llama;

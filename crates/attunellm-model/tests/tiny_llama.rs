@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use attunellm_core::{SeqStep, generate, generate_batch, load_f32};
+use attunellm_core::{SeqChunk, generate, generate_batch, load_f32};
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, ModelError};
@@ -179,14 +179,15 @@ fn a_batch_gives_each_sequence_its_own_logits() {
         page_size: 4,
         pages: 12,
         max_batch: 3,
+        max_tokens: 3,
         max_context: 64,
     });
     for pos in 0..10 {
         let live: Vec<usize> = (0..3).filter(|&s| pos < prompts[s].len()).collect();
-        let batch: Vec<SeqStep> = live
+        let batch: Vec<SeqChunk> = live
             .iter()
-            .map(|&s| SeqStep {
-                token: prompts[s][pos],
+            .map(|&s| SeqChunk {
+                tokens: &prompts[s][pos..pos + 1],
                 pos,
                 pages: pages[s],
             })
@@ -205,11 +206,11 @@ fn a_greedy_step_returns_each_sequences_best_token() {
     let mut model = tiny_with(KvLayout::for_batch(2, 64, 4));
     let pages: [&[u32]; 2] = [&[0, 1], &[2, 3]];
     let mut next = Vec::new();
-    for (pos, &token) in r.input_ids.iter().enumerate() {
-        let batch: Vec<SeqStep> = pages
+    for pos in 0..r.input_ids.len() {
+        let batch: Vec<SeqChunk> = pages
             .iter()
-            .map(|p| SeqStep {
-                token,
+            .map(|p| SeqChunk {
+                tokens: &r.input_ids[pos..pos + 1],
                 pos,
                 pages: p,
             })
@@ -242,27 +243,101 @@ fn batched_generation_matches_one_at_a_time() {
 }
 
 #[test]
-fn a_step_checks_its_batch() {
-    let mut model = tiny_with(KvLayout::for_batch(2, 16, 4));
+fn a_prompt_read_in_chunks_gives_the_logits_of_one_token_at_a_time() {
+    // The 8 reference tokens as one chunk, and as chunks of 3 and 5: each
+    // chunk's logits are those transformers gives at its last position.
+    let r = reference();
+    let expected = |pos: usize| &r.logits[pos * 96..(pos + 1) * 96];
+    let mut model = tiny_with(KvLayout::for_batch(1, 64, 4));
+    let pages: &[u32] = &[0, 1];
+    let whole = model
+        .step_logits(&[SeqChunk {
+            tokens: &r.input_ids,
+            pos: 0,
+            pages,
+        }])
+        .unwrap();
+    assert!(max_difference(whole, expected(7)) < TOLERANCE);
+
+    let mut model = tiny_with(KvLayout::for_batch(1, 64, 4));
+    for (start, end) in [(0, 3), (3, 8)] {
+        let logits = model
+            .step_logits(&[SeqChunk {
+                tokens: &r.input_ids[start..end],
+                pos: start,
+                pages,
+            }])
+            .unwrap();
+        let diff = max_difference(logits, expected(end - 1));
+        assert!(diff < TOLERANCE, "chunk {start}..{end}: {diff}");
+    }
+}
+
+#[test]
+fn a_prompt_chunk_and_a_generating_sequence_share_a_step() {
+    // Sequence A has 5 tokens in the cache and feeds its 6th; sequence B
+    // reads its whole 7-token prompt; each gets the logits it gets alone.
+    let a: &[u32] = &[1, 5, 9, 13, 17, 21];
+    let b: &[u32] = &[2, 4, 6, 8, 10, 12, 14];
+    let (alone_a, alone_b) = (solo_logits(a), solo_logits(b));
+    let mut model = tiny_with(KvLayout::for_batch(2, 32, 4));
+    let (pages_a, pages_b): (&[u32], &[u32]) = (&[3, 0], &[5, 1]);
+    model
+        .step(&[SeqChunk {
+            tokens: &a[..5],
+            pos: 0,
+            pages: pages_a,
+        }])
+        .unwrap();
+    let logits = model
+        .step_logits(&[
+            SeqChunk {
+                tokens: &a[5..],
+                pos: 5,
+                pages: pages_a,
+            },
+            SeqChunk {
+                tokens: b,
+                pos: 0,
+                pages: pages_b,
+            },
+        ])
+        .unwrap();
+    assert!(max_difference(&logits[..96], &alone_a[5]) < TOLERANCE);
+    assert!(max_difference(&logits[96..], &alone_b[6]) < TOLERANCE);
+}
+
+#[test]
+fn a_step_checks_its_chunks() {
+    let mut model = tiny_with(KvLayout {
+        page_size: 4,
+        pages: 8,
+        max_batch: 2,
+        max_tokens: 6,
+        max_context: 16,
+    });
+    let chunk =
+        |tokens: &'static [u32], pos, pages: &'static [u32]| SeqChunk { tokens, pos, pages };
     assert!(matches!(model.step(&[]), Err(ModelError::Batch(_))));
-    let three = [SeqStep {
-        token: 1,
-        pos: 0,
-        pages: &[0],
-    }; 3];
+    let three = [chunk(&[1], 0, &[0]); 3];
     assert!(matches!(model.step(&three), Err(ModelError::Batch(_))));
-    // Position 4 lives on the second page, and only one is given.
-    let short = [SeqStep {
-        token: 1,
-        pos: 4,
-        pages: &[0],
-    }];
+    // 7 tokens in a step of at most 6.
+    let long = [chunk(&[1; 7], 0, &[0, 1])];
+    assert!(matches!(model.step(&long), Err(ModelError::Batch(_))));
+    assert!(matches!(
+        model.step(&[chunk(&[], 0, &[0])]),
+        Err(ModelError::Batch(_))
+    ));
+    // Positions 2 to 4 reach the second page, and only one is given.
+    let short = [chunk(&[1, 2, 3], 2, &[0])];
     assert!(matches!(model.step(&short), Err(ModelError::Batch(_))));
     // Page 8 is outside the pool of 8.
-    let outside = [SeqStep {
-        token: 1,
-        pos: 0,
-        pages: &[8],
-    }];
+    let outside = [chunk(&[1], 0, &[8])];
     assert!(matches!(model.step(&outside), Err(ModelError::Backend(_))));
+    // Positions 14 to 16 pass the context of 16.
+    let past = [chunk(&[1, 2, 3], 14, &[0, 1, 2, 3])];
+    assert!(matches!(
+        model.step(&past),
+        Err(ModelError::ContextFull { max: 16 })
+    ));
 }
