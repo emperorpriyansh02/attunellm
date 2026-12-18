@@ -53,7 +53,11 @@ impl std::str::FromStr for Device {
     type Err = EngineError;
 
     fn from_str(s: &str) -> Result<Self, EngineError> {
-        todo!("step 6: cpu or cuda")
+        match s {
+            "cpu" => Ok(Device::Cpu),
+            "cuda" => Ok(Device::Cuda),
+            other => Err(EngineError::UnknownDevice(other.to_string())),
+        }
     }
 }
 
@@ -80,7 +84,10 @@ fn load_on<B: Backend + 'static>(
     config: LlamaConfig,
     max_context: usize,
 ) -> Result<(Box<dyn LanguageModel>, String), EngineError> {
-    todo!("step 6: Llama on this backend, boxed behind the port")
+    let name = backend.name();
+    let registry = DequantRegistry::with_defaults();
+    let model = Llama::load(backend, file, &registry, config, max_context)?;
+    Ok((Box::new(model), name))
 }
 
 #[cfg(feature = "cuda")]
@@ -89,7 +96,12 @@ fn load_on_cuda(
     config: LlamaConfig,
     max_context: usize,
 ) -> Result<(Box<dyn LanguageModel>, String), EngineError> {
-    todo!("step 6")
+    load_on(
+        attunellm_cuda::CudaBackend::new()?,
+        file,
+        config,
+        max_context,
+    )
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -98,7 +110,7 @@ fn load_on_cuda(
     _: LlamaConfig,
     _: usize,
 ) -> Result<(Box<dyn LanguageModel>, String), EngineError> {
-    todo!("step 6")
+    Err(EngineError::NoCuda)
 }
 
 /// The end-of-sequence ids in a config: a single number or a list.
@@ -129,12 +141,28 @@ impl Engine {
         max_context: usize,
         device: Device,
     ) -> Result<Self, EngineError> {
-        todo!("step 6: config, weights on the chosen device, tokenizer")
+        let dir = dir.as_ref();
+        let config_text = read(&dir.join("config.json"))?;
+        let config = LlamaConfig::from_json(&config_text)?;
+        let raw: serde_json::Value =
+            serde_json::from_str(&config_text).map_err(|e| ModelError::Config(e.to_string()))?;
+        let file = WeightFile::open(dir.join("model.safetensors"))?;
+        let (model, device) = match device {
+            Device::Cpu => load_on(CpuBackend, &file, config, max_context)?,
+            Device::Cuda => load_on_cuda(&file, config, max_context)?,
+        };
+        let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+        Ok(Self {
+            tokenizer,
+            model,
+            device,
+            stop: stop_tokens(&raw),
+        })
     }
 
     /// The device the model runs on, as its backend names it.
     pub fn device(&self) -> &str {
-        todo!("step 6")
+        &self.device
     }
 
     /// Encodes the prompt, generates up to `max_new` tokens greedily and decodes them.
