@@ -13,7 +13,7 @@ pub struct CudaBuffer {
 
 impl CudaBuffer {
     /// `len` zeros on the GPU.
-        pub(crate) fn alloc(len: usize) -> Result<Self, BackendError> {
+    pub(crate) fn alloc(len: usize) -> Result<Self, BackendError> {
         let mut ptr = std::ptr::null_mut();
         // SAFETY: atl_alloc writes one device pointer through `&mut ptr`.
         check(unsafe { atl_alloc(&mut ptr, len) })?;
