@@ -145,13 +145,36 @@ impl LlamaWeights {
 impl<T> LlamaWeights<T> {
     /// The output layer: its own matrix, or the embedding table when tied.
     pub fn output(&self) -> &T {
-        todo!("step 3: lm_head, or the embedding when tied")
+        self.lm_head.as_ref().unwrap_or(&self.embed)
     }
 
     /// Applies `f` to every tensor and keeps the structure. This is how host
     /// weights become device buffers: `weights.map(|t| backend.upload(t))`.
     pub fn map<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<LlamaWeights<U>, E> {
-        todo!("step 3: apply f to every tensor, keep the structure")
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            layers.push(LayerWeights {
+                attn_norm: f(&l.attn_norm)?,
+                wq: f(&l.wq)?,
+                wk: f(&l.wk)?,
+                wv: f(&l.wv)?,
+                wo: f(&l.wo)?,
+                mlp_norm: f(&l.mlp_norm)?,
+                w_gate: f(&l.w_gate)?,
+                w_up: f(&l.w_up)?,
+                w_down: f(&l.w_down)?,
+            });
+        }
+        let lm_head = match &self.lm_head {
+            Some(t) => Some(f(t)?),
+            None => None,
+        };
+        Ok(LlamaWeights {
+            embed: f(&self.embed)?,
+            layers,
+            final_norm: f(&self.final_norm)?,
+            lm_head,
+        })
     }
 }
 
