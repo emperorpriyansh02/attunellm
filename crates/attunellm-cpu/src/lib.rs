@@ -7,9 +7,6 @@
 //! Lengths are checked with `assert!`: a mismatch is a programming error.
 //! `CpuBackend` serves these kernels through the core's `Backend` port.
 
-// Slice 4 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 pub mod activation;
 pub mod attention;
 pub mod backend;
