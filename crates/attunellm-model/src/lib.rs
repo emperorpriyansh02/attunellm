@@ -6,9 +6,6 @@
 //! The arithmetic runs on a `Backend` (the core's compute port): the CPU
 //! kernels of `attunellm-cpu`, or CUDA kernels on a GPU.
 
-// Slice 4 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 pub mod cache;
 pub mod config;
 pub mod error;
