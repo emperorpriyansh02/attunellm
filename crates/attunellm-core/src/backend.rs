@@ -135,20 +135,42 @@ pub fn check_copy(
     dst_at: usize,
     len: usize,
 ) -> Result<(), BackendError> {
-    todo!("step 1: both ranges inside their buffers, without overflow")
+    let fits = |total: usize, at: usize| at.checked_add(len).is_some_and(|end| end <= total);
+    if !fits(src, src_at) || !fits(dst, dst_at) {
+        return Err(shape(
+            "copy",
+            format!("{len} values from {src_at} of {src} into {dst_at} of {dst}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Two or three element-wise operands of one length.
 pub fn check_same(op: &'static str, lens: &[usize]) -> Result<(), BackendError> {
-    todo!("step 1: every length equal")
+    if lens.windows(2).any(|w| w[0] != w[1]) {
+        return Err(shape(op, format!("lengths differ: {lens:?}")));
+    }
+    Ok(())
 }
 
 pub fn check_matvec(w: usize, x: usize, out: usize) -> Result<(), BackendError> {
-    todo!("step 1: w is out rows of x values")
+    if x == 0 || out.checked_mul(x) != Some(w) {
+        return Err(shape(
+            "matvec",
+            format!("w has {w} values, not {out} rows of {x}"),
+        ));
+    }
+    Ok(())
 }
 
 pub fn check_rope(x: usize, n_heads: usize, head_dim: usize) -> Result<(), BackendError> {
-    todo!("step 1: n_heads heads of an even head_dim")
+    if !head_dim.is_multiple_of(2) || n_heads.checked_mul(head_dim) != Some(x) {
+        return Err(shape(
+            "rope",
+            format!("{x} values are not {n_heads} heads of an even {head_dim}"),
+        ));
+    }
+    Ok(())
 }
 
 pub fn check_attention(
@@ -159,7 +181,35 @@ pub fn check_attention(
     scores: usize,
     out: usize,
 ) -> Result<(), BackendError> {
-    todo!("step 1: q, out, caches and scores fit the shape")
+    let AttentionParams {
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        seq_len,
+    } = *p;
+    let fail = |detail: String| Err(shape("attention", detail));
+    if seq_len == 0 || head_dim == 0 || n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+        return fail(format!("{p:?} is not a valid shape"));
+    }
+    if q != n_heads * head_dim || out != q {
+        return fail(format!(
+            "q has {q} and out {out} values, expected {}",
+            n_heads * head_dim
+        ));
+    }
+    let cached = seq_len * n_kv_heads * head_dim;
+    if k_cache < cached || v_cache < cached {
+        return fail(format!(
+            "caches hold {k_cache} and {v_cache} values, need {cached}"
+        ));
+    }
+    if scores < n_heads * seq_len {
+        return fail(format!(
+            "scores has {scores} values, need {}",
+            n_heads * seq_len
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
