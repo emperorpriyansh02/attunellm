@@ -20,7 +20,19 @@ impl<B: Backend> KvCache<B> {
         capacity: usize,
         kv_dim: usize,
     ) -> Result<Self, BackendError> {
-        todo!("step 4: one zeroed buffer per layer on the backend")
+        let mut keys = Vec::with_capacity(n_layers);
+        let mut values = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            keys.push(backend.alloc(capacity * kv_dim)?);
+            values.push(backend.alloc(capacity * kv_dim)?);
+        }
+        Ok(Self {
+            keys,
+            values,
+            kv_dim,
+            capacity,
+            len: 0,
+        })
     }
 
     pub fn capacity(&self) -> usize {
@@ -45,7 +57,13 @@ impl<B: Backend> KvCache<B> {
         key: &B::Buffer,
         value: &B::Buffer,
     ) -> Result<(), BackendError> {
-        todo!("step 4: copy key and value into their slot on the backend")
+        assert!(
+            pos < self.capacity,
+            "KvCache::store: position past capacity"
+        );
+        let at = pos * self.kv_dim;
+        backend.copy(key, 0, &mut self.keys[layer], at, self.kv_dim)?;
+        backend.copy(value, 0, &mut self.values[layer], at, self.kv_dim)
     }
 
     /// Records that positions `0..len` now hold tokens.
