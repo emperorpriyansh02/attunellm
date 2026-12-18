@@ -7,10 +7,10 @@
 
 use std::path::PathBuf;
 
-use attunellm_core::{generate, load_f32};
+use attunellm_core::{SeqStep, generate, generate_batch, load_f32};
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
-use attunellm_model::{Llama, LlamaConfig, ModelError};
+use attunellm_model::{KvLayout, Llama, LlamaConfig, ModelError};
 use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
@@ -22,6 +22,10 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn tiny(max_context: usize) -> Llama<CpuBackend> {
+    tiny_with(KvLayout::for_batch(1, max_context, 4))
+}
+
+fn tiny_with(layout: KvLayout) -> Llama<CpuBackend> {
     let config = LlamaConfig::from_json(
         &std::fs::read_to_string(fixture("tiny_llama/config.json")).unwrap(),
     )
@@ -32,7 +36,7 @@ fn tiny(max_context: usize) -> Llama<CpuBackend> {
         &file,
         &DequantRegistry::with_defaults(),
         config,
-        max_context,
+        layout,
     )
     .unwrap()
 }
@@ -148,4 +152,117 @@ fn the_context_limit_is_enforced() {
         model.forward(3, 2),
         Err(ModelError::ContextFull { max: 2 })
     ));
+}
+
+/// Every sequence's logits at every position of its prompt, one at a time.
+fn solo_logits(prompt: &[u32]) -> Vec<Vec<f32>> {
+    let mut model = tiny(64);
+    prompt
+        .iter()
+        .enumerate()
+        .map(|(pos, &t)| model.forward(t, pos).unwrap().to_vec())
+        .collect()
+}
+
+#[test]
+fn a_batch_gives_each_sequence_its_own_logits() {
+    // Three sequences of different lengths, their pages scattered through
+    // the pool, fed together one position per step.
+    let prompts: [&[u32]; 3] = [
+        &[1, 5, 9, 13, 17, 21, 25, 29, 33, 37],
+        &[2, 4, 6],
+        &[90, 80, 70, 60, 50, 40],
+    ];
+    let pages: [&[u32]; 3] = [&[7, 2, 11], &[0], &[5, 9]];
+    let expected: Vec<_> = prompts.iter().map(|p| solo_logits(p)).collect();
+    let mut model = tiny_with(KvLayout {
+        page_size: 4,
+        pages: 12,
+        max_batch: 3,
+        max_context: 64,
+    });
+    for pos in 0..10 {
+        let live: Vec<usize> = (0..3).filter(|&s| pos < prompts[s].len()).collect();
+        let batch: Vec<SeqStep> = live
+            .iter()
+            .map(|&s| SeqStep {
+                token: prompts[s][pos],
+                pos,
+                pages: pages[s],
+            })
+            .collect();
+        let logits = model.step_logits(&batch).unwrap();
+        for (row, &s) in live.iter().enumerate() {
+            let diff = max_difference(&logits[row * 96..(row + 1) * 96], &expected[s][pos]);
+            assert!(diff < TOLERANCE, "sequence {s} position {pos}: {diff}");
+        }
+    }
+}
+
+#[test]
+fn a_greedy_step_returns_each_sequences_best_token() {
+    let r = reference();
+    let mut model = tiny_with(KvLayout::for_batch(2, 64, 4));
+    let pages: [&[u32]; 2] = [&[0, 1], &[2, 3]];
+    let mut next = Vec::new();
+    for (pos, &token) in r.input_ids.iter().enumerate() {
+        let batch: Vec<SeqStep> = pages
+            .iter()
+            .map(|p| SeqStep {
+                token,
+                pos,
+                pages: p,
+            })
+            .collect();
+        next = model.step(&batch).unwrap().to_vec();
+    }
+    assert_eq!(next, vec![r.greedy[0]; 2]);
+}
+
+#[test]
+fn batched_generation_matches_one_at_a_time() {
+    let prompts: Vec<Vec<u32>> = vec![
+        vec![1, 5, 9, 13],
+        vec![2, 4, 6, 8, 10, 12, 14],
+        vec![90],
+        vec![33, 44, 55],
+        vec![7, 7, 7, 7, 7],
+    ];
+    let mut solo = tiny(64);
+    let expected: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| generate(&mut solo, p, 12, &[]).unwrap())
+        .collect();
+    // Room for two sequences at a time: the rest wait for a free slot.
+    let mut model = tiny_with(KvLayout::for_batch(2, 32, 4));
+    assert_eq!(
+        generate_batch(&mut model, &prompts, 12, &[]).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn a_step_checks_its_batch() {
+    let mut model = tiny_with(KvLayout::for_batch(2, 16, 4));
+    assert!(matches!(model.step(&[]), Err(ModelError::Batch(_))));
+    let three = [SeqStep {
+        token: 1,
+        pos: 0,
+        pages: &[0],
+    }; 3];
+    assert!(matches!(model.step(&three), Err(ModelError::Batch(_))));
+    // Position 4 lives on the second page, and only one is given.
+    let short = [SeqStep {
+        token: 1,
+        pos: 4,
+        pages: &[0],
+    }];
+    assert!(matches!(model.step(&short), Err(ModelError::Batch(_))));
+    // Page 8 is outside the pool of 8.
+    let outside = [SeqStep {
+        token: 1,
+        pos: 0,
+        pages: &[8],
+    }];
+    assert!(matches!(model.step(&outside), Err(ModelError::Backend(_))));
 }

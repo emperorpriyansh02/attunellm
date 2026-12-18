@@ -1,88 +1,86 @@
-//! The KV cache: every past token's keys and values, per layer, so each new
-//! token only computes its own. One flat buffer per layer on the backend,
-//! allocated once.
+//! The paged KV cache: every past token's keys and values, per layer, in one
+//! pool of equal pages on the backend. Which page belongs to which sequence
+//! is decided outside (`attunellm_core::PagePool`); this only holds the memory.
 
 use attunellm_core::{Backend, BackendError};
 
-pub struct KvCache<B: Backend> {
-    keys: Vec<B::Buffer>,
-    values: Vec<B::Buffer>,
-    kv_dim: usize,
-    capacity: usize,
-    len: usize,
+/// How the KV cache is laid out, and the batch the model is sized for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvLayout {
+    /// Tokens per page.
+    pub page_size: usize,
+    /// Pages in the whole cache.
+    pub pages: usize,
+    /// The most sequences in one step.
+    pub max_batch: usize,
+    /// The most tokens one sequence can hold.
+    pub max_context: usize,
 }
 
-impl<B: Backend> KvCache<B> {
-    /// Room for `capacity` tokens of `kv_dim` values in each of `n_layers` layers.
+impl KvLayout {
+    /// Enough pages for `max_batch` sequences of `max_context` tokens each.
+    pub fn for_batch(max_batch: usize, max_context: usize, page_size: usize) -> Self {
+        Self {
+            page_size,
+            pages: max_batch * max_context.div_ceil(page_size),
+            max_batch,
+            max_context,
+        }
+    }
+}
+
+pub struct PagedKvCache<B: Backend> {
+    keys: Vec<B::Buffer>,
+    values: Vec<B::Buffer>,
+    page_size: usize,
+    pages: usize,
+}
+
+impl<B: Backend> PagedKvCache<B> {
+    /// `pages` pages of `page_size` tokens of `kv_dim` values, for each of `n_layers` layers.
     pub fn new(
         backend: &B,
         n_layers: usize,
-        capacity: usize,
         kv_dim: usize,
+        page_size: usize,
+        pages: usize,
     ) -> Result<Self, BackendError> {
+        let len = pages * page_size * kv_dim;
         let mut keys = Vec::with_capacity(n_layers);
         let mut values = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
-            keys.push(backend.alloc(capacity * kv_dim)?);
-            values.push(backend.alloc(capacity * kv_dim)?);
+            keys.push(backend.alloc(len)?);
+            values.push(backend.alloc(len)?);
         }
         Ok(Self {
             keys,
             values,
-            kv_dim,
-            capacity,
-            len: 0,
+            page_size,
+            pages,
         })
     }
 
-    pub fn capacity(&self) -> usize {
-        self.capacity
+    pub fn page_size(&self) -> usize {
+        self.page_size
     }
 
-    /// How many tokens are stored.
-    pub fn len(&self) -> usize {
-        self.len
+    pub fn pages(&self) -> usize {
+        self.pages
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
+    /// Token slots in the whole cache: `pages × page_size`.
+    pub fn slots(&self) -> usize {
+        self.pages * self.page_size
     }
 
-    /// Stores one token's key and value for `layer` at position `pos`.
-    pub fn store(
-        &mut self,
-        backend: &B,
-        layer: usize,
-        pos: usize,
-        key: &B::Buffer,
-        value: &B::Buffer,
-    ) -> Result<(), BackendError> {
-        assert!(
-            pos < self.capacity,
-            "KvCache::store: position past capacity"
-        );
-        let at = pos * self.kv_dim;
-        backend.copy(key, 0, &mut self.keys[layer], at, self.kv_dim)?;
-        backend.copy(value, 0, &mut self.values[layer], at, self.kv_dim)
+    /// One layer's key and value buffers.
+    pub fn layer(&self, l: usize) -> (&B::Buffer, &B::Buffer) {
+        (&self.keys[l], &self.values[l])
     }
 
-    /// Records that positions `0..len` now hold tokens.
-    pub fn set_len(&mut self, len: usize) {
-        assert!(len <= self.capacity, "KvCache::set_len: past capacity");
-        self.len = len;
-    }
-
-    /// Forgets every token; the buffers are kept for reuse.
-    pub fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    pub fn keys(&self, layer: usize) -> &B::Buffer {
-        &self.keys[layer]
-    }
-
-    pub fn values(&self, layer: usize) -> &B::Buffer {
-        &self.values[layer]
+    /// One layer's key and value buffers, to write into.
+    pub fn layer_mut(&mut self, l: usize) -> (&mut B::Buffer, &mut B::Buffer) {
+        (&mut self.keys[l], &mut self.values[l])
     }
 }
 
@@ -92,38 +90,16 @@ mod tests {
     use attunellm_cpu::CpuBackend;
 
     #[test]
-    fn stores_each_position_in_its_own_slot() {
-        let b = CpuBackend;
-        let mut cache = KvCache::new(&b, 2, 3, 2).unwrap();
-        cache
-            .store(&b, 1, 2, &vec![1.0, 2.0], &vec![3.0, 4.0])
-            .unwrap();
-        assert_eq!(&cache.keys(1)[4..6], &[1.0, 2.0]);
-        assert_eq!(&cache.values(1)[4..6], &[3.0, 4.0]);
-        assert_eq!(cache.keys(0), &[0.0; 6]);
+    fn every_layer_gets_room_for_every_page() {
+        let cache = PagedKvCache::new(&CpuBackend, 2, 8, 4, 3).unwrap();
+        assert_eq!((cache.pages(), cache.slots()), (3, 12));
+        let (k, v) = cache.layer(1);
+        assert_eq!((k.len(), v.len()), (96, 96));
     }
 
     #[test]
-    fn clear_resets_the_length_only() {
-        let mut cache = KvCache::new(&CpuBackend, 1, 4, 1).unwrap();
-        cache.set_len(3);
-        cache.clear();
-        assert!(cache.is_empty());
-        assert_eq!(cache.capacity(), 4);
-    }
-
-    #[test]
-    #[should_panic(expected = "past capacity")]
-    fn storing_past_capacity_panics() {
-        let b = CpuBackend;
-        let mut cache = KvCache::new(&b, 1, 2, 1).unwrap();
-        cache.store(&b, 0, 2, &vec![1.0], &vec![1.0]).unwrap();
-    }
-
-    #[test]
-    fn a_key_of_the_wrong_size_is_an_error() {
-        let b = CpuBackend;
-        let mut cache = KvCache::new(&b, 1, 2, 2).unwrap();
-        assert!(cache.store(&b, 0, 1, &vec![1.0], &vec![1.0]).is_err());
+    fn a_layout_for_a_batch_rounds_each_sequence_up_to_whole_pages() {
+        let layout = KvLayout::for_batch(4, 10, 4);
+        assert_eq!(layout.pages, 12); // 10 tokens need 3 pages of 4, times 4 sequences
     }
 }

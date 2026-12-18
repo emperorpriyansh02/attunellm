@@ -12,7 +12,7 @@ pub mod error;
 pub mod llama;
 pub mod weights;
 
-pub use cache::KvCache;
+pub use cache::{KvLayout, PagedKvCache};
 pub use config::LlamaConfig;
 pub use error::ModelError;
 pub use llama::Llama;

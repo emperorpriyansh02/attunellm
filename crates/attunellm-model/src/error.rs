@@ -26,6 +26,9 @@ pub enum ModelError {
     #[error("token {token} is outside the vocabulary of {vocab}")]
     TokenOutOfRange { token: u32, vocab: usize },
 
+    #[error("batch: {0}")]
+    Batch(String),
+
     #[error("position {pos} given, but the next position is {expected}")]
     OutOfOrder { pos: usize, expected: usize },
 
