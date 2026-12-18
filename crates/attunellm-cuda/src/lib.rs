@@ -7,8 +7,6 @@
 //! confined to the calls across the C ABI, and each one runs only after the
 //! core's `check_*` functions have proved its buffer sizes.
 
-// Slice 4 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
 #![cfg(feature = "cuda")]
 
 mod backend;
