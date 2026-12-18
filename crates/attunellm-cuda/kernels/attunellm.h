@@ -1,10 +1,16 @@
 // The C ABI between AttuneLLM's Rust code and its CUDA kernels.
 //
 // Rust calls these functions; the kernels never call back into Rust. Every
-// function returns 0 on success or a CUDA error code; atl_error_string turns
-// a code into text. Pointers are device memory unless named `host`. Sizes are
-// counts of float values. Kernels run on the default stream: launches return
-// at once, and the next copy back to the host waits for them.
+// function returns 0 on success, a CUDA error code, or ATL_CUBLAS_ERROR plus
+// a cuBLAS status; atl_error_string turns a code into text. Pointers are
+// device memory unless named `host`. Sizes are counts of values. Kernels run
+// on the default stream: launches return at once, and the next copy back to
+// the host waits for them.
+//
+// Every operation works on the first `rows` rows of its buffers, one row per
+// sequence in the batch. Index buffers (`unsigned int`) hold token ids,
+// positions, cache slots, page tables and sequence lengths; Rust checks every
+// index value against its buffer before writing it to the device.
 
 #ifndef ATTUNELLM_H
 #define ATTUNELLM_H
@@ -15,9 +21,14 @@
 extern "C" {
 #endif
 
+// cuBLAS statuses are returned as ATL_CUBLAS_ERROR + status, clear of every
+// CUDA error code.
+#define ATL_CUBLAS_ERROR 100000
+
 // Device and errors.
 const char* atl_error_string(int status);
 int atl_device_name(char* host_buf, size_t len);
+int atl_init(void);  // creates the cuBLAS handle; call once, before any matmul
 
 // Memory.
 int atl_alloc(float** out, size_t n);  // n zeroed floats
@@ -25,16 +36,28 @@ int atl_free(float* p);
 int atl_upload(float* dst, const float* host_src, size_t n);
 int atl_download(float* host_dst, const float* src, size_t n);
 int atl_copy(float* dst, const float* src, size_t n);
+int atl_alloc_indices(unsigned int** out, size_t n);  // n zeroed indices
+int atl_free_indices(unsigned int* p);
+int atl_upload_indices(unsigned int* dst, const unsigned int* host_src, size_t n);
+int atl_download_indices(unsigned int* host_dst, const unsigned int* src, size_t n);
 int atl_synchronize(void);
 
-// Operations: the same arithmetic as attunellm-cpu.
-int atl_rms_norm(const float* x, const float* weight, float eps, float* out, int n);
-int atl_matvec(const float* w, const float* x, float* out, int rows, int cols);
-int atl_rope(float* x, int n_heads, int head_dim, int pos, float theta);
+// Operations: the same arithmetic as attunellm-cpu's batched kernels.
+int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, int rows,
+                    float* out);
+int atl_rms_norm(const float* x, const float* weight, float eps, float* out, int n, int rows);
+int atl_matmul(const float* w, const float* x, float* out, int rows, int cols, int outs);
+int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions, int rows,
+             float theta);
 int atl_silu_mul(const float* gate, const float* up, float* out, int n);
 int atl_add_in_place(float* x, const float* y, int n);
-int atl_attention(const float* q, const float* k_cache, const float* v_cache, float* scores,
-                  float* out, int n_heads, int n_kv_heads, int head_dim, int seq_len);
+int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int* slots,
+                 int rows, float* k_cache, float* v_cache);
+int atl_paged_attention(const float* q, const float* k_cache, const float* v_cache,
+                        const unsigned int* page_table, const unsigned int* seq_lens,
+                        float* scores, float* out, int n_heads, int n_kv_heads, int head_dim,
+                        int page_size, int max_pages, int batch);
+int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
 
 #ifdef __cplusplus
 }

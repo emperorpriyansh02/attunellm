@@ -1,14 +1,18 @@
 //! `CudaBackend`: the CUDA kernels behind the core's `Backend` port.
 //!
-//! Each method checks sizes with the core's `check_*` functions, converts
-//! them to the C `int` the kernels take, and only then crosses the C ABI.
+//! Each method checks sizes and index limits with the core's `check_*`
+//! functions, converts them to the C `int` the kernels take, and only then
+//! crosses the C ABI.
 
 use std::ffi::{CStr, c_char};
 
-use attunellm_core::backend::{check_attention, check_copy, check_matvec, check_rope, check_same};
-use attunellm_core::{AttentionParams, Backend, BackendError, DeviceBuffer};
+use attunellm_core::backend::{
+    check_argmax, check_copy, check_gather, check_indices, check_matmul, check_paged_attention,
+    check_rope, check_rows, check_write_kv,
+};
+use attunellm_core::{Backend, BackendError, DeviceBuffer, DeviceIndices, PagedAttention};
 
-use crate::buffer::CudaBuffer;
+use crate::buffer::{CudaBuffer, CudaIndices};
 use crate::ffi::{self, check, int};
 
 /// The current CUDA device.
@@ -17,13 +21,15 @@ pub struct CudaBackend {
 }
 
 impl CudaBackend {
-    /// Opens the current CUDA device; an error if there is none.
+    /// Opens the current CUDA device and cuBLAS; an error if there is no GPU.
     pub fn new() -> Result<Self, BackendError> {
         let mut buf = [0 as c_char; 256];
         // SAFETY: atl_device_name writes at most `buf.len()` bytes, NUL included.
         check(unsafe { ffi::atl_device_name(buf.as_mut_ptr(), buf.len()) })?;
         // SAFETY: the buffer now holds a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        // SAFETY: no arguments; creates the cuBLAS handle once.
+        check(unsafe { ffi::atl_init() })?;
         Ok(Self {
             name: format!("cuda: {}", name.to_string_lossy()),
         })
@@ -38,6 +44,7 @@ impl CudaBackend {
 
 impl Backend for CudaBackend {
     type Buffer = CudaBuffer;
+    type Indices = CudaIndices;
 
     fn name(&self) -> String {
         self.name.clone()
@@ -45,6 +52,10 @@ impl Backend for CudaBackend {
 
     fn alloc(&self, len: usize) -> Result<CudaBuffer, BackendError> {
         CudaBuffer::alloc(len)
+    }
+
+    fn alloc_indices(&self, capacity: usize) -> Result<CudaIndices, BackendError> {
+        CudaIndices::alloc(capacity)
     }
 
     fn upload(&self, data: &[f32]) -> Result<CudaBuffer, BackendError> {
@@ -55,9 +66,33 @@ impl Backend for CudaBackend {
     }
 
     fn download(&self, buf: &CudaBuffer, out: &mut [f32]) -> Result<(), BackendError> {
-        check_same("download", &[buf.len(), out.len()])?;
-        // SAFETY: both hold out.len() floats (checked above).
+        check_rows("download", 1, out.len(), &[buf.len()])?;
+        // SAFETY: `buf` holds at least out.len() floats (checked above).
         check(unsafe { ffi::atl_download(out.as_mut_ptr(), buf.as_ptr(), out.len()) })
+    }
+
+    fn write_indices(
+        &self,
+        src: &[u32],
+        limit: u32,
+        dst: &mut CudaIndices,
+    ) -> Result<(), BackendError> {
+        check_indices(src, limit, dst.capacity())?;
+        if !src.is_empty() {
+            // SAFETY: `dst` has room for src.len() indices (checked above).
+            check(unsafe { ffi::atl_upload_indices(dst.as_mut_ptr(), src.as_ptr(), src.len()) })?;
+        }
+        dst.set_in_use(src.len(), limit);
+        Ok(())
+    }
+
+    fn read_indices(&self, src: &CudaIndices, out: &mut [u32]) -> Result<(), BackendError> {
+        check_rows("read_indices", 1, out.len(), &[src.count()])?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `src` holds at least out.len() indices in use (checked above).
+        check(unsafe { ffi::atl_download_indices(out.as_mut_ptr(), src.as_ptr(), out.len()) })
     }
 
     fn copy(
@@ -81,29 +116,54 @@ impl Backend for CudaBackend {
         check(unsafe { ffi::atl_copy(to, from, len) })
     }
 
+    fn gather_rows(
+        &self,
+        table: &CudaBuffer,
+        row_len: usize,
+        ids: &CudaIndices,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        check_gather(table.len(), row_len, ids.count(), ids.limit(), out.len())?;
+        let op = "gather_rows";
+        let (len, rows) = (int(op, row_len)?, int(op, ids.count())?);
+        int(op, ids.count() * row_len)?; // the kernel's value count fits an int
+        // SAFETY: every id is below the table's row count and `out` holds one
+        // row per id (checked above).
+        check(unsafe {
+            ffi::atl_gather_rows(table.as_ptr(), len, ids.as_ptr(), rows, out.as_mut_ptr())
+        })
+    }
+
     fn rms_norm(
         &self,
         x: &CudaBuffer,
         weight: &CudaBuffer,
         eps: f32,
+        rows: usize,
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
-        check_same("rms_norm", &[x.len(), weight.len(), out.len()])?;
-        let n = int("rms_norm", x.len())?;
-        // SAFETY: the three buffers hold `n` floats each (checked above).
-        check(unsafe { ffi::atl_rms_norm(x.as_ptr(), weight.as_ptr(), eps, out.as_mut_ptr(), n) })
+        check_rows("rms_norm", rows, weight.len(), &[x.len(), out.len()])?;
+        let (n, rows) = (int("rms_norm", weight.len())?, int("rms_norm", rows)?);
+        // SAFETY: `x` and `out` hold `rows` rows of `n` floats (checked above).
+        check(unsafe {
+            ffi::atl_rms_norm(x.as_ptr(), weight.as_ptr(), eps, out.as_mut_ptr(), n, rows)
+        })
     }
 
-    fn matvec(
+    fn matmul(
         &self,
         w: &CudaBuffer,
         x: &CudaBuffer,
+        rows: usize,
+        cols: usize,
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
-        check_matvec(w.len(), x.len(), out.len())?;
-        let (rows, cols) = (int("matvec", out.len())?, int("matvec", x.len())?);
-        // SAFETY: `w` holds rows × cols floats, `x` cols and `out` rows (checked above).
-        check(unsafe { ffi::atl_matvec(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), rows, cols) })
+        let outs = check_matmul(w.len(), x.len(), out.len(), rows, cols)?;
+        let op = "matmul";
+        let (r, c, o) = (int(op, rows)?, int(op, cols)?, int(op, outs)?);
+        // SAFETY: `w` holds outs × cols floats, `x` rows × cols and `out`
+        // rows × outs (checked above).
+        check(unsafe { ffi::atl_matmul(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), r, c, o) })
     }
 
     fn rope(
@@ -111,72 +171,146 @@ impl Backend for CudaBackend {
         x: &mut CudaBuffer,
         n_heads: usize,
         head_dim: usize,
-        pos: usize,
+        positions: &CudaIndices,
         theta: f32,
     ) -> Result<(), BackendError> {
-        check_rope(x.len(), n_heads, head_dim)?;
-        let (heads, dim, pos) = (
-            int("rope", n_heads)?,
-            int("rope", head_dim)?,
-            int("rope", pos)?,
-        );
-        // SAFETY: `x` holds n_heads × head_dim floats (checked above).
-        check(unsafe { ffi::atl_rope(x.as_mut_ptr(), heads, dim, pos, theta) })
+        let rows = positions.count();
+        check_rope(x.len(), n_heads, head_dim, rows)?;
+        let op = "rope";
+        int(op, rows * n_heads * head_dim)?; // the kernel's thread count fits an int
+        let (heads, dim, r) = (int(op, n_heads)?, int(op, head_dim)?, int(op, rows)?);
+        // SAFETY: `x` holds one row of n_heads × head_dim floats per position (checked above).
+        check(unsafe { ffi::atl_rope(x.as_mut_ptr(), heads, dim, positions.as_ptr(), r, theta) })
     }
 
     fn silu_mul(
         &self,
         gate: &CudaBuffer,
         up: &CudaBuffer,
+        n: usize,
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
-        check_same("silu_mul", &[gate.len(), up.len(), out.len()])?;
-        let n = int("silu_mul", out.len())?;
-        // SAFETY: the three buffers hold `n` floats each (checked above).
+        check_rows("silu_mul", 1, n, &[gate.len(), up.len(), out.len()])?;
+        let n = int("silu_mul", n)?;
+        // SAFETY: the three buffers hold at least `n` floats each (checked above).
         check(unsafe { ffi::atl_silu_mul(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n) })
     }
 
-    fn add_in_place(&self, x: &mut CudaBuffer, y: &CudaBuffer) -> Result<(), BackendError> {
-        check_same("add_in_place", &[x.len(), y.len()])?;
-        let n = int("add_in_place", x.len())?;
-        // SAFETY: both buffers hold `n` floats (checked above).
+    fn add_in_place(
+        &self,
+        x: &mut CudaBuffer,
+        y: &CudaBuffer,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        check_rows("add_in_place", 1, n, &[x.len(), y.len()])?;
+        let n = int("add_in_place", n)?;
+        // SAFETY: both buffers hold at least `n` floats (checked above).
         check(unsafe { ffi::atl_add_in_place(x.as_mut_ptr(), y.as_ptr(), n) })
     }
 
-    fn attention(
+    fn write_kv(
+        &self,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        kv_dim: usize,
+        slots: &CudaIndices,
+        k_cache: &mut CudaBuffer,
+        v_cache: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let rows = slots.count();
+        check_write_kv(
+            k.len(),
+            v.len(),
+            kv_dim,
+            rows,
+            slots.limit(),
+            k_cache.len(),
+            v_cache.len(),
+        )?;
+        let op = "write_kv";
+        int(op, rows * kv_dim)?; // the kernel's thread count fits an int
+        let (dim, r) = (int(op, kv_dim)?, int(op, rows)?);
+        // SAFETY: `k` and `v` hold one row per slot, and every slot is below
+        // the caches' slot count (checked above).
+        check(unsafe {
+            ffi::atl_write_kv(
+                k.as_ptr(),
+                v.as_ptr(),
+                dim,
+                slots.as_ptr(),
+                r,
+                k_cache.as_mut_ptr(),
+                v_cache.as_mut_ptr(),
+            )
+        })
+    }
+
+    fn paged_attention(
         &self,
         q: &CudaBuffer,
         k_cache: &CudaBuffer,
         v_cache: &CudaBuffer,
-        p: &AttentionParams,
+        p: &PagedAttention,
+        page_table: &CudaIndices,
+        seq_lens: &CudaIndices,
         scores: &mut CudaBuffer,
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
-        check_attention(
+        let batch = seq_lens.count();
+        check_paged_attention(
             q.len(),
             k_cache.len(),
             v_cache.len(),
             p,
+            page_table.count(),
+            page_table.limit(),
+            batch,
+            seq_lens.limit(),
             scores.len(),
             out.len(),
         )?;
-        let op = "attention";
+        let op = "paged_attention";
         let (heads, kv_heads) = (int(op, p.n_heads)?, int(op, p.n_kv_heads)?);
-        let (dim, seq) = (int(op, p.head_dim)?, int(op, p.seq_len)?);
-        // SAFETY: check_attention proved every buffer is large enough for
-        // this shape, and that the heads group evenly.
+        let (dim, page_size) = (int(op, p.head_dim)?, int(op, p.page_size)?);
+        let (max_pages, b) = (int(op, p.max_pages)?, int(op, batch)?);
+        // SAFETY: check_paged_attention proved every buffer is large enough
+        // for this shape, every page id names a page inside both caches, no
+        // sequence is longer than its row of the page table, and the heads
+        // group evenly.
         check(unsafe {
-            ffi::atl_attention(
+            ffi::atl_paged_attention(
                 q.as_ptr(),
                 k_cache.as_ptr(),
                 v_cache.as_ptr(),
+                page_table.as_ptr(),
+                seq_lens.as_ptr(),
                 scores.as_mut_ptr(),
                 out.as_mut_ptr(),
                 heads,
                 kv_heads,
                 dim,
-                seq,
+                page_size,
+                max_pages,
+                b,
             )
         })
+    }
+
+    fn argmax_rows(
+        &self,
+        logits: &CudaBuffer,
+        vocab: usize,
+        rows: usize,
+        out: &mut CudaIndices,
+    ) -> Result<(), BackendError> {
+        let limit = check_argmax(logits.len(), vocab, rows, out.capacity())?;
+        let op = "argmax_rows";
+        let (v, r) = (int(op, vocab)?, int(op, rows)?);
+        // SAFETY: `logits` holds `rows` rows of `vocab` and `out` has room for
+        // `rows` indices (checked above).
+        check(unsafe { ffi::atl_argmax_rows(logits.as_ptr(), v, r, out.as_mut_ptr()) })?;
+        // Each result is an index into a row, so below `vocab`.
+        out.set_in_use(rows, limit);
+        Ok(())
     }
 }

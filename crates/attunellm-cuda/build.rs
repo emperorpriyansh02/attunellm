@@ -7,14 +7,7 @@
 //! (default `native`, the GPU in this machine; `sm_75` for a T4, `sm_100`
 //! for a B200).
 
-const KERNELS: [&str; 6] = [
-    "memory",
-    "elementwise",
-    "norm",
-    "matvec",
-    "rope",
-    "attention",
-];
+const KERNELS: [&str; 5] = ["memory", "elementwise", "rows", "matmul", "attention"];
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
@@ -38,4 +31,7 @@ fn main() {
     // Also links the CUDA runtime (statically); it only needs to be found.
     build.compile("attunellm_kernels");
     println!("cargo:rustc-link-search=native={cuda}/lib64");
+    // cuBLAS for the batched matmul, linked dynamically: the loader finds
+    // libcublas.so.12 through LD_LIBRARY_PATH (the CUDA toolkit's lib64).
+    println!("cargo:rustc-link-lib=dylib=cublas");
 }

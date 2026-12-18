@@ -1,23 +1,34 @@
-// Causal attention for the newest token: one block per query head. The
-// block scores every cached position, softmaxes the scores, then averages
-// the values. Query head h reads key/value head h / (n_heads / n_kv_heads).
+// Paged causal attention for the newest token of each sequence: one block
+// per (query head, sequence). The block scores every cached position of its
+// sequence, softmaxes the scores, then averages the values. Position t of
+// sequence b lives in cache slot
+//     page_table[b * max_pages + t / page_size] * page_size + t % page_size.
+// Query head h reads key/value head h / (n_heads / n_kv_heads).
 
 #include "common.cuh"
 
-__global__ void attention_kernel(const float* q, const float* k_cache, const float* v_cache,
-                                 float* scores, float* out, int n_heads, int n_kv_heads,
-                                 int head_dim, int seq_len) {
+__global__ void paged_attention_kernel(const float* q, const float* k_cache,
+                                       const float* v_cache, const unsigned int* page_table,
+                                       const unsigned int* seq_lens, float* scores, float* out,
+                                       int n_heads, int n_kv_heads, int head_dim, int page_size,
+                                       int max_pages) {
     int h = blockIdx.x;
+    int b = blockIdx.y;
+    int seq_len = static_cast<int>(seq_lens[b]);
     int kv_dim = n_kv_heads * head_dim;
+    int q_dim = n_heads * head_dim;
     int kv_offset = (h / (n_heads / n_kv_heads)) * head_dim;
-    const float* q_head = q + h * head_dim;
-    float* s = scores + static_cast<size_t>(h) * seq_len;  // this head's own row
+    const unsigned int* pages = page_table + static_cast<size_t>(b) * max_pages;
+    const float* q_head = q + static_cast<size_t>(b) * q_dim + h * head_dim;
+    // This head's own row of scores.
+    float* s = scores + (static_cast<size_t>(b) * n_heads + h) * max_pages * page_size;
     float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
 
     // 1. Scores, and the largest one.
     float local_max = -INFINITY;
     for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
-        const float* k = k_cache + static_cast<size_t>(t) * kv_dim + kv_offset;
+        size_t slot = static_cast<size_t>(pages[t / page_size]) * page_size + t % page_size;
+        const float* k = k_cache + slot * kv_dim + kv_offset;
         float dot = 0.0f;
         for (int d = 0; d < head_dim; ++d) dot += q_head[d] * k[d];
         s[t] = dot * scale;
@@ -39,16 +50,21 @@ __global__ void attention_kernel(const float* q, const float* k_cache, const flo
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         float acc = 0.0f;
         for (int t = 0; t < seq_len; ++t) {
-            acc += s[t] * v_cache[static_cast<size_t>(t) * kv_dim + kv_offset + d];
+            size_t slot = static_cast<size_t>(pages[t / page_size]) * page_size + t % page_size;
+            acc += s[t] * v_cache[slot * kv_dim + kv_offset + d];
         }
-        out[h * head_dim + d] = acc;
+        out[static_cast<size_t>(b) * q_dim + h * head_dim + d] = acc;
     }
 }
 
-int atl_attention(const float* q, const float* k_cache, const float* v_cache, float* scores,
-                  float* out, int n_heads, int n_kv_heads, int head_dim, int seq_len) {
-    if (n_heads == 0) return 0;
-    attention_kernel<<<n_heads, BLOCK>>>(q, k_cache, v_cache, scores, out, n_heads, n_kv_heads,
-                                         head_dim, seq_len);
+int atl_paged_attention(const float* q, const float* k_cache, const float* v_cache,
+                        const unsigned int* page_table, const unsigned int* seq_lens,
+                        float* scores, float* out, int n_heads, int n_kv_heads, int head_dim,
+                        int page_size, int max_pages, int batch) {
+    if (n_heads == 0 || batch == 0) return 0;
+    dim3 grid(n_heads, batch);
+    paged_attention_kernel<<<grid, BLOCK>>>(q, k_cache, v_cache, page_table, seq_lens, scores,
+                                            out, n_heads, n_kv_heads, head_dim, page_size,
+                                            max_pages);
     return launch_status();
 }

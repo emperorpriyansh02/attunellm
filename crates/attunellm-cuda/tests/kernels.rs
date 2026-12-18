@@ -1,13 +1,14 @@
 //! Every CUDA kernel against the CPU reference kernel, on sizes that do not
-//! divide evenly into warps and blocks (the usual place for GPU bugs).
+//! divide evenly into warps and blocks (the usual place for GPU bugs), for
+//! one row and for a batch of rows.
 //!
 //! Needs a CUDA GPU: `cargo test -p attunellm-cuda --features cuda -- --ignored`
 
 #![cfg(feature = "cuda")]
 
-use attunellm_core::{AttentionParams, Backend, BackendError};
+use attunellm_core::{Backend, BackendError, DeviceIndices, HostIndices, PagedAttention};
 use attunellm_cpu::CpuBackend;
-use attunellm_cuda::{CudaBackend, CudaBuffer};
+use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
 
 /// Values in [-1, 1) from a fixed seed, so every run sees the same data.
 fn data(n: usize, seed: u64) -> Vec<f32> {
@@ -38,6 +39,17 @@ fn down(g: &CudaBackend, b: &CudaBuffer, n: usize) -> Vec<f32> {
     out
 }
 
+/// The same index values on both backends.
+fn indices(g: &CudaBackend, values: &[u32], limit: u32) -> (CudaIndices, HostIndices) {
+    let mut on_gpu = g.alloc_indices(values.len()).unwrap();
+    g.write_indices(values, limit, &mut on_gpu).unwrap();
+    let mut on_cpu = CpuBackend.alloc_indices(values.len()).unwrap();
+    CpuBackend
+        .write_indices(values, limit, &mut on_cpu)
+        .unwrap();
+    (on_gpu, on_cpu)
+}
+
 /// The GPU adds in a different order than the CPU, so results differ in the
 /// last bits. Relative to the size of the value, with a floor for tiny values.
 fn assert_close(what: &str, gpu: &[f32], cpu: &[f32], tolerance: f32) {
@@ -51,22 +63,29 @@ fn assert_close(what: &str, gpu: &[f32], cpu: &[f32], tolerance: f32) {
     assert!(worst <= tolerance, "{what}: {worst} > {tolerance}");
 }
 
-/// On a T4 the largest difference seen was 9.6e-6 (matvec, 1,536 products
-/// per row); 1e-4 leaves a tenfold margin while still catching any real bug,
-/// which shows up as differences near 1.
+/// On a T4 the largest difference seen in slice 4 was 9.6e-6 (matvec, 1,536
+/// products per row); 1e-4 leaves a tenfold margin while still catching any
+/// real bug, which shows up as differences near 1.
 const TOL: f32 = 1e-4;
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn memory_round_trips_and_starts_at_zero() {
+fn memory_and_indices_round_trip() {
     let g = gpu();
     println!("{}", g.name());
     assert_eq!(down(&g, &g.alloc(1000).unwrap(), 1000), vec![0.0; 1000]);
     let v = data(1000, 1);
     assert_eq!(down(&g, &up(&g, &v), 1000), v);
+    assert_eq!(down(&g, &up(&g, &v), 10), v[..10]); // the first values only
     let mut dst = g.alloc(10).unwrap();
     g.copy(&up(&g, &v), 5, &mut dst, 3, 4).unwrap();
     assert_eq!(down(&g, &dst, 10)[3..7], v[5..9]);
+
+    let (ids, _) = indices(&g, &[7, 0, 3], 8);
+    assert_eq!((ids.capacity(), ids.count(), ids.limit()), (3, 3, 8));
+    let mut back = [0; 3];
+    g.read_indices(&ids, &mut back).unwrap();
+    assert_eq!(back, [7, 0, 3]);
 }
 
 #[test]
@@ -74,23 +93,36 @@ fn memory_round_trips_and_starts_at_zero() {
 fn element_wise_kernels_match_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
     for n in [1, 255, 256, 257, 10_000] {
-        let (a, b) = (data(n, 2), data(n, 3));
-        let mut out = g.alloc(n).unwrap();
-        g.silu_mul(&up(&g, &a), &up(&g, &b), &mut out).unwrap();
-        let mut expected = vec![0.0; n];
-        c.silu_mul(&a, &b, &mut expected).unwrap();
-        assert_close(
-            &format!("silu_mul n={n}"),
-            &down(&g, &out, n),
-            &expected,
-            TOL,
-        );
+        let (a, b) = (data(n + 5, 2), data(n + 5, 3)); // only the first n are used
+        let mut out = g.alloc(n + 5).unwrap();
+        g.silu_mul(&up(&g, &a), &up(&g, &b), n, &mut out).unwrap();
+        let mut expected = vec![0.0; n + 5];
+        c.silu_mul(&a, &b, n, &mut expected).unwrap();
+        let what = format!("silu_mul n={n}");
+        assert_close(&what, &down(&g, &out, n + 5), &expected, TOL);
 
         let mut x = up(&g, &a);
-        g.add_in_place(&mut x, &up(&g, &b)).unwrap();
+        g.add_in_place(&mut x, &up(&g, &b), n).unwrap();
         let mut expected = a.clone();
-        c.add_in_place(&mut expected, &b).unwrap();
-        assert_close(&format!("add n={n}"), &down(&g, &x, n), &expected, TOL);
+        c.add_in_place(&mut expected, &b, n).unwrap();
+        let what = format!("add n={n}");
+        assert_close(&what, &down(&g, &x, n + 5), &expected, TOL);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn gather_rows_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    for (vocab, d, ids) in [(3, 1, vec![2]), (97, 576, vec![96, 0, 5, 5, 40])] {
+        let table = data(vocab * d, 4);
+        let (gi, ci) = indices(&g, &ids, vocab as u32);
+        let mut out = g.alloc(ids.len() * d).unwrap();
+        g.gather_rows(&up(&g, &table), d, &gi, &mut out).unwrap();
+        let mut expected = vec![0.0; ids.len() * d];
+        c.gather_rows(&table, d, &ci, &mut expected).unwrap();
+        let what = format!("gather {} rows of {d}", ids.len());
+        assert_close(&what, &down(&g, &out, ids.len() * d), &expected, 0.0);
     }
 }
 
@@ -98,41 +130,34 @@ fn element_wise_kernels_match_the_cpu() {
 #[ignore = "needs a CUDA GPU"]
 fn rms_norm_matches_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
-    for n in [1, 31, 576, 2049] {
-        let (x, w) = (data(n, 4), data(n, 5));
-        let mut out = g.alloc(n).unwrap();
-        g.rms_norm(&up(&g, &x), &up(&g, &w), 1e-5, &mut out)
+    for (rows, n) in [(1, 1), (1, 31), (3, 576), (7, 2049)] {
+        let (x, w) = (data(rows * n, 4), data(n, 5));
+        let mut out = g.alloc(rows * n).unwrap();
+        g.rms_norm(&up(&g, &x), &up(&g, &w), 1e-5, rows, &mut out)
             .unwrap();
-        let mut expected = vec![0.0; n];
-        c.rms_norm(&x, &w, 1e-5, &mut expected).unwrap();
-        assert_close(
-            &format!("rms_norm n={n}"),
-            &down(&g, &out, n),
-            &expected,
-            TOL,
-        );
+        let mut expected = vec![0.0; rows * n];
+        c.rms_norm(&x, &w, 1e-5, rows, &mut expected).unwrap();
+        let what = format!("rms_norm {rows}x{n}");
+        assert_close(&what, &down(&g, &out, rows * n), &expected, TOL);
     }
 }
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn matvec_matches_the_cpu() {
+fn matmul_matches_the_cpu_for_one_row_and_many() {
     let (g, c) = (gpu(), CpuBackend);
-    for (rows, cols) in [
-        (1, 1),
-        (3, 33),
-        (9, 576),
-        (576, 576),
-        (1536, 576),
-        (577, 1536),
-    ] {
-        let (w, x) = (data(rows * cols, 6), data(cols, 7));
-        let mut out = g.alloc(rows).unwrap();
-        g.matvec(&up(&g, &w), &up(&g, &x), &mut out).unwrap();
-        let mut expected = vec![0.0; rows];
-        c.matvec(&w, &x, &mut expected).unwrap();
-        let what = format!("matvec {rows}x{cols}");
-        assert_close(&what, &down(&g, &out, rows), &expected, TOL);
+    // One row runs our matvec kernel; more rows run cuBLAS.
+    for rows in [1, 2, 5, 64] {
+        for (outs, cols) in [(1, 1), (3, 33), (576, 576), (1536, 576), (577, 1536)] {
+            let (w, x) = (data(outs * cols, 6), data(rows * cols, 7));
+            let mut out = g.alloc(rows * outs).unwrap();
+            g.matmul(&up(&g, &w), &up(&g, &x), rows, cols, &mut out)
+                .unwrap();
+            let mut expected = vec![0.0; rows * outs];
+            c.matmul(&w, &x, rows, cols, &mut expected).unwrap();
+            let what = format!("matmul {rows} rows, {outs}x{cols}");
+            assert_close(&what, &down(&g, &out, rows * outs), &expected, TOL);
+        }
     }
 }
 
@@ -140,71 +165,131 @@ fn matvec_matches_the_cpu() {
 #[ignore = "needs a CUDA GPU"]
 fn rope_matches_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
-    for (heads, dim, pos) in [
-        (1, 2, 1),
-        (4, 8, 100),
-        (9, 64, 0),
-        (9, 64, 7),
-        (3, 64, 2047),
+    for (heads, dim, positions) in [
+        (1, 2, vec![1]),
+        (4, 8, vec![100]),
+        (9, 64, vec![0, 7, 2047]),
+        (3, 64, vec![5, 5, 0, 1, 900]),
     ] {
-        let x = data(heads * dim, 8);
+        let n = positions.len() * heads * dim;
+        let x = data(n, 8);
+        let (gp, cp) = indices(&g, &positions, 4096);
         let mut on_gpu = up(&g, &x);
-        g.rope(&mut on_gpu, heads, dim, pos, 100_000.0).unwrap();
+        g.rope(&mut on_gpu, heads, dim, &gp, 100_000.0).unwrap();
         let mut expected = x.clone();
-        c.rope(&mut expected, heads, dim, pos, 100_000.0).unwrap();
-        let what = format!("rope {heads}x{dim} at {pos}");
-        assert_close(&what, &down(&g, &on_gpu, heads * dim), &expected, TOL);
+        c.rope(&mut expected, heads, dim, &cp, 100_000.0).unwrap();
+        let what = format!("rope {heads}x{dim} at {positions:?}");
+        assert_close(&what, &down(&g, &on_gpu, n), &expected, TOL);
     }
 }
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn attention_matches_the_cpu() {
+fn write_kv_matches_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
-    for (n_heads, n_kv_heads, head_dim, seq_len) in [
-        (1, 1, 2, 1),
-        (4, 2, 8, 3),
-        (9, 3, 64, 1),
-        (9, 3, 64, 300),
-        (9, 3, 64, 2048),
+    let (kv_dim, slots) = (192, vec![9, 0, 4]);
+    let (k, v) = (data(3 * kv_dim, 12), data(3 * kv_dim, 13));
+    let cache = 10 * kv_dim;
+    let (gs, cs) = indices(&g, &slots, 10);
+    let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
+    g.write_kv(&up(&g, &k), &up(&g, &v), kv_dim, &gs, &mut gk, &mut gv)
+        .unwrap();
+    let (mut ck, mut cv) = (vec![0.0; cache], vec![0.0; cache]);
+    c.write_kv(&k, &v, kv_dim, &cs, &mut ck, &mut cv).unwrap();
+    assert_close("write_kv keys", &down(&g, &gk, cache), &ck, 0.0);
+    assert_close("write_kv values", &down(&g, &gv, cache), &cv, 0.0);
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn paged_attention_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    // (heads, kv heads, head_dim, page_size, each sequence's length)
+    for (n_heads, n_kv_heads, head_dim, page_size, lens) in [
+        (1, 1, 2, 1, vec![1usize]),
+        (4, 2, 8, 4, vec![3, 9]),
+        (9, 3, 64, 16, vec![1, 300, 17]),
+        (9, 3, 64, 16, vec![2048]),
     ] {
-        let p = AttentionParams {
+        let batch = lens.len();
+        let max_len = *lens.iter().max().unwrap();
+        let max_pages = max_len.div_ceil(page_size);
+        let pages = batch * max_pages + 3;
+        // Each sequence gets its pages from the end of the pool, interleaved,
+        // so no sequence's pages are contiguous.
+        let table: Vec<u32> = (0..batch * max_pages)
+            .map(|i| (pages - 1 - (i % max_pages * batch + i / max_pages)) as u32)
+            .collect();
+        let p = PagedAttention {
             n_heads,
             n_kv_heads,
             head_dim,
-            seq_len,
+            page_size,
+            max_pages,
         };
-        let cached = seq_len * n_kv_heads * head_dim;
-        let (q, k, v) = (
-            data(n_heads * head_dim, 9),
-            data(cached, 10),
-            data(cached, 11),
-        );
-        let mut scores = g.alloc(n_heads * seq_len).unwrap();
-        let mut out = g.alloc(n_heads * head_dim).unwrap();
+        let q_len = batch * n_heads * head_dim;
+        let cache = pages * page_size * n_kv_heads * head_dim;
+        let (q, k, v) = (data(q_len, 9), data(cache, 10), data(cache, 11));
+        let lens: Vec<u32> = lens.iter().map(|&l| l as u32).collect();
+        let (gt, ct) = indices(&g, &table, pages as u32);
+        let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
+        let score_len = batch * n_heads * max_pages * page_size;
+
+        let mut scores = g.alloc(score_len).unwrap();
+        let mut out = g.alloc(q_len).unwrap();
         let (gk, gv) = (up(&g, &k), up(&g, &v));
-        g.attention(&up(&g, &q), &gk, &gv, &p, &mut scores, &mut out)
+        g.paged_attention(&up(&g, &q), &gk, &gv, &p, &gt, &gl, &mut scores, &mut out)
             .unwrap();
-        let mut cpu_scores = vec![0.0; n_heads * seq_len];
-        let mut expected = vec![0.0; n_heads * head_dim];
-        c.attention(&q, &k, &v, &p, &mut cpu_scores, &mut expected)
+        let mut cpu_scores = vec![0.0; score_len];
+        let mut expected = vec![0.0; q_len];
+        c.paged_attention(&q, &k, &v, &p, &ct, &cl, &mut cpu_scores, &mut expected)
             .unwrap();
-        let what =
-            format!("attention {n_heads}/{n_kv_heads} heads of {head_dim}, {seq_len} positions");
-        assert_close(&what, &down(&g, &out, n_heads * head_dim), &expected, TOL);
+        let what = format!(
+            "paged attention {n_heads}/{n_kv_heads} heads of {head_dim}, pages of {page_size}, lengths {lens:?}"
+        );
+        assert_close(&what, &down(&g, &out, q_len), &expected, TOL);
     }
 }
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn a_wrong_size_never_reaches_the_gpu() {
+fn argmax_rows_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    for (rows, vocab) in [(1, 1), (1, 49_152), (5, 257), (64, 49_152)] {
+        let mut logits = data(rows * vocab, 14);
+        if vocab > 2 {
+            logits[1] = logits[0].max(logits[1]) + 2.0; // a clear winner in row 0
+            logits[2] = logits[1]; // tied with it: the lower index wins
+            logits[3] = f32::NAN; // never wins
+        }
+        let mut gi = g.alloc_indices(rows).unwrap();
+        g.argmax_rows(&up(&g, &logits), vocab, rows, &mut gi)
+            .unwrap();
+        let mut ci = c.alloc_indices(rows).unwrap();
+        c.argmax_rows(&logits, vocab, rows, &mut ci).unwrap();
+        let mut got = vec![0; rows];
+        g.read_indices(&gi, &mut got).unwrap();
+        assert_eq!(got, ci.values(), "argmax {rows}x{vocab}");
+        assert_eq!(gi.limit(), vocab as u32);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn a_wrong_size_or_stray_index_never_reaches_the_gpu() {
     let g = gpu();
     let (w, x) = (g.alloc(5).unwrap(), g.alloc(3).unwrap());
     let mut out = g.alloc(2).unwrap();
     assert!(matches!(
-        g.matvec(&w, &x, &mut out),
-        Err(BackendError::Shape { op: "matvec", .. })
+        g.matmul(&w, &x, 1, 3, &mut out),
+        Err(BackendError::Shape { op: "matmul", .. })
     ));
     assert!(g.copy(&x, 2, &mut out, 0, 2).is_err());
+    let mut ids = g.alloc_indices(2).unwrap();
+    assert!(g.write_indices(&[0, 4], 4, &mut ids).is_err()); // 4 is not below 4
+    assert!(g.write_indices(&[0, 1, 2], 4, &mut ids).is_err()); // no room
+    g.write_indices(&[0, 3], 4, &mut ids).unwrap();
+    let table = g.alloc(6).unwrap(); // 3 rows of 2: id 3 would read past it
+    assert!(g.gather_rows(&table, 2, &ids, &mut out).is_err());
     g.synchronize().unwrap();
 }
