@@ -1,5 +1,7 @@
 //! The `Engine`: one object that opens a model folder (config, weights,
-//! tokenizer) and turns a prompt into text on a chosen device. It wires the
+//! tokenizer) and turns prompts into text on a chosen device, one at a time
+//! or many at once (continuous batching over a paged KV cache). It also
+//! measures the device's step time against the batch size. It wires the
 //! adapters to the core's use cases; the `attunellm` command and the tests
 //! drive it.
 
@@ -7,12 +9,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use attunellm_core::{
-    Backend, BackendError, GenerateError, LanguageModel, TextTokenizer, TokenizerError,
-    WeightError, generate,
+    Backend, BackendError, BatchLanguageModel, GenerateError, LanguageModel, LineFit, StepModel,
+    TextTokenizer, TokenizerError, WeightError, fit_line, generate, generate_batch, measure_steps,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
-use attunellm_model::{Llama, LlamaConfig, ModelError};
+use attunellm_model::{KvLayout, Llama, LlamaConfig, ModelError};
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
 
@@ -58,6 +60,32 @@ impl std::str::FromStr for Device {
     }
 }
 
+/// How much the engine holds: the KV cache is sized for `max_batch`
+/// sequences of `max_context` tokens each, in pages of `page_size` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_context: usize,
+    pub max_batch: usize,
+    pub page_size: usize,
+}
+
+impl Default for Limits {
+    /// One sequence of 2,048 tokens, in pages of 16.
+    fn default() -> Self {
+        Self {
+            max_context: 2048,
+            max_batch: 1,
+            page_size: 16,
+        }
+    }
+}
+
+impl Limits {
+    fn layout(&self) -> KvLayout {
+        KvLayout::for_batch(self.max_batch, self.max_context, self.page_size)
+    }
+}
+
 /// The result of one prompt.
 pub struct Completion {
     pub prompt_ids: Vec<u32>,
@@ -66,24 +94,58 @@ pub struct Completion {
     pub seconds: f64,
 }
 
+/// The result of many prompts served together.
+pub struct BatchCompletion {
+    /// One per prompt, in order. `seconds` is the whole batch's time.
+    pub completions: Vec<Completion>,
+    pub seconds: f64,
+}
+
+impl BatchCompletion {
+    /// New tokens across every prompt.
+    pub fn tokens(&self) -> usize {
+        self.completions.iter().map(|c| c.ids.len()).sum()
+    }
+}
+
+/// The step time measured at each batch size, and the line `T(B) = T0 + a·B`
+/// fitted through it.
+pub struct Calibration {
+    /// (batch size, seconds per step)
+    pub points: Vec<(usize, f64)>,
+    pub fit: Option<LineFit>,
+}
+
+impl Calibration {
+    pub fn model(&self) -> Option<StepModel> {
+        self.fit.as_ref().map(StepModel::from_fit)
+    }
+}
+
+/// A model the engine can run one sequence at a time or in batches.
+trait ServingModel: LanguageModel + BatchLanguageModel {}
+
+impl<T: LanguageModel + BatchLanguageModel> ServingModel for T {}
+
 pub struct Engine {
     tokenizer: HfTokenizer,
-    model: Box<dyn LanguageModel>,
+    model: Box<dyn ServingModel>,
     device: String,
     stop: Vec<u32>,
+    limits: Limits,
 }
 
 /// Loads the weights onto `backend`. Generic over the backend, boxed behind
-/// the `LanguageModel` port so the engine holds any of them.
+/// the model ports so the engine holds any of them.
 fn load_on<B: Backend + 'static>(
     backend: B,
     file: &WeightFile,
     config: LlamaConfig,
-    max_context: usize,
-) -> Result<(Box<dyn LanguageModel>, String), EngineError> {
+    layout: KvLayout,
+) -> Result<(Box<dyn ServingModel>, String), EngineError> {
     let name = backend.name();
     let registry = DequantRegistry::with_defaults();
-    let model = Llama::load(backend, file, &registry, config, max_context)?;
+    let model = Llama::load(backend, file, &registry, config, layout)?;
     Ok((Box::new(model), name))
 }
 
@@ -91,22 +153,17 @@ fn load_on<B: Backend + 'static>(
 fn load_on_cuda(
     file: &WeightFile,
     config: LlamaConfig,
-    max_context: usize,
-) -> Result<(Box<dyn LanguageModel>, String), EngineError> {
-    load_on(
-        attunellm_cuda::CudaBackend::new()?,
-        file,
-        config,
-        max_context,
-    )
+    layout: KvLayout,
+) -> Result<(Box<dyn ServingModel>, String), EngineError> {
+    load_on(attunellm_cuda::CudaBackend::new()?, file, config, layout)
 }
 
 #[cfg(not(feature = "cuda"))]
 fn load_on_cuda(
     _: &WeightFile,
     _: LlamaConfig,
-    _: usize,
-) -> Result<(Box<dyn LanguageModel>, String), EngineError> {
+    _: KvLayout,
+) -> Result<(Box<dyn ServingModel>, String), EngineError> {
     Err(EngineError::NoCuda)
 }
 
@@ -132,10 +189,10 @@ fn read(path: &Path) -> Result<String, EngineError> {
 
 impl Engine {
     /// Opens a Hugging Face model folder: `config.json`, `model.safetensors`
-    /// and `tokenizer.json`, on `device`. Holds at most `max_context` tokens.
+    /// and `tokenizer.json`, on `device`, with room for `limits`.
     pub fn open(
         dir: impl AsRef<Path>,
-        max_context: usize,
+        limits: Limits,
         device: Device,
     ) -> Result<Self, EngineError> {
         let dir = dir.as_ref();
@@ -145,8 +202,8 @@ impl Engine {
             serde_json::from_str(&config_text).map_err(|e| ModelError::Config(e.to_string()))?;
         let file = WeightFile::open(dir.join("model.safetensors"))?;
         let (model, device) = match device {
-            Device::Cpu => load_on(CpuBackend, &file, config, max_context)?,
-            Device::Cuda => load_on_cuda(&file, config, max_context)?,
+            Device::Cpu => load_on(CpuBackend, &file, config, limits.layout())?,
+            Device::Cuda => load_on_cuda(&file, config, limits.layout())?,
         };
         let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
         Ok(Self {
@@ -154,7 +211,12 @@ impl Engine {
             model,
             device,
             stop: stop_tokens(&raw),
+            limits,
         })
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// The device the model runs on, as its backend names it.
@@ -174,6 +236,58 @@ impl Engine {
             ids,
             text,
             seconds,
+        })
+    }
+
+    /// Serves every prompt together: up to `max_batch` at a time, each
+    /// waiting one taking the place of one that finishes. With `ignore_eos`
+    /// every prompt gets exactly `max_new` tokens (for benchmarks).
+    pub fn complete_batch(
+        &mut self,
+        prompts: &[String],
+        max_new: usize,
+        ignore_eos: bool,
+    ) -> Result<BatchCompletion, EngineError> {
+        let prompt_ids = prompts
+            .iter()
+            .map(|p| self.tokenizer.encode(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let stop: &[u32] = if ignore_eos { &[] } else { &self.stop };
+        let start = Instant::now();
+        let outputs = generate_batch(self.model.as_mut(), &prompt_ids, max_new, stop)?;
+        let seconds = start.elapsed().as_secs_f64();
+        let completions = prompt_ids
+            .into_iter()
+            .zip(outputs)
+            .map(|(prompt_ids, ids)| {
+                Ok(Completion {
+                    text: self.tokenizer.decode(&ids)?,
+                    prompt_ids,
+                    ids,
+                    seconds,
+                })
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(BatchCompletion {
+            completions,
+            seconds,
+        })
+    }
+
+    /// Times one decoding step at each batch size, with every sequence
+    /// `context` tokens long, averaged over `steps` steps, and fits
+    /// `T(B) = T0 + a·B` through the points.
+    pub fn calibrate(
+        &mut self,
+        batch_sizes: &[usize],
+        context: usize,
+        steps: usize,
+    ) -> Result<Calibration, EngineError> {
+        let points = measure_steps(self.model.as_mut(), batch_sizes, context, steps)?;
+        let xy: Vec<(f64, f64)> = points.iter().map(|&(b, t)| (b as f64, t)).collect();
+        Ok(Calibration {
+            fit: fit_line(&xy),
+            points,
         })
     }
 }
@@ -212,14 +326,14 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../attunellm-model/tests/fixtures/tiny_llama"
         );
-        let config_and_weights_only = Engine::open(dir, 64, Device::Cuda);
+        let config_and_weights_only = Engine::open(dir, Limits::default(), Device::Cuda);
         assert!(matches!(config_and_weights_only, Err(EngineError::NoCuda)));
     }
 
     #[test]
     fn a_missing_folder_is_a_read_error() {
         assert!(matches!(
-            Engine::open("no/such/model", 64, Device::Cpu),
+            Engine::open("no/such/model", Limits::default(), Device::Cpu),
             Err(EngineError::Read { .. })
         ));
     }
