@@ -39,10 +39,22 @@ unsafe extern "C" {
 
 /// `Ok` for status 0, otherwise the CUDA error with its message.
 pub fn check(status: i32) -> Result<(), BackendError> {
-    todo!("step 11: 0 is Ok, anything else a Device error with its message")
+    if status == 0 {
+        return Ok(());
+    }
+    // SAFETY: atl_error_string returns a pointer to a static, NUL-terminated
+    // string for every status, known or not.
+    let message = unsafe { CStr::from_ptr(atl_error_string(status)) };
+    Err(BackendError::Device(format!(
+        "CUDA error {status}: {}",
+        message.to_string_lossy()
+    )))
 }
 
 /// A size as the C `int` the kernels take.
 pub fn int(op: &'static str, n: usize) -> Result<i32, BackendError> {
-    todo!("step 11: usize to i32, or a Shape error")
+    i32::try_from(n).map_err(|_| BackendError::Shape {
+        op,
+        detail: format!("{n} is too large for one launch"),
+    })
 }
