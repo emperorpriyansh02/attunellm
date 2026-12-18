@@ -5,11 +5,19 @@
 //! in other crates do that, and the core only ever sees them through ports.
 
 pub mod backend;
+pub mod batch;
+pub mod calibrate;
 pub mod generate;
+pub mod kv;
 pub mod tokenizer;
 pub mod weights;
 
-pub use backend::{AttentionParams, Backend, BackendError, DeviceBuffer};
+pub use backend::{
+    Backend, BackendError, DeviceBuffer, DeviceIndices, HostIndices, PagedAttention,
+};
+pub use batch::{BatchLanguageModel, SeqStep, generate_batch};
+pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use generate::{GenerateError, LanguageModel, argmax, generate};
+pub use kv::{PagePool, SeqPages};
 pub use tokenizer::{TextTokenizer, TokenizerError};
 pub use weights::{TensorInfo, WeightError, WeightSource, load_f32};

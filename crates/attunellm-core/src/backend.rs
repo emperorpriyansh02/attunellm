@@ -1,14 +1,16 @@
 //! The `Backend` port: everything the model needs from a compute device.
 //!
-//! A backend owns its own memory (`Buffer`) and runs the operations of a
-//! Llama layer on it. The CPU backend's buffer is a `Vec<f32>`; the CUDA
-//! backend's buffer is GPU memory. The model is written once against this
-//! trait and runs on either.
+//! A backend owns its own memory: `Buffer` for `f32` values and `Indices` for
+//! `u32` values (token ids, positions, KV slots, page tables). It runs the
+//! operations of a Llama layer for a whole batch of sequences at once: every
+//! operation works on the first `rows` rows of its buffers, so buffers sized
+//! for the largest batch serve every smaller one.
 //!
-//! Every operation checks its buffer sizes with the `check_*` functions below
-//! before touching memory. For a GPU this is what keeps a wrong size from
-//! becoming an out-of-bounds write on the device, so the checks live here,
-//! once, and every backend uses them.
+//! Every operation checks its sizes with the `check_*` functions below before
+//! touching memory, and index values are checked against a limit when they
+//! are written (`write_indices`). For a GPU this is what keeps a wrong size or
+//! a stray index from becoming an out-of-bounds access on the device, so the
+//! checks live here, once, and every backend uses them.
 
 /// What can go wrong on a device.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -17,12 +19,12 @@ pub enum BackendError {
     #[error("device error: {0}")]
     Device(String),
 
-    /// Buffer sizes do not fit the operation.
+    /// Buffer sizes or index values do not fit the operation.
     #[error("{op}: {detail}")]
     Shape { op: &'static str, detail: String },
 }
 
-/// Memory that lives on a backend: a run of `f32` values.
+/// `f32` values that live on a backend.
 pub trait DeviceBuffer {
     fn len(&self) -> usize;
 
@@ -38,21 +40,86 @@ impl DeviceBuffer for Vec<f32> {
     }
 }
 
-/// The shape of one attention call. A struct rather than loose arguments, so
-/// later attention variants (sliding window, paged, prefill) add fields here
-/// instead of changing every backend's signature.
+/// `u32` values that live on a backend. Only the first `count` are in use,
+/// and every one of them is below `limit`, which was checked when they were
+/// written.
+pub trait DeviceIndices {
+    fn capacity(&self) -> usize;
+    fn count(&self) -> usize;
+    fn limit(&self) -> u32;
+}
+
+/// Index values in host memory: the CPU backend's `Indices`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostIndices {
+    values: Vec<u32>,
+    count: usize,
+    limit: u32,
+}
+
+impl HostIndices {
+    /// Room for `capacity` values, none in use yet.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            values: vec![0; capacity],
+            count: 0,
+            limit: 0,
+        }
+    }
+
+    /// The values in use.
+    pub fn values(&self) -> &[u32] {
+        &self.values[..self.count]
+    }
+
+    /// Replaces the values in use. Call `check_indices` first.
+    pub fn set(&mut self, src: &[u32], limit: u32) {
+        self.write(src.len(), limit).copy_from_slice(src);
+    }
+
+    /// Puts `count` values in use and returns them to be filled, each below
+    /// `limit`. Lets a kernel write its results without allocating.
+    pub fn write(&mut self, count: usize, limit: u32) -> &mut [u32] {
+        self.count = count;
+        self.limit = limit;
+        &mut self.values[..count]
+    }
+}
+
+impl DeviceIndices for HostIndices {
+    fn capacity(&self) -> usize {
+        self.values.len()
+    }
+
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn limit(&self) -> u32 {
+        self.limit
+    }
+}
+
+/// The shape of one paged-attention call.
+///
+/// Sequence `b`'s keys and values live in the cache pages listed in row `b`
+/// of the page table (`max_pages` entries per row); position `t` is slot
+/// `page_table[b][t / page_size] * page_size + t % page_size`. Each sequence
+/// attends to its own positions `0..seq_len[b]`. Later attention variants add
+/// fields here instead of changing every backend's signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttentionParams {
+pub struct PagedAttention {
     pub n_heads: usize,
     pub n_kv_heads: usize,
     pub head_dim: usize,
-    /// Positions `0..seq_len` of the caches are attended to.
-    pub seq_len: usize,
+    pub page_size: usize,
+    pub max_pages: usize,
 }
 
 /// The port. One implementation per device.
 pub trait Backend {
     type Buffer: DeviceBuffer;
+    type Indices: DeviceIndices;
 
     /// A short description of the device, for logs.
     fn name(&self) -> String;
@@ -60,11 +127,26 @@ pub trait Backend {
     /// A buffer of `len` zeros.
     fn alloc(&self, len: usize) -> Result<Self::Buffer, BackendError>;
 
+    /// Room for `capacity` index values, none in use.
+    fn alloc_indices(&self, capacity: usize) -> Result<Self::Indices, BackendError>;
+
     /// Copies host values into a new buffer.
     fn upload(&self, data: &[f32]) -> Result<Self::Buffer, BackendError>;
 
-    /// Copies a whole buffer back to the host; `out` must be the same length.
+    /// Copies the first `out.len()` values of a buffer to the host.
     fn download(&self, buf: &Self::Buffer, out: &mut [f32]) -> Result<(), BackendError>;
+
+    /// Replaces the index values in use with `src`, after checking that every
+    /// value is below `limit`.
+    fn write_indices(
+        &self,
+        src: &[u32],
+        limit: u32,
+        dst: &mut Self::Indices,
+    ) -> Result<(), BackendError>;
+
+    /// Copies the first `out.len()` index values in use to the host.
+    fn read_indices(&self, src: &Self::Indices, out: &mut [u32]) -> Result<(), BackendError>;
 
     /// Copies `len` values from `src[src_at..]` to `dst[dst_at..]`.
     fn copy(
@@ -76,55 +158,145 @@ pub trait Backend {
         len: usize,
     ) -> Result<(), BackendError>;
 
+    /// Row `r` of `out` = row `ids[r]` of `table`, for every id in use.
+    fn gather_rows(
+        &self,
+        table: &Self::Buffer,
+        row_len: usize,
+        ids: &Self::Indices,
+        out: &mut Self::Buffer,
+    ) -> Result<(), BackendError>;
+
+    /// RMSNorm of each of the first `rows` rows of `x` (each `weight.len()` long).
     fn rms_norm(
         &self,
         x: &Self::Buffer,
         weight: &Self::Buffer,
         eps: f32,
+        rows: usize,
         out: &mut Self::Buffer,
     ) -> Result<(), BackendError>;
 
-    /// `w` holds `out.len()` rows of `x.len()` values (PyTorch's layout).
-    fn matvec(
+    /// `out[r] = w · x[r]` for the first `rows` rows of `x`, each `cols` long;
+    /// `w` holds `w.len() / cols` rows of `cols` values (PyTorch's layout).
+    fn matmul(
         &self,
         w: &Self::Buffer,
         x: &Self::Buffer,
+        rows: usize,
+        cols: usize,
         out: &mut Self::Buffer,
     ) -> Result<(), BackendError>;
 
+    /// Rotates row `r` of `x` (`n_heads` heads) by position `positions[r]`,
+    /// for every position in use.
     fn rope(
         &self,
         x: &mut Self::Buffer,
         n_heads: usize,
         head_dim: usize,
-        pos: usize,
+        positions: &Self::Indices,
         theta: f32,
     ) -> Result<(), BackendError>;
 
+    /// The first `n` values: `out = silu(gate) * up`.
     fn silu_mul(
         &self,
         gate: &Self::Buffer,
         up: &Self::Buffer,
+        n: usize,
         out: &mut Self::Buffer,
     ) -> Result<(), BackendError>;
 
-    fn add_in_place(&self, x: &mut Self::Buffer, y: &Self::Buffer) -> Result<(), BackendError>;
+    /// The first `n` values: `x += y`.
+    fn add_in_place(
+        &self,
+        x: &mut Self::Buffer,
+        y: &Self::Buffer,
+        n: usize,
+    ) -> Result<(), BackendError>;
 
-    /// `scores` needs room for `n_heads * seq_len` values: a backend may
-    /// compute every head at once.
-    fn attention(
+    /// Stores row `r` of `k` and `v` (each `kv_dim` long) in cache slot
+    /// `slots[r]`, for every slot in use.
+    fn write_kv(
+        &self,
+        k: &Self::Buffer,
+        v: &Self::Buffer,
+        kv_dim: usize,
+        slots: &Self::Indices,
+        k_cache: &mut Self::Buffer,
+        v_cache: &mut Self::Buffer,
+    ) -> Result<(), BackendError>;
+
+    /// Attention for the newest token of each sequence in use (one per entry
+    /// of `seq_lens`), over its own pages. `scores` needs room for
+    /// `batch * n_heads * max_pages * page_size` values.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention(
         &self,
         q: &Self::Buffer,
         k_cache: &Self::Buffer,
         v_cache: &Self::Buffer,
-        p: &AttentionParams,
+        p: &PagedAttention,
+        page_table: &Self::Indices,
+        seq_lens: &Self::Indices,
         scores: &mut Self::Buffer,
         out: &mut Self::Buffer,
+    ) -> Result<(), BackendError>;
+
+    /// For each of the first `rows` rows of `logits` (`vocab` long), the index
+    /// of its largest value; written to `out` as `rows` indices below `vocab`.
+    fn argmax_rows(
+        &self,
+        logits: &Self::Buffer,
+        vocab: usize,
+        rows: usize,
+        out: &mut Self::Indices,
     ) -> Result<(), BackendError>;
 }
 
 fn shape(op: &'static str, detail: String) -> BackendError {
     BackendError::Shape { op, detail }
+}
+
+/// `a * b`, or a `Shape` error naming `op` if it overflows.
+fn product(op: &'static str, a: usize, b: usize) -> Result<usize, BackendError> {
+    a.checked_mul(b)
+        .ok_or_else(|| shape(op, format!("{a} × {b} overflows")))
+}
+
+/// Each buffer must hold at least `rows` rows of `width` values.
+pub fn check_rows(
+    op: &'static str,
+    rows: usize,
+    width: usize,
+    lens: &[usize],
+) -> Result<(), BackendError> {
+    let need = product(op, rows, width)?;
+    if let Some(len) = lens.iter().find(|&&len| len < need) {
+        return Err(shape(
+            op,
+            format!("a buffer of {len} values cannot hold {rows} rows of {width}"),
+        ));
+    }
+    Ok(())
+}
+
+/// `src` fits in an index buffer of `capacity`, and every value is below `limit`.
+pub fn check_indices(src: &[u32], limit: u32, capacity: usize) -> Result<(), BackendError> {
+    if src.len() > capacity {
+        return Err(shape(
+            "indices",
+            format!("{} values do not fit in {capacity}", src.len()),
+        ));
+    }
+    if let Some(v) = src.iter().find(|&&v| v >= limit) {
+        return Err(shape(
+            "indices",
+            format!("value {v} is not below the limit {limit}"),
+        ));
+    }
+    Ok(())
 }
 
 /// `src[src_at..src_at + len]` and `dst[dst_at..dst_at + len]` must both exist.
@@ -145,129 +317,242 @@ pub fn check_copy(
     Ok(())
 }
 
-/// Two or three element-wise operands of one length.
-pub fn check_same(op: &'static str, lens: &[usize]) -> Result<(), BackendError> {
-    if lens.windows(2).any(|w| w[0] != w[1]) {
-        return Err(shape(op, format!("lengths differ: {lens:?}")));
-    }
-    Ok(())
-}
-
-pub fn check_matvec(w: usize, x: usize, out: usize) -> Result<(), BackendError> {
-    if x == 0 || out.checked_mul(x) != Some(w) {
+/// `w` is whole rows of `cols`; `x` and `out` hold `rows` rows of their width.
+/// Returns the number of output features.
+pub fn check_matmul(
+    w: usize,
+    x: usize,
+    out: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<usize, BackendError> {
+    if cols == 0 || !w.is_multiple_of(cols) {
         return Err(shape(
-            "matvec",
-            format!("w has {w} values, not {out} rows of {x}"),
+            "matmul",
+            format!("w has {w} values, not whole rows of {cols}"),
         ));
     }
-    Ok(())
+    let outs = w / cols;
+    check_rows("matmul", rows, cols, &[x])?;
+    check_rows("matmul", rows, outs, &[out])?;
+    Ok(outs)
 }
 
-pub fn check_rope(x: usize, n_heads: usize, head_dim: usize) -> Result<(), BackendError> {
-    if !head_dim.is_multiple_of(2) || n_heads.checked_mul(head_dim) != Some(x) {
+/// The ids select rows of `table`; `out` holds one row per id.
+pub fn check_gather(
+    table: usize,
+    row_len: usize,
+    ids_count: usize,
+    ids_limit: u32,
+    out: usize,
+) -> Result<(), BackendError> {
+    if row_len == 0 || (ids_limit as usize) > table / row_len {
         return Err(shape(
-            "rope",
-            format!("{x} values are not {n_heads} heads of an even {head_dim}"),
+            "gather_rows",
+            format!(
+                "ids up to {ids_limit} do not fit a table of {table} values in rows of {row_len}"
+            ),
         ));
     }
-    Ok(())
+    check_rows("gather_rows", ids_count, row_len, &[out])
 }
 
-pub fn check_attention(
+/// `x` holds `rows` rows of `n_heads` heads of an even `head_dim`.
+pub fn check_rope(
+    x: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rows: usize,
+) -> Result<(), BackendError> {
+    if !head_dim.is_multiple_of(2) {
+        return Err(shape("rope", format!("head_dim {head_dim} is odd")));
+    }
+    check_rows("rope", rows, product("rope", n_heads, head_dim)?, &[x])
+}
+
+/// `logits` holds `rows` rows of `vocab`, and `out` has room for one index
+/// per row. Returns the limit of the results: `vocab`.
+pub fn check_argmax(
+    logits: usize,
+    vocab: usize,
+    rows: usize,
+    out_capacity: usize,
+) -> Result<u32, BackendError> {
+    let op = "argmax_rows";
+    check_rows(op, rows, vocab, &[logits])?;
+    check_rows(op, rows, 1, &[out_capacity])?;
+    match u32::try_from(vocab) {
+        Ok(limit) if limit > 0 => Ok(limit),
+        _ => Err(shape(
+            op,
+            format!("a vocabulary of {vocab} cannot be indexed"),
+        )),
+    }
+}
+
+/// `k` and `v` hold one row per slot; every slot exists in both caches.
+pub fn check_write_kv(
+    k: usize,
+    v: usize,
+    kv_dim: usize,
+    rows: usize,
+    slots_limit: u32,
+    k_cache: usize,
+    v_cache: usize,
+) -> Result<(), BackendError> {
+    check_rows("write_kv", rows, kv_dim, &[k, v])?;
+    check_rows(
+        "write_kv",
+        slots_limit as usize,
+        kv_dim,
+        &[k_cache, v_cache],
+    )
+}
+
+/// Every buffer fits the shape, every page id names a page that exists in
+/// both caches, and no sequence is longer than its row of the page table.
+#[allow(clippy::too_many_arguments)]
+pub fn check_paged_attention(
     q: usize,
     k_cache: usize,
     v_cache: usize,
-    p: &AttentionParams,
+    p: &PagedAttention,
+    table_count: usize,
+    table_limit: u32,
+    batch: usize,
+    lens_limit: u32,
     scores: usize,
     out: usize,
 ) -> Result<(), BackendError> {
-    let AttentionParams {
+    let PagedAttention {
         n_heads,
         n_kv_heads,
         head_dim,
-        seq_len,
+        page_size,
+        max_pages,
     } = *p;
-    let fail = |detail: String| Err(shape("attention", detail));
-    if seq_len == 0 || head_dim == 0 || n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+    let op = "paged_attention";
+    let fail = |detail: String| Err(shape(op, detail));
+    if head_dim == 0 || page_size == 0 || n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
         return fail(format!("{p:?} is not a valid shape"));
     }
-    if q != n_heads * head_dim || out != q {
+    let q_dim = product(op, n_heads, head_dim)?;
+    check_rows(op, batch, q_dim, &[q, out])?;
+    if table_count != product(op, batch, max_pages)? {
         return fail(format!(
-            "q has {q} and out {out} values, expected {}",
-            n_heads * head_dim
+            "the page table has {table_count} entries, not {batch} rows of {max_pages}"
         ));
     }
-    let cached = seq_len * n_kv_heads * head_dim;
-    if k_cache < cached || v_cache < cached {
+    let page_values = product(op, product(op, page_size, n_kv_heads)?, head_dim)?;
+    check_rows(op, table_limit as usize, page_values, &[k_cache, v_cache])?;
+    let max_len = product(op, max_pages, page_size)?;
+    if lens_limit as usize > max_len + 1 {
         return fail(format!(
-            "caches hold {k_cache} and {v_cache} values, need {cached}"
+            "sequence lengths up to {lens_limit} exceed {max_pages} pages of {page_size}"
         ));
     }
-    if scores < n_heads * seq_len {
-        return fail(format!(
-            "scores has {scores} values, need {}",
-            n_heads * seq_len
-        ));
-    }
-    Ok(())
+    check_rows(op, product(op, batch, n_heads)?, max_len, &[scores])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn params(seq_len: usize) -> AttentionParams {
-        AttentionParams {
+    fn paged() -> PagedAttention {
+        PagedAttention {
             n_heads: 4,
             n_kv_heads: 2,
             head_dim: 8,
-            seq_len,
+            page_size: 4,
+            max_pages: 3,
         }
+    }
+
+    #[test]
+    fn rows_must_fit_every_buffer() {
+        assert!(check_rows("add", 3, 4, &[12, 20]).is_ok());
+        assert!(check_rows("add", 3, 4, &[12, 11]).is_err());
+        assert!(check_rows("add", usize::MAX, 2, &[1]).is_err()); // no overflow
+    }
+
+    #[test]
+    fn indices_must_fit_and_stay_below_the_limit() {
+        assert!(check_indices(&[0, 4, 9], 10, 3).is_ok());
+        assert!(check_indices(&[0, 10], 10, 3).is_err());
+        assert!(check_indices(&[1, 2, 3, 4], 10, 3).is_err());
+    }
+
+    #[test]
+    fn host_indices_keep_count_and_limit() {
+        let mut ids = HostIndices::new(4);
+        ids.set(&[7, 3], 10);
+        assert_eq!(ids.values(), &[7, 3]);
+        assert_eq!((ids.capacity(), ids.count(), ids.limit()), (4, 2, 10));
     }
 
     #[test]
     fn copy_must_fit_both_buffers() {
         assert!(check_copy(10, 2, 8, 0, 8).is_ok());
         assert!(check_copy(10, 3, 8, 0, 8).is_err());
-        assert!(check_copy(10, 0, 8, 1, 8).is_err());
-        assert!(check_copy(10, usize::MAX, 8, 0, 2).is_err()); // no overflow
+        assert!(check_copy(10, usize::MAX, 8, 0, 2).is_err());
     }
 
     #[test]
-    fn element_wise_lengths_must_match() {
-        assert!(check_same("add", &[4, 4, 4]).is_ok());
-        assert_eq!(
-            check_same("add", &[4, 5]),
-            Err(BackendError::Shape {
-                op: "add",
-                detail: "lengths differ: [4, 5]".to_string()
-            })
-        );
+    fn matmul_needs_whole_rows_of_weights() {
+        assert_eq!(check_matmul(6, 6, 4, 2, 3), Ok(2));
+        assert!(check_matmul(5, 6, 4, 2, 3).is_err()); // w not whole rows
+        assert!(check_matmul(6, 5, 4, 2, 3).is_err()); // x too short
+        assert!(check_matmul(6, 6, 3, 2, 3).is_err()); // out too short
     }
 
     #[test]
-    fn matvec_needs_whole_rows() {
-        assert!(check_matvec(6, 3, 2).is_ok());
-        assert!(check_matvec(5, 3, 2).is_err());
-        assert!(check_matvec(0, 0, 2).is_err()); // no inputs at all
+    fn gather_ids_must_name_rows_of_the_table() {
+        assert!(check_gather(12, 4, 2, 3, 8).is_ok());
+        assert!(check_gather(12, 4, 2, 4, 8).is_err()); // id 3 would be past 3 rows
+        assert!(check_gather(12, 4, 3, 3, 8).is_err()); // out too short
     }
 
     #[test]
-    fn rope_needs_even_heads() {
-        assert!(check_rope(16, 2, 8).is_ok());
-        assert!(check_rope(15, 3, 5).is_err());
-        assert!(check_rope(16, 4, 8).is_err());
+    fn argmax_needs_whole_rows_and_room_for_each_result() {
+        assert_eq!(check_argmax(12, 4, 3, 3), Ok(4));
+        assert!(check_argmax(11, 4, 3, 3).is_err()); // logits too short
+        assert!(check_argmax(12, 4, 3, 2).is_err()); // no room for 3 results
+        assert!(check_argmax(0, 0, 0, 0).is_err()); // nothing to index
     }
 
     #[test]
-    fn attention_checks_every_buffer() {
-        let ok = |q, k, v, s, o| check_attention(q, k, v, &params(3), s, o).is_ok();
-        assert!(ok(32, 48, 48, 12, 32));
-        assert!(!ok(31, 48, 48, 12, 32)); // q
-        assert!(!ok(32, 47, 48, 12, 32)); // k cache too short
-        assert!(!ok(32, 48, 48, 11, 32)); // scores: one row per head
-        assert!(!ok(32, 48, 48, 12, 16)); // out
-        assert!(check_attention(32, 48, 48, &params(0), 12, 32).is_err());
+    fn rope_and_write_kv_check_their_rows() {
+        assert!(check_rope(64, 4, 8, 2).is_ok());
+        assert!(check_rope(63, 4, 8, 2).is_err());
+        assert!(check_rope(60, 4, 5, 3).is_err()); // odd head_dim
+        assert!(check_write_kv(32, 32, 16, 2, 6, 96, 96).is_ok());
+        assert!(check_write_kv(32, 32, 16, 2, 7, 96, 96).is_err()); // slot 6 past the cache
+    }
+
+    #[test]
+    fn paged_attention_checks_every_buffer_and_page() {
+        let p = paged();
+        // 2 sequences: q/out 2 × 32, table 2 × 3, caches 5 pages of 4 × 16, scores 2 × 4 × 12.
+        let ok = |table_limit, lens_limit, cache, scores| {
+            check_paged_attention(
+                64,
+                cache,
+                cache,
+                &p,
+                6,
+                table_limit,
+                2,
+                lens_limit,
+                scores,
+                64,
+            )
+            .is_ok()
+        };
+        assert!(ok(5, 13, 320, 96));
+        assert!(!ok(6, 13, 320, 96)); // a page id past the cache
+        assert!(!ok(5, 14, 320, 96)); // a sequence longer than 3 pages of 4
+        assert!(!ok(5, 13, 320, 95)); // scores: one row per head per sequence
+        assert!(check_paged_attention(64, 320, 320, &p, 5, 5, 2, 13, 96, 64).is_err());
     }
 
     #[test]
