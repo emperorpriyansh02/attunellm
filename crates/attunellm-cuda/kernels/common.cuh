@@ -36,6 +36,21 @@ __device__ inline float warp_max(float v) {
     return v;
 }
 
+// Sum and maximum of `v` across the 32 lanes of a warp; every lane gets the result.
+__device__ inline float warp_sum_all(float v) {
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+        v += __shfl_xor_sync(0xffffffff, v, offset);
+    }
+    return v;
+}
+
+__device__ inline float warp_max_all(float v) {
+    for (int offset = WARP / 2; offset > 0; offset /= 2) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, offset));
+    }
+    return v;
+}
+
 // Sum of `v` across the whole block; every thread gets the result.
 // Every thread of the block must call it.
 __device__ inline float block_sum(float v) {

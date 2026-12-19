@@ -53,10 +53,14 @@ int atl_silu_mul(const float* gate, const float* up, float* out, int n);
 int atl_add_in_place(float* x, const float* y, int n);
 int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int* slots,
                  int rows, float* k_cache, float* v_cache);
+// Attention kernels: 0 reference, 1 grouped, 2 split-KV, 3 tiled. `tiles` holds
+// n_tiles (first row, rows) pairs for the tiled kernel; `splits` and `tile_rows`
+// come from the core's PagedAttention::splits and ::tile_rows.
 int atl_paged_attention(const float* q, const float* k_cache, const float* v_cache,
                         const unsigned int* page_table, const unsigned int* seq_lens,
-                        float* scores, float* out, int n_heads, int n_kv_heads, int head_dim,
-                        int page_size, int max_pages, int batch);
+                        const unsigned int* tiles, float* scores, float* out, int n_heads,
+                        int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
+                        int kernel, int splits, int n_tiles, int tile_rows);
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
 
 #ifdef __cplusplus

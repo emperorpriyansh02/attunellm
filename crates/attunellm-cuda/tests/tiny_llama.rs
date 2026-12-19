@@ -9,8 +9,8 @@
 use std::path::PathBuf;
 
 use attunellm_core::{
-    Event, Request, SamplingParams, Scheduler, SchedulerConfig, SeqChunk, generate, generate_batch,
-    load_f32,
+    AttentionKernel, AttentionPlan, Event, Request, SamplingParams, Scheduler, SchedulerConfig,
+    SeqChunk, generate, generate_batch, load_f32,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::CudaBackend;
@@ -231,4 +231,63 @@ fn cached_prefix_pages_on_the_gpu_give_the_cpu_tokens() {
     }
     assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), vec![0, 8, 8]);
     assert_eq!(got.into_iter().map(|g| g.0).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn every_attention_kernel_gives_the_cpu_logits_and_tokens() {
+    // Prompt chunks next to a generating sequence, then batched generation,
+    // under each kernel alone on the GPU, against the CPU.
+    let a: &[u32] = &[1, 5, 9, 13, 17, 21, 25, 29, 33, 37];
+    let b: &[u32] = &[90, 80, 70, 60, 50];
+    let (pages_a, pages_b): (&[u32], &[u32]) = (&[6, 1, 3], &[0, 4]);
+    let layout = KvLayout::for_batch(2, 32, 4);
+    let mut on_cpu = tiny(CpuBackend, layout);
+    let steps = [(0, 4), (4, 8), (8, 10)];
+    let mut expected = Vec::new();
+    for (k, &(start, end)) in steps.iter().enumerate() {
+        let chunks = [
+            SeqChunk {
+                tokens: &a[start..end],
+                pos: start,
+                pages: pages_a,
+            },
+            SeqChunk {
+                tokens: &b[k..k + 1],
+                pos: k,
+                pages: pages_b,
+            },
+        ];
+        expected.push(on_cpu.step_logits(&chunks).unwrap().to_vec());
+    }
+    let prompts: Vec<Vec<u32>> = (0..6u32)
+        .map(|i| (0..(i % 3 + 2)).map(|j| (i * 11 + j * 5) % 96).collect())
+        .collect();
+    let mut cpu_batch = tiny(CpuBackend, KvLayout::for_batch(3, 32, 4));
+    let expected_tokens = generate_batch(&mut cpu_batch, &prompts, 12, &[]).unwrap();
+    for kernel in AttentionKernel::ALL {
+        let mut on_gpu = gpu(layout);
+        on_gpu.set_attention_plan(AttentionPlan::only(kernel));
+        for (k, &(start, end)) in steps.iter().enumerate() {
+            let chunks = [
+                SeqChunk {
+                    tokens: &a[start..end],
+                    pos: start,
+                    pages: pages_a,
+                },
+                SeqChunk {
+                    tokens: &b[k..k + 1],
+                    pos: k,
+                    pages: pages_b,
+                },
+            ];
+            let diff = max_difference(on_gpu.step_logits(&chunks).unwrap(), &expected[k]);
+            assert!(diff < TOLERANCE, "{kernel:?}, chunk {start}..{end}: {diff}");
+        }
+        let mut batched = gpu(KvLayout::for_batch(3, 32, 4));
+        batched.set_attention_plan(AttentionPlan::only(kernel));
+        let tokens = generate_batch(&mut batched, &prompts, 12, &[]).unwrap();
+        assert_eq!(tokens, expected_tokens, "{kernel:?}");
+        println!("{kernel:?}: logits and tokens match the CPU");
+    }
 }

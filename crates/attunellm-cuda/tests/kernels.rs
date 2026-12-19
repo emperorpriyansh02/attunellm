@@ -6,7 +6,10 @@
 
 #![cfg(feature = "cuda")]
 
-use attunellm_core::{Backend, BackendError, DeviceIndices, HostIndices, PagedAttention};
+use attunellm_core::{
+    AttentionKernel, Backend, BackendError, DeviceIndices, HostIndices, PagedAttention,
+    attention_tiles,
+};
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
 
@@ -202,52 +205,85 @@ fn write_kv_matches_the_cpu() {
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn paged_attention_matches_the_cpu() {
+fn every_attention_kernel_matches_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
-    // (heads, kv heads, head_dim, page_size, each sequence's length)
-    for (n_heads, n_kv_heads, head_dim, page_size, lens) in [
-        (1, 1, 2, 1, vec![1usize]),
-        (4, 2, 8, 4, vec![3, 9]),
-        (9, 3, 64, 16, vec![1, 300, 17]),
-        (9, 3, 64, 16, vec![2048]),
-    ] {
-        let batch = lens.len();
-        let max_len = *lens.iter().max().unwrap();
-        let max_pages = max_len.div_ceil(page_size);
-        let pages = batch * max_pages + 3;
-        // Each sequence gets its pages from the end of the pool, interleaved,
-        // so no sequence's pages are contiguous.
-        let table: Vec<u32> = (0..batch * max_pages)
-            .map(|i| (pages - 1 - (i % max_pages * batch + i / max_pages)) as u32)
-            .collect();
-        let p = PagedAttention {
+    // (heads, KV heads, head_dim, page_size, chunks as (first position, tokens)).
+    // Each chunk is its own sequence: a decode row is a chunk of 1 token.
+    type Shape = (usize, usize, usize, usize, Vec<(usize, usize)>);
+    let shapes: Vec<Shape> = vec![
+        (1, 1, 2, 1, vec![(0, 1)]),
+        (4, 2, 8, 4, vec![(2, 1), (0, 9)]),
+        (9, 3, 64, 16, vec![(0, 1), (299, 1), (0, 40), (10, 7)]),
+        (9, 3, 64, 16, vec![(2047, 1)]),
+        (8, 8, 32, 16, vec![(100, 20), (0, 3)]),
+        (16, 2, 128, 16, vec![(500, 33), (700, 1)]),
+    ];
+    for (n_heads, n_kv_heads, head_dim, page_size, chunks) in shapes {
+        let longest = chunks.iter().map(|&(p, n)| p + n).max().unwrap();
+        let max_pages = longest.div_ceil(page_size);
+        let pages = chunks.len() * max_pages + 3;
+        // Sequence s gets pages from the end of the pool, interleaved.
+        let seq_pages = |s: usize| -> Vec<u32> {
+            (0..max_pages)
+                .map(|i| (pages - 1 - (i * chunks.len() + s)) as u32)
+                .collect()
+        };
+        let (mut table, mut lens, mut chunk_rows) = (Vec::new(), Vec::new(), Vec::new());
+        for (s, &(first, n)) in chunks.iter().enumerate() {
+            for pos in first..first + n {
+                table.extend(seq_pages(s));
+                lens.push(pos as u32 + 1);
+            }
+            chunk_rows.push(n);
+        }
+        let rows = lens.len();
+        let mut p = PagedAttention {
             n_heads,
             n_kv_heads,
             head_dim,
             page_size,
             max_pages,
+            kernel: AttentionKernel::Reference,
         };
-        let q_len = batch * n_heads * head_dim;
+        let q_len = rows * n_heads * head_dim;
         let cache = pages * page_size * n_kv_heads * head_dim;
         let (q, k, v) = (data(q_len, 9), data(cache, 10), data(cache, 11));
-        let lens: Vec<u32> = lens.iter().map(|&l| l as u32).collect();
         let (gt, ct) = indices(&g, &table, pages as u32);
         let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
-        let score_len = batch * n_heads * max_pages * page_size;
-
-        let mut scores = g.alloc(score_len).unwrap();
-        let mut out = g.alloc(q_len).unwrap();
-        let (gk, gv) = (up(&g, &k), up(&g, &v));
-        g.paged_attention(&up(&g, &q), &gk, &gv, &p, &gt, &gl, &mut scores, &mut out)
-            .unwrap();
-        let mut cpu_scores = vec![0.0; score_len];
         let mut expected = vec![0.0; q_len];
-        c.paged_attention(&q, &k, &v, &p, &ct, &cl, &mut cpu_scores, &mut expected)
-            .unwrap();
-        let what = format!(
-            "paged attention {n_heads}/{n_kv_heads} heads of {head_dim}, pages of {page_size}, lengths {lens:?}"
-        );
-        assert_close(&what, &down(&g, &out, q_len), &expected, TOL);
+        let mut cpu_scores = vec![0.0; p.scratch(rows).unwrap()];
+        let no_tiles = c.alloc_indices(0).unwrap();
+        c.paged_attention(
+            &q,
+            &k,
+            &v,
+            &p,
+            &ct,
+            &cl,
+            &no_tiles,
+            &mut cpu_scores,
+            &mut expected,
+        )
+        .unwrap();
+        let (gk, gv, gq) = (up(&g, &k), up(&g, &v), up(&g, &q));
+        for kernel in g.attention_kernels() {
+            p.kernel = kernel;
+            if !p.supported() {
+                println!("{kernel:?} does not support {n_heads}/{n_kv_heads} heads of {head_dim}");
+                continue;
+            }
+            let mut tile_values = Vec::new();
+            attention_tiles(chunk_rows.iter().copied(), p.tile_rows(), &mut tile_values);
+            let (gtiles, _) = indices(&g, &tile_values, rows as u32 + 1);
+            let mut scores = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
+            let mut out = g.alloc(q_len).unwrap();
+            g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gtiles, &mut scores, &mut out)
+                .unwrap();
+            let what = format!(
+                "{kernel:?} {n_heads}/{n_kv_heads} heads of {head_dim}, pages of {page_size}, chunks {chunks:?}"
+            );
+            assert_close(&what, &down(&g, &out, q_len), &expected, TOL);
+        }
     }
 }
 

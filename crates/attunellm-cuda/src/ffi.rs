@@ -72,6 +72,7 @@ unsafe extern "C" {
         v_cache: *const f32,
         page_table: *const u32,
         seq_lens: *const u32,
+        tiles: *const u32,
         scores: *mut f32,
         out: *mut f32,
         n_heads: i32,
@@ -80,6 +81,10 @@ unsafe extern "C" {
         page_size: i32,
         max_pages: i32,
         batch: i32,
+        kernel: i32,
+        splits: i32,
+        n_tiles: i32,
+        tile_rows: i32,
     ) -> i32;
     pub fn atl_argmax_rows(logits: *const f32, vocab: i32, rows: i32, out: *mut u32) -> i32;
 }

@@ -10,7 +10,9 @@ use attunellm_core::backend::{
     check_argmax, check_copy, check_gather, check_indices, check_matmul, check_paged_attention,
     check_rope, check_rows, check_write_kv,
 };
-use attunellm_core::{Backend, BackendError, DeviceBuffer, DeviceIndices, PagedAttention};
+use attunellm_core::{
+    AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, PagedAttention,
+};
 
 use crate::buffer::{CudaBuffer, CudaIndices};
 use crate::ffi::{self, check, int};
@@ -48,6 +50,10 @@ impl Backend for CudaBackend {
 
     fn name(&self) -> String {
         self.name.clone()
+    }
+
+    fn attention_kernels(&self) -> Vec<AttentionKernel> {
+        AttentionKernel::ALL.to_vec()
     }
 
     fn alloc(&self, len: usize) -> Result<CudaBuffer, BackendError> {
@@ -253,6 +259,7 @@ impl Backend for CudaBackend {
         p: &PagedAttention,
         page_table: &CudaIndices,
         seq_lens: &CudaIndices,
+        tiles: &CudaIndices,
         scores: &mut CudaBuffer,
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
@@ -266,6 +273,8 @@ impl Backend for CudaBackend {
             page_table.limit(),
             batch,
             seq_lens.limit(),
+            tiles.count(),
+            tiles.limit(),
             scores.len(),
             out.len(),
         )?;
@@ -273,10 +282,20 @@ impl Backend for CudaBackend {
         let (heads, kv_heads) = (int(op, p.n_heads)?, int(op, p.n_kv_heads)?);
         let (dim, page_size) = (int(op, p.head_dim)?, int(op, p.page_size)?);
         let (max_pages, b) = (int(op, p.max_pages)?, int(op, batch)?);
+        let kernel = match p.kernel {
+            AttentionKernel::Reference => 0,
+            AttentionKernel::Grouped => 1,
+            AttentionKernel::SplitKv => 2,
+            AttentionKernel::Tiled => 3,
+        };
+        let (splits, tile_rows) = (int(op, p.splits())?, int(op, p.tile_rows())?);
+        let n_tiles = int(op, tiles.count() / 2)?;
         // SAFETY: check_paged_attention proved every buffer is large enough
-        // for this shape, every page id names a page inside both caches, no
-        // sequence is longer than its row of the page table, and the heads
-        // group evenly.
+        // for this shape and kernel (including the split-KV scratch), every
+        // page id names a page inside both caches, no sequence is longer than
+        // its row of the page table, the heads group evenly, and the kernel
+        // supports the shape. The tiled kernel clamps every tile to the rows
+        // and to `tile_rows`, so tile values cannot reach past a buffer.
         check(unsafe {
             ffi::atl_paged_attention(
                 q.as_ptr(),
@@ -284,6 +303,7 @@ impl Backend for CudaBackend {
                 v_cache.as_ptr(),
                 page_table.as_ptr(),
                 seq_lens.as_ptr(),
+                tiles.as_ptr(),
                 scores.as_mut_ptr(),
                 out.as_mut_ptr(),
                 heads,
@@ -292,6 +312,10 @@ impl Backend for CudaBackend {
                 page_size,
                 max_pages,
                 b,
+                kernel,
+                splits,
+                n_tiles,
+                tile_rows,
             )
         })
     }
