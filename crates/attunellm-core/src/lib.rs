@@ -14,10 +14,12 @@ pub mod sampling;
 pub mod scheduler;
 pub mod serve;
 pub mod tokenizer;
+pub mod tune;
 pub mod weights;
 
 pub use backend::{
-    Backend, BackendError, DeviceBuffer, DeviceIndices, HostIndices, PagedAttention,
+    AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, HostIndices,
+    PagedAttention, attention_tiles,
 };
 pub use batch::{BatchLanguageModel, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
@@ -31,4 +33,5 @@ pub use serve::{
     poisson_arrivals, serve,
 };
 pub use tokenizer::{TextTokenizer, TokenizerError};
+pub use tune::{AttentionPlan, KernelResult, TuneReport, TuneSpec, tune_attention};
 pub use weights::{TensorInfo, WeightError, WeightSource, load_f32};

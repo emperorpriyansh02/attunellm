@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 
 use attunellm_core::{
-    Event, Request, SamplingParams, Scheduler, SchedulerConfig, SeqChunk, generate, generate_batch,
-    load_f32,
+    AttentionKernel, AttentionPlan, Event, Request, SamplingParams, Scheduler, SchedulerConfig,
+    SeqChunk, generate, generate_batch, load_f32,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -390,4 +390,23 @@ fn cached_prefix_pages_give_the_same_tokens_as_computing_them() {
     assert_eq!(cached, vec![0, 8, 8]);
     let tokens: Vec<Vec<u32>> = got.into_iter().map(|g| g.0).collect();
     assert_eq!(tokens, expected);
+}
+
+#[test]
+fn every_attention_plan_runs_and_gives_the_same_tokens() {
+    // On the CPU every kernel is the reference, so this checks the plumbing:
+    // the plan is used, the tiles are built and each kernel's scratch fits.
+    let prompts: Vec<Vec<u32>> = vec![vec![1, 5, 9, 13, 17, 21], vec![2, 4], vec![90]];
+    let mut model = tiny_with(KvLayout::for_batch(2, 32, 4));
+    let expected = generate_batch(&mut model, &prompts, 8, &[]).unwrap();
+    for kernel in AttentionKernel::ALL {
+        let mut model = tiny_with(KvLayout::for_batch(2, 32, 4));
+        model.set_attention_plan(AttentionPlan::only(kernel));
+        assert_eq!(model.attention_plan(), AttentionPlan::only(kernel));
+        assert_eq!(
+            generate_batch(&mut model, &prompts, 8, &[]).unwrap(),
+            expected,
+            "{kernel:?}"
+        );
+    }
 }

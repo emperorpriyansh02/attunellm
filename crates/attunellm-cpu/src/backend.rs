@@ -8,7 +8,9 @@ use attunellm_core::backend::{
     check_argmax, check_copy, check_gather, check_indices, check_matmul, check_paged_attention,
     check_rope, check_rows, check_write_kv,
 };
-use attunellm_core::{Backend, BackendError, DeviceIndices, HostIndices, PagedAttention};
+use attunellm_core::{
+    AttentionKernel, Backend, BackendError, DeviceIndices, HostIndices, PagedAttention,
+};
 
 use crate::batch;
 use crate::{add_in_place, silu_mul};
@@ -172,6 +174,7 @@ impl Backend for CpuBackend {
         p: &PagedAttention,
         page_table: &HostIndices,
         seq_lens: &HostIndices,
+        tiles: &HostIndices,
         scores: &mut Vec<f32>,
         out: &mut Vec<f32>,
     ) -> Result<(), BackendError> {
@@ -184,9 +187,28 @@ impl Backend for CpuBackend {
             page_table.limit(),
             seq_lens.count(),
             seq_lens.limit(),
+            tiles.count(),
+            tiles.limit(),
             scores.len(),
             out.len(),
         )?;
+        // The CPU has one implementation, the reference, for every kernel. It
+        // keeps a score per position, which another kernel's scratch may not
+        // have room for; then it works in a buffer of its own.
+        let rows = seq_lens.count();
+        let need = PagedAttention {
+            kernel: AttentionKernel::Reference,
+            ..*p
+        }
+        .scratch(rows)
+        .unwrap_or(usize::MAX);
+        let mut own = Vec::new();
+        let scratch = if scores.len() >= need {
+            scores
+        } else {
+            own.resize(need, 0.0);
+            &mut own
+        };
         batch::paged_attention(
             q,
             k_cache,
@@ -194,7 +216,7 @@ impl Backend for CpuBackend {
             p,
             page_table.values(),
             seq_lens.values(),
-            scores,
+            scratch,
             out,
         );
         Ok(())

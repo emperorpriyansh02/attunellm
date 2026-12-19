@@ -59,9 +59,11 @@ pub fn write_kv(
     }
 }
 
-/// Attention for the newest token of each sequence, over its own pages.
-/// Sequence `b` attends to positions `0..seq_lens[b]`; position `t` lives in
-/// cache slot `page_table[b * max_pages + t / page_size] * page_size + t % page_size`.
+/// Attention for every row, over its own pages: row `b` attends to positions
+/// `0..seq_lens[b]`; position `t` lives in cache slot
+/// `page_table[b * max_pages + t / page_size] * page_size + t % page_size`.
+/// The reference for every attention kernel; `scores` holds one score per
+/// position (`p.scratch` for the reference kernel).
 #[allow(clippy::too_many_arguments)]
 pub fn paged_attention(
     q: &[f32],
@@ -79,6 +81,7 @@ pub fn paged_attention(
         head_dim,
         page_size,
         max_pages,
+        ..
     } = *p;
     let kv_dim = n_kv_heads * head_dim;
     let q_dim = n_heads * head_dim;
@@ -187,6 +190,7 @@ mod tests {
             head_dim: hd,
             page_size: ps,
             max_pages: 3,
+            kernel: Default::default(),
         };
         let mut out = vec![0.0; 8];
         let mut scores = vec![0.0; 2 * 6];

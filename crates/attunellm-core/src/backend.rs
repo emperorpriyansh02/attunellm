@@ -100,11 +100,70 @@ impl DeviceIndices for HostIndices {
     }
 }
 
-/// The shape of one paged-attention call.
+/// Which attention kernel runs. Every kernel computes what `Reference`
+/// computes; they differ in how the work is split over the device, so which
+/// is fastest depends on the GPU and the shape (the startup tuner measures).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttentionKernel {
+    /// One block per query head and row: the oracle the others are checked against.
+    #[default]
+    Reference,
+    /// One block per KV head and row: each key and value is read once for
+    /// every query head that shares it.
+    Grouped,
+    /// Like `Grouped`, with the context also split over several blocks whose
+    /// partial results are merged (flash-decoding).
+    SplitKv,
+    /// One block per KV head and tile of a prompt chunk's rows: keys and
+    /// values are loaded once into shared memory for the whole tile, with an
+    /// online softmax (flash-attention 2).
+    Tiled,
+}
+
+impl AttentionKernel {
+    pub const ALL: [AttentionKernel; 4] = [
+        AttentionKernel::Reference,
+        AttentionKernel::Grouped,
+        AttentionKernel::SplitKv,
+        AttentionKernel::Tiled,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AttentionKernel::Reference => "reference",
+            AttentionKernel::Grouped => "grouped",
+            AttentionKernel::SplitKv => "split-kv",
+            AttentionKernel::Tiled => "tiled",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// Keys per split in the split-KV kernel.
+pub const SPLIT_KEYS: usize = 256;
+
+/// The most query values (rows × query heads × head_dim) one block of the
+/// grouped, split-KV and tiled kernels holds in shared memory: 16 KB.
+pub const QUERY_TILE: usize = 4096;
+
+/// The largest head size the tiled kernel keeps in registers.
+pub const TILED_MAX_HEAD_DIM: usize = 128;
+
+/// The most query vectors (rows × query heads) in one tile: 8 per warp.
+pub const TILED_MAX_QUERIES: usize = 64;
+
+/// The shared memory, in values, a split-KV block may use for its group's
+/// queries and scores (48 KB).
+const SPLIT_SHARED: usize = 12 * 1024;
+
+/// The shape of one paged-attention call, and the kernel to run it with.
 ///
 /// Sequence `b`'s keys and values live in the cache pages listed in row `b`
 /// of the page table (`max_pages` entries per row); position `t` is slot
-/// `page_table[b][t / page_size] * page_size + t % page_size`. Each sequence
+/// `page_table[b][t / page_size] * page_size + t % page_size`. Each row
 /// attends to its own positions `0..seq_len[b]`. Later attention variants add
 /// fields here instead of changing every backend's signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +173,87 @@ pub struct PagedAttention {
     pub head_dim: usize,
     pub page_size: usize,
     pub max_pages: usize,
+    pub kernel: AttentionKernel,
+}
+
+impl PagedAttention {
+    /// Query heads per KV head.
+    pub fn group(&self) -> usize {
+        self.n_heads / self.n_kv_heads.max(1)
+    }
+
+    /// The longest sequence a row of the page table can hold.
+    pub fn max_len(&self) -> usize {
+        self.max_pages * self.page_size
+    }
+
+    /// Splits of the context in the split-KV kernel.
+    pub fn splits(&self) -> usize {
+        self.max_len().div_ceil(SPLIT_KEYS)
+    }
+
+    /// Rows per tile in the tiled kernel: as many as fit in `QUERY_TILE`,
+    /// between 1 and 16.
+    pub fn tile_rows(&self) -> usize {
+        let queries = (QUERY_TILE / self.head_dim.max(1)).min(TILED_MAX_QUERIES);
+        (queries / self.group().max(1)).clamp(1, 16)
+    }
+
+    /// Whether `kernel` can run this shape: the grouped, split-KV and tiled
+    /// kernels keep a group's queries in shared memory, and the tiled kernel
+    /// keeps a head's output in registers.
+    pub fn supported(&self) -> bool {
+        let group_fits = self.group() * self.head_dim <= QUERY_TILE;
+        match self.kernel {
+            AttentionKernel::Reference => true,
+            AttentionKernel::Grouped => group_fits,
+            AttentionKernel::SplitKv => self.group() * (SPLIT_KEYS + self.head_dim) <= SPLIT_SHARED,
+            AttentionKernel::Tiled => {
+                group_fits
+                    && self.group() <= TILED_MAX_QUERIES
+                    && self.head_dim <= TILED_MAX_HEAD_DIM
+            }
+        }
+    }
+
+    /// Values `scores` must hold for `rows` rows: one score per position for
+    /// the reference and grouped kernels; each split's maximum, sum and
+    /// partial output for split-KV; nothing for the tiled kernel.
+    pub fn scratch(&self, rows: usize) -> Option<usize> {
+        let per_row = match self.kernel {
+            AttentionKernel::Reference | AttentionKernel::Grouped => {
+                self.n_heads.checked_mul(self.max_len())?
+            }
+            AttentionKernel::SplitKv => self
+                .n_heads
+                .checked_mul(self.splits())?
+                .checked_mul(self.head_dim + 2)?,
+            AttentionKernel::Tiled => 0,
+        };
+        rows.checked_mul(per_row)
+    }
+}
+
+/// The tiles of the tiled kernel: (first row, rows) pairs that cut each
+/// chunk's consecutive rows into tiles of at most `tile` rows. `chunk_rows`
+/// gives each chunk's row count, in row order.
+pub fn attention_tiles(
+    chunk_rows: impl IntoIterator<Item = usize>,
+    tile: usize,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let mut first = 0;
+    for rows in chunk_rows {
+        let mut done = 0;
+        while done < rows {
+            let n = tile.min(rows - done);
+            out.push((first + done) as u32);
+            out.push(n as u32);
+            done += n;
+        }
+        first += rows;
+    }
 }
 
 /// The port. One implementation per device.
@@ -228,9 +368,16 @@ pub trait Backend {
         v_cache: &mut Self::Buffer,
     ) -> Result<(), BackendError>;
 
-    /// Attention for the newest token of each sequence in use (one per entry
-    /// of `seq_lens`), over its own pages. `scores` needs room for
-    /// `batch * n_heads * max_pages * page_size` values.
+    /// The attention kernels this backend has. Every backend accepts every
+    /// kernel; one with a single implementation lists only `Reference`.
+    fn attention_kernels(&self) -> Vec<AttentionKernel> {
+        vec![AttentionKernel::Reference]
+    }
+
+    /// Attention for every row in use (one per entry of `seq_lens`), each
+    /// over its own pages up to its own length, with `p.kernel`. `scores` is
+    /// scratch of `p.scratch(rows)` values. `tiles` is used by the tiled
+    /// kernel only: (first row, rows) pairs from `attention_tiles`.
     #[allow(clippy::too_many_arguments)]
     fn paged_attention(
         &self,
@@ -240,6 +387,7 @@ pub trait Backend {
         p: &PagedAttention,
         page_table: &Self::Indices,
         seq_lens: &Self::Indices,
+        tiles: &Self::Indices,
         scores: &mut Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<(), BackendError>;
@@ -421,6 +569,8 @@ pub fn check_paged_attention(
     table_limit: u32,
     batch: usize,
     lens_limit: u32,
+    tiles_count: usize,
+    tiles_limit: u32,
     scores: usize,
     out: usize,
 ) -> Result<(), BackendError> {
@@ -430,6 +580,7 @@ pub fn check_paged_attention(
         head_dim,
         page_size,
         max_pages,
+        kernel,
     } = *p;
     let op = "paged_attention";
     let fail = |detail: String| Err(shape(op, detail));
@@ -451,7 +602,26 @@ pub fn check_paged_attention(
             "sequence lengths up to {lens_limit} exceed {max_pages} pages of {page_size}"
         ));
     }
-    check_rows(op, product(op, batch, n_heads)?, max_len, &[scores])
+    if !p.supported() {
+        return fail(format!("the {} kernel cannot run {p:?}", kernel.name()));
+    }
+    if kernel == AttentionKernel::Tiled
+        && (tiles_count == 0 || !tiles_count.is_multiple_of(2) || tiles_limit as usize > batch + 1)
+    {
+        return fail(format!(
+            "{tiles_count} tile values below {tiles_limit} are not (first row, rows) pairs of {batch} rows"
+        ));
+    }
+    let need = p
+        .scratch(batch)
+        .ok_or_else(|| shape(op, format!("the scratch for {batch} rows overflows")))?;
+    if scores < need {
+        return fail(format!(
+            "the {} kernel needs {need} scratch values, not {scores}",
+            kernel.name()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -465,6 +635,7 @@ mod tests {
             head_dim: 8,
             page_size: 4,
             max_pages: 3,
+            kernel: AttentionKernel::Reference,
         }
     }
 
@@ -543,6 +714,8 @@ mod tests {
                 table_limit,
                 2,
                 lens_limit,
+                0,
+                0,
                 scores,
                 64,
             )
@@ -552,7 +725,65 @@ mod tests {
         assert!(!ok(6, 13, 320, 96)); // a page id past the cache
         assert!(!ok(5, 14, 320, 96)); // a sequence longer than 3 pages of 4
         assert!(!ok(5, 13, 320, 95)); // scores: one row per head per sequence
-        assert!(check_paged_attention(64, 320, 320, &p, 5, 5, 2, 13, 96, 64).is_err());
+        assert!(check_paged_attention(64, 320, 320, &p, 5, 5, 2, 13, 0, 0, 96, 64).is_err());
+    }
+
+    #[test]
+    fn each_kernel_checks_its_own_scratch_and_tiles() {
+        let with = |kernel| PagedAttention { kernel, ..paged() };
+        let check = |p: &PagedAttention, tiles, tiles_limit, scores| {
+            check_paged_attention(64, 320, 320, p, 6, 5, 2, 13, tiles, tiles_limit, scores, 64)
+                .is_ok()
+        };
+        // Split-KV: 1 split of 256 keys, (8 + 2) values per head and row.
+        let split = with(AttentionKernel::SplitKv);
+        assert_eq!(split.scratch(2), Some(2 * 4 * 10));
+        assert!(check(&split, 0, 0, 80) && !check(&split, 0, 0, 79));
+        // Tiled: no scratch, but (first row, rows) pairs naming the 2 rows.
+        let tiled = with(AttentionKernel::Tiled);
+        assert!(check(&tiled, 2, 3, 0));
+        assert!(!check(&tiled, 0, 0, 0)); // no tiles
+        assert!(!check(&tiled, 3, 3, 0)); // not pairs
+        assert!(!check(&tiled, 2, 4, 0)); // past the rows
+    }
+
+    #[test]
+    fn kernels_have_names_and_shape_limits() {
+        for k in AttentionKernel::ALL {
+            assert_eq!(AttentionKernel::from_name(k.name()), Some(k));
+        }
+        assert_eq!(AttentionKernel::from_name("flash"), None);
+        // SmolLM2: 9 query heads on 3 KV heads of 64 → 21 rows fit, capped at 16.
+        let smol = PagedAttention {
+            n_heads: 9,
+            n_kv_heads: 3,
+            head_dim: 64,
+            page_size: 16,
+            max_pages: 128,
+            kernel: AttentionKernel::Tiled,
+        };
+        assert_eq!((smol.group(), smol.tile_rows(), smol.splits()), (3, 16, 8));
+        assert!(smol.supported());
+        let wide = PagedAttention {
+            head_dim: 256,
+            ..smol
+        };
+        assert!(!wide.supported()); // too wide for the tiled kernel's registers
+        assert!(
+            PagedAttention {
+                kernel: AttentionKernel::Reference,
+                ..wide
+            }
+            .supported()
+        );
+    }
+
+    #[test]
+    fn tiles_cut_each_chunk_into_runs_of_rows() {
+        let mut tiles = Vec::new();
+        attention_tiles([1, 5, 2], 2, &mut tiles);
+        // chunk 0: row 0; chunk 1: rows 1-5 as 1-2, 3-4, 5; chunk 2: rows 6-7.
+        assert_eq!(tiles, vec![0, 1, 1, 2, 3, 2, 5, 1, 6, 2]);
     }
 
     #[test]

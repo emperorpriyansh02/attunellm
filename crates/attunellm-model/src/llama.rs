@@ -14,8 +14,8 @@
 //! slices 3 and 4 is a chunk of one token whose pages are 0, 1, 2, ….
 
 use attunellm_core::{
-    Backend, BatchLanguageModel, GenerateError, LanguageModel, PagedAttention, SeqChunk,
-    WeightSource,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, GenerateError, LanguageModel,
+    PagedAttention, SeqChunk, WeightSource, attention_tiles,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -33,6 +33,7 @@ struct HostSteps {
     table: Vec<u32>,
     lens: Vec<u32>,
     last_rows: Vec<u32>,
+    tiles: Vec<u32>,
     next: Vec<u32>,
     logits: Vec<f32>,
 }
@@ -74,6 +75,10 @@ pub struct Llama<B: Backend> {
     table: B::Indices,
     lens: B::Indices,
     last_rows: B::Indices,
+    /// (first row, rows) pairs for the tiled attention kernel.
+    tiles: B::Indices,
+    /// Which attention kernel runs decode steps and which runs prefill steps.
+    plan: AttentionPlan,
     next: B::Indices,
     host: HostSteps,
     solo: Solo,
@@ -116,7 +121,12 @@ impl<B: Backend> Llama<B> {
             k: b.alloc(rows * c.kv_dim())?,
             v: b.alloc(rows * c.kv_dim())?,
             att: b.alloc(rows * c.q_dim())?,
-            scores: b.alloc(rows * c.n_heads * max_pages * layout.page_size)?,
+            scores: b.alloc(attention_scratch(
+                &config,
+                layout.page_size,
+                max_pages,
+                rows,
+            ))?,
             gate: b.alloc(rows * c.intermediate_size)?,
             up: b.alloc(rows * c.intermediate_size)?,
             ffn: b.alloc(rows * c.intermediate_size)?,
@@ -129,6 +139,8 @@ impl<B: Backend> Llama<B> {
             table: b.alloc_indices(rows * max_pages)?,
             lens: b.alloc_indices(rows)?,
             last_rows: b.alloc_indices(n)?,
+            tiles: b.alloc_indices(2 * rows)?,
+            plan: AttentionPlan::default(),
             next: b.alloc_indices(n)?,
             host: HostSteps {
                 logits: vec![0.0; n * c.vocab_size],
@@ -187,6 +199,7 @@ impl<B: Backend> Llama<B> {
         }
         let ps = self.cache.page_size();
         let vocab = self.config.vocab_size;
+        let tile = self.attention(AttentionKernel::Tiled).tile_rows();
         let h = &mut self.host;
         h.ids.clear();
         h.positions.clear();
@@ -237,6 +250,8 @@ impl<B: Backend> Llama<B> {
         let max_len = (self.max_pages * ps) as u32;
         b.write_indices(&h.lens, max_len + 1, &mut self.lens)?;
         b.write_indices(&h.last_rows, rows as u32, &mut self.last_rows)?;
+        attention_tiles(chunks.iter().map(|c| c.tokens.len()), tile, &mut h.tiles);
+        b.write_indices(&h.tiles, rows as u32 + 1, &mut self.tiles)?;
         Ok(rows)
     }
 
@@ -248,13 +263,15 @@ impl<B: Backend> Llama<B> {
         let (d, ff, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
         let (eps, theta) = (c.rms_norm_eps, c.rope_theta);
         let (n_heads, n_kv, q_dim, kv_dim) = (c.n_heads, c.n_kv_heads, c.q_dim(), c.kv_dim());
-        let attn = PagedAttention {
-            n_heads,
-            n_kv_heads: n_kv,
-            head_dim: hd,
-            page_size: self.cache.page_size(),
-            max_pages: self.max_pages,
-        };
+        let decode = chunks.iter().all(|c| c.tokens.len() == 1);
+        let mut attn = self.attention(if decode {
+            self.plan.decode
+        } else {
+            self.plan.prefill
+        });
+        if !attn.supported() {
+            attn.kernel = AttentionKernel::Reference;
+        }
 
         let b = &self.backend;
         b.gather_rows(&self.weights.embed, d, &self.ids, &mut self.x)?;
@@ -276,6 +293,7 @@ impl<B: Backend> Llama<B> {
                 &attn,
                 &self.table,
                 &self.lens,
+                &self.tiles,
                 &mut self.scores,
                 &mut self.att,
             )?;
@@ -307,6 +325,29 @@ impl<B: Backend> Llama<B> {
             &mut self.logits,
         )?;
         Ok(outs)
+    }
+
+    /// This model's attention shape, run with `kernel`.
+    fn attention(&self, kernel: AttentionKernel) -> PagedAttention {
+        let c = &self.config;
+        PagedAttention {
+            n_heads: c.n_heads,
+            n_kv_heads: c.n_kv_heads,
+            head_dim: c.head_dim,
+            page_size: self.cache.page_size(),
+            max_pages: self.max_pages,
+            kernel,
+        }
+    }
+
+    /// Chooses the attention kernels. A kernel that cannot run this model's
+    /// shape is replaced by the reference when a step runs.
+    pub fn set_attention_plan(&mut self, plan: AttentionPlan) {
+        self.plan = plan;
+    }
+
+    pub fn attention_plan(&self) -> AttentionPlan {
+        self.plan
     }
 
     /// One step: each chunk's greedy next token, in order. Only the tokens
@@ -372,6 +413,25 @@ impl<B: Backend> Llama<B> {
     }
 }
 
+/// Scratch values for `rows` rows, enough for every attention kernel.
+fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: usize) -> usize {
+    AttentionKernel::ALL
+        .into_iter()
+        .filter_map(|kernel| {
+            PagedAttention {
+                n_heads: c.n_heads,
+                n_kv_heads: c.n_kv_heads,
+                head_dim: c.head_dim,
+                page_size,
+                max_pages,
+                kernel,
+            }
+            .scratch(rows)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 impl<B: Backend> LanguageModel for Llama<B> {
     fn vocab_size(&self) -> usize {
         self.config.vocab_size
@@ -421,5 +481,17 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError> {
         Ok(Llama::step_logits(self, chunks)?)
+    }
+
+    fn attention_kernels(&self) -> Vec<AttentionKernel> {
+        self.backend.attention_kernels()
+    }
+
+    fn set_attention_plan(&mut self, plan: AttentionPlan) {
+        Llama::set_attention_plan(self, plan);
+    }
+
+    fn attention_plan(&self) -> AttentionPlan {
+        self.plan
     }
 }

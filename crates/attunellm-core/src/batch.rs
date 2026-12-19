@@ -6,9 +6,11 @@
 //! in (chunked prefill). The model returns one result per chunk, for the
 //! position after its last token.
 
+use crate::backend::AttentionKernel;
 use crate::generate::GenerateError;
 use crate::sampling::SamplingParams;
 use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
+use crate::tune::AttentionPlan;
 
 /// One sequence's part in a step: `tokens` at positions `pos, pos + 1, …`.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +48,18 @@ pub trait BatchLanguageModel {
     /// Like `step`, but returns each chunk's logits for the position after
     /// its last token: one row of `vocab_size` per chunk.
     fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError>;
+
+    /// The attention kernels the model's device offers.
+    fn attention_kernels(&self) -> Vec<AttentionKernel> {
+        vec![AttentionKernel::Reference]
+    }
+
+    /// Which kernel runs decode steps and which runs steps with prompt chunks.
+    fn set_attention_plan(&mut self, _plan: AttentionPlan) {}
+
+    fn attention_plan(&self) -> AttentionPlan {
+        AttentionPlan::default()
+    }
 }
 
 /// Greedy generation for every prompt, many at a time (continuous batching
