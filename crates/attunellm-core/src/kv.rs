@@ -75,14 +75,14 @@ impl SeqPages {
 
     /// Gives every page back to `pool`.
     pub fn release(&mut self, pool: &mut PagePool) {
-        for page in self.pages.drain(..) {
-            pool.release(page);
-        }
+        self.truncate(0, pool);
     }
 
     /// Keeps the first `len` pages and gives the rest back to `pool`.
     pub fn truncate(&mut self, len: usize, pool: &mut PagePool) {
-        todo!("step 2: keep the first len pages, release the rest")
+        for page in self.pages.drain(len.min(self.pages.len())..) {
+            pool.release(page);
+        }
     }
 }
 
