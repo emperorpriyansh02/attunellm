@@ -93,11 +93,83 @@ fn number(flag: &str, value: Option<String>) -> Result<usize, String> {
 }
 
 fn real(flag: &str, value: Option<String>) -> Result<f64, String> {
-    todo!("step 13")
+    value
+        .and_then(|v| v.parse().ok())
+        .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+        .ok_or_else(|| format!("{flag} needs a number of at least 0"))
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
-    todo!("step 13")
+    let mut a = Args {
+        command: Command::Generate,
+        dir: None,
+        prompts: Vec::new(),
+        device: Device::Cpu,
+        max_new: 32,
+        users: None,
+        max_batch: None,
+        target_ms: 10.0,
+        max_tokens: 256,
+        max_context: 2048,
+        page_size: 16,
+        kv_pages: None,
+        sampling: SamplingParams::default(),
+        ignore_eos: false,
+        json: false,
+        requests: 64,
+        rate: 0.0,
+        context: 128,
+        steps: 16,
+    };
+    let mut first = true;
+    while let Some(arg) = args.next() {
+        let s = &mut a.sampling;
+        match arg.as_str() {
+            "calibrate" if first => a.command = Command::Calibrate,
+            "bench" if first => a.command = Command::Bench,
+            "--model-dir" => a.dir = Some(args.next().ok_or("--model-dir needs a folder")?),
+            "--prompt" => a.prompts.push(args.next().ok_or("--prompt needs text")?),
+            "--device" => {
+                let name = args.next().ok_or("--device needs cpu or cuda")?;
+                a.device = name.parse().map_err(|e: EngineError| e.to_string())?;
+            }
+            "--max-new-tokens" => a.max_new = number(&arg, args.next())?,
+            "--users" => a.users = Some(number(&arg, args.next())?),
+            "--max-batch" => {
+                let value = args.next();
+                a.max_batch = Some(if value.as_deref() == Some("auto") {
+                    BatchChoice::Auto
+                } else {
+                    BatchChoice::Fixed(number(&arg, value)?)
+                });
+            }
+            "--target-ms" => a.target_ms = real(&arg, args.next())?,
+            "--max-tokens" => a.max_tokens = number(&arg, args.next())?,
+            "--max-context" => a.max_context = number(&arg, args.next())?,
+            "--page-size" => a.page_size = number(&arg, args.next())?,
+            "--kv-pages" => a.kv_pages = Some(number(&arg, args.next())?),
+            "--temperature" => s.temperature = real(&arg, args.next())? as f32,
+            "--top-k" => s.top_k = number(&arg, args.next())?,
+            "--top-p" => s.top_p = real(&arg, args.next())? as f32,
+            "--repetition-penalty" => s.repetition_penalty = real(&arg, args.next())? as f32,
+            "--seed" => s.seed = real(&arg, args.next())? as u64,
+            "--requests" => a.requests = number(&arg, args.next())?,
+            "--rate" => a.rate = real(&arg, args.next())?,
+            "--context" => a.context = number(&arg, args.next())?,
+            "--steps" => a.steps = number(&arg, args.next())?,
+            "--ignore-eos" => a.ignore_eos = true,
+            "--json" => a.json = true,
+            _ => return Err(format!("unknown argument `{arg}`")),
+        }
+        first = false;
+    }
+    if a.dir.is_none() {
+        return Err("--model-dir is required".to_string());
+    }
+    if a.command != Command::Calibrate && a.prompts.is_empty() {
+        return Err("give at least one --prompt".to_string());
+    }
+    Ok(a)
 }
 
 /// `users` requests, cycling through the prompts.
@@ -117,31 +189,155 @@ fn batch_sizes(max: usize) -> Vec<usize> {
 /// Opens the engine with `batch` as the batch size, or, for auto, with 64
 /// and then the batch the step-time line allows within `--target-ms`.
 fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
-    todo!("step 13")
+    let max_batch = match a.max_batch {
+        Some(BatchChoice::Fixed(n)) => n,
+        Some(BatchChoice::Auto) => 64,
+        None => batch,
+    };
+    let limits = Limits {
+        max_context: a.max_context,
+        max_batch,
+        max_tokens: a.max_tokens,
+        page_size: a.page_size,
+        kv_pages: a.kv_pages,
+    };
+    let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
+    if a.max_batch == Some(BatchChoice::Auto) {
+        let context = (a.max_context / 2).min(128);
+        let c = engine.auto_batch(a.target_ms / 1e3, context)?;
+        if let Some(m) = c.model() {
+            eprintln!(
+                "auto: T(B) = {:.3} ms + {:.4} ms × B, so {} sequences keep a step within {} ms",
+                m.t0 * 1e3,
+                m.a * 1e3,
+                engine.batch(),
+                a.target_ms
+            );
+        }
+    }
+    Ok(engine)
 }
 
 fn options(a: &Args) -> GenOptions {
-    todo!("step 13")
+    GenOptions {
+        max_new: a.max_new,
+        ignore_eos: a.ignore_eos,
+        sampling: a.sampling,
+    }
 }
 
 fn generate(a: &Args) -> Result<(), EngineError> {
-    todo!("step 13")
+    let requests = requests(&a.prompts, a.users.unwrap_or(a.prompts.len()));
+    let mut engine = open(a, requests.len())?;
+    let done = engine.complete_batch(&requests, &options(a))?;
+    report(a, &engine, &requests, &done);
+    Ok(())
 }
 
 fn bench(a: &Args) -> Result<(), EngineError> {
-    todo!("step 13")
+    let mut engine = open(a, 64)?;
+    let load = LoadSpec {
+        requests: a.requests,
+        rate: a.rate,
+        seed: a.sampling.seed,
+    };
+    let done = engine.serve_load(&a.prompts, &load, &options(a))?;
+    let requests = requests(&a.prompts, a.requests);
+    report(a, &engine, &requests, &done);
+    Ok(())
 }
 
 fn ms(p: &Percentiles) -> serde_json::Value {
-    todo!("step 13")
+    serde_json::json!({"mean": p.mean * 1e3, "p50": p.p50 * 1e3, "p90": p.p90 * 1e3, "p99": p.p99 * 1e3})
 }
 
 fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion) {
-    todo!("step 13")
+    let r = &done.report;
+    if a.json {
+        for ((prompt, c), s) in requests.iter().zip(&done.completions).zip(&done.stats) {
+            let line = serde_json::json!({
+                "prompt": prompt, "ids": c.ids, "text": c.text,
+                "arrival": s.arrival, "ttft": s.ttft(), "tpot": s.tpot(), "latency": s.latency(),
+                "preemptions": s.preemptions,
+            });
+            println!("{line}");
+        }
+        let summary = serde_json::json!({
+            "device": engine.device(),
+            "requests": r.requests,
+            "rate": a.rate,
+            "max_batch": engine.batch(),
+            "tokens": r.tokens,
+            "seconds": r.seconds,
+            "tokens_per_second": r.tokens_per_second,
+            "ttft_ms": ms(&r.ttft),
+            "tpot_ms": ms(&r.tpot),
+            "latency_ms": ms(&r.latency),
+            "preemptions": r.preemptions,
+        });
+        println!("{summary}");
+    } else if a.command == Command::Generate {
+        for (prompt, c) in requests.iter().zip(&done.completions) {
+            println!("{prompt}{}", c.text);
+        }
+    }
+    eprintln!(
+        "{} tokens for {} requests in {:.2} s ({:.1} tokens/s) on {}, at most {} at a time",
+        r.tokens,
+        r.requests,
+        r.seconds,
+        r.tokens_per_second,
+        engine.device(),
+        engine.batch(),
+    );
+    eprintln!(
+        "TTFT p50 {:.1} ms, p99 {:.1} ms; TPOT p50 {:.2} ms, p99 {:.2} ms; {} preemptions",
+        r.ttft.p50 * 1e3,
+        r.ttft.p99 * 1e3,
+        r.tpot.p50 * 1e3,
+        r.tpot.p99 * 1e3,
+        r.preemptions
+    );
 }
 
 fn calibrate(a: &Args) -> Result<(), EngineError> {
-    todo!("step 13")
+    let max_batch = match a.max_batch {
+        Some(BatchChoice::Fixed(n)) => n,
+        _ => 64,
+    };
+    let limits = Limits {
+        max_context: a.context + a.steps,
+        max_batch,
+        max_tokens: a.max_tokens,
+        page_size: a.page_size,
+        kv_pages: None,
+    };
+    let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
+    let c = engine.calibrate(&batch_sizes(max_batch), a.context, a.steps)?;
+    println!("on {}, {} tokens of context:", engine.device(), a.context);
+    println!("{:>6} {:>12} {:>14}", "batch", "ms/step", "tokens/s");
+    for &(b, t) in &c.points {
+        println!("{b:>6} {:>12.3} {:>14.1}", t * 1e3, b as f64 / t);
+    }
+    match (c.fit, c.model()) {
+        (Some(fit), Some(m)) => {
+            println!(
+                "T(B) = {:.3} ms + {:.4} ms × B   (r² = {:.4})",
+                m.t0 * 1e3,
+                m.a * 1e3,
+                fit.r2
+            );
+            println!(
+                "ceiling 1/a = {:.0} tokens/s; balanced batch T0/a = {:.1}; within {} ms a step: {}",
+                m.max_throughput(),
+                m.balanced_batch(),
+                a.target_ms,
+                m.batch_for_step_time(a.target_ms / 1e3)
+            );
+        }
+        _ => println!("too few batch sizes to fit a line"),
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
