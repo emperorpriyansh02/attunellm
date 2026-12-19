@@ -57,7 +57,28 @@ pub fn generate_batch(
     max_new: usize,
     stop: &[u32],
 ) -> Result<Vec<Vec<u32>>, GenerateError> {
-    todo!("step 6: submit every prompt, step until idle, collect Finished events")
+    let mut results = vec![Vec::new(); prompts.len()];
+    if max_new == 0 {
+        return Ok(results);
+    }
+    let mut scheduler = Scheduler::new(SchedulerConfig::for_model(model));
+    for (id, prompt) in prompts.iter().enumerate() {
+        scheduler.submit(Request {
+            id,
+            prompt: prompt.clone(),
+            max_new,
+            stop: stop.to_vec(),
+            sampling: SamplingParams::default(),
+        })?;
+    }
+    while !scheduler.is_idle() {
+        for event in scheduler.step(model)? {
+            if let Event::Finished { id, tokens, .. } = event {
+                results[*id] = tokens.clone();
+            }
+        }
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
