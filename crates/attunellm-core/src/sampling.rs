@@ -37,7 +37,7 @@ impl SamplingParams {
     /// True when the plain argmax of the logits is the answer, so the model
     /// can pick the token itself (on the GPU) without sending the logits back.
     pub fn is_greedy(&self) -> bool {
-        todo!("step 1: greedy when temperature <= 0 and no repetition penalty")
+        self.temperature <= 0.0 && self.repetition_penalty == 1.0
     }
 }
 
@@ -54,12 +54,16 @@ impl Rng {
     }
 
     pub fn next_u64(&mut self) -> u64 {
-        todo!("step 1: SplitMix64")
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     /// A number in `[0, 1)`, from the top 24 bits (all an `f32` can hold).
     pub fn next_f32(&mut self) -> f32 {
-        todo!("step 1: the top 24 bits as a number in [0, 1)")
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
     }
 }
 
@@ -86,7 +90,50 @@ impl Sampler {
         history: &[u32],
         rng: &mut Rng,
     ) -> u32 {
-        todo!("step 1: argmax, or penalize, top-k, softmax with temperature, top-p, draw")
+        if params.is_greedy() {
+            return argmax(logits);
+        }
+        // Every token, NaN counted as impossible.
+        self.candidates.clear();
+        self.candidates.extend(
+            logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (if v.is_nan() { f32::NEG_INFINITY } else { v }, i as u32)),
+        );
+        self.penalize(history, params.repetition_penalty);
+        if params.temperature <= 0.0 {
+            return self.best();
+        }
+        let k = params.top_k;
+        if k > 0 && k < self.candidates.len() {
+            self.candidates
+                .select_nth_unstable_by(k - 1, most_likely_first);
+            self.candidates.truncate(k);
+        }
+        // Softmax of score / temperature; the scores become weights. No sort:
+        // the draw below works in any order.
+        let max = self
+            .candidates
+            .iter()
+            .fold(f32::NEG_INFINITY, |m, c| m.max(c.0));
+        let mut total = 0.0;
+        for c in &mut self.candidates {
+            c.0 = ((c.0 - max) / params.temperature).exp();
+            total += c.0;
+        }
+        if params.top_p < 1.0 {
+            total = self.keep_top_p(params.top_p * total);
+        }
+        // Draw: walk the weights until they pass a random point in [0, total).
+        let mut point = rng.next_f32() * total;
+        for c in &self.candidates {
+            if point < c.0 {
+                return c.1;
+            }
+            point -= c.0;
+        }
+        self.candidates[self.candidates.len() - 1].1
     }
 
     /// Top-p: keeps the shortest run of most likely candidates whose weights
@@ -95,18 +142,60 @@ impl Sampler {
     /// the best 64, then the best 256, 1,024, … until the run is found; each
     /// round costs one pass over the candidates.
     fn keep_top_p(&mut self, target: f32) -> f32 {
-        todo!("step 1: sort the best 64, 256, 1024, ... until their weights reach target")
+        let len = self.candidates.len();
+        let mut k = len.min(64);
+        loop {
+            if k < len {
+                self.candidates
+                    .select_nth_unstable_by(k - 1, most_likely_first);
+            }
+            self.candidates[..k].sort_unstable_by(most_likely_first);
+            let mut kept = 0.0;
+            for i in 0..k {
+                kept += self.candidates[i].0;
+                if kept >= target {
+                    self.candidates.truncate(i + 1);
+                    return kept;
+                }
+            }
+            if k == len {
+                return kept; // rounding kept the sum just below the target: keep all
+            }
+            k = (k * 4).min(len);
+        }
     }
 
     /// Hugging Face's repetition penalty: each token in `history` once, a
     /// positive score divided by `penalty`, a negative one multiplied.
     fn penalize(&mut self, history: &[u32], penalty: f32) {
-        todo!("step 1: each token in history once: positive / penalty, negative * penalty")
+        if penalty == 1.0 {
+            return;
+        }
+        self.penalized.clear();
+        self.penalized.resize(self.candidates.len(), false);
+        for &t in history {
+            let t = t as usize;
+            if t < self.candidates.len() && !self.penalized[t] {
+                self.penalized[t] = true;
+                let score = &mut self.candidates[t].0;
+                *score = if *score > 0.0 {
+                    *score / penalty
+                } else {
+                    *score * penalty
+                };
+            }
+        }
     }
 
     /// The candidate with the highest score; on a tie the lower token id.
     fn best(&self) -> u32 {
-        todo!("step 1: the highest score; the lower token id on a tie")
+        let mut best = self.candidates[0];
+        for &c in &self.candidates[1..] {
+            if c.0 > best.0 {
+                best = c;
+            }
+        }
+        best.1
     }
 }
 
