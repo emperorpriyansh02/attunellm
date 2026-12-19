@@ -10,10 +10,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use attunellm_core::{
-    Arrival, Backend, BackendError, BatchLanguageModel, GenerateError, LanguageModel, LineFit,
-    LoadReport, Policy, Request, RequestStats, SamplingParams, SchedulerConfig, StepModel,
-    SystemClock, TextTokenizer, TokenizerError, WeightError, fit_line, generate, measure_steps,
-    poisson_arrivals, serve,
+    Arrival, AttentionKernel, AttentionPlan, Backend, BackendError, BatchLanguageModel,
+    GenerateError, LanguageModel, LineFit, LoadReport, Policy, Request, RequestStats,
+    SamplingParams, SchedulerConfig, StepModel, SystemClock, TextTokenizer, TokenizerError,
+    TuneReport, TuneSpec, WeightError, fit_line, generate, measure_steps, poisson_arrivals, serve,
+    tune_attention,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -68,6 +69,7 @@ impl std::str::FromStr for Device {
 /// sequences of `max_context` tokens each. A step feeds at most `max_tokens`
 /// tokens (at least one per sequence). Pages are kept for reuse when
 /// `prefix_cache` is on, and waiting requests join in `policy` order.
+/// `attention` picks the attention kernels: measured at startup, or fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_context: usize,
@@ -77,6 +79,32 @@ pub struct Limits {
     pub kv_pages: Option<usize>,
     pub prefix_cache: bool,
     pub policy: Policy,
+    pub attention: AttentionChoice,
+}
+
+/// How the attention kernels are chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionChoice {
+    /// The startup tuner checks and times every kernel the device offers.
+    #[default]
+    Auto,
+    /// One kernel for every step, unchecked.
+    Fixed(AttentionKernel),
+}
+
+impl std::str::FromStr for AttentionChoice {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if s == "auto" {
+            return Ok(AttentionChoice::Auto);
+        }
+        AttentionKernel::from_name(s)
+            .map(AttentionChoice::Fixed)
+            .ok_or_else(|| {
+                format!("unknown attention `{s}`: use auto, reference, grouped, split-kv or tiled")
+            })
+    }
 }
 
 impl Default for Limits {
@@ -91,6 +119,7 @@ impl Default for Limits {
             kv_pages: None,
             prefix_cache: true,
             policy: Policy::LongestPrefix,
+            attention: AttentionChoice::Auto,
         }
     }
 }
@@ -183,6 +212,8 @@ pub struct Engine {
     /// The most sequences the scheduler runs at once: `limits.max_batch`, or
     /// fewer when chosen from the step-time line.
     batch: usize,
+    /// What the attention tuner found, if it ran.
+    tuned: Option<TuneReport>,
 }
 
 /// Loads the weights onto `backend`. Generic over the backend, boxed behind
@@ -263,7 +294,48 @@ impl Engine {
             stop: stop_tokens(&raw),
             batch: limits.max_batch,
             limits,
+            tuned: None,
         })
+        .and_then(|mut engine| {
+            match limits.attention {
+                AttentionChoice::Auto => {
+                    engine.tune(&engine.tune_spec())?;
+                }
+                AttentionChoice::Fixed(kernel) => {
+                    engine.model.set_attention_plan(AttentionPlan::only(kernel));
+                }
+            }
+            Ok(engine)
+        })
+    }
+
+    /// The tuner's shapes for these limits: the batch (at most 32) at a
+    /// context of 512 or half the limit, and a full step of prompt tokens.
+    pub fn tune_spec(&self) -> TuneSpec {
+        let l = &self.limits;
+        TuneSpec {
+            decode_batch: l.max_batch.min(32),
+            context: (l.max_context / 2).min(512),
+            prefill_tokens: l.max_tokens.min(256),
+            ..TuneSpec::default()
+        }
+    }
+
+    /// Checks and times every attention kernel, and uses the fastest correct
+    /// ones from now on.
+    pub fn tune(&mut self, spec: &TuneSpec) -> Result<&TuneReport, EngineError> {
+        let report = tune_attention(self.model.as_mut(), spec)?;
+        Ok(self.tuned.insert(report))
+    }
+
+    /// The attention tuner's last report, if it ran.
+    pub fn tune_report(&self) -> Option<&TuneReport> {
+        self.tuned.as_ref()
+    }
+
+    /// The attention kernels in use.
+    pub fn attention_plan(&self) -> AttentionPlan {
+        self.model.attention_plan()
     }
 
     pub fn limits(&self) -> Limits {

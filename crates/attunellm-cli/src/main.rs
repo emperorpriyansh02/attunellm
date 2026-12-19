@@ -13,13 +13,16 @@
 
 use std::process::ExitCode;
 
-use attunellm_cli::{BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec};
+use attunellm_cli::{
+    AttentionChoice, BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec,
+};
 use attunellm_core::{Percentiles, Policy, SamplingParams};
 
 const USAGE: &str = "\
 usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
        attunellm bench --model-dir DIR --prompt TEXT [...] [options]
        attunellm calibrate --model-dir DIR [options]
+       attunellm tune --model-dir DIR [options]
 
 options:
   --device cpu|cuda      where the model runs (default cpu)
@@ -38,6 +41,8 @@ options:
   --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
                          the default) or first come, first served
   --shared-prefix TEXT   put TEXT before every prompt (a system prompt)
+  --attention NAME       auto (check and time every kernel at startup, the
+                         default), or one of reference, grouped, split-kv, tiled
   --temperature T        0 is greedy (default 0)
   --top-k N              keep the N most likely tokens (default: all)
   --top-p P              keep the most likely tokens up to probability P (default 1)
@@ -47,7 +52,7 @@ options:
   --json                 print one JSON line per request, then a summary
   --requests N           bench: requests in the run (default 64)
   --rate R               bench: requests per second, Poisson (default 0: all at once)
-  --context N            calibrate: tokens already in each sequence (default 128)
+  --context N            calibrate and tune: tokens already in each sequence (default 128)
   --steps N              calibrate: steps timed per batch size (default 16)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +60,7 @@ enum Command {
     Generate,
     Bench,
     Calibrate,
+    Tune,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +86,7 @@ struct Args {
     prefix_cache: bool,
     policy: Policy,
     shared_prefix: String,
+    attention: AttentionChoice,
     sampling: SamplingParams,
     ignore_eos: bool,
     json: bool,
@@ -120,6 +127,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         prefix_cache: true,
         policy: Policy::LongestPrefix,
         shared_prefix: String::new(),
+        attention: AttentionChoice::Auto,
         sampling: SamplingParams::default(),
         ignore_eos: false,
         json: false,
@@ -134,6 +142,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         match arg.as_str() {
             "calibrate" if first => a.command = Command::Calibrate,
             "bench" if first => a.command = Command::Bench,
+            "tune" if first => a.command = Command::Tune,
             "--model-dir" => a.dir = Some(args.next().ok_or("--model-dir needs a folder")?),
             "--prompt" => a.prompts.push(args.next().ok_or("--prompt needs text")?),
             "--device" => {
@@ -163,6 +172,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     _ => return Err("--policy needs lpm or fcfs".to_string()),
                 }
             }
+            "--attention" => {
+                a.attention = args
+                    .next()
+                    .ok_or("--attention needs a kernel name")?
+                    .parse()?;
+            }
             "--shared-prefix" => {
                 a.shared_prefix = args.next().ok_or("--shared-prefix needs text")?;
             }
@@ -184,7 +199,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     if a.dir.is_none() {
         return Err("--model-dir is required".to_string());
     }
-    if a.command != Command::Calibrate && a.prompts.is_empty() {
+    let needs_prompts = matches!(a.command, Command::Generate | Command::Bench);
+    if needs_prompts && a.prompts.is_empty() {
         return Err("give at least one --prompt".to_string());
     }
     Ok(a)
@@ -228,6 +244,7 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         kv_pages: a.kv_pages,
         prefix_cache: a.prefix_cache,
         policy: a.policy,
+        attention: a.attention,
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
     if a.max_batch == Some(BatchChoice::Auto) {
@@ -308,6 +325,10 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
             "cache_hit_rate": r.cache_hit_rate(),
             "prefix_cache": a.prefix_cache,
             "policy": format!("{:?}", a.policy),
+            "attention": {
+                "decode": engine.attention_plan().decode.name(),
+                "prefill": engine.attention_plan().prefill.name(),
+            },
         });
         println!("{summary}");
     } else if a.command == Command::Generate {
@@ -332,6 +353,12 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
         r.tpot.p99 * 1e3,
         r.preemptions
     );
+    let plan = engine.attention_plan();
+    eprintln!(
+        "attention: {} for decode, {} for prefill",
+        plan.decode.name(),
+        plan.prefill.name()
+    );
     eprintln!(
         "prefix cache: {} of {} prompt tokens reused ({:.1}%)",
         r.cached_tokens,
@@ -351,6 +378,7 @@ fn calibrate(a: &Args) -> Result<(), EngineError> {
         max_tokens: a.max_tokens,
         page_size: a.page_size,
         kv_pages: None,
+        attention: a.attention,
         ..Limits::default()
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
@@ -381,6 +409,57 @@ fn calibrate(a: &Args) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Checks and times every attention kernel on this device and prints the table.
+fn tune(a: &Args) -> Result<(), EngineError> {
+    let max_batch = match a.max_batch {
+        Some(BatchChoice::Fixed(n)) => n,
+        _ => 32,
+    };
+    let limits = Limits {
+        max_context: a.max_context.max(2 * a.context),
+        max_batch,
+        max_tokens: a.max_tokens,
+        page_size: a.page_size,
+        attention: AttentionChoice::Fixed(attunellm_core::AttentionKernel::Reference),
+        ..Limits::default()
+    };
+    let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
+    let spec = attunellm_core::TuneSpec {
+        context: a.context,
+        steps: a.steps,
+        ..engine.tune_spec()
+    };
+    let r = engine.tune(&spec)?.clone();
+    println!(
+        "on {}: decode {} sequences at {} tokens of context, prefill {} tokens",
+        engine.device(),
+        r.decode_batch,
+        r.context,
+        r.prefill_tokens
+    );
+    println!(
+        "{:>10} {:>12} {:>12} {:>12}  status",
+        "kernel", "max diff", "decode ms", "prefill ms"
+    );
+    let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.3}"));
+    for k in &r.results {
+        println!(
+            "{:>10} {:>12} {:>12} {:>12}  {}",
+            k.kernel.name(),
+            k.max_diff.map_or("-".to_string(), |d| format!("{d:.2e}")),
+            ms(k.decode_ms),
+            ms(k.prefill_ms),
+            k.error.as_deref().unwrap_or("ok")
+        );
+    }
+    println!(
+        "chosen: {} for decode, {} for prefill",
+        r.plan.decode.name(),
+        r.plan.prefill.name()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let a = match parse(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -393,6 +472,7 @@ fn main() -> ExitCode {
         Command::Generate => generate(&a),
         Command::Bench => bench(&a),
         Command::Calibrate => calibrate(&a),
+        Command::Tune => tune(&a),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -447,6 +527,22 @@ mod tests {
         let d = args("--model-dir m --prompt b").unwrap();
         assert!(d.prefix_cache && d.policy == Policy::LongestPrefix);
         assert!(args("--model-dir m --prompt b --policy random").is_err());
+    }
+
+    #[test]
+    fn reads_the_attention_choice() {
+        use attunellm_core::AttentionKernel;
+        assert_eq!(
+            args("--model-dir m --prompt b").unwrap().attention,
+            AttentionChoice::Auto
+        );
+        let a = args("tune --model-dir m --attention split-kv").unwrap();
+        assert_eq!(a.command, Command::Tune);
+        assert_eq!(
+            a.attention,
+            AttentionChoice::Fixed(AttentionKernel::SplitKv)
+        );
+        assert!(args("--model-dir m --prompt b --attention flash").is_err());
     }
 
     #[test]
