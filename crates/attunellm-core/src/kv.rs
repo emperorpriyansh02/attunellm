@@ -5,6 +5,19 @@
 //! when it ends, so sequences of any length share the pool without wasting
 //! memory. Only page numbers live here; the pages themselves are on the
 //! backend.
+//!
+//! Pages come from a `PageSource`: the plain `PagePool`, or the prefix cache
+//! (`crate::prefix::PrefixCache`), which keeps finished pages for reuse and
+//! frees the least recently used when the pool runs dry.
+
+/// Where a sequence gets its pages from and gives them back to.
+pub trait PageSource {
+    /// A free page, or `None` if there is none.
+    fn alloc(&mut self) -> Option<u32>;
+
+    /// Gives a page back.
+    fn release(&mut self, page: u32);
+}
 
 /// The pool of free pages.
 #[derive(Debug)]
@@ -45,6 +58,16 @@ impl PagePool {
     }
 }
 
+impl PageSource for PagePool {
+    fn alloc(&mut self) -> Option<u32> {
+        PagePool::alloc(self)
+    }
+
+    fn release(&mut self, page: u32) {
+        PagePool::release(self, page)
+    }
+}
+
 /// The pages one sequence holds, in order: page `i` holds its positions
 /// `i * page_size .. (i + 1) * page_size`.
 #[derive(Debug, Default)]
@@ -63,7 +86,7 @@ impl SeqPages {
 
     /// Makes sure position `pos` has a page, taking one from `pool` if it
     /// starts a new page. `false` if the pool is empty.
-    pub fn ensure(&mut self, pos: usize, page_size: usize, pool: &mut PagePool) -> bool {
+    pub fn ensure(&mut self, pos: usize, page_size: usize, pool: &mut dyn PageSource) -> bool {
         while self.pages.len() <= pos / page_size {
             match pool.alloc() {
                 Some(page) => self.pages.push(page),
@@ -74,12 +97,23 @@ impl SeqPages {
     }
 
     /// Gives every page back to `pool`.
-    pub fn release(&mut self, pool: &mut PagePool) {
+    pub fn release(&mut self, pool: &mut dyn PageSource) {
         self.truncate(0, pool);
     }
 
+    /// Adds a page the sequence did not take from a source itself: a cached
+    /// page found by a prefix lookup.
+    pub fn adopt(&mut self, page: u32) {
+        self.pages.push(page);
+    }
+
+    /// Puts `page` in place of page `i` and returns the page it replaced.
+    pub fn replace(&mut self, i: usize, page: u32) -> u32 {
+        std::mem::replace(&mut self.pages[i], page)
+    }
+
     /// Keeps the first `len` pages and gives the rest back to `pool`.
-    pub fn truncate(&mut self, len: usize, pool: &mut PagePool) {
+    pub fn truncate(&mut self, len: usize, pool: &mut dyn PageSource) {
         for page in self.pages.drain(len.min(self.pages.len())..) {
             pool.release(page);
         }
@@ -124,6 +158,15 @@ mod tests {
         assert_eq!((seq.pages(), pool.free_pages()), (&[0u32][..], 3));
         seq.truncate(5, &mut pool); // more than it has: nothing changes
         assert_eq!(seq.pages(), &[0]);
+    }
+
+    #[test]
+    fn adopted_and_replaced_pages_stay_in_order() {
+        let mut seq = SeqPages::new();
+        seq.adopt(7);
+        seq.adopt(3);
+        assert_eq!(seq.replace(1, 9), 3);
+        assert_eq!(seq.pages(), &[7, 9]);
     }
 
     #[test]
