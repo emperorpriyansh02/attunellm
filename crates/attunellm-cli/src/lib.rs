@@ -94,7 +94,12 @@ impl Default for Limits {
 
 impl Limits {
     fn layout(&self) -> KvLayout {
-        todo!("step 12: KvLayout from the limits")
+        let full = KvLayout::for_batch(self.max_batch, self.max_context, self.page_size);
+        KvLayout {
+            pages: self.kv_pages.unwrap_or(full.pages),
+            max_tokens: self.max_tokens.max(self.max_batch),
+            ..full
+        }
     }
 }
 
@@ -294,7 +299,12 @@ impl Engine {
         prompts: &[String],
         options: &GenOptions,
     ) -> Result<BatchCompletion, EngineError> {
-        todo!("step 12: serve_load with every request at time 0")
+        let load = LoadSpec {
+            requests: prompts.len(),
+            rate: 0.0,
+            seed: 0,
+        };
+        self.serve_load(prompts, &load, options)
     }
 
     /// A load test: `load.requests` requests, cycling through `prompts`,
@@ -305,7 +315,59 @@ impl Engine {
         load: &LoadSpec,
         options: &GenOptions,
     ) -> Result<BatchCompletion, EngineError> {
-        todo!("step 12: encode, arrivals, serve, decode")
+        let encoded = prompts
+            .iter()
+            .map(|p| self.tokenizer.encode(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let stop = if options.ignore_eos {
+            Vec::new()
+        } else {
+            self.stop.clone()
+        };
+        let times = poisson_arrivals(load.requests, load.rate, load.seed);
+        let arrivals: Vec<Arrival> = times
+            .into_iter()
+            .enumerate()
+            .map(|(id, at)| Arrival {
+                at,
+                request: Request {
+                    id,
+                    prompt: encoded[id % encoded.len()].clone(),
+                    max_new: options.max_new,
+                    stop: stop.clone(),
+                    sampling: SamplingParams {
+                        seed: options.sampling.seed.wrapping_add(id as u64),
+                        ..options.sampling
+                    },
+                },
+            })
+            .collect();
+        let config = SchedulerConfig {
+            max_batch: self.batch,
+            ..SchedulerConfig::for_model(self.model.as_ref())
+        };
+        let stats = serve(
+            self.model.as_mut(),
+            config,
+            arrivals,
+            &mut SystemClock::start(),
+        )?;
+        let completions = stats
+            .iter()
+            .map(|s| {
+                Ok(Completion {
+                    prompt_ids: encoded[s.id % encoded.len()].clone(),
+                    ids: s.tokens.clone(),
+                    text: self.tokenizer.decode(&s.tokens)?,
+                    seconds: s.latency(),
+                })
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(BatchCompletion {
+            completions,
+            report: LoadReport::from_stats(&stats),
+            stats,
+        })
     }
 
     /// Times one decoding step at each batch size, with every sequence
@@ -333,7 +395,16 @@ impl Engine {
         step_seconds: f64,
         context: usize,
     ) -> Result<Calibration, EngineError> {
-        todo!("step 12: calibrate, then batch_for_step_time")
+        let max = self.limits.max_batch;
+        let mut sizes: Vec<usize> = std::iter::successors(Some(1), |&b| Some(b * 2))
+            .take_while(|&b| b < max)
+            .collect();
+        sizes.push(max);
+        let calibration = self.calibrate(&sizes, context, 8)?;
+        if let Some(m) = calibration.model() {
+            self.batch = m.batch_for_step_time(step_seconds).min(max);
+        }
+        Ok(calibration)
     }
 }
 
