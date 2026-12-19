@@ -8,7 +8,10 @@
 
 use std::path::PathBuf;
 
-use attunellm_core::{SeqChunk, generate, generate_batch, load_f32};
+use attunellm_core::{
+    Event, Request, SamplingParams, Scheduler, SchedulerConfig, SeqChunk, generate, generate_batch,
+    load_f32,
+};
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::CudaBackend;
 use attunellm_loader::WeightFile;
@@ -183,4 +186,49 @@ fn prompt_chunks_on_the_gpu_match_the_cpu() {
             "chunk {start}..{end}: largest difference {diff}"
         );
     }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn cached_prefix_pages_on_the_gpu_give_the_cpu_tokens() {
+    // Prompts sharing 9 tokens, one at a time on the GPU: the later ones
+    // reuse the first's cached pages and must match the CPU from scratch.
+    let shared: Vec<u32> = vec![3, 14, 15, 92, 65, 35, 89, 79, 32];
+    let prompts: Vec<Vec<u32>> = [vec![38], vec![46, 26], vec![43, 38, 32, 79]]
+        .into_iter()
+        .map(|tail| shared.iter().copied().chain(tail).collect())
+        .collect();
+    let mut on_cpu = tiny(CpuBackend, KvLayout::for_batch(1, 64, 4));
+    let expected: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| generate(&mut on_cpu, p, 10, &[]).unwrap())
+        .collect();
+    let mut on_gpu = gpu(KvLayout::for_batch(1, 32, 4));
+    let mut s = Scheduler::new(SchedulerConfig::for_model(&on_gpu));
+    for (id, prompt) in prompts.iter().enumerate() {
+        s.submit(Request {
+            id,
+            prompt: prompt.clone(),
+            max_new: 10,
+            stop: Vec::new(),
+            sampling: SamplingParams::default(),
+        })
+        .unwrap();
+    }
+    let mut got = vec![(Vec::new(), 0); 3];
+    while !s.is_idle() {
+        for e in s.step(&mut on_gpu).unwrap() {
+            if let Event::Finished {
+                id,
+                tokens,
+                cached_tokens,
+                ..
+            } = e
+            {
+                got[*id] = (tokens.clone(), *cached_tokens);
+            }
+        }
+    }
+    assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), vec![0, 8, 8]);
+    assert_eq!(got.into_iter().map(|g| g.0).collect::<Vec<_>>(), expected);
 }

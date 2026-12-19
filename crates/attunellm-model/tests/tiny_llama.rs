@@ -7,7 +7,10 @@
 
 use std::path::PathBuf;
 
-use attunellm_core::{SeqChunk, generate, generate_batch, load_f32};
+use attunellm_core::{
+    Event, Request, SamplingParams, Scheduler, SchedulerConfig, SeqChunk, generate, generate_batch,
+    load_f32,
+};
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, ModelError};
@@ -340,4 +343,51 @@ fn a_step_checks_its_chunks() {
         model.step(&past),
         Err(ModelError::ContextFull { max: 16 })
     ));
+}
+
+#[test]
+fn cached_prefix_pages_give_the_same_tokens_as_computing_them() {
+    // Three prompts share their first 9 tokens (2 pages of 4 and a bit).
+    // One at a time, so the second and third find the first's pages in the
+    // prefix cache; the tokens must be exactly those computed from scratch.
+    let shared: Vec<u32> = vec![3, 14, 15, 92, 65, 35, 89, 79, 32];
+    let prompts: Vec<Vec<u32>> = [vec![38], vec![46, 26], vec![43, 38, 32, 79]]
+        .into_iter()
+        .map(|tail| shared.iter().copied().chain(tail).collect())
+        .collect();
+    let mut solo = tiny(64);
+    let expected: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| generate(&mut solo, p, 10, &[]).unwrap())
+        .collect();
+    let mut model = tiny_with(KvLayout::for_batch(1, 32, 4));
+    let mut s = Scheduler::new(SchedulerConfig::for_model(&model));
+    for (id, prompt) in prompts.iter().enumerate() {
+        s.submit(Request {
+            id,
+            prompt: prompt.clone(),
+            max_new: 10,
+            stop: Vec::new(),
+            sampling: SamplingParams::default(),
+        })
+        .unwrap();
+    }
+    let mut got = vec![(Vec::new(), 0); 3];
+    while !s.is_idle() {
+        for e in s.step(&mut model).unwrap() {
+            if let Event::Finished {
+                id,
+                tokens,
+                cached_tokens,
+                ..
+            } = e
+            {
+                got[*id] = (tokens.clone(), *cached_tokens);
+            }
+        }
+    }
+    let cached: Vec<usize> = got.iter().map(|g| g.1).collect();
+    assert_eq!(cached, vec![0, 8, 8]);
+    let tokens: Vec<Vec<u32>> = got.into_iter().map(|g| g.0).collect();
+    assert_eq!(tokens, expected);
 }
