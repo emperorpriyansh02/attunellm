@@ -7,8 +7,8 @@
 #![cfg(feature = "cuda")]
 
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, DeviceIndices, HostIndices, PagedAttention,
-    attention_tiles,
+    AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HostIndices,
+    PagedAttention, attention_tiles, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -195,10 +195,32 @@ fn write_kv_matches_the_cpu() {
     let cache = 10 * kv_dim;
     let (gs, cs) = indices(&g, &slots, 10);
     let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
-    g.write_kv(&up(&g, &k), &up(&g, &v), kv_dim, &gs, &mut gk, &mut gv)
-        .unwrap();
+    g.write_kv(
+        &up(&g, &k),
+        &up(&g, &v),
+        kv_dim,
+        &gs,
+        &mut gk,
+        &mut gv,
+        Dtype::F32,
+    )
+    .unwrap();
     let (mut ck, mut cv) = (vec![0.0; cache], vec![0.0; cache]);
-    c.write_kv(&k, &v, kv_dim, &cs, &mut ck, &mut cv).unwrap();
+    c.write_kv(&k, &v, kv_dim, &cs, &mut ck, &mut cv, Dtype::F32)
+        .unwrap();
+    // A half cache takes the same rows only when told it is half.
+    let (mut hk, mut hv) = (
+        g.alloc_as(cache, Dtype::F16).unwrap(),
+        g.alloc_as(cache, Dtype::F16).unwrap(),
+    );
+    let (gk2, gv2) = (up(&g, &k), up(&g, &v));
+    assert!(
+        g.write_kv(&gk2, &gv2, kv_dim, &gs, &mut hk, &mut hv, Dtype::F32)
+            .is_err()
+    );
+    g.write_kv(&gk2, &gv2, kv_dim, &gs, &mut hk, &mut hv, Dtype::F16)
+        .unwrap();
+    assert!(g.download(&hk, &mut vec![0.0; cache]).is_err()); // not f32
     assert_close("write_kv keys", &down(&g, &gk, cache), &ck, 0.0);
     assert_close("write_kv values", &down(&g, &gv, cache), &cv, 0.0);
 }
@@ -244,47 +266,138 @@ fn every_attention_kernel_matches_the_cpu() {
             page_size,
             max_pages,
             kernel: AttentionKernel::Reference,
+            kv_dtype: Dtype::F32,
         };
         let q_len = rows * n_heads * head_dim;
         let cache = pages * page_size * n_kv_heads * head_dim;
         let (q, k, v) = (data(q_len, 9), data(cache, 10), data(cache, 11));
         let (gt, ct) = indices(&g, &table, pages as u32);
         let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
-        let mut expected = vec![0.0; q_len];
-        let mut cpu_scores = vec![0.0; p.scratch(rows).unwrap()];
-        let no_tiles = c.alloc_indices(0).unwrap();
-        c.paged_attention(
-            &q,
-            &k,
-            &v,
-            &p,
-            &ct,
-            &cl,
-            &no_tiles,
-            &mut cpu_scores,
-            &mut expected,
-        )
-        .unwrap();
-        let (gk, gv, gq) = (up(&g, &k), up(&g, &v), up(&g, &q));
-        for kernel in g.attention_kernels() {
-            p.kernel = kernel;
-            if !p.supported() {
-                println!("{kernel:?} does not support {n_heads}/{n_kv_heads} heads of {head_dim}");
-                continue;
-            }
-            let mut tile_values = Vec::new();
-            attention_tiles(chunk_rows.iter().copied(), p.tile_rows(), &mut tile_values);
-            let (gtiles, _) = indices(&g, &tile_values, rows as u32 + 1);
-            let mut scores = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
-            let mut out = g.alloc(q_len).unwrap();
-            g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gtiles, &mut scores, &mut out)
-                .unwrap();
-            let what = format!(
-                "{kernel:?} {n_heads}/{n_kv_heads} heads of {head_dim}, pages of {page_size}, chunks {chunks:?}"
+        for dtype in Dtype::ALL {
+            // A half cache holds the values rounded to f16: the CPU reads those.
+            let stored = |x: &[f32]| -> Vec<f32> {
+                match dtype {
+                    Dtype::F32 => x.to_vec(),
+                    Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
+                }
+            };
+            let (k, v) = (stored(&k), stored(&v));
+            p.kv_dtype = dtype;
+            p.kernel = AttentionKernel::Reference;
+            let mut expected = vec![0.0; q_len];
+            let mut cpu_scores = vec![0.0; p.scratch(rows).unwrap()];
+            let no_tiles = c.alloc_indices(0).unwrap();
+            c.paged_attention(
+                &q,
+                &k,
+                &v,
+                &p,
+                &ct,
+                &cl,
+                &no_tiles,
+                &mut cpu_scores,
+                &mut expected,
+            )
+            .unwrap();
+            let (gk, gv, gq) = (
+                g.upload_as(&k, dtype).unwrap(),
+                g.upload_as(&v, dtype).unwrap(),
+                up(&g, &q),
             );
-            assert_close(&what, &down(&g, &out, q_len), &expected, TOL);
+            for kernel in g.attention_kernels() {
+                p.kernel = kernel;
+                if !p.supported() {
+                    println!(
+                        "{kernel:?} does not support {n_heads}/{n_kv_heads} heads of {head_dim}"
+                    );
+                    continue;
+                }
+                let mut tile_values = Vec::new();
+                attention_tiles(chunk_rows.iter().copied(), p.tile_rows(), &mut tile_values);
+                let (gtiles, _) = indices(&g, &tile_values, rows as u32 + 1);
+                let mut scores = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
+                let mut out = g.alloc(q_len).unwrap();
+                g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gtiles, &mut scores, &mut out)
+                    .unwrap();
+                let what = format!(
+                    "{kernel:?} {} cache, {n_heads}/{n_kv_heads} heads of {head_dim}, pages of {page_size}, chunks {chunks:?}",
+                    dtype.name()
+                );
+                assert_close(&what, &down(&g, &out, q_len), &expected, TOL);
+            }
         }
     }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn f16_weights_match_the_cpu_with_rounded_weights() {
+    let (g, c) = (gpu(), CpuBackend);
+    // Up to 4 rows run our half-weight kernel with f32 activations: as
+    // exact as the f32 matvec. More rows round the activations to half too
+    // and run on the tensor cores, which costs about three decimal digits.
+    for rows in [1, 2, 3, 4, 5, 16, 64, 256] {
+        for (outs, cols) in [(1, 1), (3, 33), (576, 576), (1536, 576), (577, 1536)] {
+            let (w, x) = (data(outs * cols, 6), data(rows * cols, 7));
+            let rounded: Vec<f32> = w.iter().map(|&v| round_to_f16(v)).collect();
+            let gw = g.upload_as(&w, Dtype::F16).unwrap();
+            assert_eq!((gw.dtype(), gw.len()), (Dtype::F16, outs * cols));
+            let mut out = g.alloc(rows * outs).unwrap();
+            g.matmul(&gw, &up(&g, &x), rows, cols, &mut out).unwrap();
+            let mut expected = vec![0.0; rows * outs];
+            c.matmul(&rounded, &x, rows, cols, &mut expected).unwrap();
+            let what = format!("f16 matmul {rows} rows, {outs}x{cols}");
+            let tolerance = if rows <= 4 { TOL } else { 2e-2 };
+            assert_close(&what, &down(&g, &out, rows * outs), &expected, tolerance);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn add_rms_norm_is_the_add_then_the_norm() {
+    let (g, c) = (gpu(), CpuBackend);
+    for (rows, n) in [(1, 1), (1, 31), (3, 576), (7, 2049)] {
+        let (x, y, w) = (data(rows * n, 4), data(rows * n, 8), data(n, 5));
+        let mut gx = up(&g, &x);
+        let mut out = g.alloc(rows * n).unwrap();
+        g.add_rms_norm(&mut gx, &up(&g, &y), &up(&g, &w), 1e-5, rows, &mut out)
+            .unwrap();
+        let (mut cx, mut expected) = (x.clone(), vec![0.0; rows * n]);
+        c.add_rms_norm(&mut cx, &y, &w, 1e-5, rows, &mut expected)
+            .unwrap();
+        let what = format!("add_rms_norm {rows}x{n}");
+        assert_close(&what, &down(&g, &gx, rows * n), &cx, TOL);
+        assert_close(&what, &down(&g, &out, rows * n), &expected, TOL);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn a_recorded_graph_replays_its_kernels_on_new_inputs() {
+    let g = gpu();
+    let n = 1000;
+    let (a, b) = (data(n, 2), data(n, 3));
+    let (mut x, y) = (up(&g, &a), up(&g, &b));
+    let mut out = g.alloc(n).unwrap();
+    // Recording runs nothing.
+    assert!(g.begin_capture().unwrap());
+    g.add_in_place(&mut x, &y, n).unwrap();
+    g.silu_mul(&x, &y, n, &mut out).unwrap();
+    let graph = g.end_capture().unwrap();
+    assert_eq!(down(&g, &x, n), a);
+    // Each replay adds y once more, reading the buffers as they are now.
+    let mut expected = a.clone();
+    let mut expected_out = vec![0.0; n];
+    for _ in 0..3 {
+        g.launch_graph(&graph).unwrap();
+        CpuBackend.add_in_place(&mut expected, &b, n).unwrap();
+    }
+    CpuBackend
+        .silu_mul(&expected, &b, n, &mut expected_out)
+        .unwrap();
+    assert_close("graph x", &down(&g, &x, n), &expected, TOL);
+    assert_close("graph out", &down(&g, &out, n), &expected_out, TOL);
 }
 
 #[test]

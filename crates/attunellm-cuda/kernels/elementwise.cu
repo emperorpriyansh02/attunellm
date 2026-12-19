@@ -17,12 +17,12 @@ __global__ void add_kernel(float* x, const float* y, int n) {
 
 int atl_silu_mul(const float* gate, const float* up, float* out, int n) {
     if (n == 0) return 0;
-    silu_mul_kernel<<<blocks_for(n), BLOCK>>>(gate, up, out, n);
+    silu_mul_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(gate, up, out, n);
     return launch_status();
 }
 
 int atl_add_in_place(float* x, const float* y, int n) {
     if (n == 0) return 0;
-    add_kernel<<<blocks_for(n), BLOCK>>>(x, y, n);
+    add_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(x, y, n);
     return launch_status();
 }

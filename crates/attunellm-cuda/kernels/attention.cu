@@ -26,7 +26,8 @@ __device__ inline size_t slot_of(const unsigned int* pages, int t, int page_size
 
 // ---------------------------------------------------------------- reference
 
-__global__ void reference_kernel(const float* q, const float* k_cache, const float* v_cache,
+template <typename KV>
+__global__ void reference_kernel(const float* q, const KV* k_cache, const KV* v_cache,
                                  const unsigned int* page_table, const unsigned int* seq_lens,
                                  float* scores, float* out, int n_heads, int n_kv_heads,
                                  int head_dim, int page_size, int max_pages) {
@@ -43,9 +44,9 @@ __global__ void reference_kernel(const float* q, const float* k_cache, const flo
 
     float local_max = -INFINITY;
     for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
-        const float* k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
+        const KV* k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
         float dot = 0.0f;
-        for (int d = 0; d < head_dim; ++d) dot += q_head[d] * k[d];
+        for (int d = 0; d < head_dim; ++d) dot += q_head[d] * ld(k + d);
         s[t] = dot * scale;
         local_max = fmaxf(local_max, s[t]);
     }
@@ -61,7 +62,7 @@ __global__ void reference_kernel(const float* q, const float* k_cache, const flo
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         float acc = 0.0f;
         for (int t = 0; t < seq_len; ++t) {
-            acc += s[t] * v_cache[slot_of(pages, t, page_size) * kv_dim + kv_offset + d];
+            acc += s[t] * ld(v_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset + d);
         }
         out[static_cast<size_t>(b) * q_dim + h * head_dim + d] = acc;
     }
@@ -73,22 +74,24 @@ __global__ void reference_kernel(const float* q, const float* k_cache, const flo
 // kvh, one warp per position with the lanes across the head: the key is read
 // once (coalesced) for the whole group. Score of head j, position t goes to
 // s[j * stride + (t - start)].
-__device__ void group_scores(const float* qs, const float* k_cache, const unsigned int* pages,
+template <typename KV>
+__device__ void group_scores(const float* qs, const KV* k_cache, const unsigned int* pages,
                              float* s, int stride, int start, int end, int group, int head_dim,
                              int kv_dim, int kv_offset, int page_size, float scale) {
     int lane = threadIdx.x % WARP;
     for (int t = start + threadIdx.x / WARP; t < end; t += WARPS) {
-        const float* k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
+        const KV* k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
         for (int j = 0; j < group; ++j) {
             float dot = 0.0f;
-            for (int d = lane; d < head_dim; d += WARP) dot += qs[j * head_dim + d] * k[d];
+            for (int d = lane; d < head_dim; d += WARP) dot += qs[j * head_dim + d] * ld(k + d);
             dot = warp_sum(dot);
             if (lane == 0) s[j * stride + (t - start)] = dot * scale;
         }
     }
 }
 
-__global__ void grouped_kernel(const float* q, const float* k_cache, const float* v_cache,
+template <typename KV>
+__global__ void grouped_kernel(const float* q, const KV* k_cache, const KV* v_cache,
                                const unsigned int* page_table, const unsigned int* seq_lens,
                                float* scores, float* out, int n_heads, int n_kv_heads,
                                int head_dim, int page_size, int max_pages) {
@@ -132,7 +135,7 @@ __global__ void grouped_kernel(const float* q, const float* k_cache, const float
         const float* sj = s + static_cast<size_t>(j) * max_len;
         float acc = 0.0f;
         for (int t = 0; t < seq_len; ++t) {
-            acc += sj[t] * v_cache[slot_of(pages, t, page_size) * kv_dim + kv_offset + d];
+            acc += sj[t] * ld(v_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset + d);
         }
         out[static_cast<size_t>(b) * q_dim + (kvh * group + j) * head_dim + d] = acc;
     }
@@ -145,7 +148,8 @@ __global__ void grouped_kernel(const float* q, const float* k_cache, const float
 // of exp(score - m), and its unnormalised output Σ exp(score - m) · v, to
 // part = scores + ((row * n_heads + head) * splits + split) * (head_dim + 2).
 // An empty split writes m = -inf, sum = 0.
-__global__ void split_kernel(const float* q, const float* k_cache, const float* v_cache,
+template <typename KV>
+__global__ void split_kernel(const float* q, const KV* k_cache, const KV* v_cache,
                              const unsigned int* page_table, const unsigned int* seq_lens,
                              float* partial, int n_heads, int n_kv_heads, int head_dim,
                              int page_size, int max_pages, int splits) {
@@ -205,7 +209,7 @@ __global__ void split_kernel(const float* q, const float* k_cache, const float* 
         const float* sj = s + j * SPLIT_KEYS;
         float acc = 0.0f;
         for (int k = 0; k < n; ++k) {
-            acc += sj[k] * v_cache[slot_of(pages, start + k, page_size) * kv_dim + kv_offset + d];
+            acc += sj[k] * ld(v_cache + slot_of(pages, start + k, page_size) * kv_dim + kv_offset + d);
         }
         part(j)[2 + d] = acc;
     }
@@ -246,7 +250,8 @@ __global__ void merge_kernel(const float* partial, float* out, int n_heads, int 
 // Its query vectors (rows × the group's heads) go to shared memory; each warp
 // owns up to MAX_QPW of them and keeps their running maximum, sum and output
 // in registers. Keys and values arrive key_tile positions at a time.
-__global__ void tiled_kernel(const float* q, const float* k_cache, const float* v_cache,
+template <typename KV>
+__global__ void tiled_kernel(const float* q, const KV* k_cache, const KV* v_cache,
                              const unsigned int* page_table, const unsigned int* seq_lens,
                              const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
                              int head_dim, int page_size, int max_pages, int rows, int tile_rows,
@@ -301,8 +306,8 @@ __global__ void tiled_kernel(const float* q, const float* k_cache, const float* 
             float kv = 0.0f, vv = 0.0f;
             if (t < max_len) {
                 size_t at = slot_of(pages, t, page_size) * kv_dim + kv_offset + d;
-                kv = k_cache[at];
-                vv = v_cache[at];
+                kv = ld(k_cache + at);
+                vv = ld(v_cache + at);
             }
             ks[k * (head_dim + 1) + d] = kv;
             vs[k * head_dim + d] = vv;
@@ -356,17 +361,18 @@ __global__ void tiled_kernel(const float* q, const float* k_cache, const float* 
 
 // ---------------------------------------------------------------- launcher
 
-int atl_paged_attention(const float* q, const float* k_cache, const float* v_cache,
-                        const unsigned int* page_table, const unsigned int* seq_lens,
-                        const unsigned int* tiles, float* scores, float* out, int n_heads,
-                        int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
-                        int kernel, int splits, int n_tiles, int tile_rows) {
+template <typename KV>
+static int paged_attention(const float* q, const KV* k_cache, const KV* v_cache,
+                           const unsigned int* page_table, const unsigned int* seq_lens,
+                           const unsigned int* tiles, float* scores, float* out, int n_heads,
+                           int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
+                           int kernel, int splits, int n_tiles, int tile_rows) {
     if (n_heads == 0 || batch == 0) return 0;
     int group = n_heads / n_kv_heads;
     switch (kernel) {
         case 0: {
             dim3 grid(n_heads, batch);
-            reference_kernel<<<grid, BLOCK>>>(q, k_cache, v_cache, page_table, seq_lens, scores,
+            reference_kernel<<<grid, BLOCK, 0, g_stream>>>(q, k_cache, v_cache, page_table, seq_lens, scores,
                                               out, n_heads, n_kv_heads, head_dim, page_size,
                                               max_pages);
             break;
@@ -374,7 +380,7 @@ int atl_paged_attention(const float* q, const float* k_cache, const float* v_cac
         case 1: {
             dim3 grid(n_kv_heads, batch);
             size_t shared = static_cast<size_t>(group) * head_dim * sizeof(float);
-            grouped_kernel<<<grid, BLOCK, shared>>>(q, k_cache, v_cache, page_table, seq_lens,
+            grouped_kernel<<<grid, BLOCK, shared, g_stream>>>(q, k_cache, v_cache, page_table, seq_lens,
                                                     scores, out, n_heads, n_kv_heads, head_dim,
                                                     page_size, max_pages);
             break;
@@ -382,13 +388,13 @@ int atl_paged_attention(const float* q, const float* k_cache, const float* v_cac
         case 2: {
             dim3 grid(n_kv_heads, batch, splits);
             size_t shared = static_cast<size_t>(group) * (head_dim + SPLIT_KEYS) * sizeof(float);
-            split_kernel<<<grid, BLOCK, shared>>>(q, k_cache, v_cache, page_table, seq_lens,
+            split_kernel<<<grid, BLOCK, shared, g_stream>>>(q, k_cache, v_cache, page_table, seq_lens,
                                                   scores, n_heads, n_kv_heads, head_dim, page_size,
                                                   max_pages, splits);
             int status = launch_status();
             if (status != 0) return status;
             dim3 merge_grid(n_heads, batch);
-            merge_kernel<<<merge_grid, head_dim < BLOCK ? head_dim : BLOCK>>>(scores, out, n_heads, head_dim,
+            merge_kernel<<<merge_grid, head_dim < BLOCK ? head_dim : BLOCK, 0, g_stream>>>(scores, out, n_heads, head_dim,
                                                                 splits);
             break;
         }
@@ -399,7 +405,7 @@ int atl_paged_attention(const float* q, const float* k_cache, const float* v_cac
                              static_cast<size_t>(key_tile) * (2 * head_dim + 1)) *
                             sizeof(float);
             dim3 grid(n_kv_heads, n_tiles);
-            tiled_kernel<<<grid, BLOCK, shared>>>(q, k_cache, v_cache, page_table, seq_lens, tiles,
+            tiled_kernel<<<grid, BLOCK, shared, g_stream>>>(q, k_cache, v_cache, page_table, seq_lens, tiles,
                                                   out, n_heads, n_kv_heads, head_dim, page_size,
                                                   max_pages, batch, tile_rows, key_tile);
             break;
@@ -408,4 +414,20 @@ int atl_paged_attention(const float* q, const float* k_cache, const float* v_cac
             return static_cast<int>(cudaErrorInvalidValue);
     }
     return launch_status();
+}
+
+int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache,
+                        const unsigned int* page_table, const unsigned int* seq_lens,
+                        const unsigned int* tiles, float* scores, float* out, int n_heads,
+                        int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
+                        int kernel, int splits, int n_tiles, int tile_rows, int kv_half) {
+    if (kv_half) {
+        return paged_attention(q, static_cast<const __half*>(k_cache),
+                               static_cast<const __half*>(v_cache), page_table, seq_lens, tiles,
+                               scores, out, n_heads, n_kv_heads, head_dim, page_size, max_pages,
+                               batch, kernel, splits, n_tiles, tile_rows);
+    }
+    return paged_attention(q, static_cast<const float*>(k_cache), static_cast<const float*>(v_cache),
+                           page_table, seq_lens, tiles, scores, out, n_heads, n_kv_heads, head_dim,
+                           page_size, max_pages, batch, kernel, splits, n_tiles, tile_rows);
 }

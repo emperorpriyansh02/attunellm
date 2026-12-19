@@ -45,16 +45,36 @@ __global__ void rope_kernel(float* x, int n_heads, int head_dim, const unsigned 
     head[i + half] = b * cos_a + a * sin_a;
 }
 
-// Row r of k and v into cache slot slots[r]. One thread per value.
+// Row r of k and v into cache slot slots[r], stored as KV (float or half).
+// One thread per value.
+template <typename KV>
 __global__ void write_kv_kernel(const float* k, const float* v, int kv_dim,
-                                const unsigned int* slots, int rows, float* k_cache,
-                                float* v_cache) {
+                                const unsigned int* slots, int rows, KV* k_cache, KV* v_cache) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= rows * kv_dim) return;
     int r = idx / kv_dim;
     size_t at = static_cast<size_t>(slots[r]) * kv_dim + idx % kv_dim;
-    k_cache[at] = k[idx];
-    v_cache[at] = v[idx];
+    st(k_cache + at, k[idx]);
+    st(v_cache + at, v[idx]);
+}
+
+// The residual add and the next RMSNorm in one pass: x += y, then out =
+// RMSNorm(x). One block per row; each thread adds, writes back and squares
+// its own values, so x is read and written once.
+__global__ void add_rms_norm_kernel(float* x, const float* y, const float* weight, float eps,
+                                    float* out, int n) {
+    float* xr = x + static_cast<size_t>(blockIdx.x) * n;
+    const float* yr = y + static_cast<size_t>(blockIdx.x) * n;
+    float* or_ = out + static_cast<size_t>(blockIdx.x) * n;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = xr[i] + yr[i];
+        xr[i] = v;
+        sum += v * v;
+    }
+    float mean_square = block_sum(sum) / n;
+    float scale = 1.0f / sqrtf(mean_square + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) or_[i] = xr[i] * scale * weight[i];
 }
 
 // Whether (a, ia) beats (b, ib) for argmax: larger wins, the lower index wins
@@ -100,13 +120,13 @@ int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, in
                     float* out) {
     int n = rows * row_len;
     if (n == 0) return 0;
-    gather_rows_kernel<<<blocks_for(n), BLOCK>>>(table, row_len, ids, rows, out);
+    gather_rows_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(table, row_len, ids, rows, out);
     return launch_status();
 }
 
 int atl_rms_norm(const float* x, const float* weight, float eps, float* out, int n, int rows) {
     if (n == 0 || rows == 0) return 0;
-    rms_norm_kernel<<<rows, BLOCK>>>(x, weight, eps, out, n);
+    rms_norm_kernel<<<rows, BLOCK, 0, g_stream>>>(x, weight, eps, out, n);
     return launch_status();
 }
 
@@ -114,22 +134,37 @@ int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions,
              float theta) {
     int pairs = rows * n_heads * (head_dim / 2);
     if (pairs == 0) return 0;
-    rope_kernel<<<(pairs + BLOCK - 1) / BLOCK, BLOCK>>>(x, n_heads, head_dim, positions, rows,
+    rope_kernel<<<(pairs + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n_heads, head_dim, positions, rows,
                                                         theta);
     return launch_status();
 }
 
 int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int* slots,
-                 int rows, float* k_cache, float* v_cache) {
+                 int rows, void* k_cache, void* v_cache, int kv_half) {
     int n = rows * kv_dim;
     if (n == 0) return 0;
-    write_kv_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK>>>(k, v, kv_dim, slots, rows, k_cache,
-                                                        v_cache);
+    int blocks = (n + BLOCK - 1) / BLOCK;
+    if (kv_half) {
+        write_kv_kernel<<<blocks, BLOCK, 0, g_stream>>>(k, v, kv_dim, slots, rows,
+                                                        static_cast<__half*>(k_cache),
+                                                        static_cast<__half*>(v_cache));
+    } else {
+        write_kv_kernel<<<blocks, BLOCK, 0, g_stream>>>(k, v, kv_dim, slots, rows,
+                                                        static_cast<float*>(k_cache),
+                                                        static_cast<float*>(v_cache));
+    }
+    return launch_status();
+}
+
+int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, float* out, int n,
+                     int rows) {
+    if (n == 0 || rows == 0) return 0;
+    add_rms_norm_kernel<<<rows, BLOCK, 0, g_stream>>>(x, y, weight, eps, out, n);
     return launch_status();
 }
 
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out) {
     if (rows == 0) return 0;
-    argmax_rows_kernel<<<rows, BLOCK>>>(logits, vocab, out);
+    argmax_rows_kernel<<<rows, BLOCK, 0, g_stream>>>(logits, vocab, out);
     return launch_status();
 }

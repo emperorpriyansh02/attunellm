@@ -9,13 +9,13 @@
 use std::path::PathBuf;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Event, Request, SamplingParams, Scheduler, SchedulerConfig,
-    SeqChunk, generate, generate_batch, load_f32,
+    AttentionKernel, AttentionPlan, Dtype, Event, Precision, Request, SamplingParams, Scheduler,
+    SchedulerConfig, SeqChunk, generate, generate_batch, load_f32,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::CudaBackend;
 use attunellm_loader::WeightFile;
-use attunellm_model::{KvLayout, Llama, LlamaConfig};
+use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
@@ -34,23 +34,29 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn tiny<B: attunellm_core::Backend>(backend: B, layout: KvLayout) -> Llama<B> {
+    tiny_as(backend, layout, Precision::default())
+}
+
+fn tiny_as<B: attunellm_core::Backend>(
+    backend: B,
+    layout: KvLayout,
+    precision: Precision,
+) -> Llama<B> {
     let config = LlamaConfig::from_json(
         &std::fs::read_to_string(fixture("tiny_llama/config.json")).unwrap(),
     )
     .unwrap();
     let file = WeightFile::open(fixture("tiny_llama/model.safetensors")).unwrap();
-    Llama::load(
-        backend,
-        &file,
-        &DequantRegistry::with_defaults(),
-        config,
-        layout,
-    )
-    .unwrap()
+    let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+    Llama::with_precision(backend, config, &weights, layout, precision).unwrap()
+}
+
+fn gpu_backend() -> CudaBackend {
+    CudaBackend::new().expect("a CUDA GPU")
 }
 
 fn gpu(layout: KvLayout) -> Llama<CudaBackend> {
-    tiny(CudaBackend::new().expect("a CUDA GPU"), layout)
+    tiny(gpu_backend(), layout)
 }
 
 fn reference() -> (Vec<u32>, Vec<u32>, Vec<f32>) {
@@ -289,5 +295,105 @@ fn every_attention_kernel_gives_the_cpu_logits_and_tokens() {
         let tokens = generate_batch(&mut batched, &prompts, 12, &[]).unwrap();
         assert_eq!(tokens, expected_tokens, "{kernel:?}");
         println!("{kernel:?}: logits and tokens match the CPU");
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn f16_on_the_gpu_matches_f16_on_the_cpu() {
+    // The CPU stores f16 by rounding; the GPU stores real halves. Both then
+    // compute in f32, so up to 4 rows a step they agree as closely as f32
+    // runs do. Steps of more rows also round the activations to half for the
+    // tensor cores, which moves logits by about a thousandth of their size.
+    let half = Precision::all(Dtype::F16);
+    let (input_ids, _, _) = reference();
+    let mut on_gpu = tiny_as(gpu_backend(), KvLayout::for_batch(1, 64, 4), half);
+    let mut on_cpu = tiny_as(CpuBackend, KvLayout::for_batch(1, 64, 4), half);
+    for (pos, &token) in input_ids.iter().enumerate() {
+        let expected = on_cpu.forward(token, pos).unwrap().to_vec();
+        let diff = max_difference(on_gpu.forward(token, pos).unwrap(), &expected);
+        assert!(
+            diff < TOLERANCE,
+            "position {pos}: largest difference {diff}"
+        );
+    }
+    // Three sequences decoding together (3 rows), then a 10-row prompt chunk
+    // next to one of them.
+    let prompts: [&[u32]; 3] = [&[1, 5, 9, 13, 17, 21], &[2, 4, 6, 8], &[90, 80, 70, 60, 50]];
+    let pages: [&[u32]; 3] = [&[7, 2, 11], &[0], &[5, 9]];
+    let layout = KvLayout {
+        page_size: 4,
+        pages: 12,
+        max_batch: 3,
+        max_tokens: 16,
+        max_context: 64,
+    };
+    let mut on_gpu = tiny_as(gpu_backend(), layout, half);
+    let mut on_cpu = tiny_as(CpuBackend, layout, half);
+    for pos in 0..4 {
+        let batch: Vec<SeqChunk> = (0..3)
+            .map(|s| SeqChunk {
+                tokens: &prompts[s][pos..pos + 1],
+                pos,
+                pages: pages[s],
+            })
+            .collect();
+        let expected = on_cpu.step_logits(&batch).unwrap().to_vec();
+        let diff = max_difference(on_gpu.step_logits(&batch).unwrap(), &expected);
+        assert!(
+            diff < TOLERANCE,
+            "decode at {pos}: largest difference {diff}"
+        );
+    }
+    let long: Vec<u32> = (0..10).map(|i| (i * 9 + 3) % 96).collect();
+    let chunks = [
+        SeqChunk {
+            tokens: &long,
+            pos: 0,
+            pages: &[3, 4, 6],
+        },
+        SeqChunk {
+            tokens: &prompts[0][4..5],
+            pos: 4,
+            pages: pages[0],
+        },
+    ];
+    let expected = on_cpu.step_logits(&chunks).unwrap().to_vec();
+    let got = on_gpu.step_logits(&chunks).unwrap().to_vec();
+    let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let diff = max_difference(&got, &expected);
+    println!("f16 10-row chunk: largest difference {diff} of logits up to {scale}");
+    assert!(diff < 2e-2 * scale.max(1.0), "a 10-row chunk: {diff}");
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn decode_graphs_give_the_same_tokens_as_kernel_by_kernel() {
+    let prompts: Vec<Vec<u32>> = (0..9u32)
+        .map(|i| (0..(i % 4 + 1)).map(|j| (i * 7 + j * 3) % 96).collect())
+        .collect();
+    for precision in [Precision::default(), Precision::all(Dtype::F16)] {
+        for kernel in AttentionKernel::ALL {
+            let layout = KvLayout::for_batch(4, 32, 4);
+            let mut plain = tiny_as(gpu_backend(), layout, precision);
+            plain.set_graphs(false);
+            plain.set_attention_plan(AttentionPlan::only(kernel));
+            let expected = generate_batch(&mut plain, &prompts, 12, &[]).unwrap();
+            assert_eq!(plain.recorded_graphs(), 0);
+            let mut graphed = tiny_as(gpu_backend(), layout, precision);
+            graphed.set_attention_plan(AttentionPlan::only(kernel));
+            let got = generate_batch(&mut graphed, &prompts, 12, &[]).unwrap();
+            assert!(graphed.graphs_enabled());
+            assert!(
+                graphed.recorded_graphs() > 0,
+                "{kernel:?}: nothing recorded"
+            );
+            assert_eq!(got, expected, "{} {kernel:?}", precision.name());
+            println!(
+                "{} {kernel:?}: {} decode graphs, same tokens",
+                precision.name(),
+                graphed.recorded_graphs()
+            );
+        }
     }
 }

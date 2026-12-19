@@ -3,7 +3,7 @@
 //! Every function returns 0 or an error code; `check` turns that into a
 //! `Result`. Sizes are counts of values.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 
 use attunellm_core::BackendError;
 
@@ -12,7 +12,8 @@ unsafe extern "C" {
     pub fn atl_device_name(host_buf: *mut c_char, len: usize) -> i32;
     pub fn atl_init() -> i32;
 
-    pub fn atl_alloc(out: *mut *mut f32, n: usize) -> i32;
+    pub fn atl_alloc_bytes(out: *mut *mut c_void, bytes: usize) -> i32;
+    pub fn atl_upload_bytes(dst: *mut c_void, host_src: *const c_void, bytes: usize) -> i32;
     pub fn atl_free(p: *mut f32) -> i32;
     pub fn atl_upload(dst: *mut f32, host_src: *const f32, n: usize) -> i32;
     pub fn atl_download(host_dst: *mut f32, src: *const f32, n: usize) -> i32;
@@ -22,6 +23,27 @@ unsafe extern "C" {
     pub fn atl_upload_indices(dst: *mut u32, host_src: *const u32, n: usize) -> i32;
     pub fn atl_download_indices(host_dst: *mut u32, src: *const u32, n: usize) -> i32;
     pub fn atl_synchronize() -> i32;
+    pub fn atl_graph_begin() -> i32;
+    pub fn atl_graph_end(out: *mut *mut c_void) -> i32;
+    pub fn atl_graph_launch(exec: *mut c_void) -> i32;
+    pub fn atl_graph_free(exec: *mut c_void) -> i32;
+    pub fn atl_matmul_w16(
+        w: *const c_void,
+        x: *const f32,
+        out: *mut f32,
+        rows: i32,
+        cols: i32,
+        outs: i32,
+    ) -> i32;
+    pub fn atl_add_rms_norm(
+        x: *mut f32,
+        y: *const f32,
+        weight: *const f32,
+        eps: f32,
+        out: *mut f32,
+        n: i32,
+        rows: i32,
+    ) -> i32;
 
     pub fn atl_gather_rows(
         table: *const f32,
@@ -62,14 +84,15 @@ unsafe extern "C" {
         kv_dim: i32,
         slots: *const u32,
         rows: i32,
-        k_cache: *mut f32,
-        v_cache: *mut f32,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        kv_half: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_paged_attention(
         q: *const f32,
-        k_cache: *const f32,
-        v_cache: *const f32,
+        k_cache: *const c_void,
+        v_cache: *const c_void,
         page_table: *const u32,
         seq_lens: *const u32,
         tiles: *const u32,
@@ -85,6 +108,7 @@ unsafe extern "C" {
         splits: i32,
         n_tiles: i32,
         tile_rows: i32,
+        kv_half: i32,
     ) -> i32;
     pub fn atl_argmax_rows(logits: *const f32, vocab: i32, rows: i32, out: *mut u32) -> i32;
 }

@@ -31,6 +31,8 @@ int atl_device_name(char* host_buf, size_t len);
 int atl_init(void);  // creates the cuBLAS handle; call once, before any matmul
 
 // Memory.
+int atl_alloc_bytes(void** out, size_t bytes);  // zeroed
+int atl_upload_bytes(void* dst, const void* host_src, size_t bytes);
 int atl_alloc(float** out, size_t n);  // n zeroed floats
 int atl_free(float* p);
 int atl_upload(float* dst, const float* host_src, size_t n);
@@ -42,25 +44,37 @@ int atl_upload_indices(unsigned int* dst, const unsigned int* host_src, size_t n
 int atl_download_indices(unsigned int* host_dst, const unsigned int* src, size_t n);
 int atl_synchronize(void);
 
+// CUDA graphs on the engine's stream: record, then replay with one launch.
+int atl_graph_begin(void);
+int atl_graph_end(void** out);
+int atl_graph_launch(void* exec);
+int atl_graph_free(void* exec);
+
 // Operations: the same arithmetic as attunellm-cpu's batched kernels.
 int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, int rows,
                     float* out);
 int atl_rms_norm(const float* x, const float* weight, float eps, float* out, int n, int rows);
 int atl_matmul(const float* w, const float* x, float* out, int rows, int cols, int outs);
+// The same with half-precision weights (`w` holds outs × cols halves).
+int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols, int outs);
+// x += y, then out = RMSNorm(x), for `rows` rows of n.
+int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, float* out, int n,
+                     int rows);
 int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions, int rows,
              float theta);
 int atl_silu_mul(const float* gate, const float* up, float* out, int n);
 int atl_add_in_place(float* x, const float* y, int n);
+// The caches hold floats, or halves when kv_half is 1.
 int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int* slots,
-                 int rows, float* k_cache, float* v_cache);
+                 int rows, void* k_cache, void* v_cache, int kv_half);
 // Attention kernels: 0 reference, 1 grouped, 2 split-KV, 3 tiled. `tiles` holds
 // n_tiles (first row, rows) pairs for the tiled kernel; `splits` and `tile_rows`
 // come from the core's PagedAttention::splits and ::tile_rows.
-int atl_paged_attention(const float* q, const float* k_cache, const float* v_cache,
+int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache,
                         const unsigned int* page_table, const unsigned int* seq_lens,
                         const unsigned int* tiles, float* scores, float* out, int n_heads,
                         int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
-                        int kernel, int splits, int n_tiles, int tile_rows);
+                        int kernel, int splits, int n_tiles, int tile_rows, int kv_half);
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
 
 #ifdef __cplusplus

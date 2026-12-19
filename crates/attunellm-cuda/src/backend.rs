@@ -11,13 +11,15 @@ use attunellm_core::backend::{
     check_rope, check_rows, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, PagedAttention,
+    AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, PagedAttention,
+    f32_to_f16,
 };
 
-use crate::buffer::{CudaBuffer, CudaIndices};
+use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
 use crate::ffi::{self, check, int};
 
 /// The current CUDA device.
+#[derive(Clone, Debug)]
 pub struct CudaBackend {
     name: String,
 }
@@ -44,9 +46,47 @@ impl CudaBackend {
     }
 }
 
+/// Every buffer must hold `f32` values: only matmul weights and the KV cache
+/// may be stored otherwise, and kernels reading floats from a half buffer
+/// would read past its end.
+fn f32s(op: &'static str, bufs: &[&CudaBuffer]) -> Result<(), BackendError> {
+    match bufs.iter().find(|b| b.dtype() != Dtype::F32) {
+        Some(b) => Err(BackendError::Shape {
+            op,
+            detail: format!(
+                "a buffer stored as {} where f32 is needed",
+                b.dtype().name()
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Both caches must be stored as `dtype`, which the kernel is told.
+fn caches_are(
+    op: &'static str,
+    dtype: Dtype,
+    k: &CudaBuffer,
+    v: &CudaBuffer,
+) -> Result<i32, BackendError> {
+    if k.dtype() != dtype || v.dtype() != dtype {
+        return Err(BackendError::Shape {
+            op,
+            detail: format!(
+                "the caches are stored as {} and {}, not {}",
+                k.dtype().name(),
+                v.dtype().name(),
+                dtype.name()
+            ),
+        });
+    }
+    Ok((dtype == Dtype::F16) as i32)
+}
+
 impl Backend for CudaBackend {
     type Buffer = CudaBuffer;
     type Indices = CudaIndices;
+    type Graph = CudaGraph;
 
     fn name(&self) -> String {
         self.name.clone()
@@ -57,7 +97,45 @@ impl Backend for CudaBackend {
     }
 
     fn alloc(&self, len: usize) -> Result<CudaBuffer, BackendError> {
-        CudaBuffer::alloc(len)
+        CudaBuffer::alloc(len, Dtype::F32)
+    }
+
+    fn dtypes(&self) -> Vec<Dtype> {
+        vec![Dtype::F32, Dtype::F16]
+    }
+
+    fn alloc_as(&self, len: usize, dtype: Dtype) -> Result<CudaBuffer, BackendError> {
+        CudaBuffer::alloc(len, dtype)
+    }
+
+    fn upload_as(&self, data: &[f32], dtype: Dtype) -> Result<CudaBuffer, BackendError> {
+        if dtype == Dtype::F32 {
+            return self.upload(data);
+        }
+        let halves: Vec<u16> = data.iter().map(|&x| f32_to_f16(x)).collect();
+        let mut buf = CudaBuffer::alloc(data.len(), Dtype::F16)?;
+        let bytes = std::mem::size_of_val(halves.as_slice());
+        // SAFETY: `buf` holds data.len() halves, the bytes of `halves`.
+        check(unsafe { ffi::atl_upload_bytes(buf.raw_mut(), halves.as_ptr().cast(), bytes) })?;
+        Ok(buf)
+    }
+
+    fn begin_capture(&self) -> Result<bool, BackendError> {
+        // SAFETY: no arguments; starts recording the engine's stream.
+        check(unsafe { ffi::atl_graph_begin() })?;
+        Ok(true)
+    }
+
+    fn end_capture(&self) -> Result<CudaGraph, BackendError> {
+        let mut exec = std::ptr::null_mut();
+        // SAFETY: atl_graph_end writes one graph handle through `&mut exec`.
+        check(unsafe { ffi::atl_graph_end(&mut exec) })?;
+        Ok(CudaGraph::new(exec))
+    }
+
+    fn launch_graph(&self, graph: &CudaGraph) -> Result<(), BackendError> {
+        // SAFETY: the handle came from atl_graph_end and lives as long as `graph`.
+        check(unsafe { ffi::atl_graph_launch(graph.exec()) })
     }
 
     fn alloc_indices(&self, capacity: usize) -> Result<CudaIndices, BackendError> {
@@ -65,7 +143,7 @@ impl Backend for CudaBackend {
     }
 
     fn upload(&self, data: &[f32]) -> Result<CudaBuffer, BackendError> {
-        let mut buf = CudaBuffer::alloc(data.len())?;
+        let mut buf = CudaBuffer::alloc(data.len(), Dtype::F32)?;
         // SAFETY: `buf` holds data.len() floats, and `data` is a valid host slice.
         check(unsafe { ffi::atl_upload(buf.as_mut_ptr(), data.as_ptr(), data.len()) })?;
         Ok(buf)
@@ -73,6 +151,7 @@ impl Backend for CudaBackend {
 
     fn download(&self, buf: &CudaBuffer, out: &mut [f32]) -> Result<(), BackendError> {
         check_rows("download", 1, out.len(), &[buf.len()])?;
+        f32s("download", &[buf])?;
         // SAFETY: `buf` holds at least out.len() floats (checked above).
         check(unsafe { ffi::atl_download(out.as_mut_ptr(), buf.as_ptr(), out.len()) })
     }
@@ -110,6 +189,7 @@ impl Backend for CudaBackend {
         len: usize,
     ) -> Result<(), BackendError> {
         check_copy(src.len(), src_at, dst.len(), dst_at, len)?;
+        f32s("copy", &[src, dst])?;
         if len == 0 {
             return Ok(());
         }
@@ -130,6 +210,7 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
         check_gather(table.len(), row_len, ids.count(), ids.limit(), out.len())?;
+        f32s("gather_rows", &[table, out])?;
         let op = "gather_rows";
         let (len, rows) = (int(op, row_len)?, int(op, ids.count())?);
         int(op, ids.count() * row_len)?; // the kernel's value count fits an int
@@ -149,10 +230,39 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
         check_rows("rms_norm", rows, weight.len(), &[x.len(), out.len()])?;
+        f32s("rms_norm", &[x, weight, out])?;
         let (n, rows) = (int("rms_norm", weight.len())?, int("rms_norm", rows)?);
         // SAFETY: `x` and `out` hold `rows` rows of `n` floats (checked above).
         check(unsafe {
             ffi::atl_rms_norm(x.as_ptr(), weight.as_ptr(), eps, out.as_mut_ptr(), n, rows)
+        })
+    }
+
+    fn add_rms_norm(
+        &self,
+        x: &mut CudaBuffer,
+        y: &CudaBuffer,
+        weight: &CudaBuffer,
+        eps: f32,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "add_rms_norm";
+        check_rows(op, rows, weight.len(), &[x.len(), y.len(), out.len()])?;
+        f32s(op, &[x, y, weight, out])?;
+        let (n, r) = (int(op, weight.len())?, int(op, rows)?);
+        // SAFETY: `x`, `y` and `out` hold `rows` rows of `n` floats (checked
+        // above); `x` and `out` are distinct buffers, as `&mut` proves.
+        check(unsafe {
+            ffi::atl_add_rms_norm(
+                x.as_mut_ptr(),
+                y.as_ptr(),
+                weight.as_ptr(),
+                eps,
+                out.as_mut_ptr(),
+                n,
+                r,
+            )
         })
     }
 
@@ -166,10 +276,22 @@ impl Backend for CudaBackend {
     ) -> Result<(), BackendError> {
         let outs = check_matmul(w.len(), x.len(), out.len(), rows, cols)?;
         let op = "matmul";
+        f32s(op, &[x, out])?;
         let (r, c, o) = (int(op, rows)?, int(op, cols)?, int(op, outs)?);
-        // SAFETY: `w` holds outs × cols floats, `x` rows × cols and `out`
-        // rows × outs (checked above).
-        check(unsafe { ffi::atl_matmul(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), r, c, o) })
+        match w.dtype() {
+            // SAFETY: `w` holds outs × cols floats, `x` rows × cols and `out`
+            // rows × outs (checked above).
+            Dtype::F32 => {
+                check(unsafe { ffi::atl_matmul(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), r, c, o) })
+            }
+            Dtype::F16 => {
+                int(op, rows * cols)?; // the activations it rounds to half
+                // SAFETY: as above, with `w` holding outs × cols halves.
+                check(unsafe {
+                    ffi::atl_matmul_w16(w.raw(), x.as_ptr(), out.as_mut_ptr(), r, c, o)
+                })
+            }
+        }
     }
 
     fn rope(
@@ -182,6 +304,7 @@ impl Backend for CudaBackend {
     ) -> Result<(), BackendError> {
         let rows = positions.count();
         check_rope(x.len(), n_heads, head_dim, rows)?;
+        f32s("rope", &[x])?;
         let op = "rope";
         int(op, rows * n_heads * head_dim)?; // the kernel's thread count fits an int
         let (heads, dim, r) = (int(op, n_heads)?, int(op, head_dim)?, int(op, rows)?);
@@ -197,6 +320,7 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
         check_rows("silu_mul", 1, n, &[gate.len(), up.len(), out.len()])?;
+        f32s("silu_mul", &[gate, up, out])?;
         let n = int("silu_mul", n)?;
         // SAFETY: the three buffers hold at least `n` floats each (checked above).
         check(unsafe { ffi::atl_silu_mul(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n) })
@@ -209,6 +333,7 @@ impl Backend for CudaBackend {
         n: usize,
     ) -> Result<(), BackendError> {
         check_rows("add_in_place", 1, n, &[x.len(), y.len()])?;
+        f32s("add_in_place", &[x, y])?;
         let n = int("add_in_place", n)?;
         // SAFETY: both buffers hold at least `n` floats (checked above).
         check(unsafe { ffi::atl_add_in_place(x.as_mut_ptr(), y.as_ptr(), n) })
@@ -222,8 +347,11 @@ impl Backend for CudaBackend {
         slots: &CudaIndices,
         k_cache: &mut CudaBuffer,
         v_cache: &mut CudaBuffer,
+        cache_dtype: Dtype,
     ) -> Result<(), BackendError> {
         let rows = slots.count();
+        let half = caches_are("write_kv", cache_dtype, k_cache, v_cache)?;
+        f32s("write_kv", &[k, v])?;
         check_write_kv(
             k.len(),
             v.len(),
@@ -245,8 +373,9 @@ impl Backend for CudaBackend {
                 dim,
                 slots.as_ptr(),
                 r,
-                k_cache.as_mut_ptr(),
-                v_cache.as_mut_ptr(),
+                k_cache.raw_mut(),
+                v_cache.raw_mut(),
+                half,
             )
         })
     }
@@ -264,6 +393,8 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
         let batch = seq_lens.count();
+        let half = caches_are("paged_attention", p.kv_dtype, k_cache, v_cache)?;
+        f32s("paged_attention", &[q, scores, out])?;
         check_paged_attention(
             q.len(),
             k_cache.len(),
@@ -299,8 +430,8 @@ impl Backend for CudaBackend {
         check(unsafe {
             ffi::atl_paged_attention(
                 q.as_ptr(),
-                k_cache.as_ptr(),
-                v_cache.as_ptr(),
+                k_cache.raw(),
+                v_cache.raw(),
                 page_table.as_ptr(),
                 seq_lens.as_ptr(),
                 tiles.as_ptr(),
@@ -316,6 +447,7 @@ impl Backend for CudaBackend {
                 splits,
                 n_tiles,
                 tile_rows,
+                half,
             )
         })
     }
@@ -328,6 +460,7 @@ impl Backend for CudaBackend {
         out: &mut CudaIndices,
     ) -> Result<(), BackendError> {
         let limit = check_argmax(logits.len(), vocab, rows, out.capacity())?;
+        f32s("argmax_rows", &[logits])?;
         let op = "argmax_rows";
         let (v, r) = (int(op, vocab)?, int(op, rows)?);
         // SAFETY: `logits` holds `rows` rows of `vocab` and `out` has room for

@@ -3,10 +3,22 @@
 #ifndef ATTUNELLM_COMMON_CUH
 #define ATTUNELLM_COMMON_CUH
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 
 #include "attunellm.h"
+
+// Every kernel and copy runs on this one stream (created by atl_init), so a
+// whole step can be recorded as a CUDA graph and replayed. Before atl_init it
+// is 0, the default stream.
+extern cudaStream_t g_stream;
+
+// Reading and writing a value stored as float or half, as float.
+__device__ inline float ld(const float* p) { return *p; }
+__device__ inline float ld(const __half* p) { return __half2float(*p); }
+__device__ inline void st(float* p, float v) { *p = v; }
+__device__ inline void st(__half* p, float v) { *p = __float2half_rn(v); }
 
 // Threads per block for every kernel: 8 warps.
 constexpr int BLOCK = 256;
