@@ -51,8 +51,9 @@ fn model_dir() -> String {
 }
 
 /// Every reference prompt at once, three times over, at most four in a step,
-/// in chunks, with too few KV pages: the batch fills, shrinks, refills and
-/// preempts, and every request must still get exactly transformers' tokens.
+/// in chunks, with too few KV pages: the batch fills, shrinks, refills,
+/// preempts and reuses cached prefix pages, and every request must still get
+/// exactly transformers' tokens.
 fn check_batch(device: Device) {
     let reference = reference();
     let items = reference["items"].as_array().unwrap();
@@ -72,6 +73,7 @@ fn check_batch(device: Device) {
         max_tokens: 8,
         page_size: 4,
         kv_pages: Some(24),
+        ..Limits::default()
     };
     let mut engine = Engine::open(model_dir(), limits, device).unwrap();
     let options = GenOptions {
@@ -80,13 +82,17 @@ fn check_batch(device: Device) {
     };
     let done = engine.complete_batch(&prompts, &options).unwrap();
     println!(
-        "{} requests: {:.1} tokens/s on {}, {} preemptions",
+        "{} requests: {:.1} tokens/s on {}, {} preemptions, {} of {} prompt tokens from the cache",
         prompts.len(),
         done.report.tokens_per_second,
         engine.device(),
-        done.report.preemptions
+        done.report.preemptions,
+        done.report.cached_tokens,
+        done.report.prompt_tokens
     );
     assert!(done.report.preemptions > 0);
+    // Each prompt comes 3 times; with pages of 4, the repeats reuse cached pages.
+    assert!(done.report.cached_tokens > 0);
     for (n, c) in done.completions.iter().enumerate() {
         let item = &items[n % items.len()];
         assert_eq!(c.ids, ids(&item["generated_ids"]), "request {n}");

@@ -14,7 +14,7 @@
 use std::process::ExitCode;
 
 use attunellm_cli::{BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec};
-use attunellm_core::{Percentiles, SamplingParams};
+use attunellm_core::{Percentiles, Policy, SamplingParams};
 
 const USAGE: &str = "\
 usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
@@ -34,6 +34,10 @@ options:
   --max-context N        most tokens per sequence (default 2048)
   --page-size N          tokens per KV cache page (default 16)
   --kv-pages N           KV cache pages (default: max-batch full sequences)
+  --no-prefix-cache      compute every prompt in full, keeping no pages for reuse
+  --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
+                         the default) or first come, first served
+  --shared-prefix TEXT   put TEXT before every prompt (a system prompt)
   --temperature T        0 is greedy (default 0)
   --top-k N              keep the N most likely tokens (default: all)
   --top-p P              keep the most likely tokens up to probability P (default 1)
@@ -73,6 +77,9 @@ struct Args {
     max_context: usize,
     page_size: usize,
     kv_pages: Option<usize>,
+    prefix_cache: bool,
+    policy: Policy,
+    shared_prefix: String,
     sampling: SamplingParams,
     ignore_eos: bool,
     json: bool,
@@ -110,6 +117,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         max_context: 2048,
         page_size: 16,
         kv_pages: None,
+        prefix_cache: true,
+        policy: Policy::LongestPrefix,
+        shared_prefix: String::new(),
         sampling: SamplingParams::default(),
         ignore_eos: false,
         json: false,
@@ -145,6 +155,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--max-context" => a.max_context = number(&arg, args.next())?,
             "--page-size" => a.page_size = number(&arg, args.next())?,
             "--kv-pages" => a.kv_pages = Some(number(&arg, args.next())?),
+            "--no-prefix-cache" => a.prefix_cache = false,
+            "--policy" => {
+                a.policy = match args.next().as_deref() {
+                    Some("lpm") => Policy::LongestPrefix,
+                    Some("fcfs") => Policy::Fcfs,
+                    _ => return Err("--policy needs lpm or fcfs".to_string()),
+                }
+            }
+            "--shared-prefix" => {
+                a.shared_prefix = args.next().ok_or("--shared-prefix needs text")?;
+            }
             "--temperature" => s.temperature = real(&arg, args.next())? as f32,
             "--top-k" => s.top_k = number(&arg, args.next())?,
             "--top-p" => s.top_p = real(&arg, args.next())? as f32,
@@ -174,6 +195,14 @@ fn requests(prompts: &[String], users: usize) -> Vec<String> {
     prompts.iter().cycle().take(users).cloned().collect()
 }
 
+/// The prompts with the shared prefix in front.
+fn prompts(a: &Args) -> Vec<String> {
+    a.prompts
+        .iter()
+        .map(|p| format!("{}{p}", a.shared_prefix))
+        .collect()
+}
+
 /// Batch sizes 1, 2, 4, … up to and including `max`.
 fn batch_sizes(max: usize) -> Vec<usize> {
     let mut sizes: Vec<usize> = std::iter::successors(Some(1), |&b| Some(b * 2))
@@ -197,6 +226,8 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         max_tokens: a.max_tokens,
         page_size: a.page_size,
         kv_pages: a.kv_pages,
+        prefix_cache: a.prefix_cache,
+        policy: a.policy,
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
     if a.max_batch == Some(BatchChoice::Auto) {
@@ -224,7 +255,7 @@ fn options(a: &Args) -> GenOptions {
 }
 
 fn generate(a: &Args) -> Result<(), EngineError> {
-    let requests = requests(&a.prompts, a.users.unwrap_or(a.prompts.len()));
+    let requests = requests(&prompts(a), a.users.unwrap_or(a.prompts.len()));
     let mut engine = open(a, requests.len())?;
     let done = engine.complete_batch(&requests, &options(a))?;
     report(a, &engine, &requests, &done);
@@ -238,8 +269,9 @@ fn bench(a: &Args) -> Result<(), EngineError> {
         rate: a.rate,
         seed: a.sampling.seed,
     };
-    let done = engine.serve_load(&a.prompts, &load, &options(a))?;
-    let requests = requests(&a.prompts, a.requests);
+    let prompts = prompts(a);
+    let done = engine.serve_load(&prompts, &load, &options(a))?;
+    let requests = requests(&prompts, a.requests);
     report(a, &engine, &requests, &done);
     Ok(())
 }
@@ -255,7 +287,7 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
             let line = serde_json::json!({
                 "prompt": prompt, "ids": c.ids, "text": c.text,
                 "arrival": s.arrival, "ttft": s.ttft(), "tpot": s.tpot(), "latency": s.latency(),
-                "preemptions": s.preemptions,
+                "preemptions": s.preemptions, "cached_tokens": s.cached_tokens,
             });
             println!("{line}");
         }
@@ -271,6 +303,11 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
             "tpot_ms": ms(&r.tpot),
             "latency_ms": ms(&r.latency),
             "preemptions": r.preemptions,
+            "prompt_tokens": r.prompt_tokens,
+            "cached_tokens": r.cached_tokens,
+            "cache_hit_rate": r.cache_hit_rate(),
+            "prefix_cache": a.prefix_cache,
+            "policy": format!("{:?}", a.policy),
         });
         println!("{summary}");
     } else if a.command == Command::Generate {
@@ -295,6 +332,12 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
         r.tpot.p99 * 1e3,
         r.preemptions
     );
+    eprintln!(
+        "prefix cache: {} of {} prompt tokens reused ({:.1}%)",
+        r.cached_tokens,
+        r.prompt_tokens,
+        r.cache_hit_rate() * 100.0
+    );
 }
 
 fn calibrate(a: &Args) -> Result<(), EngineError> {
@@ -308,6 +351,7 @@ fn calibrate(a: &Args) -> Result<(), EngineError> {
         max_tokens: a.max_tokens,
         page_size: a.page_size,
         kv_pages: None,
+        ..Limits::default()
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
     let c = engine.calibrate(&batch_sizes(max_batch), a.context, a.steps)?;
@@ -391,6 +435,18 @@ mod tests {
         assert_eq!(a.max_tokens, 64);
         let s = a.sampling;
         assert_eq!((s.temperature, s.top_k, s.top_p, s.seed), (0.7, 40, 0.9, 3));
+    }
+
+    #[test]
+    fn reads_the_prefix_cache_options() {
+        let a = args("--model-dir m --prompt b --shared-prefix a --no-prefix-cache --policy fcfs")
+            .unwrap();
+        assert!(!a.prefix_cache);
+        assert_eq!(a.policy, Policy::Fcfs);
+        assert_eq!(prompts(&a), ["ab"]);
+        let d = args("--model-dir m --prompt b").unwrap();
+        assert!(d.prefix_cache && d.policy == Policy::LongestPrefix);
+        assert!(args("--model-dir m --prompt b --policy random").is_err());
     }
 
     #[test]

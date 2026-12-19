@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use attunellm_core::{
     Arrival, Backend, BackendError, BatchLanguageModel, GenerateError, LanguageModel, LineFit,
-    LoadReport, Request, RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock,
-    TextTokenizer, TokenizerError, WeightError, fit_line, generate, measure_steps,
+    LoadReport, Policy, Request, RequestStats, SamplingParams, SchedulerConfig, StepModel,
+    SystemClock, TextTokenizer, TokenizerError, WeightError, fit_line, generate, measure_steps,
     poisson_arrivals, serve,
 };
 use attunellm_cpu::CpuBackend;
@@ -66,7 +66,8 @@ impl std::str::FromStr for Device {
 /// How much the engine holds. The KV cache is in pages of `page_size`
 /// tokens: `kv_pages` of them, or by default enough for `max_batch`
 /// sequences of `max_context` tokens each. A step feeds at most `max_tokens`
-/// tokens (at least one per sequence).
+/// tokens (at least one per sequence). Pages are kept for reuse when
+/// `prefix_cache` is on, and waiting requests join in `policy` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_context: usize,
@@ -74,10 +75,13 @@ pub struct Limits {
     pub max_tokens: usize,
     pub page_size: usize,
     pub kv_pages: Option<usize>,
+    pub prefix_cache: bool,
+    pub policy: Policy,
 }
 
 impl Default for Limits {
-    /// One sequence of 2,048 tokens, in pages of 16, steps of 256 tokens.
+    /// One sequence of 2,048 tokens, in pages of 16, steps of 256 tokens,
+    /// with the prefix cache on and the longest cached prefix first.
     fn default() -> Self {
         Self {
             max_context: 2048,
@@ -85,6 +89,8 @@ impl Default for Limits {
             max_tokens: 256,
             page_size: 16,
             kv_pages: None,
+            prefix_cache: true,
+            policy: Policy::LongestPrefix,
         }
     }
 }
@@ -341,6 +347,8 @@ impl Engine {
             .collect();
         let config = SchedulerConfig {
             max_batch: self.batch,
+            prefix_cache: self.limits.prefix_cache,
+            policy: self.limits.policy,
             ..SchedulerConfig::for_model(self.model.as_ref())
         };
         let stats = serve(
@@ -430,6 +438,7 @@ mod tests {
             max_tokens: 64,
             page_size: 16,
             kv_pages: None,
+            ..Limits::default()
         };
         let layout = limits.layout();
         assert_eq!((layout.pages, layout.max_tokens), (300 * 7, 300));
