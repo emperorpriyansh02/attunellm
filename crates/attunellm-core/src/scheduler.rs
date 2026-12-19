@@ -209,15 +209,59 @@ impl Scheduler {
     /// prompts being read in, then new requests, within the token budget and
     /// the KV pages, preempting the newest sequence when pages run out.
     fn schedule(&mut self) {
-        todo!(
-            "step 4: decodes first, then prompt chunks, then new requests; preempt when pages run out"
-        )
+        let c = self.config;
+        self.plan.clear();
+        let decoding = self.running.iter().filter(|s| s.remaining() == 1).count();
+        let mut prefill_budget = c.max_tokens.saturating_sub(decoding);
+        let mut i = 0;
+        while i < self.running.len() {
+            let remaining = self.running[i].remaining();
+            let n = if remaining == 1 {
+                1
+            } else {
+                remaining.min(prefill_budget)
+            };
+            if n == 0 {
+                i += 1;
+                continue;
+            }
+            if self.running[i].reserve(n, c.page_size, &mut self.pool) {
+                if remaining > 1 {
+                    prefill_budget -= n;
+                }
+                self.plan.push((i, n));
+                i += 1;
+            } else {
+                // Preempt the newest; if that is this one, it waits too.
+                self.preempt_last();
+            }
+        }
+        // New requests, in arrival order, while there is room.
+        let mut budget = c.max_tokens - self.plan.iter().map(|p| p.1).sum::<usize>();
+        while self.running.len() < c.max_batch && budget > 0 {
+            let Some(mut s) = self.waiting.pop_front() else {
+                break;
+            };
+            let n = s.remaining().min(budget);
+            if !s.reserve(n, c.page_size, &mut self.pool) {
+                self.waiting.push_front(s);
+                break;
+            }
+            budget -= n;
+            self.plan.push((self.running.len(), n));
+            self.running.push(s);
+        }
     }
 
     /// Moves the newest running sequence back to the front of the queue and
     /// frees its pages. It will be computed again from its tokens.
     fn preempt_last(&mut self) {
-        todo!("step 4: the newest running sequence back to the front of the queue")
+        if let Some(mut s) = self.running.pop(){
+            s.pages.release(&mut self.pool);
+            s.computed = 0;
+            s.preemptions += 1;
+            self.waiting.push_front(s);
+        }
     }
 
     /// Runs the planned chunks and leaves one token per chunk in `next`.
