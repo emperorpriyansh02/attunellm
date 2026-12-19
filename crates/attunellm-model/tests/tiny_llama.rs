@@ -8,12 +8,12 @@
 use std::path::PathBuf;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Event, Request, SamplingParams, Scheduler, SchedulerConfig,
-    SeqChunk, generate, generate_batch, load_f32,
+    AttentionKernel, AttentionPlan, Dtype, Event, Precision, Request, SamplingParams, Scheduler,
+    SchedulerConfig, SeqChunk, generate, generate_batch, load_f32,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
-use attunellm_model::{KvLayout, Llama, LlamaConfig, ModelError};
+use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError};
 use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
@@ -29,19 +29,17 @@ fn tiny(max_context: usize) -> Llama<CpuBackend> {
 }
 
 fn tiny_with(layout: KvLayout) -> Llama<CpuBackend> {
+    tiny_as(layout, Precision::default())
+}
+
+fn tiny_as(layout: KvLayout, precision: Precision) -> Llama<CpuBackend> {
     let config = LlamaConfig::from_json(
         &std::fs::read_to_string(fixture("tiny_llama/config.json")).unwrap(),
     )
     .unwrap();
     let file = WeightFile::open(fixture("tiny_llama/model.safetensors")).unwrap();
-    Llama::load(
-        CpuBackend,
-        &file,
-        &DequantRegistry::with_defaults(),
-        config,
-        layout,
-    )
-    .unwrap()
+    let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+    Llama::with_precision(CpuBackend, config, &weights, layout, precision).unwrap()
 }
 
 struct Reference {
@@ -409,4 +407,51 @@ fn every_attention_plan_runs_and_gives_the_same_tokens() {
             "{kernel:?}"
         );
     }
+}
+
+#[test]
+fn f16_storage_stays_close_to_transformers() {
+    // Rounding the weights and the cache to f16 moves each logit by about a
+    // thousandth of its size; the arithmetic itself stays f32.
+    let r = reference();
+    for precision in [
+        Precision::all(Dtype::F16),
+        Precision {
+            weights: Dtype::F16,
+            kv_cache: Dtype::F32,
+        },
+        Precision {
+            weights: Dtype::F32,
+            kv_cache: Dtype::F16,
+        },
+    ] {
+        let mut model = tiny_as(KvLayout::for_batch(1, 64, 4), precision);
+        assert_eq!(model.precision(), precision);
+        for (pos, &token) in r.input_ids.iter().enumerate() {
+            let logits = model.forward(token, pos).unwrap();
+            let expected = &r.logits[pos * 96..(pos + 1) * 96];
+            let diff = max_difference(logits, expected);
+            assert!(
+                diff > 0.0 && diff < 2e-2,
+                "{}: position {pos}: largest difference {diff}",
+                precision.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn backends_without_graphs_run_every_step_kernel_by_kernel() {
+    let prompts: Vec<Vec<u32>> = vec![vec![1, 5, 9], vec![2, 4]];
+    let mut model = tiny_with(KvLayout::for_batch(2, 32, 4));
+    let expected = generate_batch(&mut model, &prompts, 8, &[]).unwrap();
+    // The CPU records no graphs: the first shape seen twice turns them off.
+    assert!(!model.graphs_enabled());
+    assert_eq!(model.recorded_graphs(), 0);
+    let mut off = tiny_with(KvLayout::for_batch(2, 32, 4));
+    off.set_graphs(false);
+    assert_eq!(
+        generate_batch(&mut off, &prompts, 8, &[]).unwrap(),
+        expected
+    );
 }

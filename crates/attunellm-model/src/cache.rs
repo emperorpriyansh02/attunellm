@@ -2,7 +2,7 @@
 //! pool of equal pages on the backend. Which page belongs to which sequence
 //! is decided outside (`attunellm_core::PagePool`); this only holds the memory.
 
-use attunellm_core::{Backend, BackendError};
+use attunellm_core::{Backend, BackendError, Dtype};
 
 /// How the KV cache is laid out, and the batch the model is sized for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +43,7 @@ pub struct PagedKvCache<B: Backend> {
     values: Vec<B::Buffer>,
     page_size: usize,
     pages: usize,
+    dtype: Dtype,
 }
 
 impl<B: Backend> PagedKvCache<B> {
@@ -54,19 +55,38 @@ impl<B: Backend> PagedKvCache<B> {
         page_size: usize,
         pages: usize,
     ) -> Result<Self, BackendError> {
+        Self::new_as(backend, n_layers, kv_dim, page_size, pages, Dtype::F32)
+    }
+
+    /// The same, storing every value as `dtype`: `f16` halves the memory, so
+    /// twice the pages fit.
+    pub fn new_as(
+        backend: &B,
+        n_layers: usize,
+        kv_dim: usize,
+        page_size: usize,
+        pages: usize,
+        dtype: Dtype,
+    ) -> Result<Self, BackendError> {
         let len = pages * page_size * kv_dim;
         let mut keys = Vec::with_capacity(n_layers);
         let mut values = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
-            keys.push(backend.alloc(len)?);
-            values.push(backend.alloc(len)?);
+            keys.push(backend.alloc_as(len, dtype)?);
+            values.push(backend.alloc_as(len, dtype)?);
         }
         Ok(Self {
             keys,
             values,
             page_size,
             pages,
+            dtype,
         })
+    }
+
+    /// How the values are stored.
+    pub fn dtype(&self) -> Dtype {
+        self.dtype
     }
 
     pub fn page_size(&self) -> usize {
@@ -104,6 +124,14 @@ mod tests {
         assert_eq!((cache.pages(), cache.slots()), (3, 12));
         let (k, v) = cache.layer(1);
         assert_eq!((k.len(), v.len()), (96, 96));
+        assert_eq!(cache.dtype(), Dtype::F32);
+    }
+
+    #[test]
+    fn a_half_cache_stores_halves() {
+        let cache = PagedKvCache::new_as(&CpuBackend, 1, 8, 4, 3, Dtype::F16).unwrap();
+        assert_eq!(cache.dtype(), Dtype::F16);
+        assert_eq!(cache.layer(0).0.len(), 96);
     }
 
     #[test]

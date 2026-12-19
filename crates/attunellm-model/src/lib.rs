@@ -16,4 +16,4 @@ pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
 pub use config::LlamaConfig;
 pub use error::ModelError;
 pub use llama::Llama;
-pub use weights::{LayerWeights, LlamaWeights};
+pub use weights::{LayerWeights, LlamaWeights, TensorKind};

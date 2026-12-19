@@ -5,20 +5,24 @@
 //! test). It also measures the device's step time against the batch size and
 //! can choose the batch size from it. It wires the adapters to the core's
 //! use cases; the `attunellm` command and the tests drive it.
+//!
+//! On a GPU the engine stores the model in `f16` when that is safe: by
+//! default it checks the `f16` model's logits against the `f32` model's on a
+//! few probe texts first, and keeps `f32` if they disagree.
 
 use std::path::Path;
 use std::time::Instant;
 
 use attunellm_core::{
-    Arrival, AttentionKernel, AttentionPlan, Backend, BackendError, BatchLanguageModel,
-    GenerateError, LanguageModel, LineFit, LoadReport, Policy, Request, RequestStats,
-    SamplingParams, SchedulerConfig, StepModel, SystemClock, TextTokenizer, TokenizerError,
-    TuneReport, TuneSpec, WeightError, fit_line, generate, measure_steps, poisson_arrivals, serve,
-    tune_attention,
+    Arrival, AttentionKernel, AttentionPlan, Backend, BackendError, BatchLanguageModel, Dtype,
+    GenerateError, LanguageModel, LineFit, LoadReport, Policy, Precision, PrecisionCheck, Request,
+    RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock, TextTokenizer,
+    TokenizerError, TuneReport, TuneSpec, WeightError, compare_logits, fit_line, generate,
+    logits_along, measure_steps, poisson_arrivals, serve, tune_attention,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
-use attunellm_model::{KvLayout, Llama, LlamaConfig, ModelError};
+use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError};
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
 
@@ -70,6 +74,8 @@ impl std::str::FromStr for Device {
 /// tokens (at least one per sequence). Pages are kept for reuse when
 /// `prefix_cache` is on, and waiting requests join in `policy` order.
 /// `attention` picks the attention kernels: measured at startup, or fixed.
+/// `precision` says how the model is stored, and `graphs` whether decode
+/// steps are replayed from device graphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_context: usize,
@@ -80,7 +86,63 @@ pub struct Limits {
     pub prefix_cache: bool,
     pub policy: Policy,
     pub attention: AttentionChoice,
+    pub precision: PrecisionChoice,
+    pub graphs: bool,
 }
+
+/// How the model is stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrecisionChoice {
+    /// On a GPU, `f16` weights and KV cache if they pass the check against
+    /// `f32`, else `f32`. On the CPU, `f32` (`f16` saves nothing there).
+    #[default]
+    Auto,
+    /// This precision, unchecked.
+    Fixed(Precision),
+}
+
+impl PrecisionChoice {
+    /// Auto is `f32` on the CPU: `f16` storage only adds rounding there.
+    pub fn on_cpu(self) -> Self {
+        match self {
+            PrecisionChoice::Auto => PrecisionChoice::Fixed(Precision::default()),
+            fixed => fixed,
+        }
+    }
+}
+
+impl std::str::FromStr for PrecisionChoice {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if s == "auto" {
+            return Ok(PrecisionChoice::Auto);
+        }
+        Dtype::from_name(s)
+            .map(|d| PrecisionChoice::Fixed(Precision::all(d)))
+            .ok_or_else(|| format!("unknown precision `{s}`: use auto, f32 or f16"))
+    }
+}
+
+/// Texts the `f16` model is checked on, each continued greedily by the
+/// `f32` model before both read it.
+pub const PROBE_TEXTS: [&str; 4] = [
+    "The capital of France is",
+    "def fibonacci(n):\n",
+    "Once upon a time, in a small village by the sea,",
+    "Water boils at 100 degrees Celsius because",
+];
+
+/// New tokens the `f32` model adds to each probe text.
+pub const PROBE_TOKENS: usize = 32;
+
+/// The attention tuner's tolerance with f16 weights. Prompt chunks round
+/// their activations to half before the tensor cores multiply them, so two
+/// attention kernels whose outputs differ in the 7th digit can round to
+/// neighbouring halves, about 1e-3 apart, and the layers after carry that
+/// on: on a T4 every kernel landed within 9e-3 of the reference on SmolLM2.
+/// A wrong kernel differs by about 1.
+pub const F16_TUNE_TOLERANCE: f32 = 5e-2;
 
 /// How the attention kernels are chosen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,6 +182,8 @@ impl Default for Limits {
             prefix_cache: true,
             policy: Policy::LongestPrefix,
             attention: AttentionChoice::Auto,
+            precision: PrecisionChoice::Auto,
+            graphs: true,
         }
     }
 }
@@ -214,37 +278,88 @@ pub struct Engine {
     batch: usize,
     /// What the attention tuner found, if it ran.
     tuned: Option<TuneReport>,
+    /// How `f16` compared with `f32`, if the check ran.
+    precision_check: Option<PrecisionCheck>,
 }
 
-/// Loads the weights onto `backend`. Generic over the backend, boxed behind
-/// the model ports so the engine holds any of them.
-fn load_on<B: Backend + 'static>(
+/// A model built, and how `f16` fared against `f32` if that was checked.
+type Built = (Box<dyn ServingModel>, String, Option<PrecisionCheck>);
+
+/// Builds the model on `backend` as `choice` says. For auto, the `f32` model
+/// continues each probe and records its logits; it is then dropped, so the
+/// two never share the device's memory, and the `f16` model reads the same
+/// tokens. `f16` is kept if it passes, else the `f32` model is built again.
+fn build_on<B: Backend + Clone + 'static>(
     backend: B,
-    file: &WeightFile,
+    weights: &LlamaWeights,
     config: LlamaConfig,
     layout: KvLayout,
-) -> Result<(Box<dyn ServingModel>, String), EngineError> {
+    choice: PrecisionChoice,
+    probes: &[Vec<u32>],
+) -> Result<Built, EngineError> {
     let name = backend.name();
-    let registry = DequantRegistry::with_defaults();
-    let model = Llama::load(backend, file, &registry, config, layout)?;
-    Ok((Box::new(model), name))
+    let build = |precision| {
+        Llama::with_precision(backend.clone(), config.clone(), weights, layout, precision)
+    };
+    let half = Precision::all(Dtype::F16);
+    let full = Precision::all(Dtype::F32);
+    let fixed = match choice {
+        PrecisionChoice::Fixed(p) => Some(p),
+        PrecisionChoice::Auto if !backend.dtypes().contains(&Dtype::F16) => Some(full),
+        PrecisionChoice::Auto => None,
+    };
+    if let Some(precision) = fixed {
+        return Ok((Box::new(build(precision)?), name, None));
+    }
+    let mut model = build(full)?;
+    let vocab = config.vocab_size;
+    let max = LanguageModel::max_context(&model);
+    let mut sequences = Vec::with_capacity(probes.len());
+    let mut reference = Vec::new();
+    for prompt in probes.iter().filter(|p| !p.is_empty()) {
+        let prompt = &prompt[..prompt.len().min(max - 1)];
+        let room = (max - prompt.len()).min(PROBE_TOKENS);
+        let mut tokens = prompt.to_vec();
+        tokens.extend(generate(&mut model, prompt, room, &[])?);
+        tokens.truncate(max);
+        reference.extend(logits_along(&mut model, &tokens)?);
+        sequences.push(tokens);
+    }
+    drop(model);
+    let mut model = build(half)?;
+    let mut candidate = Vec::with_capacity(reference.len());
+    for tokens in &sequences {
+        candidate.extend(logits_along(&mut model, tokens)?);
+    }
+    let check = compare_logits(&reference, &candidate, vocab);
+    if check.passes() {
+        Ok((Box::new(model), name, Some(check)))
+    } else {
+        drop(model);
+        Ok((Box::new(build(full)?), name, Some(check)))
+    }
 }
 
 #[cfg(feature = "cuda")]
-fn load_on_cuda(
-    file: &WeightFile,
+fn build_on_cuda(
+    weights: &LlamaWeights,
     config: LlamaConfig,
     layout: KvLayout,
-) -> Result<(Box<dyn ServingModel>, String), EngineError> {
-    load_on(attunellm_cuda::CudaBackend::new()?, file, config, layout)
+    choice: PrecisionChoice,
+    probes: &[Vec<u32>],
+) -> Result<Built, EngineError> {
+    let backend = attunellm_cuda::CudaBackend::new()?;
+    build_on(backend, weights, config, layout, choice, probes)
 }
 
 #[cfg(not(feature = "cuda"))]
-fn load_on_cuda(
-    _: &WeightFile,
+fn build_on_cuda(
+    _: &LlamaWeights,
     _: LlamaConfig,
     _: KvLayout,
-) -> Result<(Box<dyn ServingModel>, String), EngineError> {
+    _: PrecisionChoice,
+    _: &[Vec<u32>],
+) -> Result<Built, EngineError> {
     Err(EngineError::NoCuda)
 }
 
@@ -281,12 +396,27 @@ impl Engine {
         let config = LlamaConfig::from_json(&config_text)?;
         let raw: serde_json::Value =
             serde_json::from_str(&config_text).map_err(|e| ModelError::Config(e.to_string()))?;
+        if device == Device::Cuda && !cfg!(feature = "cuda") {
+            return Err(EngineError::NoCuda);
+        }
         let file = WeightFile::open(dir.join("model.safetensors"))?;
-        let (model, device) = match device {
-            Device::Cpu => load_on(CpuBackend, &file, config, limits.layout())?,
-            Device::Cuda => load_on_cuda(&file, config, limits.layout())?,
-        };
         let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+        let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config)?;
+        drop(file);
+        let layout = limits.layout();
+        let choice = limits.precision;
+        let (mut model, device, precision_check) = match device {
+            Device::Cpu => build_on(CpuBackend, &weights, config, layout, choice.on_cpu(), &[])?,
+            Device::Cuda => {
+                let probes = PROBE_TEXTS
+                    .iter()
+                    .map(|t| tokenizer.encode(t))
+                    .collect::<Result<Vec<_>, _>>()?;
+                build_on_cuda(&weights, config, layout, choice, &probes)?
+            }
+        };
+        drop(weights);
+        model.set_graphs(limits.graphs);
         Ok(Self {
             tokenizer,
             model,
@@ -295,6 +425,7 @@ impl Engine {
             batch: limits.max_batch,
             limits,
             tuned: None,
+            precision_check,
         })
         .and_then(|mut engine| {
             match limits.attention {
@@ -311,12 +442,19 @@ impl Engine {
 
     /// The tuner's shapes for these limits: the batch (at most 32) at a
     /// context of 512 or half the limit, and a full step of prompt tokens.
+    /// With f16 weights the tolerance is `F16_TUNE_TOLERANCE`.
     pub fn tune_spec(&self) -> TuneSpec {
         let l = &self.limits;
+        let tolerance = if self.precision().weights == Dtype::F16 {
+            F16_TUNE_TOLERANCE
+        } else {
+            TuneSpec::default().tolerance
+        };
         TuneSpec {
             decode_batch: l.max_batch.min(32),
             context: (l.max_context / 2).min(512),
             prefill_tokens: l.max_tokens.min(256),
+            tolerance,
             ..TuneSpec::default()
         }
     }
@@ -340,6 +478,21 @@ impl Engine {
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// How the model is stored.
+    pub fn precision(&self) -> Precision {
+        self.model.precision()
+    }
+
+    /// How `f16` compared with `f32` when auto chose the precision.
+    pub fn precision_check(&self) -> Option<&PrecisionCheck> {
+        self.precision_check.as_ref()
+    }
+
+    /// Whether decode steps are replayed from device graphs.
+    pub fn graphs_enabled(&self) -> bool {
+        self.model.graphs_enabled()
     }
 
     /// The most sequences served at once.
@@ -519,6 +672,75 @@ mod tests {
             ..limits
         };
         assert_eq!(fewer.layout().pages, 50);
+    }
+
+    #[test]
+    fn reads_a_precision_choice() {
+        assert_eq!("auto".parse(), Ok(PrecisionChoice::Auto));
+        assert_eq!(
+            "f16".parse(),
+            Ok(PrecisionChoice::Fixed(Precision::all(Dtype::F16)))
+        );
+        assert_eq!(
+            "f32".parse(),
+            Ok(PrecisionChoice::Fixed(Precision::default()))
+        );
+        assert!("bf16".parse::<PrecisionChoice>().is_err());
+    }
+
+    fn tiny_dir() -> &'static str {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../attunellm-model/tests/fixtures/tiny_llama"
+        )
+    }
+
+    #[test]
+    fn auto_precision_on_the_cpu_is_f32() {
+        let f16 = PrecisionChoice::Fixed(Precision::all(Dtype::F16));
+        assert_eq!(
+            PrecisionChoice::Auto.on_cpu(),
+            PrecisionChoice::Fixed(Precision::default())
+        );
+        assert_eq!(f16.on_cpu(), f16);
+    }
+
+    #[test]
+    fn auto_precision_keeps_f16_when_it_agrees_with_f32() {
+        let weights_file = format!("{}/model.safetensors", tiny_dir());
+        let config = LlamaConfig::from_json(
+            &std::fs::read_to_string(format!("{}/config.json", tiny_dir())).unwrap(),
+        )
+        .unwrap();
+        let file = WeightFile::open(weights_file).unwrap();
+        let weights =
+            LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+        let layout = KvLayout::for_batch(1, 64, 4);
+        let probes = vec![vec![1, 5, 9, 13], vec![2, 4, 6]];
+        let (model, _, check) = build_on(
+            CpuBackend,
+            &weights,
+            config.clone(),
+            layout,
+            PrecisionChoice::Auto,
+            &probes,
+        )
+        .unwrap();
+        let check = check.unwrap();
+        assert_eq!(check.positions, 4 + PROBE_TOKENS + 3 + PROBE_TOKENS);
+        assert!(check.passes(), "{check:?}");
+        assert_eq!(model.precision(), Precision::all(Dtype::F16));
+        let (model, _, check) = build_on(
+            CpuBackend,
+            &weights,
+            config,
+            layout,
+            PrecisionChoice::Fixed(Precision::default()),
+            &probes,
+        )
+        .unwrap();
+        assert!(check.is_none());
+        assert_eq!(model.precision(), Precision::default());
     }
 
     #[test]

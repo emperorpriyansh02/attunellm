@@ -8,6 +8,7 @@
 
 use crate::backend::AttentionKernel;
 use crate::generate::GenerateError;
+use crate::half::Precision;
 use crate::sampling::SamplingParams;
 use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
 use crate::tune::AttentionPlan;
@@ -59,6 +60,20 @@ pub trait BatchLanguageModel {
 
     fn attention_plan(&self) -> AttentionPlan {
         AttentionPlan::default()
+    }
+
+    /// How the model stores its weights and KV cache.
+    fn precision(&self) -> Precision {
+        Precision::default()
+    }
+
+    /// Turns the recording and replay of decode steps as device graphs on
+    /// or off, where the device has graphs.
+    fn set_graphs(&mut self, _on: bool) {}
+
+    /// Whether decode steps may be replayed from graphs.
+    fn graphs_enabled(&self) -> bool {
+        false
     }
 }
 

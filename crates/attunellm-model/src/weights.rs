@@ -142,6 +142,18 @@ impl LlamaWeights {
     }
 }
 
+/// What a tensor is used for, which decides how it may be stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorKind {
+    /// A weight matrix a matmul reads whole: projections, feed-forward and
+    /// the output layer.
+    Matrix,
+    /// A norm's weights: one value per hidden unit.
+    Norm,
+    /// The embedding table, read one row per token.
+    Embedding,
+}
+
 impl<T> LlamaWeights<T> {
     /// The output layer: its own matrix, or the embedding table when tied.
     pub fn output(&self) -> &T {
@@ -151,28 +163,38 @@ impl<T> LlamaWeights<T> {
     /// Applies `f` to every tensor and keeps the structure. This is how host
     /// weights become device buffers: `weights.map(|t| backend.upload(t))`.
     pub fn map<U, E>(&self, mut f: impl FnMut(&T) -> Result<U, E>) -> Result<LlamaWeights<U>, E> {
+        self.map_kinds(|t, _| f(t))
+    }
+
+    /// `map`, also telling `f` what each tensor is, so matrices can be stored
+    /// differently from norms and the embedding table.
+    pub fn map_kinds<U, E>(
+        &self,
+        mut f: impl FnMut(&T, TensorKind) -> Result<U, E>,
+    ) -> Result<LlamaWeights<U>, E> {
+        use TensorKind::{Embedding, Matrix, Norm};
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
             layers.push(LayerWeights {
-                attn_norm: f(&l.attn_norm)?,
-                wq: f(&l.wq)?,
-                wk: f(&l.wk)?,
-                wv: f(&l.wv)?,
-                wo: f(&l.wo)?,
-                mlp_norm: f(&l.mlp_norm)?,
-                w_gate: f(&l.w_gate)?,
-                w_up: f(&l.w_up)?,
-                w_down: f(&l.w_down)?,
+                attn_norm: f(&l.attn_norm, Norm)?,
+                wq: f(&l.wq, Matrix)?,
+                wk: f(&l.wk, Matrix)?,
+                wv: f(&l.wv, Matrix)?,
+                wo: f(&l.wo, Matrix)?,
+                mlp_norm: f(&l.mlp_norm, Norm)?,
+                w_gate: f(&l.w_gate, Matrix)?,
+                w_up: f(&l.w_up, Matrix)?,
+                w_down: f(&l.w_down, Matrix)?,
             });
         }
         let lm_head = match &self.lm_head {
-            Some(t) => Some(f(t)?),
+            Some(t) => Some(f(t, Matrix)?),
             None => None,
         };
         Ok(LlamaWeights {
-            embed: f(&self.embed)?,
+            embed: f(&self.embed, Embedding)?,
             layers,
-            final_norm: f(&self.final_norm)?,
+            final_norm: f(&self.final_norm, Norm)?,
             lm_head,
         })
     }
@@ -210,5 +232,23 @@ mod tests {
         assert_eq!((sums.layers[0].wq, sums.layers[1].w_down), (4.0, 5.0));
         assert_eq!(*sums.output(), 6.0); // tied: the embedding
         assert_eq!(w.map(|_| Err::<f32, &str>("full")).err(), Some("full"));
+    }
+
+    #[test]
+    fn map_kinds_tells_matrices_from_norms_and_the_table() {
+        let w = LlamaWeights {
+            embed: vec![1.0],
+            layers: vec![layer(2.0)],
+            final_norm: vec![3.0],
+            lm_head: Some(vec![4.0]),
+        };
+        let kinds = w.map_kinds(|_, kind| Ok::<_, ()>(kind)).unwrap();
+        assert_eq!(kinds.embed, TensorKind::Embedding);
+        assert_eq!(kinds.final_norm, TensorKind::Norm);
+        assert_eq!(kinds.layers[0].attn_norm, TensorKind::Norm);
+        assert_eq!(kinds.layers[0].mlp_norm, TensorKind::Norm);
+        assert_eq!(kinds.layers[0].wq, TensorKind::Matrix);
+        assert_eq!(kinds.layers[0].w_down, TensorKind::Matrix);
+        assert_eq!(kinds.lm_head, Some(TensorKind::Matrix));
     }
 }

@@ -12,17 +12,49 @@
 //! Every buffer is allocated once in `new`, sized for `max_tokens` rows; a
 //! step allocates nothing on the device. The single-sequence `forward` of
 //! slices 3 and 4 is a chunk of one token whose pages are 0, 1, 2, ….
+//!
+//! Slice 9 makes steps cheaper without changing what they compute:
+//! - weights and KV cache can be stored as `f16` (`Precision`), halving what
+//!   a decoding step reads; the arithmetic stays `f32`;
+//! - each residual add and the norm after it are one kernel (`add_rms_norm`);
+//! - a decode step whose batch size has been seen before is recorded once as
+//!   a device graph and then replayed with a single launch, so the CPU no
+//!   longer pays a few microseconds for each of the ~15 kernels per layer.
+//!   Every buffer is allocated once, so a recorded step's addresses stay
+//!   valid; only the indices change between steps, and they are written to
+//!   the same device buffers before the replay.
+
+use std::collections::HashMap;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, GenerateError, LanguageModel,
-    PagedAttention, SeqChunk, WeightSource, attention_tiles,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, Dtype, GenerateError,
+    LanguageModel, PagedAttention, Precision, SeqChunk, WeightSource, attention_tiles,
 };
 use attunellm_quant::DequantRegistry;
 
 use crate::cache::{KvLayout, PagedKvCache};
 use crate::config::LlamaConfig;
 use crate::error::ModelError;
-use crate::weights::LlamaWeights;
+use crate::weights::{LlamaWeights, TensorKind};
+
+/// The most decode graphs one model keeps: one per batch size and kernel.
+const MAX_GRAPHS: usize = 1024;
+
+/// A decode step's shape: its batch size and attention kernel. Steps with the
+/// same shape launch the same kernels with the same arguments.
+type GraphKey = (usize, AttentionKernel);
+
+/// What is known about recording one decode shape.
+enum Recording<G> {
+    /// Ran once without a graph: the next step of this shape is recorded.
+    /// The first run also lets lazily grown device scratch reach its size,
+    /// which must not happen while recording.
+    Seen,
+    /// Recorded; replayed from now on.
+    Ready(G),
+    /// Recording failed; this shape always runs kernel by kernel.
+    Failed,
+}
 
 /// Host-side copies of one step's indices, reused every step.
 #[derive(Default)]
@@ -47,7 +79,11 @@ struct Solo {
 pub struct Llama<B: Backend> {
     backend: B,
     config: LlamaConfig,
+    precision: Precision,
     weights: LlamaWeights<B::Buffer>,
+    /// The output layer stored as a matrix when it is tied to an embedding
+    /// table that stays `f32`, so the output matmul reads it as `f16` too.
+    tied_output: Option<B::Buffer>,
     cache: PagedKvCache<B>,
     max_batch: usize,
     max_tokens: usize,
@@ -64,6 +100,8 @@ pub struct Llama<B: Backend> {
     gate: B::Buffer,
     up: B::Buffer,
     ffn: B::Buffer,
+    /// The attention and feed-forward outputs, before they join the residual.
+    proj: B::Buffer,
     // ...and one row per chunk, for its last token.
     last: B::Buffer,
     last_normed: B::Buffer,
@@ -82,6 +120,9 @@ pub struct Llama<B: Backend> {
     next: B::Indices,
     host: HostSteps,
     solo: Solo,
+    /// Whether decode steps are recorded and replayed as graphs.
+    use_graphs: bool,
+    graphs: HashMap<GraphKey, Recording<B::Graph>>,
 }
 
 impl<B: Backend> Llama<B> {
@@ -94,6 +135,28 @@ impl<B: Backend> Llama<B> {
         weights: &LlamaWeights,
         layout: KvLayout,
     ) -> Result<Self, ModelError> {
+        Self::with_precision(backend, config, weights, layout, Precision::default())
+    }
+
+    /// `new`, storing the weight matrices and the KV cache as `precision`
+    /// says. The backend must support both storage types.
+    pub fn with_precision(
+        backend: B,
+        config: LlamaConfig,
+        weights: &LlamaWeights,
+        layout: KvLayout,
+        precision: Precision,
+    ) -> Result<Self, ModelError> {
+        let supported = backend.dtypes();
+        for dtype in [precision.weights, precision.kv_cache] {
+            if !supported.contains(&dtype) {
+                return Err(ModelError::Unsupported(format!(
+                    "{} storage on the {} backend",
+                    dtype.name(),
+                    backend.name()
+                )));
+            }
+        }
         if layout.page_size == 0 || layout.max_batch == 0 || layout.pages == 0 {
             return Err(ModelError::Batch(format!(
                 "{layout:?} has an empty dimension"
@@ -112,9 +175,25 @@ impl<B: Backend> Llama<B> {
         let c = &config;
         let b = &backend;
         let (n, rows) = (layout.max_batch, layout.max_tokens);
+        let wd = precision.weights;
+        let tied_output = match (&weights.lm_head, wd) {
+            (None, Dtype::F16) => Some(b.upload_as(&weights.embed, wd)?),
+            _ => None,
+        };
         Ok(Self {
-            weights: weights.map(|t| b.upload(t))?,
-            cache: PagedKvCache::new(b, c.n_layers, c.kv_dim(), layout.page_size, layout.pages)?,
+            weights: weights.map_kinds(|t, kind| match kind {
+                TensorKind::Matrix => b.upload_as(t, wd),
+                TensorKind::Norm | TensorKind::Embedding => b.upload(t),
+            })?,
+            tied_output,
+            cache: PagedKvCache::new_as(
+                b,
+                c.n_layers,
+                c.kv_dim(),
+                layout.page_size,
+                layout.pages,
+                precision.kv_cache,
+            )?,
             x: b.alloc(rows * c.hidden_size)?,
             xb: b.alloc(rows * c.hidden_size)?,
             q: b.alloc(rows * c.q_dim())?,
@@ -130,6 +209,7 @@ impl<B: Backend> Llama<B> {
             gate: b.alloc(rows * c.intermediate_size)?,
             up: b.alloc(rows * c.intermediate_size)?,
             ffn: b.alloc(rows * c.intermediate_size)?,
+            proj: b.alloc(rows * c.hidden_size)?,
             last: b.alloc(n * c.hidden_size)?,
             last_normed: b.alloc(n * c.hidden_size)?,
             logits: b.alloc(n * c.vocab_size)?,
@@ -155,6 +235,9 @@ impl<B: Backend> Llama<B> {
             max_tokens: rows,
             max_context,
             max_pages,
+            use_graphs: true,
+            graphs: HashMap::new(),
+            precision,
             config,
             backend,
         })
@@ -170,6 +253,32 @@ impl<B: Backend> Llama<B> {
     ) -> Result<Self, ModelError> {
         let weights = LlamaWeights::load(source, registry, &config)?;
         Self::new(backend, config, &weights, layout)
+    }
+
+    /// How the weights and the KV cache are stored.
+    pub fn precision(&self) -> Precision {
+        self.precision
+    }
+
+    /// Turns the recording of decode steps as graphs on or off. Off drops
+    /// every recorded graph. Backends without graphs ignore it.
+    pub fn set_graphs(&mut self, on: bool) {
+        self.use_graphs = on;
+        if !on {
+            self.graphs.clear();
+        }
+    }
+
+    pub fn graphs_enabled(&self) -> bool {
+        self.use_graphs
+    }
+
+    /// How many decode shapes are replayed from a recorded graph.
+    pub fn recorded_graphs(&self) -> usize {
+        self.graphs
+            .values()
+            .filter(|r| matches!(r, Recording::Ready(_)))
+            .count()
     }
 
     pub fn config(&self) -> &LlamaConfig {
@@ -258,12 +367,9 @@ impl<B: Backend> Llama<B> {
     /// Runs one step for `chunks`, leaving each chunk's logits on the
     /// backend. Returns the number of chunks.
     fn run(&mut self, chunks: &[SeqChunk<'_>]) -> Result<usize, ModelError> {
-        let n = self.prepare(chunks)?;
-        let c = &self.config;
-        let (d, ff, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
-        let (eps, theta) = (c.rms_norm_eps, c.rope_theta);
-        let (n_heads, n_kv, q_dim, kv_dim) = (c.n_heads, c.n_kv_heads, c.q_dim(), c.kv_dim());
-        let decode = chunks.iter().all(|c| c.tokens.len() == 1);
+        let rows = self.prepare(chunks)?;
+        let outs = chunks.len();
+        let decode = rows == outs; // every chunk is one token
         let mut attn = self.attention(if decode {
             self.plan.decode
         } else {
@@ -272,43 +378,126 @@ impl<B: Backend> Llama<B> {
         if !attn.supported() {
             attn.kernel = AttentionKernel::Reference;
         }
+        if decode && self.use_graphs && self.replay((rows, attn.kernel), &attn)? {
+            return Ok(outs);
+        }
+        self.compute(rows, outs, &attn)?;
+        Ok(outs)
+    }
+
+    /// Runs a decode step of shape `key` from its graph, recording the graph
+    /// first if this shape has run before. Returns false, having run
+    /// nothing, when the step must run kernel by kernel.
+    fn replay(&mut self, key: GraphKey, attn: &PagedAttention) -> Result<bool, ModelError> {
+        match self.graphs.get(&key) {
+            Some(Recording::Ready(graph)) => {
+                self.backend.launch_graph(graph)?;
+                return Ok(true);
+            }
+            Some(Recording::Failed) => return Ok(false),
+            Some(Recording::Seen) => {}
+            None => {
+                if self.graphs.len() < MAX_GRAPHS {
+                    self.graphs.insert(key, Recording::Seen);
+                }
+                return Ok(false);
+            }
+        }
+        if !self.backend.begin_capture()? {
+            // This backend has no graphs: stop asking.
+            self.use_graphs = false;
+            self.graphs.clear();
+            return Ok(false);
+        }
+        // Recording launches nothing, so a failure leaves no partial step.
+        let recorded = self.compute(key.0, key.0, attn);
+        let graph = self.backend.end_capture();
+        match (recorded, graph) {
+            (Ok(()), Ok(graph)) => {
+                self.backend.launch_graph(&graph)?;
+                self.graphs.insert(key, Recording::Ready(graph));
+                Ok(true)
+            }
+            _ => {
+                self.graphs.insert(key, Recording::Failed);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Every kernel of one step over `rows` prepared rows, of which `outs`
+    /// go on to the logits.
+    fn compute(&mut self, n: usize, outs: usize, attn: &PagedAttention) -> Result<(), ModelError> {
+        let c = &self.config;
+        let (d, ff, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
+        let (eps, theta) = (c.rms_norm_eps, c.rope_theta);
+        let (n_heads, n_kv, q_dim, kv_dim) = (c.n_heads, c.n_kv_heads, c.q_dim(), c.kv_dim());
+        let kv_dtype = self.precision.kv_cache;
 
         let b = &self.backend;
+        let layers = &self.weights.layers;
         b.gather_rows(&self.weights.embed, d, &self.ids, &mut self.x)?;
-        for (l, layer) in self.weights.layers.iter().enumerate() {
-            // Attention block.
-            b.rms_norm(&self.x, &layer.attn_norm, eps, n, &mut self.xb)?;
+        if let Some(first) = layers.first() {
+            b.rms_norm(&self.x, &first.attn_norm, eps, n, &mut self.xb)?;
+        }
+        for (l, layer) in layers.iter().enumerate() {
+            // Attention block; `xb` holds the normed input.
             b.matmul(&layer.wq, &self.xb, n, d, &mut self.q)?;
             b.matmul(&layer.wk, &self.xb, n, d, &mut self.k)?;
             b.matmul(&layer.wv, &self.xb, n, d, &mut self.v)?;
             b.rope(&mut self.q, n_heads, hd, &self.positions, theta)?;
             b.rope(&mut self.k, n_kv, hd, &self.positions, theta)?;
             let (k_cache, v_cache) = self.cache.layer_mut(l);
-            b.write_kv(&self.k, &self.v, kv_dim, &self.slots, k_cache, v_cache)?;
+            b.write_kv(
+                &self.k,
+                &self.v,
+                kv_dim,
+                &self.slots,
+                k_cache,
+                v_cache,
+                kv_dtype,
+            )?;
             let (k_cache, v_cache) = self.cache.layer(l);
             b.paged_attention(
                 &self.q,
                 k_cache,
                 v_cache,
-                &attn,
+                attn,
                 &self.table,
                 &self.lens,
                 &self.tiles,
                 &mut self.scores,
                 &mut self.att,
             )?;
-            b.matmul(&layer.wo, &self.att, n, q_dim, &mut self.xb)?;
-            b.add_in_place(&mut self.x, &self.xb, n * d)?;
+            b.matmul(&layer.wo, &self.att, n, q_dim, &mut self.proj)?;
+            // x += attention; xb = norm(x), in one kernel.
+            b.add_rms_norm(
+                &mut self.x,
+                &self.proj,
+                &layer.mlp_norm,
+                eps,
+                n,
+                &mut self.xb,
+            )?;
             // Feed-forward block (SwiGLU).
-            b.rms_norm(&self.x, &layer.mlp_norm, eps, n, &mut self.xb)?;
             b.matmul(&layer.w_gate, &self.xb, n, d, &mut self.gate)?;
             b.matmul(&layer.w_up, &self.xb, n, d, &mut self.up)?;
             b.silu_mul(&self.gate, &self.up, n * ff, &mut self.ffn)?;
-            b.matmul(&layer.w_down, &self.ffn, n, ff, &mut self.xb)?;
-            b.add_in_place(&mut self.x, &self.xb, n * d)?;
+            b.matmul(&layer.w_down, &self.ffn, n, ff, &mut self.proj)?;
+            // x += feed-forward, normed for the next layer when there is one.
+            match layers.get(l + 1) {
+                Some(next) => b.add_rms_norm(
+                    &mut self.x,
+                    &self.proj,
+                    &next.attn_norm,
+                    eps,
+                    n,
+                    &mut self.xb,
+                )?,
+                None => b.add_in_place(&mut self.x, &self.proj, n * d)?,
+            }
         }
         // Only each chunk's last token goes on to the logits.
-        let outs = chunks.len();
         b.gather_rows(&self.x, d, &self.last_rows, &mut self.last)?;
         b.rms_norm(
             &self.last,
@@ -317,14 +506,12 @@ impl<B: Backend> Llama<B> {
             outs,
             &mut self.last_normed,
         )?;
-        b.matmul(
-            self.weights.output(),
-            &self.last_normed,
-            outs,
-            d,
-            &mut self.logits,
-        )?;
-        Ok(outs)
+        let output = self
+            .tied_output
+            .as_ref()
+            .unwrap_or_else(|| self.weights.output());
+        b.matmul(output, &self.last_normed, outs, d, &mut self.logits)?;
+        Ok(())
     }
 
     /// This model's attention shape, run with `kernel`.
@@ -337,6 +524,7 @@ impl<B: Backend> Llama<B> {
             page_size: self.cache.page_size(),
             max_pages: self.max_pages,
             kernel,
+            kv_dtype: self.precision.kv_cache,
         }
     }
 
@@ -425,6 +613,7 @@ fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: 
                 page_size,
                 max_pages,
                 kernel,
+                kv_dtype: Dtype::F32,
             }
             .scratch(rows)
         })
@@ -493,5 +682,17 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn attention_plan(&self) -> AttentionPlan {
         self.plan
+    }
+
+    fn precision(&self) -> Precision {
+        self.precision
+    }
+
+    fn set_graphs(&mut self, on: bool) {
+        Llama::set_graphs(self, on);
+    }
+
+    fn graphs_enabled(&self) -> bool {
+        self.use_graphs
     }
 }

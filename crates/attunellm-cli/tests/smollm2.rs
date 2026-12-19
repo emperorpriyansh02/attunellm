@@ -5,8 +5,18 @@
 //! attunellm-model's make_fixtures.py). Run with a downloaded model folder:
 //! `ATTUNELLM_MODEL_DIR=/path/to/SmolLM2-135M cargo test --release -p attunellm-cli -- --ignored`
 //! On a GPU, add `--features cuda` to run the CUDA test too.
+//!
+//! The exact tests store the model in f32, as transformers ran it. The f16
+//! test checks what auto precision chooses on a GPU, and how close it stays.
 
-use attunellm_cli::{Device, Engine, GenOptions, Limits};
+use attunellm_cli::{Device, Engine, GenOptions, Limits, PrecisionChoice};
+use attunellm_core::{Dtype, Precision};
+
+/// Exactly what transformers ran.
+const F32: PrecisionChoice = PrecisionChoice::Fixed(Precision {
+    weights: Dtype::F32,
+    kv_cache: Dtype::F32,
+});
 
 #[test]
 #[ignore = "needs SmolLM2-135M in ATTUNELLM_MODEL_DIR"]
@@ -32,6 +42,47 @@ fn smollm2_on_cuda_matches_transformers() {
 #[ignore = "needs SmolLM2-135M in ATTUNELLM_MODEL_DIR and a CUDA GPU"]
 fn smollm2_batched_on_cuda_matches_transformers() {
     check_batch(Device::Cuda);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs SmolLM2-135M in ATTUNELLM_MODEL_DIR and a CUDA GPU"]
+fn smollm2_auto_precision_on_cuda_is_a_checked_f16() {
+    let reference = reference();
+    let mut engine = Engine::open(model_dir(), Limits::default(), Device::Cuda).unwrap();
+    let check = *engine.precision_check().expect("auto checks f16 on a GPU");
+    println!(
+        "f16 vs f32: {:.1}% of {} positions agree, worst logit {:.3}% off",
+        check.agreement() * 100.0,
+        check.positions,
+        check.worst_relative * 100.0
+    );
+    assert!(check.passes());
+    assert_eq!(engine.precision(), Precision::all(Dtype::F16));
+    assert!(engine.graphs_enabled());
+    // Free generation: a near tie can flip a token and everything after it,
+    // so this counts the tokens before the first difference.
+    let (mut same, mut total) = (0, 0);
+    for item in reference["items"].as_array().unwrap() {
+        let prompt = item["prompt"].as_str().unwrap();
+        let expected = ids(&item["generated_ids"]);
+        let c = engine.complete(prompt, 32).unwrap();
+        let prefix = c
+            .ids
+            .iter()
+            .zip(&expected)
+            .take_while(|(a, b)| a == b)
+            .count();
+        println!(
+            "{prompt:?} -> {:?}: {prefix} of {} tokens as transformers",
+            c.text,
+            expected.len()
+        );
+        assert!(prefix > 0, "the first token differs for {prompt:?}");
+        same += prefix;
+        total += expected.len();
+    }
+    println!("f16: {same} of {total} tokens before the first difference");
 }
 
 fn ids(v: &serde_json::Value) -> Vec<u32> {
@@ -73,6 +124,7 @@ fn check_batch(device: Device) {
         max_tokens: 8,
         page_size: 4,
         kv_pages: Some(24),
+        precision: F32,
         ..Limits::default()
     };
     let mut engine = Engine::open(model_dir(), limits, device).unwrap();
@@ -101,7 +153,11 @@ fn check_batch(device: Device) {
 
 fn check(device: Device) {
     let reference = reference();
-    let mut engine = Engine::open(model_dir(), Limits::default(), device).unwrap();
+    let limits = Limits {
+        precision: F32,
+        ..Limits::default()
+    };
+    let mut engine = Engine::open(model_dir(), limits, device).unwrap();
     for item in reference["items"].as_array().unwrap() {
         let prompt = item["prompt"].as_str().unwrap();
         let c = engine.complete(prompt, 32).unwrap();

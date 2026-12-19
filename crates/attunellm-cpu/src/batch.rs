@@ -191,6 +191,7 @@ mod tests {
             page_size: ps,
             max_pages: 3,
             kernel: Default::default(),
+            kv_dtype: Default::default(),
         };
         let mut out = vec![0.0; 8];
         let mut scores = vec![0.0; 2 * 6];

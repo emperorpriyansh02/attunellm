@@ -12,6 +12,8 @@
 //! a stray index from becoming an out-of-bounds access on the device, so the
 //! checks live here, once, and every backend uses them.
 
+use crate::half::Dtype;
+
 /// What can go wrong on a device.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BackendError {
@@ -26,10 +28,17 @@ pub enum BackendError {
 
 /// `f32` values that live on a backend.
 pub trait DeviceBuffer {
+    /// Values in the buffer (not bytes).
     fn len(&self) -> usize;
 
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// How the values are stored. Only weights and the KV cache are ever
+    /// stored as anything but `F32`; every other buffer is `F32`.
+    fn dtype(&self) -> Dtype {
+        Dtype::F32
     }
 }
 
@@ -174,6 +183,8 @@ pub struct PagedAttention {
     pub page_size: usize,
     pub max_pages: usize,
     pub kernel: AttentionKernel,
+    /// How the KV cache stores its values.
+    pub kv_dtype: Dtype,
 }
 
 impl PagedAttention {
@@ -260,6 +271,9 @@ pub fn attention_tiles(
 pub trait Backend {
     type Buffer: DeviceBuffer;
     type Indices: DeviceIndices;
+    /// A recorded sequence of operations that can be replayed with one launch
+    /// (a CUDA graph). Backends that record none use `()`.
+    type Graph;
 
     /// A short description of the device, for logs.
     fn name(&self) -> String;
@@ -272,6 +286,50 @@ pub trait Backend {
 
     /// Copies host values into a new buffer.
     fn upload(&self, data: &[f32]) -> Result<Self::Buffer, BackendError>;
+
+    /// The storage types this backend can hold weights and the KV cache in.
+    fn dtypes(&self) -> Vec<Dtype> {
+        vec![Dtype::F32]
+    }
+
+    /// A buffer of `len` zeros stored as `dtype`.
+    fn alloc_as(&self, len: usize, dtype: Dtype) -> Result<Self::Buffer, BackendError> {
+        match dtype {
+            Dtype::F32 => self.alloc(len),
+            other => Err(unsupported(other)),
+        }
+    }
+
+    /// Copies host values into a new buffer stored as `dtype` (rounded to it).
+    fn upload_as(&self, data: &[f32], dtype: Dtype) -> Result<Self::Buffer, BackendError> {
+        match dtype {
+            Dtype::F32 => self.upload(data),
+            other => Err(unsupported(other)),
+        }
+    }
+
+    /// Starts recording the operations that follow instead of running them,
+    /// to replay later. `false` if this backend does not record; then the
+    /// operations run as usual.
+    fn begin_capture(&self) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Ends a recording begun by `begin_capture` and returns it. Nothing
+    /// recorded has run yet.
+    fn end_capture(&self) -> Result<Self::Graph, BackendError> {
+        Err(BackendError::Device(
+            "this backend records no graphs".to_string(),
+        ))
+    }
+
+    /// Runs a recorded graph once, with whatever the buffers and indices it
+    /// reads hold now.
+    fn launch_graph(&self, _graph: &Self::Graph) -> Result<(), BackendError> {
+        Err(BackendError::Device(
+            "this backend records no graphs".to_string(),
+        ))
+    }
 
     /// Copies the first `out.len()` values of a buffer to the host.
     fn download(&self, buf: &Self::Buffer, out: &mut [f32]) -> Result<(), BackendError>;
@@ -356,8 +414,27 @@ pub trait Backend {
         n: usize,
     ) -> Result<(), BackendError>;
 
+    /// The residual add followed by the next norm: `x += y` on the first
+    /// `rows` rows, then `out` = RMSNorm of those rows. A backend may fuse
+    /// the two into one pass.
+    fn add_rms_norm(
+        &self,
+        x: &mut Self::Buffer,
+        y: &Self::Buffer,
+        weight: &Self::Buffer,
+        eps: f32,
+        rows: usize,
+        out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        let n = product("add_rms_norm", rows, weight.len())?;
+        self.add_in_place(x, y, n)?;
+        self.rms_norm(x, weight, eps, rows, out)
+    }
+
     /// Stores row `r` of `k` and `v` (each `kv_dim` long) in cache slot
-    /// `slots[r]`, for every slot in use.
+    /// `slots[r]`, for every slot in use, converted to the caches' storage
+    /// type `cache_dtype`.
+    #[allow(clippy::too_many_arguments)]
     fn write_kv(
         &self,
         k: &Self::Buffer,
@@ -366,6 +443,7 @@ pub trait Backend {
         slots: &Self::Indices,
         k_cache: &mut Self::Buffer,
         v_cache: &mut Self::Buffer,
+        cache_dtype: Dtype,
     ) -> Result<(), BackendError>;
 
     /// The attention kernels this backend has. Every backend accepts every
@@ -401,6 +479,13 @@ pub trait Backend {
         rows: usize,
         out: &mut Self::Indices,
     ) -> Result<(), BackendError>;
+}
+
+fn unsupported(dtype: Dtype) -> BackendError {
+    BackendError::Device(format!(
+        "this backend cannot store values as {}",
+        dtype.name()
+    ))
 }
 
 fn shape(op: &'static str, detail: String) -> BackendError {
@@ -581,6 +666,7 @@ pub fn check_paged_attention(
         page_size,
         max_pages,
         kernel,
+        ..
     } = *p;
     let op = "paged_attention";
     let fail = |detail: String| Err(shape(op, detail));
@@ -636,6 +722,7 @@ mod tests {
             page_size: 4,
             max_pages: 3,
             kernel: AttentionKernel::Reference,
+            kv_dtype: Dtype::F32,
         }
     }
 
@@ -761,6 +848,7 @@ mod tests {
             page_size: 16,
             max_pages: 128,
             kernel: AttentionKernel::Tiled,
+            kv_dtype: Dtype::F32,
         };
         assert_eq!((smol.group(), smol.tile_rows(), smol.splits()), (3, 16, 8));
         assert!(smol.supported());

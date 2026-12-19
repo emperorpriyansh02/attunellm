@@ -9,7 +9,8 @@ use attunellm_core::backend::{
     check_rope, check_rows, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, DeviceIndices, HostIndices, PagedAttention,
+    AttentionKernel, Backend, BackendError, DeviceIndices, Dtype, HostIndices, PagedAttention,
+    round_to_f16,
 };
 
 use crate::batch;
@@ -22,6 +23,7 @@ pub struct CpuBackend;
 impl Backend for CpuBackend {
     type Buffer = Vec<f32>;
     type Indices = HostIndices;
+    type Graph = ();
 
     fn name(&self) -> String {
         "cpu".to_string()
@@ -29,6 +31,24 @@ impl Backend for CpuBackend {
 
     fn alloc(&self, len: usize) -> Result<Vec<f32>, BackendError> {
         Ok(vec![0.0; len])
+    }
+
+    /// The CPU computes in f32 whatever the storage type; a value "stored as
+    /// f16" is kept as the f32 that f16 reads back as, so the CPU gives what
+    /// a GPU storing f16 and computing in f32 gives.
+    fn dtypes(&self) -> Vec<Dtype> {
+        vec![Dtype::F32, Dtype::F16]
+    }
+
+    fn alloc_as(&self, len: usize, _dtype: Dtype) -> Result<Vec<f32>, BackendError> {
+        Ok(vec![0.0; len])
+    }
+
+    fn upload_as(&self, data: &[f32], dtype: Dtype) -> Result<Vec<f32>, BackendError> {
+        Ok(match dtype {
+            Dtype::F32 => data.to_vec(),
+            Dtype::F16 => data.iter().map(|&x| round_to_f16(x)).collect(),
+        })
     }
 
     fn alloc_indices(&self, capacity: usize) -> Result<HostIndices, BackendError> {
@@ -152,6 +172,7 @@ impl Backend for CpuBackend {
         slots: &HostIndices,
         k_cache: &mut Vec<f32>,
         v_cache: &mut Vec<f32>,
+        cache_dtype: Dtype,
     ) -> Result<(), BackendError> {
         check_write_kv(
             k.len(),
@@ -163,6 +184,14 @@ impl Backend for CpuBackend {
             v_cache.len(),
         )?;
         batch::write_kv(k, v, kv_dim, slots.values(), k_cache, v_cache);
+        if cache_dtype == Dtype::F16 {
+            for &slot in slots.values() {
+                let at = slot as usize * kv_dim..(slot as usize + 1) * kv_dim;
+                for x in k_cache[at.clone()].iter_mut().chain(&mut v_cache[at]) {
+                    *x = round_to_f16(*x);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -280,6 +309,40 @@ mod tests {
         let mut ids = b.alloc_indices(2).unwrap();
         b.write_indices(&[3], 4, &mut ids).unwrap(); // valid for limit 4, but the table has 3 rows
         assert!(b.gather_rows(&table, 2, &ids, &mut out).is_err());
+    }
+
+    #[test]
+    fn f16_storage_rounds_uploads_and_kv_writes() {
+        let b = CpuBackend;
+        let third = 1.0f32 / 3.0;
+        assert_eq!(b.upload_as(&[third], Dtype::F32).unwrap(), vec![third]);
+        assert_eq!(
+            b.upload_as(&[third], Dtype::F16).unwrap(),
+            vec![round_to_f16(third)]
+        );
+        let (k, v) = (vec![third; 2], vec![-third; 2]);
+        let mut slots = b.alloc_indices(1).unwrap();
+        b.write_indices(&[1], 2, &mut slots).unwrap();
+        let (mut kc, mut vc) = (vec![0.0; 4], vec![0.0; 4]);
+        b.write_kv(&k, &v, 2, &slots, &mut kc, &mut vc, Dtype::F16)
+            .unwrap();
+        let r = round_to_f16(third);
+        assert_eq!((kc, vc), (vec![0.0, 0.0, r, r], vec![0.0, 0.0, -r, -r]));
+    }
+
+    #[test]
+    fn add_rms_norm_is_the_add_then_the_norm() {
+        let b = CpuBackend;
+        let (mut x, y, w) = (
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![2.0, 2.0, 0.0, 0.0],
+            vec![1.0, 1.0],
+        );
+        let mut out = vec![0.0; 4];
+        b.add_rms_norm(&mut x, &y, &w, 0.0, 2, &mut out).unwrap();
+        assert_eq!(x, vec![3.0, 4.0, 3.0, 4.0]);
+        let expected = 3.0 / (12.5f32).sqrt();
+        assert!((out[0] - expected).abs() < 1e-6 && (out[2] - expected).abs() < 1e-6);
     }
 
     #[test]

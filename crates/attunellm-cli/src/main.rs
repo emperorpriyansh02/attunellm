@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use attunellm_cli::{
     AttentionChoice, BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec,
+    PrecisionChoice,
 };
 use attunellm_core::{Percentiles, Policy, SamplingParams};
 
@@ -43,6 +44,9 @@ options:
   --shared-prefix TEXT   put TEXT before every prompt (a system prompt)
   --attention NAME       auto (check and time every kernel at startup, the
                          default), or one of reference, grouped, split-kv, tiled
+  --precision P          auto (f16 on a GPU if it agrees with f32 on probe texts,
+                         the default), f32 or f16: how weights and KV cache are stored
+  --no-cuda-graphs       launch every kernel of a decode step separately
   --temperature T        0 is greedy (default 0)
   --top-k N              keep the N most likely tokens (default: all)
   --top-p P              keep the most likely tokens up to probability P (default 1)
@@ -87,6 +91,8 @@ struct Args {
     policy: Policy,
     shared_prefix: String,
     attention: AttentionChoice,
+    precision: PrecisionChoice,
+    graphs: bool,
     sampling: SamplingParams,
     ignore_eos: bool,
     json: bool,
@@ -128,6 +134,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         policy: Policy::LongestPrefix,
         shared_prefix: String::new(),
         attention: AttentionChoice::Auto,
+        precision: PrecisionChoice::Auto,
+        graphs: true,
         sampling: SamplingParams::default(),
         ignore_eos: false,
         json: false,
@@ -178,6 +186,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or("--attention needs a kernel name")?
                     .parse()?;
             }
+            "--precision" => {
+                a.precision = args
+                    .next()
+                    .ok_or("--precision needs auto, f32 or f16")?
+                    .parse()?;
+            }
+            "--no-cuda-graphs" => a.graphs = false,
             "--shared-prefix" => {
                 a.shared_prefix = args.next().ok_or("--shared-prefix needs text")?;
             }
@@ -245,6 +260,8 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         prefix_cache: a.prefix_cache,
         policy: a.policy,
         attention: a.attention,
+        precision: a.precision,
+        graphs: a.graphs,
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
     if a.max_batch == Some(BatchChoice::Auto) {
@@ -329,6 +346,13 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
                 "decode": engine.attention_plan().decode.name(),
                 "prefill": engine.attention_plan().prefill.name(),
             },
+            "precision": engine.precision().name(),
+            "precision_check": engine.precision_check().map(|c| serde_json::json!({
+                "positions": c.positions,
+                "agreement": c.agreement(),
+                "worst_relative": c.worst_relative,
+            })),
+            "cuda_graphs": engine.graphs_enabled(),
         });
         println!("{summary}");
     } else if a.command == Command::Generate {
@@ -359,12 +383,32 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
         plan.decode.name(),
         plan.prefill.name()
     );
+    eprintln!("{}", storage(engine));
     eprintln!(
         "prefix cache: {} of {} prompt tokens reused ({:.1}%)",
         r.cached_tokens,
         r.prompt_tokens,
         r.cache_hit_rate() * 100.0
     );
+}
+
+/// How the model is stored and run: the precision, how it was chosen, and
+/// whether decode steps replay graphs.
+fn storage(engine: &Engine) -> String {
+    let checked = match engine.precision_check() {
+        Some(c) => format!(
+            " (f16 vs f32 on {} probe positions: {:.1}% same token, worst logit off by {:.2}%)",
+            c.positions,
+            c.agreement() * 100.0,
+            c.worst_relative * 100.0
+        ),
+        None => String::new(),
+    };
+    format!(
+        "precision: {}{checked}; cuda graphs: {}",
+        engine.precision().name(),
+        if engine.graphs_enabled() { "on" } else { "off" }
+    )
 }
 
 fn calibrate(a: &Args) -> Result<(), EngineError> {
@@ -379,11 +423,14 @@ fn calibrate(a: &Args) -> Result<(), EngineError> {
         page_size: a.page_size,
         kv_pages: None,
         attention: a.attention,
+        precision: a.precision,
+        graphs: a.graphs,
         ..Limits::default()
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
     let c = engine.calibrate(&batch_sizes(max_batch), a.context, a.steps)?;
     println!("on {}, {} tokens of context:", engine.device(), a.context);
+    println!("{}", storage(&engine));
     println!("{:>6} {:>12} {:>14}", "batch", "ms/step", "tokens/s");
     for &(b, t) in &c.points {
         println!("{b:>6} {:>12.3} {:>14.1}", t * 1e3, b as f64 / t);
@@ -421,6 +468,8 @@ fn tune(a: &Args) -> Result<(), EngineError> {
         max_tokens: a.max_tokens,
         page_size: a.page_size,
         attention: AttentionChoice::Fixed(attunellm_core::AttentionKernel::Reference),
+        precision: a.precision,
+        graphs: a.graphs,
         ..Limits::default()
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
@@ -430,6 +479,7 @@ fn tune(a: &Args) -> Result<(), EngineError> {
         ..engine.tune_spec()
     };
     let r = engine.tune(&spec)?.clone();
+    println!("{}", storage(&engine));
     println!(
         "on {}: decode {} sequences at {} tokens of context, prefill {} tokens",
         engine.device(),
@@ -543,6 +593,16 @@ mod tests {
             AttentionChoice::Fixed(AttentionKernel::SplitKv)
         );
         assert!(args("--model-dir m --prompt b --attention flash").is_err());
+    }
+
+    #[test]
+    fn reads_the_precision_and_graph_options() {
+        let d = args("--model-dir m --prompt b").unwrap();
+        assert_eq!((d.precision, d.graphs), (PrecisionChoice::Auto, true));
+        let a = args("bench --model-dir m --prompt b --precision f16 --no-cuda-graphs").unwrap();
+        assert_eq!(a.precision, "f16".parse().unwrap());
+        assert!(!a.graphs);
+        assert!(args("--model-dir m --prompt b --precision int4").is_err());
     }
 
     #[test]
