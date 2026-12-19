@@ -256,7 +256,7 @@ impl Scheduler {
     /// Moves the newest running sequence back to the front of the queue and
     /// frees its pages. It will be computed again from its tokens.
     fn preempt_last(&mut self) {
-        if let Some(mut s) = self.running.pop(){
+        if let Some(mut s) = self.running.pop() {
             s.pages.release(&mut self.pool);
             s.computed = 0;
             s.preemptions += 1;
