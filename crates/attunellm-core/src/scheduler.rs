@@ -202,7 +202,19 @@ impl Scheduler {
     /// Plans one step, runs it on `model` and applies the new tokens.
     /// Returns what happened; nothing if the scheduler is idle.
     pub fn step(&mut self, model: &mut dyn BatchLanguageModel) -> Result<&[Event], GenerateError> {
-        todo!("step 5: schedule, run, apply")
+        self.events.clear();
+        if self.is_idle() {
+            return Ok(&self.events);
+        }
+        self.schedule();
+        if self.plan.is_empty() {
+            return Err(GenerateError::Model(
+                "no request fits in the KV cache".to_string(),
+            ));
+        }
+        self.run(model)?;
+        self.apply();
+        Ok(&self.events)
     }
 
     /// Fills `plan`: generating sequences first (one token each), then
@@ -268,13 +280,69 @@ impl Scheduler {
     /// The logits come back only if a request that finishes its chunk
     /// samples.
     fn run(&mut self, model: &mut dyn BatchLanguageModel) -> Result<(), GenerateError> {
-        todo!("step 5: build the chunks, run the model, one token per chunk in next")
+        let running = &self.running;
+        let chunks: Vec<SeqChunk<'_>> = self
+            .plan
+            .iter()
+            .map(|&(i, n)| {
+                let s = &running[i];
+                SeqChunk {
+                    tokens: &s.tokens[s.computed..s.computed + n],
+                    pos: s.computed,
+                    pages: s.pages.pages(),
+                }
+            })
+            .collect();
+        let samples = self.plan.iter().any(|&(i, n)| {
+            let s = &running[i];
+            n == s.remaining() && !s.sampling.is_greedy()
+        });
+        self.next.clear();
+        if !samples {
+            self.next.extend_from_slice(model.step(&chunks)?);
+            return Ok(());
+        }
+        let logits = model.step_logits(&chunks)?;
+        let vocab = logits.len() / self.plan.len();
+        for (row, &(i, n)) in logits.chunks_exact(vocab).zip(&self.plan) {
+            let s = &mut self.running[i];
+            let token = if n < s.remaining() {
+                0 // the chunk stops inside the prompt: no token is wanted
+            } else if s.sampling.is_greedy() {
+                argmax(row)
+            } else {
+                self.sampler.sample(row, &s.sampling, &s.tokens, &mut s.rng)
+            };
+            self.next.push(token);
+        }
+        Ok(())
     }
 
     /// Advances every planned sequence, appends the new tokens, and retires
     /// the finished ones, giving their pages back.
     fn apply(&mut self) {
-        todo!("step 5: advance, append tokens, retire finished sequences")
+        for (&(i, n), &token) in self.plan.iter().zip(&self.next) {
+            let s = &mut self.running[i];
+            s.computed += n;
+            if s.computed == s.tokens.len() {
+                s.tokens.push(token);
+                self.events.push(Event::Token { id: s.id, token });
+            }
+        }
+        let mut i = 0;
+        while i < self.running.len() {
+            if self.running[i].is_finished() {
+                let mut s = self.running.remove(i);
+                s.pages.release(&mut self.pool);
+                self.events.push(Event::Finished {
+                    id: s.id,
+                    tokens: s.generated().to_vec(),
+                    preemptions: s.preemptions,
+                });
+            } else {
+                i += 1;
+            }
+        }
     }
 }
 
