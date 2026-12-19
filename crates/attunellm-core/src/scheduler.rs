@@ -90,21 +90,27 @@ impl Sequence {
     /// Tokens still to feed to the model: 1 while generating, more while the
     /// prompt (or, after a preemption, the whole sequence) is read in.
     fn remaining(&self) -> usize {
-        todo!("step 3")
+        self.tokens.len() - self.computed
     }
 
     fn generated(&self) -> &[u32] {
-        todo!("step 3")
+        &self.tokens[self.prompt_len..]
     }
 
     fn is_finished(&self) -> bool {
-        todo!("step 3: max_new tokens, or the last one is a stop token")
+        let new = self.generated();
+        new.len() >= self.max_new || new.last().is_some_and(|t| self.stop.contains(t))
     }
 
     /// Takes the pages for `n` more tokens. All or nothing: on failure the
     /// sequence keeps only the pages it had.
     fn reserve(&mut self, n: usize, page_size: usize, pool: &mut PagePool) -> bool {
-        todo!("step 3: pages for n more tokens, all or nothing")
+        let had = self.pages.pages().len();
+        if self.pages.ensure(self.computed + n - 1, page_size, pool) {
+            return true;
+        }
+        self.pages.truncate(had, pool);
+        false
     }
 }
 
@@ -157,7 +163,40 @@ impl Scheduler {
 
     /// Queues a request, after checking that it can ever be served.
     pub fn submit(&mut self, r: Request) -> Result<(), GenerateError> {
-        todo!("step 3: check the request can ever be served, then queue it")
+        let c = &self.config;
+        if r.prompt.is_empty() {
+            return Err(GenerateError::EmptyPrompt);
+        }
+        if r.max_new == 0 {
+            return Err(GenerateError::Model(format!(
+                "request {} asks for no new tokens",
+                r.id
+            )));
+        }
+        let longest = r.prompt.len() + r.max_new;
+        if longest > c.max_context {
+            return Err(GenerateError::ContextFull { max: c.max_context });
+        }
+        // The last new token is never fed back, so it needs no KV slot.
+        if (longest - 1).div_ceil(c.page_size) > c.total_pages {
+            return Err(GenerateError::Model(format!(
+                "request {} needs more KV pages than the cache has",
+                r.id
+            )));
+        }
+        self.waiting.push_back(Sequence {
+            id: r.id,
+            prompt_len: r.prompt.len(),
+            tokens: r.prompt,
+            max_new: r.max_new,
+            stop: r.stop,
+            rng: Rng::new(r.sampling.seed),
+            sampling: r.sampling,
+            computed: 0,
+            pages: SeqPages::new(),
+            preemptions: 0,
+        });
+        Ok(())
     }
 
     /// Plans one step, runs it on `model` and applies the new tokens.
