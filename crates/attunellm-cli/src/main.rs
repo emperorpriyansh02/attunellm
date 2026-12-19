@@ -11,9 +11,6 @@
 //! arriving over time (`bench`); or measures the device's step time against
 //! the batch size (`calibrate`).
 
-// Slice 6 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 use std::process::ExitCode;
 
 use attunellm_cli::{BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec};

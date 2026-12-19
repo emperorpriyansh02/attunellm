@@ -6,9 +6,6 @@
 //! can choose the batch size from it. It wires the adapters to the core's
 //! use cases; the `attunellm` command and the tests drive it.
 
-// Slice 6 skeleton: delete this comment and the next line once every todo!() is filled in.
-#![allow(unused)]
-
 use std::path::Path;
 use std::time::Instant;
 
