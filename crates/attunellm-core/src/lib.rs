@@ -9,6 +9,7 @@ pub mod batch;
 pub mod calibrate;
 pub mod generate;
 pub mod kv;
+pub mod prefix;
 pub mod sampling;
 pub mod scheduler;
 pub mod serve;
@@ -21,7 +22,8 @@ pub use backend::{
 pub use batch::{BatchLanguageModel, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use generate::{GenerateError, LanguageModel, argmax, generate};
-pub use kv::{PagePool, SeqPages};
+pub use kv::{PagePool, PageSource, SeqPages};
+pub use prefix::{CacheStats, PrefixCache};
 pub use sampling::{Rng, Sampler, SamplingParams};
 pub use scheduler::{Event, Request, Scheduler, SchedulerConfig};
 pub use serve::{
