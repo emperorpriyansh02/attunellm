@@ -28,7 +28,13 @@ impl KvLayout {
     /// Enough pages for `max_batch` sequences of `max_context` tokens each,
     /// and a step budget of `max_batch` or 256 tokens, whichever is larger.
     pub fn for_batch(max_batch: usize, max_context: usize, page_size: usize) -> Self {
-        todo!("step 10: pages for max_batch full sequences, max_tokens at least 256")
+        Self {
+            page_size,
+            pages: max_batch * max_context.div_ceil(page_size),
+            max_batch,
+            max_tokens: max_batch.max(DEFAULT_STEP_TOKENS),
+            max_context,
+        }
     }
 }
 
