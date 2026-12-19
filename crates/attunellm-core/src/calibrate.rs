@@ -87,7 +87,12 @@ impl StepModel {
     /// gets a token at least every `seconds`. At least 1, even when one
     /// sequence alone is slower than that.
     pub fn batch_for_step_time(&self, seconds: f64) -> usize {
-        todo!("step 7: floor((seconds - t0) / a), at least 1")
+        let b = ((seconds - self.t0) / self.a).floor();
+        if b.is_finite() && b >= 1.0 {
+            b as usize
+        } else {
+            1
+        }
     }
 }
 
@@ -100,7 +105,38 @@ pub fn measure_steps(
     context: usize,
     steps: usize,
 ) -> Result<Vec<(usize, f64)>, GenerateError> {
-    todo!("step 7: slice 5's loop with SeqChunk")
+    let page_size = model.page_size();
+    let mut out = Vec::with_capacity(batch_sizes.len());
+    for &b in batch_sizes {
+        let mut pool = PagePool::new(model.total_pages());
+        let mut seqs: Vec<SeqPages> = (0..b).map(|_| SeqPages::new()).collect();
+        let mut seconds = 0.0;
+        for pos in 0..context + steps {
+            for s in &mut seqs {
+                if !s.ensure(pos, page_size, &mut pool) {
+                    return Err(GenerateError::Model(format!(
+                        "{b} sequences of {} tokens do not fit the KV cache",
+                        context + steps
+                    )));
+                }
+            }
+            let batch: Vec<SeqChunk<'_>> = seqs
+                .iter()
+                .map(|s| SeqChunk {
+                    tokens: &[1],
+                    pos,
+                    pages: s.pages(),
+                })
+                .collect();
+            let start = Instant::now();
+            model.step(&batch)?;
+            if pos >= context {
+                seconds += start.elapsed().as_secs_f64();
+            }
+        }
+        out.push((b, seconds / steps as f64));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
