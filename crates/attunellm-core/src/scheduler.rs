@@ -9,12 +9,21 @@
 //! joined last is preempted: its pages go back to the pool and it waits at the
 //! front of the queue, to be computed again from its tokens when there is
 //! room (recompute, as vLLM does).
+//!
+//! Pages come from the prefix cache. A request that joins first takes the
+//! longest run of cached pages its tokens start with and computes only the
+//! rest; every page a sequence fills is cached as it fills, so later requests
+//! (and the same one after a preemption) can reuse it. With the
+//! longest-prefix policy, the waiting request with the most cached tokens
+//! joins first, as in SGLang.
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 
 use crate::batch::{BatchLanguageModel, SeqChunk};
 use crate::generate::{GenerateError, argmax};
-use crate::kv::{PagePool, SeqPages};
+use crate::kv::{PageSource, SeqPages};
+use crate::prefix::{CacheStats, PrefixCache};
 use crate::sampling::{Rng, Sampler, SamplingParams};
 
 /// One request for text.
@@ -30,6 +39,20 @@ pub struct Request {
     pub sampling: SamplingParams,
 }
 
+/// The order in which waiting requests join the batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Policy {
+    /// First come, first served.
+    Fcfs,
+    /// The request with the most tokens already in the prefix cache first,
+    /// among the first `LPM_WINDOW` waiting; on a tie, the earlier one.
+    #[default]
+    LongestPrefix,
+}
+
+/// How far down the queue the longest-prefix policy looks.
+pub const LPM_WINDOW: usize = 128;
+
 /// The limits the scheduler plans within.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerConfig {
@@ -41,10 +64,14 @@ pub struct SchedulerConfig {
     pub total_pages: usize,
     /// The most tokens one sequence can hold.
     pub max_context: usize,
+    /// Keep computed pages for reuse.
+    pub prefix_cache: bool,
+    pub policy: Policy,
 }
 
 impl SchedulerConfig {
-    /// The model's own limits.
+    /// The model's own limits, with the prefix cache on and longest-prefix
+    /// first.
     pub fn for_model(model: &dyn BatchLanguageModel) -> Self {
         Self {
             max_batch: model.max_batch(),
@@ -52,6 +79,8 @@ impl SchedulerConfig {
             page_size: model.page_size(),
             total_pages: model.total_pages(),
             max_context: model.max_context(),
+            prefix_cache: true,
+            policy: Policy::LongestPrefix,
         }
     }
 }
@@ -61,11 +90,13 @@ impl SchedulerConfig {
 pub enum Event {
     /// The request has a new token.
     Token { id: usize, token: u32 },
-    /// The request is done: every new token, and how often it was preempted.
+    /// The request is done: every new token, how often it was preempted, and
+    /// how many of its prompt tokens came from the prefix cache.
     Finished {
         id: usize,
         tokens: Vec<u32>,
         preemptions: usize,
+        cached_tokens: usize,
     },
 }
 
@@ -83,6 +114,10 @@ struct Sequence {
     /// How many of `tokens` have their keys and values in the cache.
     computed: usize,
     pages: SeqPages,
+    /// How many of `pages`, from the first, the prefix cache holds.
+    cached: usize,
+    /// Prompt tokens found in the cache when the request first joined.
+    cached_tokens: Option<usize>,
     preemptions: usize,
 }
 
@@ -104,7 +139,7 @@ impl Sequence {
 
     /// Takes the pages for `n` more tokens. All or nothing: on failure the
     /// sequence keeps only the pages it had.
-    fn reserve(&mut self, n: usize, page_size: usize, pool: &mut PagePool) -> bool {
+    fn reserve(&mut self, n: usize, page_size: usize, pool: &mut PrefixCache) -> bool {
         let had = self.pages.pages().len();
         if self.pages.ensure(self.computed + n - 1, page_size, pool) {
             return true;
@@ -112,12 +147,20 @@ impl Sequence {
         self.pages.truncate(had, pool);
         false
     }
+
+    /// Gives every page back (a cached page only loses this sequence's
+    /// reference) and forgets what was computed, to start again later.
+    fn release(&mut self, cache: &mut PrefixCache) {
+        self.pages.release(cache);
+        self.computed = 0;
+        self.cached = 0;
+    }
 }
 
 /// Plans and runs steps for many requests.
 pub struct Scheduler {
     config: SchedulerConfig,
-    pool: PagePool,
+    cache: PrefixCache,
     waiting: VecDeque<Sequence>,
     /// In the order they joined: the last is the first to be preempted.
     running: Vec<Sequence>,
@@ -131,7 +174,7 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         Self {
-            pool: PagePool::new(config.total_pages),
+            cache: PrefixCache::new(config.total_pages, config.page_size, config.prefix_cache),
             waiting: VecDeque::new(),
             running: Vec::with_capacity(config.max_batch),
             plan: Vec::with_capacity(config.max_batch),
@@ -154,6 +197,11 @@ impl Scheduler {
     /// Requests in the batch.
     pub fn running(&self) -> usize {
         self.running.len()
+    }
+
+    /// What the prefix cache has done so far.
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
     }
 
     /// Nothing waiting and nothing running.
@@ -194,6 +242,8 @@ impl Scheduler {
             sampling: r.sampling,
             computed: 0,
             pages: SeqPages::new(),
+            cached: 0,
+            cached_tokens: None,
             preemptions: 0,
         });
         Ok(())
@@ -237,7 +287,7 @@ impl Scheduler {
                 i += 1;
                 continue;
             }
-            if self.running[i].reserve(n, c.page_size, &mut self.pool) {
+            if self.running[i].reserve(n, c.page_size, &mut self.cache) {
                 if remaining > 1 {
                     prefill_budget -= n;
                 }
@@ -248,15 +298,18 @@ impl Scheduler {
                 self.preempt_last();
             }
         }
-        // New requests, in arrival order, while there is room.
+        // Waiting requests, in the policy's order, while there is room.
         let mut budget = c.max_tokens - self.plan.iter().map(|p| p.1).sum::<usize>();
         while self.running.len() < c.max_batch && budget > 0 {
-            let Some(mut s) = self.waiting.pop_front() else {
+            let Some(k) = self.next_waiting() else {
                 break;
             };
+            let mut s = self.waiting.remove(k).expect("an index from next_waiting");
+            self.attach_prefix(&mut s);
             let n = s.remaining().min(budget);
-            if !s.reserve(n, c.page_size, &mut self.pool) {
-                self.waiting.push_front(s);
+            if !s.reserve(n, c.page_size, &mut self.cache) {
+                s.release(&mut self.cache);
+                self.waiting.insert(k, s);
                 break;
             }
             budget -= n;
@@ -265,12 +318,61 @@ impl Scheduler {
         }
     }
 
+    /// The index of the waiting request to admit next, if any.
+    fn next_waiting(&self) -> Option<usize> {
+        match self.config.policy {
+            Policy::Fcfs => (!self.waiting.is_empty()).then_some(0),
+            Policy::LongestPrefix => self
+                .waiting
+                .iter()
+                .take(LPM_WINDOW)
+                .enumerate()
+                .max_by_key(|&(k, s)| (self.cache.match_len(&s.tokens), Reverse(k)))
+                .map(|(k, _)| k),
+        }
+    }
+
+    /// Starts a joining sequence from the longest run of cached pages its
+    /// tokens begin with. At least one token is left to compute: the model
+    /// must see a token to give the next one.
+    fn attach_prefix(&mut self, s: &mut Sequence) {
+        let ps = self.config.page_size;
+        let whole = (s.tokens.len() - 1) / ps * ps;
+        for page in self.cache.lookup(&s.tokens[..whole]) {
+            s.pages.adopt(page);
+        }
+        s.cached = s.pages.pages().len();
+        s.computed = s.cached * ps;
+        s.cached_tokens.get_or_insert(s.computed);
+    }
+
+    /// Hands every page of `running[i]` that has just filled up to the
+    /// prefix cache. If the cache already holds a page with the same tokens
+    /// after the same pages, the sequence switches to it and frees its copy.
+    fn cache_full_pages(&mut self, i: usize) {
+        let ps = self.config.page_size;
+        let s = &mut self.running[i];
+        while (s.cached + 1) * ps <= s.computed {
+            let j = s.cached;
+            let after = j.checked_sub(1).map(|k| s.pages.pages()[k]);
+            let mine = s.pages.pages()[j];
+            let used = self
+                .cache
+                .insert(after, &s.tokens[j * ps..(j + 1) * ps], mine);
+            if used != mine {
+                s.pages.replace(j, used);
+                self.cache.release(mine);
+            }
+            s.cached += 1;
+        }
+    }
+
     /// Moves the newest running sequence back to the front of the queue and
-    /// frees its pages. It will be computed again from its tokens.
+    /// gives its pages back. Its cached pages stay in the cache, so it is
+    /// computed again only from where they end.
     fn preempt_last(&mut self) {
         if let Some(mut s) = self.running.pop() {
-            s.pages.release(&mut self.pool);
-            s.computed = 0;
+            s.release(&mut self.cache);
             s.preemptions += 1;
             self.waiting.push_front(s);
         }
@@ -321,23 +423,26 @@ impl Scheduler {
     /// Advances every planned sequence, appends the new tokens, and retires
     /// the finished ones, giving their pages back.
     fn apply(&mut self) {
-        for (&(i, n), &token) in self.plan.iter().zip(&self.next) {
+        for k in 0..self.plan.len() {
+            let ((i, n), token) = (self.plan[k], self.next[k]);
             let s = &mut self.running[i];
             s.computed += n;
             if s.computed == s.tokens.len() {
                 s.tokens.push(token);
                 self.events.push(Event::Token { id: s.id, token });
             }
+            self.cache_full_pages(i);
         }
         let mut i = 0;
         while i < self.running.len() {
             if self.running[i].is_finished() {
                 let mut s = self.running.remove(i);
-                s.pages.release(&mut self.pool);
+                s.release(&mut self.cache);
                 self.events.push(Event::Finished {
                     id: s.id,
                     tokens: s.generated().to_vec(),
                     preemptions: s.preemptions,
+                    cached_tokens: s.cached_tokens.unwrap_or(0),
                 });
             } else {
                 i += 1;
@@ -363,20 +468,41 @@ mod tests {
 
     /// Runs until idle; returns each request's tokens and preemption count, by id.
     fn run_all(s: &mut Scheduler, m: &mut Counter, n: usize) -> Vec<(Vec<u32>, usize)> {
-        let mut out = vec![(Vec::new(), 0); n];
+        run_all_cached(s, m, n)
+            .into_iter()
+            .map(|(tokens, preemptions, _)| (tokens, preemptions))
+            .collect()
+    }
+
+    /// Like `run_all`, with each request's prompt tokens found in the cache.
+    fn run_all_cached(
+        s: &mut Scheduler,
+        m: &mut Counter,
+        n: usize,
+    ) -> Vec<(Vec<u32>, usize, usize)> {
+        let mut out = vec![(Vec::new(), 0, 0); n];
         while !s.is_idle() {
             for e in s.step(m).unwrap() {
                 if let Event::Finished {
                     id,
                     tokens,
                     preemptions,
+                    cached_tokens,
                 } = e
                 {
-                    out[*id] = (tokens.clone(), *preemptions);
+                    out[*id] = (tokens.clone(), *preemptions, *cached_tokens);
                 }
             }
         }
         out
+    }
+
+    fn config(m: &Counter, prefix_cache: bool, policy: Policy) -> SchedulerConfig {
+        SchedulerConfig {
+            prefix_cache,
+            policy,
+            ..SchedulerConfig::for_model(m)
+        }
     }
 
     #[test]
@@ -434,7 +560,7 @@ mod tests {
         }
         let out = run_all(&mut s, &mut m, 6);
         assert!(out.iter().all(|(t, _)| t.len() == 5));
-        assert_eq!(s.pool.free_pages(), 4);
+        assert_eq!(s.cache.available(), 4);
     }
 
     #[test]
@@ -455,5 +581,70 @@ mod tests {
         let out = run_all(&mut s, &mut m, 2);
         assert_eq!(out[0].0, vec![4, 5, 6]);
         assert_eq!(out[1].0, vec![42, 43]);
+    }
+
+    #[test]
+    fn a_repeated_prompt_computes_only_what_is_not_cached() {
+        // A 10-token prompt fills 2 pages of 4. The second time, those 8
+        // tokens come from the cache: the model is fed the last 2 prompt
+        // tokens and 1 generated token, and gives the same tokens.
+        let mut m = Counter::new(2, 16);
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        let prompt: Vec<u32> = (0..10).collect();
+        s.submit(request(0, prompt.clone(), 2)).unwrap();
+        let first = run_all_cached(&mut s, &mut m, 1);
+        let fed = m.fed;
+        s.submit(request(0, prompt, 2)).unwrap();
+        let second = run_all_cached(&mut s, &mut m, 1);
+        assert_eq!(first[0], (vec![10, 11], 0, 0));
+        assert_eq!(second[0], (vec![10, 11], 0, 8));
+        assert_eq!(m.fed - fed, 3);
+    }
+
+    #[test]
+    fn a_fully_cached_prompt_still_computes_its_last_token() {
+        // An 8-token prompt is exactly 2 pages, but the model must be fed at
+        // least one token to give the next, so only the first page is reused.
+        let mut m = Counter::new(1, 16);
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        let prompt: Vec<u32> = (20..28).collect();
+        for _ in 0..2 {
+            s.submit(request(0, prompt.clone(), 1)).unwrap();
+        }
+        let out = run_all_cached(&mut s, &mut m, 1);
+        assert_eq!(out[0], (vec![28], 0, 4));
+    }
+
+    #[test]
+    fn without_the_cache_everything_is_computed_again() {
+        let mut m = Counter::new(2, 16);
+        let mut s = Scheduler::new(config(&m, false, Policy::Fcfs));
+        let prompt: Vec<u32> = (0..10).collect();
+        for _ in 0..2 {
+            s.submit(request(0, prompt.clone(), 2)).unwrap();
+            assert_eq!(run_all_cached(&mut s, &mut m, 1)[0], (vec![10, 11], 0, 0));
+        }
+        assert_eq!(m.fed, 2 * 11);
+        assert_eq!(s.cache_stats().hit_tokens, 0);
+    }
+
+    #[test]
+    fn longest_prefix_first_admits_the_request_with_most_cached() {
+        // One place in the batch. Request 0 fills the cache with 0..8; then
+        // request 1 (nothing cached) and request 2 (8 tokens cached) wait.
+        for (policy, first) in [(Policy::Fcfs, 1), (Policy::LongestPrefix, 2)] {
+            let mut m = Counter::new(1, 16);
+            let mut s = Scheduler::new(config(&m, true, policy));
+            s.submit(request(0, (0..9).collect(), 1)).unwrap();
+            run_all(&mut s, &mut m, 1);
+            s.submit(request(1, (50..55).collect(), 1)).unwrap();
+            s.submit(request(2, (0..8).chain([99]).collect(), 1))
+                .unwrap();
+            let events = s.step(&mut m).unwrap();
+            assert!(
+                matches!(events[0], Event::Token { id, .. } if id == first),
+                "{policy:?}"
+            );
+        }
     }
 }

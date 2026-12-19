@@ -25,7 +25,7 @@ pub use generate::{GenerateError, LanguageModel, argmax, generate};
 pub use kv::{PagePool, PageSource, SeqPages};
 pub use prefix::{CacheStats, PrefixCache};
 pub use sampling::{Rng, Sampler, SamplingParams};
-pub use scheduler::{Event, Request, Scheduler, SchedulerConfig};
+pub use scheduler::{Event, LPM_WINDOW, Policy, Request, Scheduler, SchedulerConfig};
 pub use serve::{
     Arrival, Clock, LoadReport, Percentiles, RequestStats, SystemClock, percentile,
     poisson_arrivals, serve,

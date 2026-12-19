@@ -95,6 +95,8 @@ pub(crate) mod tests {
         pub biggest_batch: usize,
         pub biggest_step: usize,
         pub steps: usize,
+        /// Tokens fed over every step.
+        pub fed: usize,
         out: Vec<u32>,
         logits: Vec<f32>,
     }
@@ -109,6 +111,7 @@ pub(crate) mod tests {
                 biggest_batch: 0,
                 biggest_step: 0,
                 steps: 0,
+                fed: 0,
                 out: Vec::new(),
                 logits: Vec::new(),
             }
@@ -121,6 +124,7 @@ pub(crate) mod tests {
             self.biggest_batch = self.biggest_batch.max(chunks.len());
             self.biggest_step = self.biggest_step.max(tokens);
             self.steps += 1;
+            self.fed += tokens;
             self.out.clear();
             for c in chunks {
                 let last = c.pos + c.tokens.len() - 1;

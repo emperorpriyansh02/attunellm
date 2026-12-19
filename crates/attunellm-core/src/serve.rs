@@ -62,6 +62,9 @@ pub struct RequestStats {
     pub finished: f64,
     pub tokens: Vec<u32>,
     pub preemptions: usize,
+    pub prompt_tokens: usize,
+    /// Prompt tokens found in the prefix cache.
+    pub cached_tokens: usize,
 }
 
 impl RequestStats {
@@ -102,6 +105,7 @@ pub fn serve(
         let now = clock.now();
         while let Some(a) = pending.next_if(|a| a.at <= now) {
             let id = a.request.id;
+            let prompt_tokens = a.request.prompt.len();
             scheduler.submit(a.request)?;
             open.insert(
                 id,
@@ -112,6 +116,8 @@ pub fn serve(
                     finished: f64::NAN,
                     tokens: Vec::new(),
                     preemptions: 0,
+                    prompt_tokens,
+                    cached_tokens: 0,
                 },
             );
         }
@@ -136,11 +142,13 @@ pub fn serve(
                     id,
                     tokens,
                     preemptions,
+                    cached_tokens,
                 } => {
                     let mut s = open.remove(id).expect("an open request finished");
                     s.finished = t;
                     s.tokens = tokens.clone();
                     s.preemptions = *preemptions;
+                    s.cached_tokens = *cached_tokens;
                     done.push(s);
                 }
             }
@@ -212,6 +220,9 @@ pub struct LoadReport {
     pub tpot: Percentiles,
     pub latency: Percentiles,
     pub preemptions: usize,
+    pub prompt_tokens: usize,
+    /// Prompt tokens served from the prefix cache.
+    pub cached_tokens: usize,
 }
 
 impl LoadReport {
@@ -237,6 +248,17 @@ impl LoadReport {
             tpot: Percentiles::of(&times(RequestStats::tpot)),
             latency: Percentiles::of(&times(RequestStats::latency)),
             preemptions: stats.iter().map(|s| s.preemptions).sum(),
+            prompt_tokens: stats.iter().map(|s| s.prompt_tokens).sum(),
+            cached_tokens: stats.iter().map(|s| s.cached_tokens).sum(),
+        }
+    }
+
+    /// The share of prompt tokens served from the prefix cache, 0 to 1.
+    pub fn cache_hit_rate(&self) -> f64 {
+        if self.prompt_tokens == 0 {
+            0.0
+        } else {
+            self.cached_tokens as f64 / self.prompt_tokens as f64
         }
     }
 }
@@ -386,6 +408,8 @@ mod tests {
                 finished: 0.5,
                 tokens: vec![1; 5],
                 preemptions: 0,
+                prompt_tokens: 10,
+                cached_tokens: 4,
             },
             RequestStats {
                 id: 1,
@@ -394,10 +418,16 @@ mod tests {
                 finished: 1.0,
                 tokens: vec![1; 3],
                 preemptions: 1,
+                prompt_tokens: 6,
+                cached_tokens: 0,
             },
         ];
         let r = LoadReport::from_stats(&stats);
         assert_eq!((r.requests, r.tokens, r.preemptions), (2, 8, 1));
+        assert_eq!(
+            (r.prompt_tokens, r.cached_tokens, r.cache_hit_rate()),
+            (16, 4, 0.25)
+        );
         assert!(close(r.seconds, 1.0) && close(r.tokens_per_second, 8.0));
         assert!(close(r.ttft.mean, 0.15) && close(r.tpot.p50, 0.2));
     }
