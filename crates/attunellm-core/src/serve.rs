@@ -35,11 +35,14 @@ impl SystemClock {
 
 impl Clock for SystemClock {
     fn now(&self) -> f64 {
-        todo!("step 8")
+        self.start.elapsed().as_secs_f64()
     }
 
     fn wait_until(&mut self, t: f64) {
-        todo!("step 8: sleep until t")
+        let wait = t - self.now();
+        if wait > 0.0 {
+            std::thread::sleep(Duration::from_secs_f64(wait));
+        }
     }
 }
 
@@ -64,17 +67,21 @@ pub struct RequestStats {
 impl RequestStats {
     /// Time to first token: waiting in the queue plus reading the prompt.
     pub fn ttft(&self) -> f64 {
-        todo!("step 8")
+        self.first_token - self.arrival
     }
 
     /// Mean time between output tokens after the first; 0 with one token.
     pub fn tpot(&self) -> f64 {
-        todo!("step 8")
+        if self.tokens.len() > 1 {
+            (self.finished - self.first_token) / (self.tokens.len() - 1) as f64
+        } else {
+            0.0
+        }
     }
 
     /// From arrival to the last token.
     pub fn latency(&self) -> f64 {
-        todo!("step 8")
+        self.finished - self.arrival
     }
 }
 
@@ -86,14 +93,77 @@ pub fn serve(
     mut arrivals: Vec<Arrival>,
     clock: &mut dyn Clock,
 ) -> Result<Vec<RequestStats>, GenerateError> {
-    todo!("step 9: admit arrivals, step, record first token and finish")
+    arrivals.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let mut scheduler = Scheduler::new(config);
+    let mut open: HashMap<usize, RequestStats> = HashMap::with_capacity(arrivals.len());
+    let mut done = Vec::with_capacity(arrivals.len());
+    let mut pending = arrivals.into_iter().peekable();
+    loop {
+        let now = clock.now();
+        while let Some(a) = pending.next_if(|a| a.at <= now) {
+            let id = a.request.id;
+            scheduler.submit(a.request)?;
+            open.insert(
+                id,
+                RequestStats {
+                    id,
+                    arrival: a.at,
+                    first_token: f64::NAN,
+                    finished: f64::NAN,
+                    tokens: Vec::new(),
+                    preemptions: 0,
+                },
+            );
+        }
+        if scheduler.is_idle() {
+            match pending.peek() {
+                Some(next) => clock.wait_until(next.at),
+                None => break,
+            }
+            continue;
+        }
+        let events = scheduler.step(model)?;
+        let t = clock.now();
+        for e in events {
+            match e {
+                Event::Token { id, .. } => {
+                    let s = open.get_mut(id).expect("a token for an open request");
+                    if s.first_token.is_nan() {
+                        s.first_token = t;
+                    }
+                }
+                Event::Finished {
+                    id,
+                    tokens,
+                    preemptions,
+                } => {
+                    let mut s = open.remove(id).expect("an open request finished");
+                    s.finished = t;
+                    s.tokens = tokens.clone();
+                    s.preemptions = *preemptions;
+                    done.push(s);
+                }
+            }
+        }
+    }
+    done.sort_by_key(|s| s.id);
+    Ok(done)
 }
 
 /// Arrival times for `n` requests at `rate` per second on average, spaced
 /// at random as a Poisson process (each gap drawn from an exponential
 /// distribution). A rate of 0 or less means all arrive at once, at time 0.
 pub fn poisson_arrivals(n: usize, rate: f64, seed: u64) -> Vec<f64> {
-    todo!("step 8: exponential gaps of mean 1 / rate")
+    let mut rng = Rng::new(seed);
+    let mut t = 0.0;
+    (0..n)
+        .map(|_| {
+            if rate > 0.0 {
+                t += -(1.0 - rng.next_f32() as f64).ln() / rate;
+            }
+            t
+        })
+        .collect()
 }
 
 /// The 50th, 90th and 99th percentiles and the mean of some times, in seconds.
@@ -107,14 +177,26 @@ pub struct Percentiles {
 
 impl Percentiles {
     pub fn of(values: &[f64]) -> Self {
-        todo!("step 8: sort, mean, p50, p90, p99")
+        if values.is_empty() {
+            return Self::default();
+        }
+        let mut v = values.to_vec();
+        v.sort_by(f64::total_cmp);
+        Self {
+            mean: v.iter().sum::<f64>() / v.len() as f64,
+            p50: percentile(&v, 0.50),
+            p90: percentile(&v, 0.90),
+            p99: percentile(&v, 0.99),
+        }
     }
 }
 
 /// The `q` quantile (0 to 1) of sorted values, interpolating linearly
 /// between neighbours (as NumPy's default does).
 pub fn percentile(sorted: &[f64], q: f64) -> f64 {
-    todo!("step 8: linear interpolation between neighbours")
+    let at = q * (sorted.len() - 1) as f64;
+    let (lo, hi) = (at.floor() as usize, at.ceil() as usize);
+    sorted[lo] + (sorted[hi] - sorted[lo]) * (at - lo as f64)
 }
 
 /// A whole run under load, summed up.
@@ -134,7 +216,28 @@ pub struct LoadReport {
 
 impl LoadReport {
     pub fn from_stats(stats: &[RequestStats]) -> Self {
-        todo!("step 8")
+        let tokens = stats.iter().map(|s| s.tokens.len()).sum();
+        let start = stats
+            .iter()
+            .map(|s| s.arrival)
+            .fold(f64::INFINITY, f64::min);
+        let end = stats.iter().map(|s| s.finished).fold(0.0, f64::max);
+        let seconds = if stats.is_empty() { 0.0 } else { end - start };
+        let times = |f: fn(&RequestStats) -> f64| -> Vec<f64> { stats.iter().map(f).collect() };
+        Self {
+            requests: stats.len(),
+            tokens,
+            seconds,
+            tokens_per_second: if seconds > 0.0 {
+                tokens as f64 / seconds
+            } else {
+                0.0
+            },
+            ttft: Percentiles::of(&times(RequestStats::ttft)),
+            tpot: Percentiles::of(&times(RequestStats::tpot)),
+            latency: Percentiles::of(&times(RequestStats::latency)),
+            preemptions: stats.iter().map(|s| s.preemptions).sum(),
+        }
     }
 }
 
