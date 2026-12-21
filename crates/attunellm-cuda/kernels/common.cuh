@@ -14,6 +14,15 @@
 // is 0, the default stream.
 extern cudaStream_t g_stream;
 
+// The device's streaming multiprocessors, read in atl_init.
+extern int g_sms;
+
+// Zeroed counters for the flash-decode kernel's merge (one per row and KV
+// head), allocated once in atl_init: their address never changes, so CUDA
+// graphs may hold it.
+constexpr size_t FLASH_TICKETS = 1u << 20;
+extern unsigned int* g_flash_tickets;
+
 // Reading and writing a value stored as float or half, as float.
 __device__ inline float ld(const float* p) { return *p; }
 __device__ inline float ld(const __half* p) { return __half2float(*p); }

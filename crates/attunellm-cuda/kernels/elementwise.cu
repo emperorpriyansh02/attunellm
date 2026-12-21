@@ -26,3 +26,21 @@ int atl_add_in_place(float* x, const float* y, int n) {
     add_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(x, y, n);
     return launch_status();
 }
+
+// Rows of fused gate|up projections, ff each: out = silu(gate) * up.
+__global__ void swiglu_kernel(const float* gate_up, int ff, int rows, float* out) {
+    int n = rows * ff;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += gridDim.x * blockDim.x) {
+        int r = idx / ff;
+        int i = idx % ff;
+        const float* row = gate_up + static_cast<size_t>(r) * 2 * ff;
+        float g = row[i];
+        out[idx] = g / (1.0f + expf(-g)) * row[ff + i];
+    }
+}
+
+int atl_swiglu(const float* gate_up, int ff, int rows, float* out) {
+    if (rows == 0 || ff == 0) return 0;
+    swiglu_kernel<<<blocks_for(rows * ff), BLOCK, 0, g_stream>>>(gate_up, ff, rows, out);
+    return launch_status();
+}

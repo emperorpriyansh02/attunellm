@@ -9,11 +9,11 @@ use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
     check_argmax, check_copy, check_gather, check_indices, check_matmul, check_paged_attention,
-    check_rope, check_rows, check_write_kv,
+    check_rope, check_rope_write_kv, check_rows, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, PagedAttention,
-    f32_to_f16,
+    QkvLayout, f32_to_f16,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
@@ -467,6 +467,81 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn rope_write_kv(
+        &self,
+        qkv: &CudaBuffer,
+        layout: QkvLayout,
+        positions: &CudaIndices,
+        theta: f32,
+        slots: &CudaIndices,
+        q: &mut CudaBuffer,
+        k_cache: &mut CudaBuffer,
+        v_cache: &mut CudaBuffer,
+        cache_dtype: Dtype,
+    ) -> Result<(), BackendError> {
+        let op = "rope_write_kv";
+        let half = caches_are(op, cache_dtype, k_cache, v_cache)?;
+        f32s(op, &[qkv, q])?;
+        let rows = slots.count();
+        check_rope_write_kv(
+            qkv.len(),
+            layout,
+            positions.count(),
+            rows,
+            slots.limit(),
+            q.len(),
+            k_cache.len(),
+            v_cache.len(),
+        )?;
+        int(op, rows * layout.width())?; // the kernel's thread count fits an int
+        let (heads, kv_heads, dim) = (
+            int(op, layout.n_heads)?,
+            int(op, layout.n_kv_heads)?,
+            int(op, layout.head_dim)?,
+        );
+        let r = int(op, rows)?;
+        let bytes = rows
+            * (layout.width() * 4 + layout.q_dim() * 4 + 2 * layout.kv_dim() * cache_dtype.bytes());
+        // SAFETY: `qkv` holds `rows` rows of the layout and `q` rows of
+        // queries; every slot is below both caches' slot count (checked above).
+        self.timed(op, [rows, layout.width(), 0], bytes, || {
+            check(unsafe {
+                ffi::atl_rope_write_kv(
+                    qkv.as_ptr(),
+                    heads,
+                    kv_heads,
+                    dim,
+                    positions.as_ptr(),
+                    theta,
+                    slots.as_ptr(),
+                    r,
+                    q.as_mut_ptr(),
+                    k_cache.raw_mut(),
+                    v_cache.raw_mut(),
+                    half,
+                )
+            })
+        })
+    }
+
+    fn swiglu(
+        &self,
+        gate_up: &CudaBuffer,
+        ff: usize,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "swiglu";
+        check_swiglu(gate_up.len(), ff, rows, out.len())?;
+        f32s(op, &[gate_up, out])?;
+        int(op, rows * ff * 2)?;
+        let (f, r) = (int(op, ff)?, int(op, rows)?);
+        // SAFETY: `gate_up` holds `rows` rows of 2 × ff and `out` rows of ff.
+        self.timed(op, [rows, ff, 0], rows * ff * 12, || {
+            check(unsafe { ffi::atl_swiglu(gate_up.as_ptr(), f, r, out.as_mut_ptr()) })
+        })
+    }
+
     fn add_in_place(
         &self,
         x: &mut CudaBuffer,
@@ -568,8 +643,13 @@ impl Backend for CudaBackend {
             AttentionKernel::Grouped => 1,
             AttentionKernel::SplitKv => 2,
             AttentionKernel::Tiled => 3,
+            AttentionKernel::FlashDecode => 4,
         };
-        let (splits, tile_rows) = (int(op, p.splits())?, int(op, p.tile_rows())?);
+        let splits = match p.kernel {
+            AttentionKernel::FlashDecode => p.flash_splits(),
+            _ => p.splits(),
+        };
+        let (splits, tile_rows) = (int(op, splits)?, int(op, p.tile_rows())?);
         let n_tiles = int(op, tiles.count() / 2)?;
         // SAFETY: check_paged_attention proved every buffer is large enough
         // for this shape and kernel (including the split-KV scratch), every

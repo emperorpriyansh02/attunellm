@@ -8,7 +8,7 @@
 
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HostIndices,
-    PagedAttention, attention_tiles, round_to_f16,
+    PagedAttention, QkvLayout, attention_tiles, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -337,7 +337,15 @@ fn f16_weights_match_the_cpu_with_rounded_weights() {
     // exact as the f32 matvec. More rows round the activations to half too
     // and run on the tensor cores, which costs about three decimal digits.
     for rows in [1, 2, 3, 4, 5, 16, 64, 256] {
-        for (outs, cols) in [(1, 1), (3, 33), (576, 576), (1536, 576), (577, 1536)] {
+        // Columns in eights (16-byte loads), in pairs, and odd.
+        for (outs, cols) in [
+            (1, 1),
+            (3, 33),
+            (5, 10),
+            (576, 576),
+            (1536, 576),
+            (577, 1536),
+        ] {
             let (w, x) = (data(outs * cols, 6), data(rows * cols, 7));
             let rounded: Vec<f32> = w.iter().map(|&v| round_to_f16(v)).collect();
             let gw = g.upload_as(&w, Dtype::F16).unwrap();
@@ -475,4 +483,159 @@ fn profiling_times_each_op_only_while_on() {
     g.profile_stop().unwrap();
     g.matmul(&m, &normed, rows, n, &mut out).unwrap();
     assert!(g.profile_take().unwrap().is_empty()); // off
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn flash_decode_merges_its_splits_launch_after_launch() {
+    // One long row and some short ones: the long one is split and merged by
+    // its last block, whose ticket must be back at 0 for the next launch.
+    let (g, c) = (gpu(), CpuBackend);
+    let (n_heads, n_kv_heads, head_dim, page_size) = (9, 3, 64, 16);
+    let lens = [1500u32, 40, 7, 300];
+    let max_pages = 96; // 1,536 positions
+    let pages = lens.len() * max_pages;
+    let table: Vec<u32> = (0..lens.len() * max_pages)
+        .map(|i| ((i * 37) % pages) as u32)
+        .collect();
+    let rows = lens.len();
+    let q_len = rows * n_heads * head_dim;
+    let cache = pages * page_size * n_kv_heads * head_dim;
+    let (q, k, v) = (data(q_len, 21), data(cache, 22), data(cache, 23));
+    let mut p = PagedAttention {
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        page_size,
+        max_pages,
+        kernel: AttentionKernel::Reference,
+        kv_dtype: Dtype::F32,
+    };
+    let (gt, ct) = indices(&g, &table, pages as u32);
+    let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
+    let mut expected = vec![0.0; q_len];
+    let mut scratch = vec![0.0; p.scratch(rows).unwrap()];
+    let none = c.alloc_indices(0).unwrap();
+    c.paged_attention(&q, &k, &v, &p, &ct, &cl, &none, &mut scratch, &mut expected)
+        .unwrap();
+    p.kernel = AttentionKernel::FlashDecode;
+    assert!(p.supported());
+    let (gq, gk, gv) = (up(&g, &q), up(&g, &k), up(&g, &v));
+    let gnone = g.alloc_indices(0).unwrap();
+    let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
+    for launch in 0..4 {
+        let mut out = g.alloc(q_len).unwrap();
+        g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gnone, &mut scores, &mut out)
+            .unwrap();
+        assert_close(
+            &format!("flash-decode, launch {launch}"),
+            &down(&g, &out, q_len),
+            &expected,
+            TOL,
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn rope_write_kv_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    let l = QkvLayout {
+        n_heads: 9,
+        n_kv_heads: 3,
+        head_dim: 64,
+    };
+    let rows = 5;
+    let qkv = data(rows * l.width(), 31);
+    let (positions, slots) = ([0u32, 7, 300, 2047, 15], [12u32, 0, 3, 19, 8]);
+    let (gp, cp) = indices(&g, &positions, 4096);
+    let (gs, cs) = indices(&g, &slots, 20);
+    let cache = 20 * l.kv_dim();
+    let mut gq = g.alloc(rows * l.q_dim()).unwrap();
+    let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
+    g.rope_write_kv(
+        &up(&g, &qkv),
+        l,
+        &gp,
+        1e5,
+        &gs,
+        &mut gq,
+        &mut gk,
+        &mut gv,
+        Dtype::F32,
+    )
+    .unwrap();
+    let mut cq = vec![0.0; rows * l.q_dim()];
+    let (mut ck, mut cv) = (vec![0.0; cache], vec![0.0; cache]);
+    c.rope_write_kv(
+        &qkv,
+        l,
+        &cp,
+        1e5,
+        &cs,
+        &mut cq,
+        &mut ck,
+        &mut cv,
+        Dtype::F32,
+    )
+    .unwrap();
+    assert_close(
+        "rope_write_kv q",
+        &down(&g, &gq, rows * l.q_dim()),
+        &cq,
+        TOL,
+    );
+    assert_close("rope_write_kv k", &down(&g, &gk, cache), &ck, TOL);
+    assert_close("rope_write_kv v", &down(&g, &gv, cache), &cv, 0.0);
+    // Half caches take it only when told so.
+    let (mut hk, mut hv) = (
+        g.alloc_as(cache, Dtype::F16).unwrap(),
+        g.alloc_as(cache, Dtype::F16).unwrap(),
+    );
+    let gqkv = up(&g, &qkv);
+    assert!(
+        g.rope_write_kv(
+            &gqkv,
+            l,
+            &gp,
+            1e5,
+            &gs,
+            &mut gq,
+            &mut hk,
+            &mut hv,
+            Dtype::F32
+        )
+        .is_err()
+    );
+    g.rope_write_kv(
+        &gqkv,
+        l,
+        &gp,
+        1e5,
+        &gs,
+        &mut gq,
+        &mut hk,
+        &mut hv,
+        Dtype::F16,
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn swiglu_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    for (rows, ff) in [(1, 1), (3, 1536), (17, 257)] {
+        let gu = data(rows * 2 * ff, 41);
+        let mut out = g.alloc(rows * ff).unwrap();
+        g.swiglu(&up(&g, &gu), ff, rows, &mut out).unwrap();
+        let mut expected = vec![0.0; rows * ff];
+        c.swiglu(&gu, ff, rows, &mut expected).unwrap();
+        assert_close(
+            &format!("swiglu {rows}x{ff}"),
+            &down(&g, &out, rows * ff),
+            &expected,
+            TOL,
+        );
+    }
 }

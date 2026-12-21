@@ -58,6 +58,56 @@ __global__ void write_kv_kernel(const float* k, const float* v, int kv_dim,
     st(v_cache + at, v[idx]);
 }
 
+// Rows of fused q|k|v projections: rotates the query and key heads as
+// rope_kernel does, writes the queries to q, and stores the keys and values
+// in cache slot slots[r] as KV. One thread per pair of values: a query or key
+// pair (i, i + half) of one head, or two values of a value head.
+template <typename KV>
+__global__ void rope_write_kv_kernel(const float* qkv, int n_heads, int n_kv_heads, int head_dim,
+                                     const unsigned int* positions, float theta,
+                                     const unsigned int* slots, int rows, float* q, KV* k_cache,
+                                     KV* v_cache) {
+    int half = head_dim / 2;
+    int q_pairs = n_heads * half;
+    int kv_pairs = n_kv_heads * half;
+    int per_row = q_pairs + 2 * kv_pairs;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * per_row) return;
+    int r = idx / per_row;
+    int j = idx % per_row;
+    int q_dim = n_heads * head_dim;
+    int kv_dim = n_kv_heads * head_dim;
+    const float* row = qkv + static_cast<size_t>(r) * (q_dim + 2 * kv_dim);
+    int i = j % half;
+    if (j < q_pairs + kv_pairs) {
+        bool is_q = j < q_pairs;
+        int head = (is_q ? j : j - q_pairs) / half;
+        const float* src = row + (is_q ? 0 : q_dim) + head * head_dim;
+        float inv_freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+        float sin_a, cos_a;
+        sincosf(static_cast<float>(positions[r]) * inv_freq, &sin_a, &cos_a);
+        float a = src[i];
+        float b = src[i + half];
+        float x = a * cos_a - b * sin_a;
+        float y = b * cos_a + a * sin_a;
+        if (is_q) {
+            float* dst = q + static_cast<size_t>(r) * q_dim + head * head_dim;
+            dst[i] = x;
+            dst[i + half] = y;
+        } else {
+            KV* dst = k_cache + static_cast<size_t>(slots[r]) * kv_dim + head * head_dim;
+            st(dst + i, x);
+            st(dst + i + half, y);
+        }
+    } else {
+        int head = (j - q_pairs - kv_pairs) / half;
+        const float* src = row + q_dim + kv_dim + head * head_dim;
+        KV* dst = v_cache + static_cast<size_t>(slots[r]) * kv_dim + head * head_dim;
+        st(dst + i, src[i]);
+        st(dst + i + half, src[i + half]);
+    }
+}
+
 // The residual add and the next RMSNorm in one pass: x += y, then out =
 // RMSNorm(x). One block per row; each thread adds, writes back and squares
 // its own values, so x is read and written once.
@@ -166,5 +216,23 @@ int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, f
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out) {
     if (rows == 0) return 0;
     argmax_rows_kernel<<<rows, BLOCK, 0, g_stream>>>(logits, vocab, out);
+    return launch_status();
+}
+
+int atl_rope_write_kv(const float* qkv, int n_heads, int n_kv_heads, int head_dim,
+                      const unsigned int* positions, float theta, const unsigned int* slots,
+                      int rows, float* q, void* k_cache, void* v_cache, int kv_half) {
+    int n = rows * (n_heads + 2 * n_kv_heads) * (head_dim / 2);
+    if (n == 0) return 0;
+    int blocks = (n + BLOCK - 1) / BLOCK;
+    if (kv_half) {
+        rope_write_kv_kernel<<<blocks, BLOCK, 0, g_stream>>>(
+            qkv, n_heads, n_kv_heads, head_dim, positions, theta, slots, rows, q,
+            static_cast<__half*>(k_cache), static_cast<__half*>(v_cache));
+    } else {
+        rope_write_kv_kernel<<<blocks, BLOCK, 0, g_stream>>>(
+            qkv, n_heads, n_kv_heads, head_dim, positions, theta, slots, rows, q,
+            static_cast<float*>(k_cache), static_cast<float*>(v_cache));
+    }
     return launch_status();
 }

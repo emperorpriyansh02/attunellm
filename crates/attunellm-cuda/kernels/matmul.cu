@@ -34,7 +34,15 @@ int atl_init(void) {
     if (s != CUBLAS_STATUS_SUCCESS) return ATL_CUBLAS_ERROR + s;
     // Plain FP32 arithmetic, never TF32, so results stay within the CPU tolerance.
     s = cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
-    return s == CUBLAS_STATUS_SUCCESS ? 0 : ATL_CUBLAS_ERROR + s;
+    if (s != CUBLAS_STATUS_SUCCESS) return ATL_CUBLAS_ERROR + s;
+    int device = 0;
+    e = cudaGetDevice(&device);
+    if (e != cudaSuccess) return e;
+    e = cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, device);
+    if (e != cudaSuccess) return e;
+    e = cudaMalloc(&g_flash_tickets, FLASH_TICKETS * sizeof(unsigned int));
+    if (e != cudaSuccess) return e;
+    return cudaMemset(g_flash_tickets, 0, FLASH_TICKETS * sizeof(unsigned int));
 }
 
 __global__ void matvec_kernel(const float* w, const float* x, float* out, int outs, int cols) {
@@ -89,6 +97,7 @@ __global__ void matmul_w16_kernel(const __half* w, const float* x, float* out, i
     bool active = o < outs;  // every thread still loads and waits with the block
     const __half* w_row = w + static_cast<size_t>(active ? o : 0) * cols;
     bool pairs = cols % 2 == 0;
+    bool eights = cols % 8 == 0;  // rows then start 16-byte aligned
     float acc[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] = 0.0f;
@@ -100,7 +109,27 @@ __global__ void matmul_w16_kernel(const __half* w, const float* x, float* out, i
             xs[i] = r < rows && c < n ? x[static_cast<size_t>(r) * cols + c0 + c] : 0.0f;
         }
         __syncthreads();
-        if (active && pairs) {
+        if (active && eights) {
+            // Eight halves (16 bytes) a load: n is a multiple of 8 here.
+            const uint4* w8 = reinterpret_cast<const uint4*>(w_row + c0);
+#pragma unroll 2
+            for (int c8 = lane; c8 < n / 8; c8 += WARP) {
+                uint4 raw = w8[c8];
+                const __half2* h = reinterpret_cast<const __half2*>(&raw);
+                float2 w01 = __half22float2(h[0]);
+                float2 w23 = __half22float2(h[1]);
+                float2 w45 = __half22float2(h[2]);
+                float2 w67 = __half22float2(h[3]);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float4* xr = reinterpret_cast<const float4*>(xs + r * W16_TILE) + 2 * c8;
+                    float4 a = xr[0];
+                    float4 b = xr[1];
+                    acc[r] += w01.x * a.x + w01.y * a.y + w23.x * a.z + w23.y * a.w +
+                              w45.x * b.x + w45.y * b.y + w67.x * b.z + w67.y * b.w;
+                }
+            }
+        } else if (active && pairs) {
             // n is even here: W16_TILE is even, and so is cols.
             const __half2* w2 = reinterpret_cast<const __half2*>(w_row + c0);
 #pragma unroll 4
@@ -140,7 +169,8 @@ static int launch_w16(const __half* w, const float* x, float* out, int rows, int
 // rounded to half into a scratch buffer and cuBLAS multiplies half by half
 // with float sums and a float result. The scratch only grows, and never
 // while a graph is being captured: a capture that needs more fails, and the
-// caller runs the step without a graph.
+// caller runs the step without a graph. A buffer it outgrows is kept, not
+// freed: a graph recorded earlier still points at it, and replays into it.
 static __half* half_scratch = nullptr;
 static size_t half_scratch_len = 0;
 
@@ -156,19 +186,13 @@ static int reserve_half_scratch(size_t n) {
     cudaError_t e = cudaStreamIsCapturing(g_stream, &capturing);
     if (e != cudaSuccess) return e;
     if (capturing != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
-    if (half_scratch != nullptr) {
-        e = cudaStreamSynchronize(g_stream);
-        if (e != cudaSuccess) return e;
-        cudaFree(half_scratch);
-        half_scratch = nullptr;
-        half_scratch_len = 0;
-    }
-    e = cudaMalloc(&half_scratch, n * sizeof(__half));
-    if (e != cudaSuccess) {
-        half_scratch = nullptr;
-        return e;
-    }
-    half_scratch_len = n;
+    // Grow by at least half, so a run of growing prompts makes few buffers.
+    size_t len = n > half_scratch_len + half_scratch_len / 2 ? n : half_scratch_len + half_scratch_len / 2;
+    __half* grown = nullptr;
+    e = cudaMalloc(&grown, len * sizeof(__half));
+    if (e != cudaSuccess) return e;
+    half_scratch = grown;  // the old one is kept: graphs may replay into it
+    half_scratch_len = len;
     return 0;
 }
 

@@ -9,6 +9,8 @@
 #include "common.cuh"
 
 cudaStream_t g_stream = 0;
+int g_sms = 1;
+unsigned int* g_flash_tickets = nullptr;
 
 const char* atl_error_string(int status) {
     if (status >= ATL_CUBLAS_ERROR) {
