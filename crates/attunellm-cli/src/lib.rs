@@ -640,15 +640,13 @@ impl Engine {
     /// One line on how the model runs: device, precision, graphs, batch,
     /// attention.
     pub fn description(&self) -> String {
-        let plan = self.attention_plan();
         format!(
-            "{}, {}, cuda graphs {}, up to {} sequences, attention {} (decode) / {} (prefill)",
+            "{}, {}, cuda graphs {}, up to {} sequences, attention: {}",
             self.device,
             self.precision().name(),
             if self.graphs_enabled() { "on" } else { "off" },
             self.batch,
-            plan.decode.name(),
-            plan.prefill.name()
+            self.attention_plan().describe()
         )
     }
 

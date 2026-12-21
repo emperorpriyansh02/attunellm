@@ -28,14 +28,45 @@ use std::collections::HashMap;
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, Dtype, GenerateError,
-    LanguageModel, PagedAttention, Precision, SeqChunk, WeightSource, attention_tiles,
+    LanguageModel, PagedAttention, Precision, QkvLayout, SeqChunk, WeightSource, attention_tiles,
 };
 use attunellm_quant::DequantRegistry;
 
 use crate::cache::{KvLayout, PagedKvCache};
 use crate::config::LlamaConfig;
 use crate::error::ModelError;
-use crate::weights::{LlamaWeights, TensorKind};
+use crate::weights::LlamaWeights;
+
+/// One layer on the device, with the matrices one step reads together
+/// stacked: Q, K and V in one (`QkvLayout` rows), gate and up in another.
+struct DeviceLayer<T> {
+    attn_norm: T,
+    wqkv: T,
+    wo: T,
+    mlp_norm: T,
+    w_gate_up: T,
+    w_down: T,
+}
+
+/// The weights as a step uses them.
+struct DeviceWeights<T> {
+    embed: T,
+    layers: Vec<DeviceLayer<T>>,
+    final_norm: T,
+    /// The output layer; `None` when it is the embedding table itself (tied,
+    /// and stored as `f32` like the table).
+    output: Option<T>,
+}
+
+/// Matrices in PyTorch's `[out, in]` layout, stacked along `out`: one matmul
+/// with the result gives their outputs side by side in each row.
+fn stack(parts: &[&Vec<f32>]) -> Vec<f32> {
+    let mut all = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for p in parts {
+        all.extend_from_slice(p);
+    }
+    all
+}
 
 /// The most decode graphs one model keeps: one per batch size and kernel.
 const MAX_GRAPHS: usize = 1024;
@@ -80,10 +111,7 @@ pub struct Llama<B: Backend> {
     backend: B,
     config: LlamaConfig,
     precision: Precision,
-    weights: LlamaWeights<B::Buffer>,
-    /// The output layer stored as a matrix when it is tied to an embedding
-    /// table that stays `f32`, so the output matmul reads it as `f16` too.
-    tied_output: Option<B::Buffer>,
+    weights: DeviceWeights<B::Buffer>,
     cache: PagedKvCache<B>,
     max_batch: usize,
     max_tokens: usize,
@@ -92,13 +120,14 @@ pub struct Llama<B: Backend> {
     // Scratch buffers on the backend: one row per token...
     x: B::Buffer,
     xb: B::Buffer,
+    /// Fused query, key and value projections, `QkvLayout` rows.
+    qkv: B::Buffer,
+    /// The rotated queries.
     q: B::Buffer,
-    k: B::Buffer,
-    v: B::Buffer,
     att: B::Buffer,
     scores: B::Buffer,
-    gate: B::Buffer,
-    up: B::Buffer,
+    /// Fused gate and up projections: each row's gate, then its up.
+    gate_up: B::Buffer,
     ffn: B::Buffer,
     /// The attention and feed-forward outputs, before they join the residual.
     proj: B::Buffer,
@@ -176,16 +205,31 @@ impl<B: Backend> Llama<B> {
         let b = &backend;
         let (n, rows) = (layout.max_batch, layout.max_tokens);
         let wd = precision.weights;
-        let tied_output = match (&weights.lm_head, wd) {
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for l in &weights.layers {
+            layers.push(DeviceLayer {
+                attn_norm: b.upload(&l.attn_norm)?,
+                wqkv: b.upload_as(&stack(&[&l.wq, &l.wk, &l.wv]), wd)?,
+                wo: b.upload_as(&l.wo, wd)?,
+                mlp_norm: b.upload(&l.mlp_norm)?,
+                w_gate_up: b.upload_as(&stack(&[&l.w_gate, &l.w_up]), wd)?,
+                w_down: b.upload_as(&l.w_down, wd)?,
+            });
+        }
+        // A tied output layer reads the whole table every step, so with f16
+        // weights it gets an f16 copy; the table itself stays f32.
+        let output = match (&weights.lm_head, wd) {
+            (Some(head), _) => Some(b.upload_as(head, wd)?),
             (None, Dtype::F16) => Some(b.upload_as(&weights.embed, wd)?),
-            _ => None,
+            (None, _) => None,
         };
         Ok(Self {
-            weights: weights.map_kinds(|t, kind| match kind {
-                TensorKind::Matrix => b.upload_as(t, wd),
-                TensorKind::Norm | TensorKind::Embedding => b.upload(t),
-            })?,
-            tied_output,
+            weights: DeviceWeights {
+                embed: b.upload(&weights.embed)?,
+                layers,
+                final_norm: b.upload(&weights.final_norm)?,
+                output,
+            },
             cache: PagedKvCache::new_as(
                 b,
                 c.n_layers,
@@ -196,9 +240,8 @@ impl<B: Backend> Llama<B> {
             )?,
             x: b.alloc(rows * c.hidden_size)?,
             xb: b.alloc(rows * c.hidden_size)?,
+            qkv: b.alloc(rows * (c.q_dim() + 2 * c.kv_dim()))?,
             q: b.alloc(rows * c.q_dim())?,
-            k: b.alloc(rows * c.kv_dim())?,
-            v: b.alloc(rows * c.kv_dim())?,
             att: b.alloc(rows * c.q_dim())?,
             scores: b.alloc(attention_scratch(
                 &config,
@@ -206,8 +249,7 @@ impl<B: Backend> Llama<B> {
                 max_pages,
                 rows,
             ))?,
-            gate: b.alloc(rows * c.intermediate_size)?,
-            up: b.alloc(rows * c.intermediate_size)?,
+            gate_up: b.alloc(rows * 2 * c.intermediate_size)?,
             ffn: b.alloc(rows * c.intermediate_size)?,
             proj: b.alloc(rows * c.hidden_size)?,
             last: b.alloc(n * c.hidden_size)?,
@@ -370,11 +412,7 @@ impl<B: Backend> Llama<B> {
         let rows = self.prepare(chunks)?;
         let outs = chunks.len();
         let decode = rows == outs; // every chunk is one token
-        let mut attn = self.attention(if decode {
-            self.plan.decode
-        } else {
-            self.plan.prefill
-        });
+        let mut attn = self.attention(self.plan.kernel_for(rows, decode));
         if !attn.supported() {
             attn.kernel = AttentionKernel::Reference;
         }
@@ -431,7 +469,12 @@ impl<B: Backend> Llama<B> {
         let c = &self.config;
         let (d, ff, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
         let (eps, theta) = (c.rms_norm_eps, c.rope_theta);
-        let (n_heads, n_kv, q_dim, kv_dim) = (c.n_heads, c.n_kv_heads, c.q_dim(), c.kv_dim());
+        let q_dim = c.q_dim();
+        let layout = QkvLayout {
+            n_heads: c.n_heads,
+            n_kv_heads: c.n_kv_heads,
+            head_dim: hd,
+        };
         let kv_dtype = self.precision.kv_cache;
 
         let b = &self.backend;
@@ -442,17 +485,17 @@ impl<B: Backend> Llama<B> {
         }
         for (l, layer) in layers.iter().enumerate() {
             // Attention block; `xb` holds the normed input.
-            b.matmul(&layer.wq, &self.xb, n, d, &mut self.q)?;
-            b.matmul(&layer.wk, &self.xb, n, d, &mut self.k)?;
-            b.matmul(&layer.wv, &self.xb, n, d, &mut self.v)?;
-            b.rope(&mut self.q, n_heads, hd, &self.positions, theta)?;
-            b.rope(&mut self.k, n_kv, hd, &self.positions, theta)?;
+            // Q, K and V in one matmul; then rotary on Q and K and the cache
+            // write in one kernel.
+            b.matmul(&layer.wqkv, &self.xb, n, d, &mut self.qkv)?;
             let (k_cache, v_cache) = self.cache.layer_mut(l);
-            b.write_kv(
-                &self.k,
-                &self.v,
-                kv_dim,
+            b.rope_write_kv(
+                &self.qkv,
+                layout,
+                &self.positions,
+                theta,
                 &self.slots,
+                &mut self.q,
                 k_cache,
                 v_cache,
                 kv_dtype,
@@ -480,9 +523,8 @@ impl<B: Backend> Llama<B> {
                 &mut self.xb,
             )?;
             // Feed-forward block (SwiGLU).
-            b.matmul(&layer.w_gate, &self.xb, n, d, &mut self.gate)?;
-            b.matmul(&layer.w_up, &self.xb, n, d, &mut self.up)?;
-            b.silu_mul(&self.gate, &self.up, n * ff, &mut self.ffn)?;
+            b.matmul(&layer.w_gate_up, &self.xb, n, d, &mut self.gate_up)?;
+            b.swiglu(&self.gate_up, ff, n, &mut self.ffn)?;
             b.matmul(&layer.w_down, &self.ffn, n, ff, &mut self.proj)?;
             // x += feed-forward, normed for the next layer when there is one.
             match layers.get(l + 1) {
@@ -506,10 +548,7 @@ impl<B: Backend> Llama<B> {
             outs,
             &mut self.last_normed,
         )?;
-        let output = self
-            .tied_output
-            .as_ref()
-            .unwrap_or_else(|| self.weights.output());
+        let output = self.weights.output.as_ref().unwrap_or(&self.weights.embed);
         b.matmul(output, &self.last_normed, outs, d, &mut self.logits)?;
         Ok(())
     }

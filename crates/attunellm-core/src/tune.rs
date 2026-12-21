@@ -4,8 +4,9 @@
 //! Every kernel the backend offers is first checked: one probe step (a long
 //! sequence generating, a prompt chunk, a single token, on scattered pages)
 //! must give the same logits as the reference kernel. The kernels that pass
-//! are then timed on a decode step and on a prefill step shaped like the
-//! engine's own limits, and the fastest of each becomes the plan.
+//! are then timed on a decode step of the engine's batch, a decode step of one
+//! sequence, and a prefill step shaped like the engine's own limits, and the
+//! fastest of each becomes the plan.
 
 use std::time::Instant;
 
@@ -14,11 +15,18 @@ use crate::batch::{BatchLanguageModel, SeqChunk};
 use crate::generate::GenerateError;
 use crate::kv::{PagePool, SeqPages};
 
+/// Decode steps of at most this many sequences use the plan's `decode_one`.
+pub const SMALL_DECODE: usize = 4;
+
 /// Which kernel runs which kind of step: `decode` for steps where every
-/// sequence feeds one token, `prefill` for steps with a prompt chunk.
+/// sequence feeds one token, `decode_one` for such steps of at most
+/// `SMALL_DECODE` sequences (a kernel that splits the work over many blocks
+/// can win there and lose for a full batch), `prefill` for steps with a
+/// prompt chunk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AttentionPlan {
     pub decode: AttentionKernel,
+    pub decode_one: AttentionKernel,
     pub prefill: AttentionKernel,
 }
 
@@ -27,7 +35,29 @@ impl AttentionPlan {
     pub fn only(kernel: AttentionKernel) -> Self {
         Self {
             decode: kernel,
+            decode_one: kernel,
             prefill: kernel,
+        }
+    }
+
+    /// In words: "flash-decode for up to 4 decoding sequences, grouped for
+    /// more, tiled for prefill".
+    pub fn describe(&self) -> String {
+        format!(
+            "{} for up to {SMALL_DECODE} decoding sequences, {} for more, {} for prefill",
+            self.decode_one.name(),
+            self.decode.name(),
+            self.prefill.name()
+        )
+    }
+
+    /// The kernel for a step of `rows` rows, of which `decode` says whether
+    /// every one is a single generating token.
+    pub fn kernel_for(&self, rows: usize, decode: bool) -> AttentionKernel {
+        match (decode, rows <= SMALL_DECODE) {
+            (true, true) => self.decode_one,
+            (true, false) => self.decode,
+            (false, _) => self.prefill,
         }
     }
 }
@@ -67,8 +97,10 @@ pub struct KernelResult {
     pub max_diff: Option<f32>,
     /// Why it was ruled out, if it was.
     pub error: Option<String>,
-    /// Milliseconds per decode and per prefill step, if timed.
+    /// Milliseconds per decode step of the batch, of one sequence, and per
+    /// prefill step, if timed.
     pub decode_ms: Option<f64>,
+    pub decode_one_ms: Option<f64>,
     pub prefill_ms: Option<f64>,
 }
 
@@ -235,6 +267,7 @@ pub fn tune_attention(
             max_diff: Some(0.0),
             error: None,
             decode_ms: None,
+            decode_one_ms: None,
             prefill_ms: None,
         });
         model.set_attention_plan(report.plan);
@@ -265,6 +298,7 @@ pub fn tune_attention(
             max_diff,
             error,
             decode_ms: None,
+            decode_one_ms: None,
             prefill_ms: None,
         });
     }
@@ -283,20 +317,26 @@ pub fn tune_attention(
     let one = [1u32];
     for r in report.results.iter_mut().filter(|r| r.passed()) {
         model.set_attention_plan(AttentionPlan::only(r.kernel));
-        let timed = time_steps(model, steps, |m, i| {
-            let batch: Vec<SeqChunk<'_>> = seqs
-                .iter()
-                .map(|p| SeqChunk {
-                    tokens: &one,
-                    pos: context + i,
-                    pages: p.pages(),
-                })
-                .collect();
-            m.step(&batch).map(|_| ())
-        });
-        match timed {
-            Ok(s) => r.decode_ms = Some(s * 1e3),
-            Err(e) => r.error = Some(e.to_string()),
+        // The whole batch, then its first sequence alone (rewriting the
+        // same positions, which leaves the cache as it was).
+        for alone in [false, true] {
+            let n = if alone { 1 } else { seqs.len() };
+            let timed = time_steps(model, steps, |m, i| {
+                let batch: Vec<SeqChunk<'_>> = seqs[..n]
+                    .iter()
+                    .map(|p| SeqChunk {
+                        tokens: &one,
+                        pos: context + i,
+                        pages: p.pages(),
+                    })
+                    .collect();
+                m.step(&batch).map(|_| ())
+            });
+            match (timed, alone) {
+                (Ok(s), false) => r.decode_ms = Some(s * 1e3),
+                (Ok(s), true) => r.decode_one_ms = Some(s * 1e3),
+                (Err(e), _) => r.error = Some(e.to_string()),
+            }
         }
     }
 
@@ -336,6 +376,7 @@ pub fn tune_attention(
     };
     report.plan = AttentionPlan {
         decode: fastest(|r| r.decode_ms),
+        decode_one: fastest(|r| r.decode_one_ms),
         prefill: fastest(|r| r.prefill_ms),
     };
     model.set_attention_plan(report.plan);
@@ -371,11 +412,9 @@ mod tests {
 
         fn run(&mut self, chunks: &[SeqChunk<'_>]) -> AttentionKernel {
             let decode = chunks.iter().all(|c| c.tokens.len() == 1);
-            let kernel = if decode {
-                self.plan.decode
-            } else {
-                self.plan.prefill
-            };
+            let rows: usize = chunks.iter().map(|c| c.tokens.len()).sum();
+            let kernel = self.plan.kernel_for(rows, decode);
+            let alone = decode && chunks.len() == 1;
             if !decode {
                 self.prefill_runs += 1;
             }
@@ -386,6 +425,9 @@ mod tests {
                 (AttentionKernel::SplitKv, false) => 6,
                 (AttentionKernel::Tiled, true) => 4,
                 (AttentionKernel::Tiled, false) => 2,
+                // Fastest for one sequence, slow for a batch.
+                (AttentionKernel::FlashDecode, true) if alone => 1,
+                (AttentionKernel::FlashDecode, _) => 7,
             };
             std::thread::sleep(Duration::from_millis(ms));
             kernel
@@ -456,6 +498,7 @@ mod tests {
         assert!(!grouped.passed() && grouped.decode_ms.is_none());
         let expected = AttentionPlan {
             decode: AttentionKernel::SplitKv,
+            decode_one: AttentionKernel::FlashDecode,
             prefill: AttentionKernel::Tiled,
         };
         assert_eq!(report.plan, expected);
@@ -465,8 +508,27 @@ mod tests {
                 .results
                 .iter()
                 .filter(|r| r.passed())
-                .all(|r| r.decode_ms.is_some())
+                .all(|r| r.decode_ms.is_some() && r.decode_one_ms.is_some())
         );
+    }
+
+    #[test]
+    fn a_plan_picks_its_kernel_by_the_step() {
+        let plan = AttentionPlan {
+            decode: AttentionKernel::Grouped,
+            decode_one: AttentionKernel::FlashDecode,
+            prefill: AttentionKernel::Tiled,
+        };
+        assert_eq!(plan.kernel_for(1, true), AttentionKernel::FlashDecode);
+        assert_eq!(
+            plan.kernel_for(SMALL_DECODE, true),
+            AttentionKernel::FlashDecode
+        );
+        assert_eq!(
+            plan.kernel_for(SMALL_DECODE + 1, true),
+            AttentionKernel::Grouped
+        );
+        assert_eq!(plan.kernel_for(2, false), AttentionKernel::Tiled);
     }
 
     #[test]

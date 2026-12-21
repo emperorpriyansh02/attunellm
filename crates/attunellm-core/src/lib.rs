@@ -22,7 +22,7 @@ pub mod weights;
 
 pub use backend::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, HostIndices,
-    PagedAttention, attention_tiles,
+    PagedAttention, QkvLayout, attention_tiles,
 };
 pub use batch::{BatchLanguageModel, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
@@ -39,5 +39,5 @@ pub use serve::{
     poisson_arrivals, serve,
 };
 pub use tokenizer::{TextTokenizer, TokenizerError};
-pub use tune::{AttentionPlan, KernelResult, TuneReport, TuneSpec, tune_attention};
+pub use tune::{AttentionPlan, KernelResult, SMALL_DECODE, TuneReport, TuneSpec, tune_attention};
 pub use weights::{TensorInfo, WeightError, WeightSource, load_f32};

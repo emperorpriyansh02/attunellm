@@ -371,6 +371,7 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
             "policy": format!("{:?}", a.policy),
             "attention": {
                 "decode": engine.attention_plan().decode.name(),
+                "decode_one": engine.attention_plan().decode_one.name(),
                 "prefill": engine.attention_plan().prefill.name(),
             },
             "precision": engine.precision().name(),
@@ -404,12 +405,7 @@ fn report(a: &Args, engine: &Engine, requests: &[String], done: &BatchCompletion
         r.tpot.p99 * 1e3,
         r.preemptions
     );
-    let plan = engine.attention_plan();
-    eprintln!(
-        "attention: {} for decode, {} for prefill",
-        plan.decode.name(),
-        plan.prefill.name()
-    );
+    eprintln!("attention: {}", engine.attention_plan().describe());
     eprintln!("{}", storage(engine));
     eprintln!(
         "prefix cache: {} of {} prompt tokens reused ({:.1}%)",
@@ -515,25 +511,22 @@ fn tune(a: &Args) -> Result<(), EngineError> {
         r.prefill_tokens
     );
     println!(
-        "{:>10} {:>12} {:>12} {:>12}  status",
-        "kernel", "max diff", "decode ms", "prefill ms"
+        "{:>12} {:>12} {:>12} {:>12} {:>12}  status",
+        "kernel", "max diff", "decode ms", "decode 1 ms", "prefill ms"
     );
     let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.3}"));
     for k in &r.results {
         println!(
-            "{:>10} {:>12} {:>12} {:>12}  {}",
+            "{:>12} {:>12} {:>12} {:>12} {:>12}  {}",
             k.kernel.name(),
             k.max_diff.map_or("-".to_string(), |d| format!("{d:.2e}")),
             ms(k.decode_ms),
+            ms(k.decode_one_ms),
             ms(k.prefill_ms),
             k.error.as_deref().unwrap_or("ok")
         );
     }
-    println!(
-        "chosen: {} for decode, {} for prefill",
-        r.plan.decode.name(),
-        r.plan.prefill.name()
-    );
+    println!("chosen: {}", r.plan.describe());
     Ok(())
 }
 
@@ -561,11 +554,7 @@ fn profile(a: &Args) -> Result<(), EngineError> {
         r.context,
         r.steps
     );
-    println!(
-        "attention: {} (decode) / {} (prefill)",
-        r.plan.decode.name(),
-        r.plan.prefill.name()
-    );
+    println!("attention: {}", r.plan.describe());
     println!(
         "wall per step: {:.3} ms with CUDA graphs, {:.3} ms without, {:.3} ms while timing each op",
         r.step_ms_graphs, r.step_ms_plain, r.step_ms_timed

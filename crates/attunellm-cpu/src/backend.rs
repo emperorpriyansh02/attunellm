@@ -6,14 +6,15 @@
 
 use attunellm_core::backend::{
     check_argmax, check_copy, check_gather, check_indices, check_matmul, check_paged_attention,
-    check_rope, check_rows, check_write_kv,
+    check_rope, check_rope_write_kv, check_rows, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceIndices, Dtype, HostIndices, PagedAttention,
-    round_to_f16,
+    QkvLayout, round_to_f16,
 };
 
 use crate::batch;
+use crate::rope::rope;
 use crate::{add_in_place, silu_mul};
 
 /// The CPU, running the reference kernels on host memory.
@@ -155,6 +156,70 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         check_rows("silu_mul", 1, n, &[gate.len(), up.len(), out.len()])?;
         silu_mul(&gate[..n], &up[..n], &mut out[..n]);
+        Ok(())
+    }
+
+    fn rope_write_kv(
+        &self,
+        qkv: &Vec<f32>,
+        layout: QkvLayout,
+        positions: &HostIndices,
+        theta: f32,
+        slots: &HostIndices,
+        q: &mut Vec<f32>,
+        k_cache: &mut Vec<f32>,
+        v_cache: &mut Vec<f32>,
+        cache_dtype: Dtype,
+    ) -> Result<(), BackendError> {
+        check_rope_write_kv(
+            qkv.len(),
+            layout,
+            positions.count(),
+            slots.count(),
+            slots.limit(),
+            q.len(),
+            k_cache.len(),
+            v_cache.len(),
+        )?;
+        let (qd, kvd, hd) = (layout.q_dim(), layout.kv_dim(), layout.head_dim);
+        let rows = qkv.chunks_exact(layout.width());
+        for (r, (row, (&pos, &slot))) in rows
+            .zip(positions.values().iter().zip(slots.values()))
+            .enumerate()
+        {
+            let qr = &mut q[r * qd..(r + 1) * qd];
+            qr.copy_from_slice(&row[..qd]);
+            rope(qr, layout.n_heads, hd, pos as usize, theta);
+            let at = slot as usize * kvd..(slot as usize + 1) * kvd;
+            let k = &mut k_cache[at.clone()];
+            k.copy_from_slice(&row[qd..qd + kvd]);
+            rope(k, layout.n_kv_heads, hd, pos as usize, theta);
+            let v = &mut v_cache[at];
+            v.copy_from_slice(&row[qd + kvd..qd + 2 * kvd]);
+            if cache_dtype == Dtype::F16 {
+                for x in k.iter_mut().chain(v.iter_mut()) {
+                    *x = round_to_f16(*x);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn swiglu(
+        &self,
+        gate_up: &Vec<f32>,
+        ff: usize,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_swiglu(gate_up.len(), ff, rows, out.len())?;
+        for (gu, o) in gate_up
+            .chunks_exact(2 * ff)
+            .zip(out.chunks_exact_mut(ff))
+            .take(rows)
+        {
+            silu_mul(&gu[..ff], &gu[ff..], o);
+        }
         Ok(())
     }
 
@@ -328,6 +393,78 @@ mod tests {
             .unwrap();
         let r = round_to_f16(third);
         assert_eq!((kc, vc), (vec![0.0, 0.0, r, r], vec![0.0, 0.0, -r, -r]));
+    }
+
+    #[test]
+    fn rope_write_kv_is_the_three_ops_it_replaces() {
+        let l = QkvLayout {
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+        };
+        let rows = 3;
+        let qkv: Vec<f32> = (0..rows * l.width())
+            .map(|i| ((i * 37) % 23) as f32 * 0.1 - 1.0)
+            .collect();
+        let positions = [5u32, 0, 17];
+        let slots = [7u32, 2, 4];
+        let b = CpuBackend;
+        let mut pos = b.alloc_indices(rows).unwrap();
+        b.write_indices(&positions, 64, &mut pos).unwrap();
+        let mut sl = b.alloc_indices(rows).unwrap();
+        b.write_indices(&slots, 8, &mut sl).unwrap();
+        for dtype in [Dtype::F32, Dtype::F16] {
+            // The old way: split, rope each, write.
+            let (qd, kvd) = (l.q_dim(), l.kv_dim());
+            let pick = |from: usize, n: usize| -> Vec<f32> {
+                qkv.chunks_exact(l.width())
+                    .flat_map(|r| r[from..from + n].to_vec())
+                    .collect()
+            };
+            let (mut q, mut k, v) = (pick(0, qd), pick(qd, kvd), pick(qd + kvd, kvd));
+            b.rope(&mut q, l.n_heads, 8, &pos, 1e4).unwrap();
+            b.rope(&mut k, l.n_kv_heads, 8, &pos, 1e4).unwrap();
+            let (mut kc, mut vc) = (vec![0.0; 8 * kvd], vec![0.0; 8 * kvd]);
+            b.write_kv(&k, &v, kvd, &sl, &mut kc, &mut vc, dtype)
+                .unwrap();
+            // The fused way.
+            let mut q2 = vec![0.0; rows * qd];
+            let (mut kc2, mut vc2) = (vec![0.0; 8 * kvd], vec![0.0; 8 * kvd]);
+            b.rope_write_kv(&qkv, l, &pos, 1e4, &sl, &mut q2, &mut kc2, &mut vc2, dtype)
+                .unwrap();
+            assert_eq!((q2, kc2, vc2), (q, kc, vc), "{dtype:?}");
+        }
+        let mut short = vec![0.0; 1];
+        let (mut kc, mut vc) = (vec![0.0; 8 * 16], vec![0.0; 8 * 16]);
+        assert!(
+            b.rope_write_kv(
+                &qkv,
+                l,
+                &pos,
+                1e4,
+                &sl,
+                &mut short,
+                &mut kc,
+                &mut vc,
+                Dtype::F32
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn swiglu_is_silu_of_the_gate_times_the_up() {
+        let (ff, rows) = (5, 3);
+        let gu: Vec<f32> = (0..rows * 2 * ff).map(|i| i as f32 * 0.3 - 4.0).collect();
+        let mut out = vec![0.0; rows * ff];
+        CpuBackend.swiglu(&gu, ff, rows, &mut out).unwrap();
+        for r in 0..rows {
+            for i in 0..ff {
+                let (g, u) = (gu[r * 2 * ff + i], gu[r * 2 * ff + ff + i]);
+                assert_eq!(out[r * ff + i], g / (1.0 + (-g).exp()) * u);
+            }
+        }
+        assert!(CpuBackend.swiglu(&gu, ff, rows + 1, &mut out).is_err());
     }
 
     #[test]

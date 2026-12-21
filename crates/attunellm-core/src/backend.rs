@@ -127,14 +127,21 @@ pub enum AttentionKernel {
     /// values are loaded once into shared memory for the whole tile, with an
     /// online softmax (flash-attention 2).
     Tiled,
+    /// Flash-decoding sized by each row's own length: its keys are cut into
+    /// up to `FLASH_MAX_SPLITS` splits of at least `FLASH_KEYS`, one block
+    /// each per KV head, every warp reading whole key and value rows
+    /// (coalesced) with an online softmax for the head's whole query group;
+    /// the last block of a row merges the splits.
+    FlashDecode,
 }
 
 impl AttentionKernel {
-    pub const ALL: [AttentionKernel; 4] = [
+    pub const ALL: [AttentionKernel; 5] = [
         AttentionKernel::Reference,
         AttentionKernel::Grouped,
         AttentionKernel::SplitKv,
         AttentionKernel::Tiled,
+        AttentionKernel::FlashDecode,
     ];
 
     pub fn name(self) -> &'static str {
@@ -143,6 +150,7 @@ impl AttentionKernel {
             AttentionKernel::Grouped => "grouped",
             AttentionKernel::SplitKv => "split-kv",
             AttentionKernel::Tiled => "tiled",
+            AttentionKernel::FlashDecode => "flash-decode",
         }
     }
 
@@ -153,6 +161,19 @@ impl AttentionKernel {
 
 /// Keys per split in the split-KV kernel.
 pub const SPLIT_KEYS: usize = 256;
+
+/// The fewest keys one flash-decode split takes (but a short row's only
+/// split takes all of them).
+pub const FLASH_KEYS: usize = 32;
+
+/// The most splits of one row in the flash-decode kernel.
+pub const FLASH_MAX_SPLITS: usize = 32;
+
+/// The most query heads per KV head the flash-decode kernel holds.
+pub const FLASH_MAX_GROUP: usize = 8;
+
+/// The largest head size the flash-decode kernel holds: 8 values a lane.
+pub const FLASH_MAX_HEAD_DIM: usize = 256;
 
 /// The most query values (rows × query heads × head_dim) one block of the
 /// grouped, split-KV and tiled kernels holds in shared memory: 16 KB.
@@ -203,6 +224,14 @@ impl PagedAttention {
         self.max_len().div_ceil(SPLIT_KEYS)
     }
 
+    /// The most splits of a row in the flash-decode kernel: enough for the
+    /// longest sequence at `FLASH_KEYS` keys each, at most `FLASH_MAX_SPLITS`.
+    pub fn flash_splits(&self) -> usize {
+        self.max_len()
+            .div_ceil(FLASH_KEYS)
+            .clamp(1, FLASH_MAX_SPLITS)
+    }
+
     /// Rows per tile in the tiled kernel: as many as fit in `QUERY_TILE`,
     /// between 1 and 16.
     pub fn tile_rows(&self) -> usize {
@@ -224,12 +253,18 @@ impl PagedAttention {
                     && self.group() <= TILED_MAX_QUERIES
                     && self.head_dim <= TILED_MAX_HEAD_DIM
             }
+            AttentionKernel::FlashDecode => {
+                self.head_dim.is_multiple_of(32)
+                    && (32..=FLASH_MAX_HEAD_DIM).contains(&self.head_dim)
+                    && self.group() <= FLASH_MAX_GROUP
+            }
         }
     }
 
     /// Values `scores` must hold for `rows` rows: one score per position for
     /// the reference and grouped kernels; each split's maximum, sum and
-    /// partial output for split-KV; nothing for the tiled kernel.
+    /// partial output for split-KV and flash-decode; nothing for the tiled
+    /// kernel.
     pub fn scratch(&self, rows: usize) -> Option<usize> {
         let per_row = match self.kernel {
             AttentionKernel::Reference | AttentionKernel::Grouped => {
@@ -240,6 +275,10 @@ impl PagedAttention {
                 .checked_mul(self.splits())?
                 .checked_mul(self.head_dim + 2)?,
             AttentionKernel::Tiled => 0,
+            AttentionKernel::FlashDecode => self
+                .n_heads
+                .checked_mul(self.flash_splits())?
+                .checked_mul(self.head_dim + 2)?,
         };
         rows.checked_mul(per_row)
     }
@@ -264,6 +303,32 @@ pub fn attention_tiles(
             done += n;
         }
         first += rows;
+    }
+}
+
+/// How a row of fused query, key and value projections is laid out: the
+/// `n_heads` query heads, then the `n_kv_heads` key heads, then the value
+/// heads, each `head_dim` long (one matmul with the three weight matrices
+/// stacked gives this).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QkvLayout {
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+}
+
+impl QkvLayout {
+    pub fn q_dim(&self) -> usize {
+        self.n_heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.n_kv_heads * self.head_dim
+    }
+
+    /// One row's values: queries, keys and values.
+    pub fn width(&self) -> usize {
+        self.q_dim() + 2 * self.kv_dim()
     }
 }
 
@@ -446,6 +511,45 @@ pub trait Backend {
         cache_dtype: Dtype,
     ) -> Result<(), BackendError>;
 
+    /// For each row `r` of `qkv` (laid out as `layout` says): rotates its
+    /// query and key heads by `positions[r]` as `rope` does, writes the
+    /// queries to row `r` of `q`, and stores the keys and values in cache
+    /// slot `slots[r]` as `write_kv` does. One pass instead of three.
+    #[allow(clippy::too_many_arguments)]
+    fn rope_write_kv(
+        &self,
+        _qkv: &Self::Buffer,
+        _layout: QkvLayout,
+        _positions: &Self::Indices,
+        _theta: f32,
+        _slots: &Self::Indices,
+        _q: &mut Self::Buffer,
+        _k_cache: &mut Self::Buffer,
+        _v_cache: &mut Self::Buffer,
+        _cache_dtype: Dtype,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "rope_write_kv",
+            detail: "this backend has no fused rope and cache write".to_string(),
+        })
+    }
+
+    /// `out[r][i] = silu(gate_up[r][i]) * gate_up[r][ff + i]` for the first
+    /// `rows` rows: each row of `gate_up` holds its gate, then its up
+    /// projection, `ff` values each (one matmul with both weights stacked).
+    fn swiglu(
+        &self,
+        _gate_up: &Self::Buffer,
+        _ff: usize,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "swiglu",
+            detail: "this backend has no fused swiglu".to_string(),
+        })
+    }
+
     /// The attention kernels this backend has. Every backend accepts every
     /// kernel; one with a single implementation lists only `Reference`.
     fn attention_kernels(&self) -> Vec<AttentionKernel> {
@@ -601,6 +705,54 @@ pub fn check_rope(
         return Err(shape("rope", format!("head_dim {head_dim} is odd")));
     }
     check_rows("rope", rows, product("rope", n_heads, head_dim)?, &[x])
+}
+
+/// `qkv` holds one row of `layout` per position and `q` one row of queries;
+/// the slots fit both caches; positions and slots come one per row; the
+/// head size is even.
+#[allow(clippy::too_many_arguments)]
+pub fn check_rope_write_kv(
+    qkv: usize,
+    layout: QkvLayout,
+    positions: usize,
+    slots: usize,
+    slots_limit: u32,
+    q: usize,
+    k_cache: usize,
+    v_cache: usize,
+) -> Result<(), BackendError> {
+    let op = "rope_write_kv";
+    if !layout.head_dim.is_multiple_of(2) || layout.head_dim == 0 {
+        return Err(shape(
+            op,
+            format!("head_dim {} is odd or 0", layout.head_dim),
+        ));
+    }
+    if positions != slots {
+        return Err(shape(
+            op,
+            format!("{positions} positions for {slots} slots"),
+        ));
+    }
+    check_rows(op, slots, layout.width(), &[qkv])?;
+    check_rows(op, slots, layout.q_dim(), &[q])?;
+    check_rows(
+        op,
+        slots_limit as usize,
+        layout.kv_dim(),
+        &[k_cache, v_cache],
+    )
+}
+
+/// `gate_up` holds `rows` rows of `2 × ff` and `out` `rows` rows of `ff`.
+pub fn check_swiglu(
+    gate_up: usize,
+    ff: usize,
+    rows: usize,
+    out: usize,
+) -> Result<(), BackendError> {
+    check_rows("swiglu", rows, product("swiglu", 2, ff)?, &[gate_up])?;
+    check_rows("swiglu", rows, ff, &[out])
 }
 
 /// `logits` holds `rows` rows of `vocab`, and `out` has room for one index
@@ -776,6 +928,69 @@ mod tests {
         assert!(check_argmax(11, 4, 3, 3).is_err()); // logits too short
         assert!(check_argmax(12, 4, 3, 2).is_err()); // no room for 3 results
         assert!(check_argmax(0, 0, 0, 0).is_err()); // nothing to index
+    }
+
+    #[test]
+    fn the_fused_ops_check_their_rows() {
+        let l = QkvLayout {
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+        };
+        assert_eq!((l.q_dim(), l.kv_dim(), l.width()), (32, 16, 64));
+        // 2 rows; caches of 6 slots.
+        assert!(check_rope_write_kv(128, l, 2, 2, 6, 64, 96, 96).is_ok());
+        assert!(check_rope_write_kv(127, l, 2, 2, 6, 64, 96, 96).is_err()); // qkv short
+        assert!(check_rope_write_kv(128, l, 2, 2, 6, 63, 96, 96).is_err()); // q short
+        assert!(check_rope_write_kv(128, l, 2, 2, 7, 64, 96, 96).is_err()); // slot 6 past the cache
+        assert!(check_rope_write_kv(128, l, 1, 2, 6, 64, 96, 96).is_err()); // a position missing
+        let odd = QkvLayout { head_dim: 7, ..l };
+        assert!(check_rope_write_kv(1000, odd, 1, 1, 1, 100, 100, 100).is_err());
+        assert!(check_swiglu(24, 4, 3, 12).is_ok());
+        assert!(check_swiglu(23, 4, 3, 12).is_err());
+        assert!(check_swiglu(24, 4, 3, 11).is_err());
+    }
+
+    #[test]
+    fn flash_decode_sizes_its_splits_by_the_longest_row() {
+        let p = PagedAttention {
+            kernel: AttentionKernel::FlashDecode,
+            ..paged()
+        };
+        // paged(): pages of 4, 3 a row: at most 12 positions, one split.
+        assert_eq!(p.flash_splits(), 1);
+        let long = PagedAttention {
+            max_pages: 512,
+            page_size: 16,
+            ..p
+        };
+        assert_eq!(long.flash_splits(), FLASH_MAX_SPLITS);
+        assert_eq!(
+            long.scratch(2),
+            Some(2 * long.n_heads * FLASH_MAX_SPLITS * (long.head_dim + 2))
+        );
+        assert!(!p.supported()); // a head of 8 is not a whole warp
+        let wide = PagedAttention {
+            head_dim: 64,
+            n_heads: 16,
+            n_kv_heads: 2,
+            ..p
+        };
+        assert!(wide.supported());
+        assert!(
+            !PagedAttention {
+                n_heads: 18,
+                ..wide
+            }
+            .supported()
+        ); // a group of 9
+        assert!(
+            !PagedAttention {
+                head_dim: 48,
+                ..wide
+            }
+            .supported()
+        );
     }
 
     #[test]
