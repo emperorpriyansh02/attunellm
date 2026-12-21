@@ -249,6 +249,28 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Drops request `id`, waiting or running, and gives its pages back; the
+    /// pages it filled stay in the prefix cache. Returns false if no such
+    /// request is open (it finished, or never came). No event follows.
+    pub fn abort(&mut self, id: usize) -> bool {
+        if let Some(k) = self.waiting.iter().position(|s| s.id == id) {
+            let mut s = self.waiting.remove(k).expect("a found index");
+            s.release(&mut self.cache);
+            return true;
+        }
+        if let Some(i) = self.running.iter().position(|s| s.id == id) {
+            let mut s = self.running.remove(i);
+            s.release(&mut self.cache);
+            return true;
+        }
+        false
+    }
+
+    /// The ids of every open request, waiting or running.
+    pub fn open_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.waiting.iter().chain(&self.running).map(|s| s.id)
+    }
+
     /// Plans one step, runs it on `model` and applies the new tokens.
     /// Returns what happened; nothing if the scheduler is idle.
     pub fn step(&mut self, model: &mut dyn BatchLanguageModel) -> Result<&[Event], GenerateError> {
@@ -503,6 +525,33 @@ mod tests {
             policy,
             ..SchedulerConfig::for_model(m)
         }
+    }
+
+    #[test]
+    fn an_aborted_request_gives_its_pages_back_and_says_nothing_more() {
+        let mut m = Counter::new(4, 4); // 4 pages of 4 tokens
+        let mut s = Scheduler::new(config(&m, true, Policy::Fcfs));
+        s.submit(request(0, vec![1; 6], 8)).unwrap(); // 14 tokens: all 4 pages
+        s.submit(request(1, vec![2; 3], 2)).unwrap();
+        s.step(&mut m).unwrap();
+        assert_eq!((s.running(), s.waiting()), (2, 0));
+        assert_eq!(s.open_ids().collect::<Vec<_>>(), vec![0, 1]);
+        assert!(s.abort(0));
+        assert!(!s.abort(0)); // already gone
+        assert!(!s.abort(7)); // never came
+        let mut finished = Vec::new();
+        while !s.is_idle() {
+            for e in s.step(&mut m).unwrap() {
+                if let Event::Finished { id, tokens, .. } = e {
+                    finished.push((*id, tokens.clone()));
+                }
+            }
+        }
+        assert_eq!(finished, vec![(1, vec![3, 4])]);
+        // Every page is free again: a request needing all four fits.
+        s.submit(request(2, vec![5; 6], 8)).unwrap();
+        assert!(s.abort(2)); // a waiting request can go too
+        assert!(s.is_idle());
     }
 
     #[test]
