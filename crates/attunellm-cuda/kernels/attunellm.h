@@ -76,9 +76,12 @@ int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache
                         int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
                         int kernel, int splits, int n_tiles, int tile_rows, int kv_half);
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
-// Rows of fused q|k|v: rotated queries to q; rotated keys and values to
-// cache slot slots[r], stored as half when kv_half.
-int atl_rope_write_kv(const float* qkv, int n_heads, int n_kv_heads, int head_dim,
+// Rows of fused q|k|v: plus `bias` (may be null), each query and key head
+// RMS-normed with q_norm / k_norm (both null, or both head_dim long; then
+// head_dim must be 32 to 256 in steps of 32), rotated; queries to q, keys
+// and values to cache slot slots[r], stored as half when kv_half.
+int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
+                      const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
                       const unsigned int* positions, float theta, const unsigned int* slots,
                       int rows, float* q, void* k_cache, void* v_cache, int kv_half);
 // Rows of fused gate|up, ff each: out = silu(gate) * up.
@@ -88,6 +91,9 @@ int atl_swiglu(const float* gate_up, int ff, int rows, float* out);
 // engine's stream; atl_profile_mark gives its index (-1 when off);
 // atl_profile_elapsed waits for `to` and gives the milliseconds from `from`;
 // atl_profile_reset forgets the marks.
+// Free and total bytes of device memory.
+int atl_mem_info(size_t* free_bytes, size_t* total_bytes);
+
 int atl_profile(int on);
 int atl_profile_mark(int* index);
 int atl_profile_elapsed(int from, int to, float* ms);

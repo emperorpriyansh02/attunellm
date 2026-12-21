@@ -114,6 +114,10 @@ unsafe extern "C" {
     #[allow(clippy::too_many_arguments)]
     pub fn atl_rope_write_kv(
         qkv: *const f32,
+        bias: *const f32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        eps: f32,
         n_heads: i32,
         n_kv_heads: i32,
         head_dim: i32,
@@ -127,6 +131,7 @@ unsafe extern "C" {
         kv_half: i32,
     ) -> i32;
     pub fn atl_swiglu(gate_up: *const f32, ff: i32, rows: i32, out: *mut f32) -> i32;
+    pub fn atl_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
     pub fn atl_profile(on: i32) -> i32;
     pub fn atl_profile_mark(index: *mut i32) -> i32;
     pub fn atl_profile_elapsed(from: i32, to: i32, ms: *mut f32) -> i32;

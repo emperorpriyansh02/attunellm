@@ -13,7 +13,7 @@ use attunellm_core::backend::{
 };
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, PagedAttention,
-    QkvLayout, f32_to_f16,
+    QkvLayout, QkvPrep, f32_to_f16,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
@@ -200,6 +200,13 @@ impl Backend for CudaBackend {
 
     fn alloc(&self, len: usize) -> Result<CudaBuffer, BackendError> {
         CudaBuffer::alloc(len, Dtype::F32)
+    }
+
+    fn free_memory(&self) -> Option<usize> {
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: writes two size_t values.
+        let ok = check(unsafe { ffi::atl_mem_info(&mut free, &mut total) }).is_ok();
+        ok.then_some(free)
     }
 
     fn dtypes(&self) -> Vec<Dtype> {
@@ -471,6 +478,7 @@ impl Backend for CudaBackend {
         &self,
         qkv: &CudaBuffer,
         layout: QkvLayout,
+        prep: QkvPrep<'_, CudaBuffer>,
         positions: &CudaIndices,
         theta: f32,
         slots: &CudaIndices,
@@ -482,10 +490,27 @@ impl Backend for CudaBackend {
         let op = "rope_write_kv";
         let half = caches_are(op, cache_dtype, k_cache, v_cache)?;
         f32s(op, &[qkv, q])?;
+        let extras: Vec<&CudaBuffer> = [prep.bias, prep.q_norm, prep.k_norm]
+            .into_iter()
+            .flatten()
+            .collect();
+        f32s(op, &extras)?;
+        let lens = (
+            prep.bias.map(|b| b.len()),
+            prep.q_norm.map(|b| b.len()),
+            prep.k_norm.map(|b| b.len()),
+        );
+        let len_prep = QkvPrep {
+            bias: lens.0.as_ref(),
+            q_norm: lens.1.as_ref(),
+            k_norm: lens.2.as_ref(),
+            norm_eps: prep.norm_eps,
+        };
         let rows = slots.count();
         check_rope_write_kv(
             qkv.len(),
             layout,
+            len_prep,
             positions.count(),
             rows,
             slots.limit(),
@@ -499,6 +524,19 @@ impl Backend for CudaBackend {
             int(op, layout.n_kv_heads)?,
             int(op, layout.head_dim)?,
         );
+        if prep.q_norm.is_some()
+            && !(layout.head_dim.is_multiple_of(32) && (32..=256).contains(&layout.head_dim))
+        {
+            return Err(BackendError::Shape {
+                op,
+                detail: format!(
+                    "QK-norm needs a head of 32 to 256 values in steps of 32, not {}",
+                    layout.head_dim
+                ),
+            });
+        }
+        let ptr = |b: Option<&CudaBuffer>| b.map_or(std::ptr::null(), |b| b.as_ptr());
+        let (bias, q_norm, k_norm) = (ptr(prep.bias), ptr(prep.q_norm), ptr(prep.k_norm));
         let r = int(op, rows)?;
         let bytes = rows
             * (layout.width() * 4 + layout.q_dim() * 4 + 2 * layout.kv_dim() * cache_dtype.bytes());
@@ -508,6 +546,10 @@ impl Backend for CudaBackend {
             check(unsafe {
                 ffi::atl_rope_write_kv(
                     qkv.as_ptr(),
+                    bias,
+                    q_norm,
+                    k_norm,
+                    prep.norm_eps,
                     heads,
                     kv_heads,
                     dim,

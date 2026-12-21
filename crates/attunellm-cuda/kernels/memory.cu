@@ -154,3 +154,7 @@ int atl_profile_reset(void) {
     profile_used = 0;
     return 0;
 }
+
+int atl_mem_info(size_t* free_bytes, size_t* total_bytes) {
+    return cudaMemGetInfo(free_bytes, total_bytes);
+}

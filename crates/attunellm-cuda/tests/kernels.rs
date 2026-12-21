@@ -8,7 +8,7 @@
 
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HostIndices,
-    PagedAttention, QkvLayout, attention_tiles, round_to_f16,
+    PagedAttention, QkvLayout, QkvPrep, attention_tiles, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -556,6 +556,7 @@ fn rope_write_kv_matches_the_cpu() {
     g.rope_write_kv(
         &up(&g, &qkv),
         l,
+        QkvPrep::none(),
         &gp,
         1e5,
         &gs,
@@ -570,6 +571,7 @@ fn rope_write_kv_matches_the_cpu() {
     c.rope_write_kv(
         &qkv,
         l,
+        QkvPrep::none(),
         &cp,
         1e5,
         &cs,
@@ -597,6 +599,7 @@ fn rope_write_kv_matches_the_cpu() {
         g.rope_write_kv(
             &gqkv,
             l,
+            QkvPrep::none(),
             &gp,
             1e5,
             &gs,
@@ -610,6 +613,7 @@ fn rope_write_kv_matches_the_cpu() {
     g.rope_write_kv(
         &gqkv,
         l,
+        QkvPrep::none(),
         &gp,
         1e5,
         &gs,
@@ -637,5 +641,85 @@ fn swiglu_matches_the_cpu() {
             &expected,
             TOL,
         );
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    // Qwen2 shapes (bias, head of 64) and Qwen3 shapes (QK-norm, heads of 128
+    // and of 64), each with and without the norm where the head allows.
+    for (heads, kv_heads, head_dim, bias, norm) in [
+        (14, 2, 64, true, false),
+        (16, 8, 128, false, true),
+        (4, 2, 64, true, true),
+        (3, 1, 32, false, true),
+    ] {
+        let l = QkvLayout {
+            n_heads: heads,
+            n_kv_heads: kv_heads,
+            head_dim,
+        };
+        let rows = 4;
+        let qkv = data(rows * l.width(), 51);
+        let b = data(l.width(), 52);
+        let (qn, kn) = (data(head_dim, 53), data(head_dim, 54));
+        let (positions, slots) = ([0u32, 9, 1000, 31], [5u32, 0, 2, 7]);
+        let (gp, cp) = indices(&g, &positions, 4096);
+        let (gs, cs) = indices(&g, &slots, 8);
+        let cache = 8 * l.kv_dim();
+        let (gb, gqn, gkn) = (up(&g, &b), up(&g, &qn), up(&g, &kn));
+        let gprep = QkvPrep {
+            bias: bias.then_some(&gb),
+            q_norm: norm.then_some(&gqn),
+            k_norm: norm.then_some(&gkn),
+            norm_eps: 1e-6,
+        };
+        let cprep = QkvPrep {
+            bias: bias.then_some(&b),
+            q_norm: norm.then_some(&qn),
+            k_norm: norm.then_some(&kn),
+            norm_eps: 1e-6,
+        };
+        let mut gq = g.alloc(rows * l.q_dim()).unwrap();
+        let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
+        g.rope_write_kv(
+            &up(&g, &qkv),
+            l,
+            gprep,
+            &gp,
+            1e6,
+            &gs,
+            &mut gq,
+            &mut gk,
+            &mut gv,
+            Dtype::F32,
+        )
+        .unwrap();
+        let mut cq = vec![0.0; rows * l.q_dim()];
+        let (mut ck, mut cv) = (vec![0.0; cache], vec![0.0; cache]);
+        c.rope_write_kv(
+            &qkv,
+            l,
+            cprep,
+            &cp,
+            1e6,
+            &cs,
+            &mut cq,
+            &mut ck,
+            &mut cv,
+            Dtype::F32,
+        )
+        .unwrap();
+        let what = format!("{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}");
+        assert_close(
+            &format!("{what}: q"),
+            &down(&g, &gq, rows * l.q_dim()),
+            &cq,
+            TOL,
+        );
+        assert_close(&format!("{what}: k"), &down(&g, &gk, cache), &ck, TOL);
+        assert_close(&format!("{what}: v"), &down(&g, &gv, cache), &cv, TOL);
     }
 }
