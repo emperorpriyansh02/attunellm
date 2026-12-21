@@ -85,6 +85,117 @@ fn smollm2_auto_precision_on_cuda_is_a_checked_f16() {
     println!("f16: {same} of {total} tokens before the first difference");
 }
 
+#[test]
+#[ignore = "needs SmolLM2-135M in ATTUNELLM_MODEL_DIR"]
+fn smollm2_over_http_matches_transformers() {
+    check_server(Device::Cpu);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs SmolLM2-135M in ATTUNELLM_MODEL_DIR and a CUDA GPU"]
+fn smollm2_over_http_on_cuda_matches_transformers() {
+    check_server(Device::Cuda);
+}
+
+/// Every reference prompt sent at once to the HTTP server, half of them
+/// streamed: each answer must be transformers' 32 tokens, as text.
+fn check_server(device: Device) {
+    use attunellm_cli::server::{self, EngineThread, LiveEngine, Served};
+    use attunellm_core::TextTokenizer;
+    use std::io::{Read, Write};
+
+    let dir = std::path::PathBuf::from(model_dir());
+    let limits = Limits {
+        max_batch: 8,
+        precision: F32,
+        ..Limits::default()
+    };
+    let d = dir.clone();
+    let engine = EngineThread::start(move || {
+        Engine::open(&d, limits, device)
+            .map(|e| Box::new(e) as Box<dyn LiveEngine>)
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
+    let tokenizer =
+        attunellm_tokenizer::HfTokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+    let stop = attunellm_cli::served_stop_tokens(&dir, &tokenizer, &engine.facts.stop);
+    let tokenizer = std::sync::Arc::new(tokenizer);
+    let served = Served {
+        name: "smollm2".into(),
+        tokenizer: tokenizer.clone(),
+        chat: server::chat::ChatTemplate::from_dir(&dir).unwrap(),
+        stop,
+    };
+    let router = server::router(served, &engine);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            server::run(listener, router, async {
+                let _ = stop_rx.await;
+            })
+            .await
+            .unwrap();
+        });
+        engine.stop();
+    });
+    let post = move |body: String| -> String {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            s,
+            "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        raw
+    };
+    let reference = reference();
+    let items = reference["items"].as_array().unwrap().clone();
+    let start = std::time::Instant::now();
+    let answers: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(n, item)| {
+            let body = serde_json::json!({
+                "model": "smollm2", "prompt": item["prompt"], "max_tokens": 32,
+                "temperature": 0, "ignore_eos": true, "stream": n % 2 == 1,
+            })
+            .to_string();
+            std::thread::spawn(move || post(body))
+        })
+        .collect();
+    for ((n, item), answer) in items.iter().enumerate().zip(answers) {
+        let raw = answer.join().unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
+        let want = tokenizer.decode(&ids(&item["generated_ids"])).unwrap();
+        // Streamed or not, the pieces of text are JSON strings in the body.
+        let text: String = raw
+            .lines()
+            .filter_map(|l| {
+                let json = l.strip_prefix("data: ").unwrap_or(l);
+                serde_json::from_str::<serde_json::Value>(json).ok()
+            })
+            .filter_map(|v| v["choices"][0]["text"].as_str().map(String::from))
+            .collect();
+        assert_eq!(text, want, "request {n}");
+    }
+    println!(
+        "{} requests over HTTP on {device:?} in {:.2} s, every one transformers' text",
+        items.len(),
+        start.elapsed().as_secs_f64()
+    );
+    stop_tx.send(()).unwrap();
+    thread.join().unwrap();
+}
+
 fn ids(v: &serde_json::Value) -> Vec<u32> {
     v.as_array()
         .unwrap()

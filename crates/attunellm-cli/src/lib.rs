@@ -10,15 +10,17 @@
 //! default it checks the `f16` model's logits against the `f32` model's on a
 //! few probe texts first, and keeps `f32` if they disagree.
 
+pub mod server;
+
 use std::path::Path;
 use std::time::Instant;
 
 use attunellm_core::{
     Arrival, AttentionKernel, AttentionPlan, Backend, BackendError, BatchLanguageModel, Dtype,
-    GenerateError, LanguageModel, LineFit, LoadReport, Policy, Precision, PrecisionCheck, Request,
-    RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock, TextTokenizer,
+    GenerateError, LanguageModel, LineFit, LiveIo, LoadReport, Policy, Precision, PrecisionCheck,
+    Request, RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock, TextTokenizer,
     TokenizerError, TuneReport, TuneSpec, WeightError, compare_logits, fit_line, generate,
-    logits_along, measure_steps, poisson_arrivals, serve, tune_attention,
+    logits_along, measure_steps, poisson_arrivals, serve, serve_live, tune_attention,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -47,6 +49,8 @@ pub enum EngineError {
     UnknownDevice(String),
     #[error("this build has no CUDA support: rebuild with `--features cuda`")]
     NoCuda,
+    #[error("server: {0}")]
+    Server(String),
 }
 
 /// Where the model runs.
@@ -363,6 +367,26 @@ fn build_on_cuda(
     Err(EngineError::NoCuda)
 }
 
+/// Every id that should end a served request: the config's end-of-sequence
+/// ids, `generation_config.json`'s, and the tokenizer's `eos_token` (a chat
+/// model's end-of-turn token often appears only there).
+pub fn served_stop_tokens(dir: &Path, tokenizer: &HfTokenizer, config_stop: &[u32]) -> Vec<u32> {
+    let json = |name: &str| -> serde_json::Value {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    };
+    let mut stop = config_stop.to_vec();
+    stop.extend(stop_tokens(&json("generation_config.json")));
+    let eos = &json("tokenizer_config.json")["eos_token"];
+    let eos = eos.as_str().or_else(|| eos["content"].as_str());
+    stop.extend(eos.and_then(|t| tokenizer.token_id(t)));
+    stop.sort_unstable();
+    stop.dedup();
+    stop
+}
+
 /// The end-of-sequence ids in a config: a single number or a list.
 fn stop_tokens(config: &serde_json::Value) -> Vec<u32> {
     match &config["eos_token_id"] {
@@ -570,12 +594,7 @@ impl Engine {
                 },
             })
             .collect();
-        let config = SchedulerConfig {
-            max_batch: self.batch,
-            prefix_cache: self.limits.prefix_cache,
-            policy: self.limits.policy,
-            ..SchedulerConfig::for_model(self.model.as_ref())
-        };
+        let config = self.scheduler_config();
         let stats = serve(
             self.model.as_mut(),
             config,
@@ -598,6 +617,37 @@ impl Engine {
             report: LoadReport::from_stats(&stats),
             stats,
         })
+    }
+
+    /// The scheduler's limits: the model's, with this engine's batch size,
+    /// prefix cache and policy.
+    fn scheduler_config(&self) -> SchedulerConfig {
+        SchedulerConfig {
+            max_batch: self.batch,
+            prefix_cache: self.limits.prefix_cache,
+            policy: self.limits.policy,
+            ..SchedulerConfig::for_model(self.model.as_ref())
+        }
+    }
+
+    /// The end-of-sequence ids from the model's config.
+    pub fn stop_tokens(&self) -> &[u32] {
+        &self.stop
+    }
+
+    /// One line on how the model runs: device, precision, graphs, batch,
+    /// attention.
+    pub fn description(&self) -> String {
+        let plan = self.attention_plan();
+        format!(
+            "{}, {}, cuda graphs {}, up to {} sequences, attention {} (decode) / {} (prefill)",
+            self.device,
+            self.precision().name(),
+            if self.graphs_enabled() { "on" } else { "off" },
+            self.batch,
+            plan.decode.name(),
+            plan.prefill.name()
+        )
     }
 
     /// Times one decoding step at each batch size, with every sequence
@@ -635,6 +685,21 @@ impl Engine {
             self.batch = m.batch_for_step_time(step_seconds).min(max);
         }
         Ok(calibration)
+    }
+}
+
+impl server::LiveEngine for Engine {
+    fn facts(&self) -> server::EngineFacts {
+        server::EngineFacts {
+            max_context: BatchLanguageModel::max_context(self.model.as_ref()),
+            stop: self.stop.clone(),
+            description: self.description(),
+        }
+    }
+
+    fn serve(&mut self, io: &mut dyn LiveIo) {
+        let config = self.scheduler_config();
+        serve_live(self.model.as_mut(), config, io);
     }
 }
 

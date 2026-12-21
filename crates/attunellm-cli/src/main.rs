@@ -4,12 +4,13 @@
 //! attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
 //! attunellm bench --model-dir DIR --prompt TEXT [...] --rate R --requests N [options]
 //! attunellm calibrate --model-dir DIR [options]
+//! attunellm serve --model-dir DIR [--host H] [--port P] [options]
 //! ```
 //!
 //! Generates text from a Hugging Face model folder on the CPU or a CUDA GPU,
 //! for one prompt or many served together; runs a load test with requests
 //! arriving over time (`bench`); or measures the device's step time against
-//! the batch size (`calibrate`).
+//! the batch size (`calibrate`); or serves the OpenAI API over HTTP (`serve`).
 
 use std::process::ExitCode;
 
@@ -24,6 +25,7 @@ usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
        attunellm bench --model-dir DIR --prompt TEXT [...] [options]
        attunellm calibrate --model-dir DIR [options]
        attunellm tune --model-dir DIR [options]
+       attunellm serve --model-dir DIR [--host H] [--port P] [options]
 
 options:
   --device cpu|cuda      where the model runs (default cpu)
@@ -57,7 +59,10 @@ options:
   --requests N           bench: requests in the run (default 64)
   --rate R               bench: requests per second, Poisson (default 0: all at once)
   --context N            calibrate and tune: tokens already in each sequence (default 128)
-  --steps N              calibrate: steps timed per batch size (default 16)";
+  --steps N              calibrate: steps timed per batch size (default 16)
+  --host H               serve: the address to listen on (default 127.0.0.1)
+  --port P               serve: the port (default 8000)
+  --served-model-name M  serve: the name clients use as `model` (default: the folder's name)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
@@ -65,6 +70,7 @@ enum Command {
     Bench,
     Calibrate,
     Tune,
+    Serve,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,7 +79,7 @@ enum BatchChoice {
     Auto,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Args {
     command: Command,
     dir: Option<String>,
@@ -100,6 +106,9 @@ struct Args {
     rate: f64,
     context: usize,
     steps: usize,
+    host: String,
+    port: u16,
+    served_name: Option<String>,
 }
 
 fn number(flag: &str, value: Option<String>) -> Result<usize, String> {
@@ -143,6 +152,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         rate: 0.0,
         context: 128,
         steps: 16,
+        host: "127.0.0.1".to_string(),
+        port: 8000,
+        served_name: None,
     };
     let mut first = true;
     while let Some(arg) = args.next() {
@@ -151,6 +163,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "calibrate" if first => a.command = Command::Calibrate,
             "bench" if first => a.command = Command::Bench,
             "tune" if first => a.command = Command::Tune,
+            "serve" if first => a.command = Command::Serve,
+            "--host" => a.host = args.next().ok_or("--host needs an address")?,
+            "--port" => {
+                a.port = args
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .ok_or("--port needs a port number")?;
+            }
+            "--served-model-name" => {
+                a.served_name = Some(args.next().ok_or("--served-model-name needs a name")?);
+            }
             "--model-dir" => a.dir = Some(args.next().ok_or("--model-dir needs a folder")?),
             "--prompt" => a.prompts.push(args.next().ok_or("--prompt needs text")?),
             "--device" => {
@@ -215,6 +238,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         return Err("--model-dir is required".to_string());
     }
     let needs_prompts = matches!(a.command, Command::Generate | Command::Bench);
+    // serve needs none: prompts come over HTTP.
     if needs_prompts && a.prompts.is_empty() {
         return Err("give at least one --prompt".to_string());
     }
@@ -510,6 +534,56 @@ fn tune(a: &Args) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Serves the OpenAI API until Ctrl-C: the engine on its own thread, HTTP on
+/// tokio.
+fn serve(a: &Args) -> Result<(), EngineError> {
+    use attunellm_cli::server::{self, EngineThread, LiveEngine, Served};
+    let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
+    let fail = |e: String| EngineError::Server(e);
+    let args = a.clone();
+    let engine = EngineThread::start(move || {
+        open(&args, 64)
+            .map(|e| Box::new(e) as Box<dyn LiveEngine>)
+            .map_err(|e| e.to_string())
+    })
+    .map_err(fail)?;
+    let tokenizer = attunellm_tokenizer::HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+    let stop = attunellm_cli::served_stop_tokens(&dir, &tokenizer, &engine.facts.stop);
+    let chat = server::chat::ChatTemplate::from_dir(&dir).map_err(fail)?;
+    let name = a.served_name.clone().unwrap_or_else(|| {
+        dir.file_name()
+            .map_or("model".to_string(), |n| n.to_string_lossy().into_owned())
+    });
+    eprintln!("engine: {}", engine.facts.description);
+    eprintln!(
+        "serving `{name}`: up to {} tokens a request, stop ids {stop:?}, chat template: {}",
+        engine.facts.max_context,
+        if chat.own {
+            "the model's"
+        } else {
+            "ChatML (the model has none)"
+        }
+    );
+    let served = Served {
+        name,
+        tokenizer: std::sync::Arc::new(tokenizer),
+        chat,
+        stop,
+    };
+    let router = server::router(served, &engine);
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(e.to_string()))?;
+    let result = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((a.host.as_str(), a.port)).await?;
+        eprintln!("listening on http://{}", listener.local_addr()?);
+        server::run(listener, router, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+    });
+    engine.stop();
+    result.map_err(|e| fail(e.to_string()))
+}
+
 fn main() -> ExitCode {
     let a = match parse(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -523,6 +597,7 @@ fn main() -> ExitCode {
         Command::Bench => bench(&a),
         Command::Calibrate => calibrate(&a),
         Command::Tune => tune(&a),
+        Command::Serve => serve(&a),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -603,6 +678,21 @@ mod tests {
         assert_eq!(a.precision, "f16".parse().unwrap());
         assert!(!a.graphs);
         assert!(args("--model-dir m --prompt b --precision int4").is_err());
+    }
+
+    #[test]
+    fn reads_the_server_options() {
+        let a = args("serve --model-dir m --host 0.0.0.0 --port 9000 --served-model-name smol")
+            .unwrap();
+        assert_eq!(a.command, Command::Serve);
+        assert_eq!((a.host.as_str(), a.port), ("0.0.0.0", 9000));
+        assert_eq!(a.served_name.as_deref(), Some("smol"));
+        let d = args("serve --model-dir m").unwrap();
+        assert_eq!(
+            (d.host.as_str(), d.port, d.served_name),
+            ("127.0.0.1", 8000, None)
+        );
+        assert!(args("serve --model-dir m --port 70000").is_err());
     }
 
     #[test]
