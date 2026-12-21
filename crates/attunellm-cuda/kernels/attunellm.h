@@ -77,6 +77,15 @@ int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache
                         int kernel, int splits, int n_tiles, int tile_rows, int kv_half);
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
 
+// Profiling: atl_profile(1) starts recording an event at each mark on the
+// engine's stream; atl_profile_mark gives its index (-1 when off);
+// atl_profile_elapsed waits for `to` and gives the milliseconds from `from`;
+// atl_profile_reset forgets the marks.
+int atl_profile(int on);
+int atl_profile_mark(int* index);
+int atl_profile_elapsed(int from, int to, float* ms);
+int atl_profile_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

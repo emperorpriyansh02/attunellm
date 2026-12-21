@@ -26,6 +26,7 @@ usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
        attunellm calibrate --model-dir DIR [options]
        attunellm tune --model-dir DIR [options]
        attunellm serve --model-dir DIR [--host H] [--port P] [options]
+       attunellm profile --model-dir DIR --device cuda [--max-batch B] [--context C] [--steps N]
 
 options:
   --device cpu|cuda      where the model runs (default cpu)
@@ -71,6 +72,7 @@ enum Command {
     Calibrate,
     Tune,
     Serve,
+    Profile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -164,6 +166,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "bench" if first => a.command = Command::Bench,
             "tune" if first => a.command = Command::Tune,
             "serve" if first => a.command = Command::Serve,
+            "profile" if first => a.command = Command::Profile,
             "--host" => a.host = args.next().ok_or("--host needs an address")?,
             "--port" => {
                 a.port = args
@@ -238,7 +241,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         return Err("--model-dir is required".to_string());
     }
     let needs_prompts = matches!(a.command, Command::Generate | Command::Bench);
-    // serve needs none: prompts come over HTTP.
+    // serve and profile need none: prompts come over HTTP, or are made up.
     if needs_prompts && a.prompts.is_empty() {
         return Err("give at least one --prompt".to_string());
     }
@@ -534,6 +537,68 @@ fn tune(a: &Args) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Times every op of a decode step on the GPU and prints where the time goes.
+#[cfg(feature = "cuda")]
+fn profile(a: &Args) -> Result<(), EngineError> {
+    let batch = match a.max_batch {
+        Some(BatchChoice::Fixed(n)) => n,
+        _ => 1,
+    };
+    let limits = Limits {
+        max_context: a.max_context,
+        max_tokens: a.max_tokens,
+        page_size: a.page_size,
+        precision: a.precision,
+        ..Limits::default()
+    };
+    let dir = std::path::Path::new(a.dir.as_deref().unwrap_or_default());
+    let r = attunellm_cli::profile::profile_decode(dir, limits, batch, a.context, a.steps)?;
+    println!(
+        "on {}, {}: {} sequence(s) at {} tokens of context, {} decode steps",
+        r.device,
+        r.precision.name(),
+        r.batch,
+        r.context,
+        r.steps
+    );
+    println!(
+        "attention: {} (decode) / {} (prefill)",
+        r.plan.decode.name(),
+        r.plan.prefill.name()
+    );
+    println!(
+        "wall per step: {:.3} ms with CUDA graphs, {:.3} ms without, {:.3} ms while timing each op",
+        r.step_ms_graphs, r.step_ms_plain, r.step_ms_timed
+    );
+    println!(
+        "device busy per step: {:.3} ms ({:.0}% of the graph step); idle {:.3} ms",
+        r.busy_ms,
+        100.0 * r.busy_ms / r.step_ms_graphs,
+        r.step_ms_graphs - r.busy_ms
+    );
+    println!(
+        "{:>18} {:>22} {:>7} {:>10} {:>7} {:>9}",
+        "op", "shape", "calls", "us/step", "share", "GB/s"
+    );
+    for o in &r.ops {
+        println!(
+            "{:>18} {:>22} {:>7.1} {:>10.1} {:>6.1}% {:>9.1}",
+            o.op,
+            format!("{:?}", o.shape),
+            o.calls,
+            o.ms * 1e3,
+            100.0 * o.ms / r.busy_ms,
+            o.gb_per_s
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn profile(_: &Args) -> Result<(), EngineError> {
+    Err(EngineError::NoCuda)
+}
+
 /// Serves the OpenAI API until Ctrl-C: the engine on its own thread, HTTP on
 /// tokio.
 fn serve(a: &Args) -> Result<(), EngineError> {
@@ -598,6 +663,7 @@ fn main() -> ExitCode {
         Command::Calibrate => calibrate(&a),
         Command::Tune => tune(&a),
         Command::Serve => serve(&a),
+        Command::Profile => profile(&a),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -4,6 +4,8 @@
 
 #include <cublas_v2.h>
 
+#include <vector>
+
 #include "common.cuh"
 
 cudaStream_t g_stream = 0;
@@ -109,3 +111,44 @@ int atl_graph_launch(void* exec) {
 }
 
 int atl_graph_free(void* exec) { return cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec)); }
+
+// Profiling: CUDA events recorded on the engine's stream around each op,
+// from a pool that only grows. Off, nothing is recorded.
+static bool profile_on = false;
+static std::vector<cudaEvent_t> profile_events;
+static size_t profile_used = 0;
+
+int atl_profile(int on) {
+    profile_on = on != 0;
+    profile_used = 0;
+    return 0;
+}
+
+int atl_profile_mark(int* index) {
+    *index = -1;
+    if (!profile_on) return 0;
+    if (profile_used == profile_events.size()) {
+        cudaEvent_t e = nullptr;
+        cudaError_t err = cudaEventCreate(&e);
+        if (err != cudaSuccess) return err;
+        profile_events.push_back(e);
+    }
+    cudaError_t err = cudaEventRecord(profile_events[profile_used], g_stream);
+    if (err != cudaSuccess) return err;
+    *index = static_cast<int>(profile_used++);
+    return 0;
+}
+
+int atl_profile_elapsed(int from, int to, float* ms) {
+    if (from < 0 || to < 0 || static_cast<size_t>(to) >= profile_used ||
+        static_cast<size_t>(from) >= profile_used)
+        return cudaErrorInvalidValue;
+    cudaError_t err = cudaEventSynchronize(profile_events[to]);
+    if (err != cudaSuccess) return err;
+    return cudaEventElapsedTime(ms, profile_events[from], profile_events[to]);
+}
+
+int atl_profile_reset(void) {
+    profile_used = 0;
+    return 0;
+}

@@ -442,3 +442,37 @@ fn a_wrong_size_or_stray_index_never_reaches_the_gpu() {
     assert!(g.gather_rows(&table, 2, &ids, &mut out).is_err());
     g.synchronize().unwrap();
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn profiling_times_each_op_only_while_on() {
+    let g = gpu();
+    let (rows, n, outs) = (4, 576, 1536);
+    let (x, w, m) = (
+        up(&g, &data(rows * n, 1)),
+        up(&g, &data(n, 2)),
+        up(&g, &data(outs * n, 3)),
+    );
+    let mut normed = g.alloc(rows * n).unwrap();
+    let mut out = g.alloc(rows * outs).unwrap();
+    g.rms_norm(&x, &w, 1e-5, rows, &mut normed).unwrap(); // not timed
+    g.profile_start().unwrap();
+    g.rms_norm(&x, &w, 1e-5, rows, &mut normed).unwrap();
+    g.matmul(&m, &normed, rows, n, &mut out).unwrap();
+    let times = g.profile_take().unwrap();
+    let ops: Vec<_> = times.iter().map(|t| (t.op, t.shape)).collect();
+    assert_eq!(
+        ops,
+        [("rms_norm", [rows, n, 0]), ("matmul f32", [rows, outs, n])]
+    );
+    assert!(
+        times.iter().all(|t| t.ms > 0.0 && t.ms < 100.0),
+        "{times:?}"
+    );
+    assert_eq!(times[1].bytes, outs * n * 4 + rows * (n + outs) * 4);
+    println!("{times:?}");
+    assert!(g.profile_take().unwrap().is_empty()); // taken
+    g.profile_stop().unwrap();
+    g.matmul(&m, &normed, rows, n, &mut out).unwrap();
+    assert!(g.profile_take().unwrap().is_empty()); // off
+}

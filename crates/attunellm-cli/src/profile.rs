@@ -1,0 +1,211 @@
+//! Where a decode step's time goes on a CUDA GPU (`attunellm profile`).
+//!
+//! The same decode steps run three ways: replayed from CUDA graphs, kernel
+//! by kernel, and kernel by kernel with every op timed between two CUDA
+//! events. The first two give the wall time of a step; the third adds up
+//! the device's busy time op by op. Wall time minus busy time is what the
+//! device spends waiting: for the host to prepare a step, launch kernels,
+//! or copy the next tokens back.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+
+use attunellm_core::{
+    AttentionPlan, Dtype, PagePool, Precision, SeqChunk, SeqPages, TuneSpec, tune_attention,
+};
+use attunellm_cuda::{CudaBackend, OpTime};
+use attunellm_loader::WeightFile;
+use attunellm_model::{Llama, LlamaConfig, LlamaWeights, ModelError};
+use attunellm_quant::DequantRegistry;
+
+use crate::{EngineError, F16_TUNE_TOLERANCE, Limits, PrecisionChoice, read};
+
+/// One op, as often as it runs in a step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpRow {
+    pub op: &'static str,
+    pub shape: [usize; 3],
+    /// Calls per step.
+    pub calls: f64,
+    /// Device milliseconds per step, all calls together.
+    pub ms: f64,
+    /// Bytes moved per second, from the op's own estimate of its bytes.
+    pub gb_per_s: f64,
+}
+
+pub struct ProfileReport {
+    pub device: String,
+    pub precision: Precision,
+    pub plan: AttentionPlan,
+    pub batch: usize,
+    pub context: usize,
+    pub steps: usize,
+    /// Wall milliseconds per decode step with graphs, and without.
+    pub step_ms_graphs: f64,
+    pub step_ms_plain: f64,
+    /// Wall milliseconds per step while every op was timed (the events add
+    /// a little).
+    pub step_ms_timed: f64,
+    /// Device milliseconds per step: every op's time added up.
+    pub busy_ms: f64,
+    /// The ops, slowest first.
+    pub ops: Vec<OpRow>,
+}
+
+/// Loads the model on the GPU as `limits` say (auto precision means f16
+/// here: the profile does not check it), tunes attention for this shape,
+/// and profiles `steps` decode steps of `batch` sequences that already
+/// hold `context` tokens.
+pub fn profile_decode(
+    dir: &Path,
+    limits: Limits,
+    batch: usize,
+    context: usize,
+    steps: usize,
+) -> Result<ProfileReport, EngineError> {
+    let config = LlamaConfig::from_json(&read(&dir.join("config.json"))?)?;
+    let file = WeightFile::open(dir.join("model.safetensors"))?;
+    let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config)?;
+    let precision = match limits.precision {
+        PrecisionChoice::Auto => Precision::all(Dtype::F16),
+        PrecisionChoice::Fixed(p) => p,
+    };
+    let backend = CudaBackend::new()?;
+    let device = attunellm_core::Backend::name(&backend);
+    let layout = crate::Limits {
+        max_batch: batch,
+        max_context: limits.max_context.max(context + steps + 8),
+        ..limits
+    }
+    .layout();
+    let mut model = Llama::with_precision(backend, config, &weights, layout, precision)?;
+    drop(weights);
+    let spec = TuneSpec {
+        decode_batch: batch,
+        context,
+        prefill_tokens: limits.max_tokens.min(256),
+        tolerance: if precision.weights == Dtype::F16 {
+            F16_TUNE_TOLERANCE
+        } else {
+            TuneSpec::default().tolerance
+        },
+        ..TuneSpec::default()
+    };
+    let plan = tune_attention(&mut model, &spec)?.plan;
+
+    model.set_graphs(true);
+    let step_ms_graphs = decode(&mut model, batch, context, steps, false)?.0;
+    model.set_graphs(false);
+    let step_ms_plain = decode(&mut model, batch, context, steps, false)?.0;
+    let (step_ms_timed, times) = decode(&mut model, batch, context, steps, true)?;
+    model.set_graphs(true);
+
+    let mut rows: HashMap<(&'static str, [usize; 3]), (usize, f64, usize)> = HashMap::new();
+    for t in &times {
+        let row = rows.entry((t.op, t.shape)).or_default();
+        row.0 += 1;
+        row.1 += t.ms as f64;
+        row.2 += t.bytes;
+    }
+    let per_step = |v: f64| v / steps as f64;
+    let mut ops: Vec<OpRow> = rows
+        .into_iter()
+        .map(|((op, shape), (calls, ms, bytes))| OpRow {
+            op,
+            shape,
+            calls: per_step(calls as f64),
+            ms: per_step(ms),
+            gb_per_s: if ms > 0.0 {
+                bytes as f64 / (ms * 1e-3) / 1e9
+            } else {
+                0.0
+            },
+        })
+        .collect();
+    ops.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    let busy_ms = ops.iter().map(|o| o.ms).sum();
+    Ok(ProfileReport {
+        device,
+        precision,
+        plan,
+        batch,
+        context,
+        steps,
+        step_ms_graphs,
+        step_ms_plain,
+        step_ms_timed,
+        busy_ms,
+        ops,
+    })
+}
+
+/// Fills `batch` sequences with `context` tokens, warms up with 4 decode
+/// steps, then times `steps` more. Returns the wall milliseconds per timed
+/// step and, when `timed`, every op of the timed steps.
+fn decode(
+    model: &mut Llama<CudaBackend>,
+    batch: usize,
+    context: usize,
+    steps: usize,
+    timed: bool,
+) -> Result<(f64, Vec<OpTime>), EngineError> {
+    const WARM: usize = 4;
+    let ps = attunellm_core::BatchLanguageModel::page_size(model);
+    let vocab = model.config().vocab_size as u32;
+    let chunk = attunellm_core::BatchLanguageModel::max_tokens(model).max(1);
+    let mut pool = PagePool::new(attunellm_core::BatchLanguageModel::total_pages(model));
+    let mut seqs: Vec<SeqPages> = (0..batch).map(|_| SeqPages::new()).collect();
+    let full = context + WARM + steps;
+    for s in &mut seqs {
+        if !s.ensure(full - 1, ps, &mut pool) {
+            return Err(ModelError::Batch(format!(
+                "{batch} sequences of {full} tokens do not fit the KV cache"
+            ))
+            .into());
+        }
+    }
+    let prompt: Vec<u32> = (0..context as u32).map(|i| (i * 7 + 3) % vocab).collect();
+    for s in &seqs {
+        for start in (0..context).step_by(chunk) {
+            let end = (start + chunk).min(context);
+            model.step(&[SeqChunk {
+                tokens: &prompt[start..end],
+                pos: start,
+                pages: s.pages(),
+            }])?;
+        }
+    }
+    let mut next: Vec<u32> = vec![1; batch];
+    let mut wall = 0.0;
+    for k in 0..WARM + steps {
+        if k == WARM && timed {
+            model.backend().profile_start()?;
+        }
+        let pos = context + k;
+        let tokens: Vec<[u32; 1]> = next.iter().map(|&t| [t]).collect();
+        let chunks: Vec<SeqChunk<'_>> = seqs
+            .iter()
+            .zip(&tokens)
+            .map(|(s, t)| SeqChunk {
+                tokens: t,
+                pos,
+                pages: s.pages(),
+            })
+            .collect();
+        let start = Instant::now();
+        let out = model.step(&chunks)?;
+        if k >= WARM {
+            wall += start.elapsed().as_secs_f64();
+        }
+        next.copy_from_slice(out);
+    }
+    let times = if timed {
+        let t = model.backend().profile_take()?;
+        model.backend().profile_stop()?;
+        t
+    } else {
+        Vec::new()
+    };
+    Ok((wall * 1e3 / steps as f64, times))
+}

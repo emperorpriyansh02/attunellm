@@ -4,6 +4,7 @@
 //! functions, converts them to the C `int` the kernels take, and only then
 //! crosses the C ABI.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
@@ -22,6 +23,32 @@ use crate::ffi::{self, check, int};
 #[derive(Clone, Debug)]
 pub struct CudaBackend {
     name: String,
+    /// While profiling: one span per op, between two events on the stream.
+    spans: RefCell<Option<Vec<Span>>>,
+}
+
+/// One timed op: its two event marks.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    op: &'static str,
+    shape: [usize; 3],
+    bytes: usize,
+    from: i32,
+    to: i32,
+}
+
+/// How long one op took on the device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpTime {
+    /// The op, such as "matmul f16" or "attention".
+    pub op: &'static str,
+    /// What sets its size: for a matmul [rows, outputs, inputs]; for
+    /// attention [sequences, kernel, longest context]; for the rest the rows
+    /// and widths.
+    pub shape: [usize; 3],
+    /// Bytes it reads and writes, about: what its bandwidth is measured by.
+    pub bytes: usize,
+    pub ms: f32,
 }
 
 impl CudaBackend {
@@ -36,7 +63,82 @@ impl CudaBackend {
         check(unsafe { ffi::atl_init() })?;
         Ok(Self {
             name: format!("cuda: {}", name.to_string_lossy()),
+            spans: RefCell::new(None),
         })
+    }
+
+    /// Starts timing every op on the device, each between two CUDA events.
+    /// Do not record graphs meanwhile: their kernels would not be timed.
+    pub fn profile_start(&self) -> Result<(), BackendError> {
+        // SAFETY: no pointers.
+        check(unsafe { ffi::atl_profile(1) })?;
+        *self.spans.borrow_mut() = Some(Vec::new());
+        Ok(())
+    }
+
+    /// Every op timed since `profile_start` or the last take, in order;
+    /// timing goes on.
+    pub fn profile_take(&self) -> Result<Vec<OpTime>, BackendError> {
+        let spans = self
+            .spans
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(spans.len());
+        for s in spans {
+            let mut ms = 0.0f32;
+            // SAFETY: both marks were recorded and not yet reset; `ms` is one float.
+            check(unsafe { ffi::atl_profile_elapsed(s.from, s.to, &mut ms) })?;
+            out.push(OpTime {
+                op: s.op,
+                shape: s.shape,
+                bytes: s.bytes,
+                ms,
+            });
+        }
+        // SAFETY: no pointers.
+        check(unsafe { ffi::atl_profile_reset() })?;
+        Ok(out)
+    }
+
+    /// Stops timing.
+    pub fn profile_stop(&self) -> Result<(), BackendError> {
+        *self.spans.borrow_mut() = None;
+        // SAFETY: no pointers.
+        check(unsafe { ffi::atl_profile(0) })
+    }
+
+    /// Runs `launch`, timing it when profiling.
+    fn timed(
+        &self,
+        op: &'static str,
+        shape: [usize; 3],
+        bytes: usize,
+        launch: impl FnOnce() -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        if self.spans.borrow().is_none() {
+            return launch();
+        }
+        let mark = || -> Result<i32, BackendError> {
+            let mut index = -1;
+            // SAFETY: writes one int.
+            check(unsafe { ffi::atl_profile_mark(&mut index) })?;
+            Ok(index)
+        };
+        let from = mark()?;
+        let result = launch();
+        let to = mark()?;
+        if let Some(spans) = self.spans.borrow_mut().as_mut() {
+            spans.push(Span {
+                op,
+                shape,
+                bytes,
+                from,
+                to,
+            });
+        }
+        result
     }
 
     /// Waits for every launched kernel to finish, and reports a failure in one.
@@ -153,7 +255,9 @@ impl Backend for CudaBackend {
         check_rows("download", 1, out.len(), &[buf.len()])?;
         f32s("download", &[buf])?;
         // SAFETY: `buf` holds at least out.len() floats (checked above).
-        check(unsafe { ffi::atl_download(out.as_mut_ptr(), buf.as_ptr(), out.len()) })
+        self.timed("download", [out.len(), 0, 0], out.len() * 4, || {
+            check(unsafe { ffi::atl_download(out.as_mut_ptr(), buf.as_ptr(), out.len()) })
+        })
     }
 
     fn write_indices(
@@ -165,7 +269,9 @@ impl Backend for CudaBackend {
         check_indices(src, limit, dst.capacity())?;
         if !src.is_empty() {
             // SAFETY: `dst` has room for src.len() indices (checked above).
-            check(unsafe { ffi::atl_upload_indices(dst.as_mut_ptr(), src.as_ptr(), src.len()) })?;
+            self.timed("upload indices", [src.len(), 0, 0], src.len() * 4, || {
+                check(unsafe { ffi::atl_upload_indices(dst.as_mut_ptr(), src.as_ptr(), src.len()) })
+            })?;
         }
         dst.set_in_use(src.len(), limit);
         Ok(())
@@ -177,7 +283,9 @@ impl Backend for CudaBackend {
             return Ok(());
         }
         // SAFETY: `src` holds at least out.len() indices in use (checked above).
-        check(unsafe { ffi::atl_download_indices(out.as_mut_ptr(), src.as_ptr(), out.len()) })
+        self.timed("download indices", [out.len(), 0, 0], out.len() * 4, || {
+            check(unsafe { ffi::atl_download_indices(out.as_mut_ptr(), src.as_ptr(), out.len()) })
+        })
     }
 
     fn copy(
@@ -216,9 +324,16 @@ impl Backend for CudaBackend {
         int(op, ids.count() * row_len)?; // the kernel's value count fits an int
         // SAFETY: every id is below the table's row count and `out` holds one
         // row per id (checked above).
-        check(unsafe {
-            ffi::atl_gather_rows(table.as_ptr(), len, ids.as_ptr(), rows, out.as_mut_ptr())
-        })
+        self.timed(
+            "gather rows",
+            [ids.count(), row_len, 0],
+            ids.count() * row_len * 8,
+            || {
+                check(unsafe {
+                    ffi::atl_gather_rows(table.as_ptr(), len, ids.as_ptr(), rows, out.as_mut_ptr())
+                })
+            },
+        )
     }
 
     fn rms_norm(
@@ -231,10 +346,13 @@ impl Backend for CudaBackend {
     ) -> Result<(), BackendError> {
         check_rows("rms_norm", rows, weight.len(), &[x.len(), out.len()])?;
         f32s("rms_norm", &[x, weight, out])?;
+        let shape = [rows, weight.len(), 0];
         let (n, rows) = (int("rms_norm", weight.len())?, int("rms_norm", rows)?);
         // SAFETY: `x` and `out` hold `rows` rows of `n` floats (checked above).
-        check(unsafe {
-            ffi::atl_rms_norm(x.as_ptr(), weight.as_ptr(), eps, out.as_mut_ptr(), n, rows)
+        self.timed("rms_norm", shape, shape[0] * shape[1] * 8, || {
+            check(unsafe {
+                ffi::atl_rms_norm(x.as_ptr(), weight.as_ptr(), eps, out.as_mut_ptr(), n, rows)
+            })
         })
     }
 
@@ -253,17 +371,24 @@ impl Backend for CudaBackend {
         let (n, r) = (int(op, weight.len())?, int(op, rows)?);
         // SAFETY: `x`, `y` and `out` hold `rows` rows of `n` floats (checked
         // above); `x` and `out` are distinct buffers, as `&mut` proves.
-        check(unsafe {
-            ffi::atl_add_rms_norm(
-                x.as_mut_ptr(),
-                y.as_ptr(),
-                weight.as_ptr(),
-                eps,
-                out.as_mut_ptr(),
-                n,
-                r,
-            )
-        })
+        self.timed(
+            "add_rms_norm",
+            [rows, weight.len(), 0],
+            rows * weight.len() * 16,
+            || {
+                check(unsafe {
+                    ffi::atl_add_rms_norm(
+                        x.as_mut_ptr(),
+                        y.as_ptr(),
+                        weight.as_ptr(),
+                        eps,
+                        out.as_mut_ptr(),
+                        n,
+                        r,
+                    )
+                })
+            },
+        )
     }
 
     fn matmul(
@@ -278,17 +403,22 @@ impl Backend for CudaBackend {
         let op = "matmul";
         f32s(op, &[x, out])?;
         let (r, c, o) = (int(op, rows)?, int(op, cols)?, int(op, outs)?);
+        // Weights once, activations in and out: what the profile divides by.
+        let bytes = outs * cols * w.dtype().bytes() + rows * (cols + outs) * 4;
+        let shape = [rows, outs, cols];
         match w.dtype() {
             // SAFETY: `w` holds outs × cols floats, `x` rows × cols and `out`
             // rows × outs (checked above).
-            Dtype::F32 => {
+            Dtype::F32 => self.timed("matmul f32", shape, bytes, || {
                 check(unsafe { ffi::atl_matmul(w.as_ptr(), x.as_ptr(), out.as_mut_ptr(), r, c, o) })
-            }
+            }),
             Dtype::F16 => {
                 int(op, rows * cols)?; // the activations it rounds to half
                 // SAFETY: as above, with `w` holding outs × cols halves.
-                check(unsafe {
-                    ffi::atl_matmul_w16(w.raw(), x.as_ptr(), out.as_mut_ptr(), r, c, o)
+                self.timed("matmul f16", shape, bytes, || {
+                    check(unsafe {
+                        ffi::atl_matmul_w16(w.raw(), x.as_ptr(), out.as_mut_ptr(), r, c, o)
+                    })
                 })
             }
         }
@@ -309,7 +439,16 @@ impl Backend for CudaBackend {
         int(op, rows * n_heads * head_dim)?; // the kernel's thread count fits an int
         let (heads, dim, r) = (int(op, n_heads)?, int(op, head_dim)?, int(op, rows)?);
         // SAFETY: `x` holds one row of n_heads × head_dim floats per position (checked above).
-        check(unsafe { ffi::atl_rope(x.as_mut_ptr(), heads, dim, positions.as_ptr(), r, theta) })
+        self.timed(
+            "rope",
+            [r as usize, heads as usize, dim as usize],
+            x.len() * 8,
+            || {
+                check(unsafe {
+                    ffi::atl_rope(x.as_mut_ptr(), heads, dim, positions.as_ptr(), r, theta)
+                })
+            },
+        )
     }
 
     fn silu_mul(
@@ -323,7 +462,9 @@ impl Backend for CudaBackend {
         f32s("silu_mul", &[gate, up, out])?;
         let n = int("silu_mul", n)?;
         // SAFETY: the three buffers hold at least `n` floats each (checked above).
-        check(unsafe { ffi::atl_silu_mul(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n) })
+        self.timed("silu_mul", [n as usize, 0, 0], n as usize * 12, || {
+            check(unsafe { ffi::atl_silu_mul(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), n) })
+        })
     }
 
     fn add_in_place(
@@ -336,7 +477,9 @@ impl Backend for CudaBackend {
         f32s("add_in_place", &[x, y])?;
         let n = int("add_in_place", n)?;
         // SAFETY: both buffers hold at least `n` floats (checked above).
-        check(unsafe { ffi::atl_add_in_place(x.as_mut_ptr(), y.as_ptr(), n) })
+        self.timed("add_in_place", [n as usize, 0, 0], n as usize * 12, || {
+            check(unsafe { ffi::atl_add_in_place(x.as_mut_ptr(), y.as_ptr(), n) })
+        })
     }
 
     fn write_kv(
@@ -366,18 +509,25 @@ impl Backend for CudaBackend {
         let (dim, r) = (int(op, kv_dim)?, int(op, rows)?);
         // SAFETY: `k` and `v` hold one row per slot, and every slot is below
         // the caches' slot count (checked above).
-        check(unsafe {
-            ffi::atl_write_kv(
-                k.as_ptr(),
-                v.as_ptr(),
-                dim,
-                slots.as_ptr(),
-                r,
-                k_cache.raw_mut(),
-                v_cache.raw_mut(),
-                half,
-            )
-        })
+        self.timed(
+            "write_kv",
+            [rows, kv_dim, 0],
+            rows * kv_dim * (8 + 2 * cache_dtype.bytes()),
+            || {
+                check(unsafe {
+                    ffi::atl_write_kv(
+                        k.as_ptr(),
+                        v.as_ptr(),
+                        dim,
+                        slots.as_ptr(),
+                        r,
+                        k_cache.raw_mut(),
+                        v_cache.raw_mut(),
+                        half,
+                    )
+                })
+            },
+        )
     }
 
     fn paged_attention(
@@ -427,29 +577,36 @@ impl Backend for CudaBackend {
         // its row of the page table, the heads group evenly, and the kernel
         // supports the shape. The tiled kernel clamps every tile to the rows
         // and to `tile_rows`, so tile values cannot reach past a buffer.
-        check(unsafe {
-            ffi::atl_paged_attention(
-                q.as_ptr(),
-                k_cache.raw(),
-                v_cache.raw(),
-                page_table.as_ptr(),
-                seq_lens.as_ptr(),
-                tiles.as_ptr(),
-                scores.as_mut_ptr(),
-                out.as_mut_ptr(),
-                heads,
-                kv_heads,
-                dim,
-                page_size,
-                max_pages,
-                b,
-                kernel,
-                splits,
-                n_tiles,
-                tile_rows,
-                half,
-            )
-        })
+        self.timed(
+            "attention",
+            [batch, p.kernel as usize, p.max_pages * p.page_size],
+            q.len() * 8,
+            || {
+                check(unsafe {
+                    ffi::atl_paged_attention(
+                        q.as_ptr(),
+                        k_cache.raw(),
+                        v_cache.raw(),
+                        page_table.as_ptr(),
+                        seq_lens.as_ptr(),
+                        tiles.as_ptr(),
+                        scores.as_mut_ptr(),
+                        out.as_mut_ptr(),
+                        heads,
+                        kv_heads,
+                        dim,
+                        page_size,
+                        max_pages,
+                        b,
+                        kernel,
+                        splits,
+                        n_tiles,
+                        tile_rows,
+                        half,
+                    )
+                })
+            },
+        )
     }
 
     fn argmax_rows(
@@ -465,7 +622,9 @@ impl Backend for CudaBackend {
         let (v, r) = (int(op, vocab)?, int(op, rows)?);
         // SAFETY: `logits` holds `rows` rows of `vocab` and `out` has room for
         // `rows` indices (checked above).
-        check(unsafe { ffi::atl_argmax_rows(logits.as_ptr(), v, r, out.as_mut_ptr()) })?;
+        self.timed("argmax", [rows, vocab, 0], rows * vocab * 4, || {
+            check(unsafe { ffi::atl_argmax_rows(logits.as_ptr(), v, r, out.as_mut_ptr()) })
+        })?;
         // Each result is an index into a row, so below `vocab`.
         out.set_in_use(rows, limit);
         Ok(())

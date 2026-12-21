@@ -13,5 +13,5 @@ mod backend;
 mod buffer;
 mod ffi;
 
-pub use backend::CudaBackend;
+pub use backend::{CudaBackend, OpTime};
 pub use buffer::{CudaBuffer, CudaGraph, CudaIndices};

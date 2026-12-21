@@ -10,6 +10,8 @@
 //! default it checks the `f16` model's logits against the `f32` model's on a
 //! few probe texts first, and keeps `f32` if they disagree.
 
+#[cfg(feature = "cuda")]
+pub mod profile;
 pub mod server;
 
 use std::path::Path;
@@ -193,7 +195,7 @@ impl Default for Limits {
 }
 
 impl Limits {
-    fn layout(&self) -> KvLayout {
+    pub(crate) fn layout(&self) -> KvLayout {
         let full = KvLayout::for_batch(self.max_batch, self.max_context, self.page_size);
         KvLayout {
             pages: self.kv_pages.unwrap_or(full.pages),
@@ -400,7 +402,7 @@ fn stop_tokens(config: &serde_json::Value) -> Vec<u32> {
     }
 }
 
-fn read(path: &Path) -> Result<String, EngineError> {
+pub(crate) fn read(path: &Path) -> Result<String, EngineError> {
     std::fs::read_to_string(path).map_err(|source| EngineError::Read {
         path: path.display().to_string(),
         source,

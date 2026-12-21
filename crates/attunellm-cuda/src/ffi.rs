@@ -111,6 +111,10 @@ unsafe extern "C" {
         kv_half: i32,
     ) -> i32;
     pub fn atl_argmax_rows(logits: *const f32, vocab: i32, rows: i32, out: *mut u32) -> i32;
+    pub fn atl_profile(on: i32) -> i32;
+    pub fn atl_profile_mark(index: *mut i32) -> i32;
+    pub fn atl_profile_elapsed(from: i32, to: i32, ms: *mut f32) -> i32;
+    pub fn atl_profile_reset() -> i32;
 }
 
 /// `Ok` for status 0, otherwise the CUDA or cuBLAS error with its message.
