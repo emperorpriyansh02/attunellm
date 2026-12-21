@@ -646,6 +646,10 @@ fn serve(a: &Args) -> Result<(), EngineError> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().skip(1).any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let a = match parse(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
