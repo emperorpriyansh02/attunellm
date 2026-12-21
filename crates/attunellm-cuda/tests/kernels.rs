@@ -518,21 +518,23 @@ fn flash_decode_merges_its_splits_launch_after_launch() {
     let none = c.alloc_indices(0).unwrap();
     c.paged_attention(&q, &k, &v, &p, &ct, &cl, &none, &mut scratch, &mut expected)
         .unwrap();
-    p.kernel = AttentionKernel::FlashDecode;
-    assert!(p.supported());
     let (gq, gk, gv) = (up(&g, &q), up(&g, &k), up(&g, &v));
     let gnone = g.alloc_indices(0).unwrap();
-    let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
-    for launch in 0..4 {
-        let mut out = g.alloc(q_len).unwrap();
-        g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gnone, &mut scores, &mut out)
-            .unwrap();
-        assert_close(
-            &format!("flash-decode, launch {launch}"),
-            &down(&g, &out, q_len),
-            &expected,
-            TOL,
-        );
+    for kernel in [AttentionKernel::FlashDecode, AttentionKernel::BatchDecode] {
+        p.kernel = kernel;
+        assert!(p.supported());
+        let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
+        for launch in 0..4 {
+            let mut out = g.alloc(q_len).unwrap();
+            g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gnone, &mut scores, &mut out)
+                .unwrap();
+            assert_close(
+                &format!("{kernel:?}, launch {launch}"),
+                &down(&g, &out, q_len),
+                &expected,
+                TOL,
+            );
+        }
     }
 }
 
@@ -721,5 +723,76 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
         );
         assert_close(&format!("{what}: k"), &down(&g, &gk, cache), &ck, TOL);
         assert_close(&format!("{what}: v"), &down(&g, &gv, cache), &cv, TOL);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
+    // 96 sequences decoding at 300 to 1,000 tokens, Qwen2.5-1.5B's and
+    // Qwen3-4B's head shapes, f32 and f16 caches: the shape where batch-decode
+    // is meant to win, with the scratch as small as the bound allows.
+    let (g, c) = (gpu(), CpuBackend);
+    for (n_heads, n_kv_heads, head_dim) in [(12, 2, 128), (32, 8, 128)] {
+        let (page_size, max_pages, rows) = (16, 64, 96);
+        let lens: Vec<u32> = (0..rows as u32).map(|r| 300 + (r * 97) % 700).collect();
+        let pages = rows * max_pages;
+        let table: Vec<u32> = (0..pages).map(|i| ((i * 53) % pages) as u32).collect();
+        let q_len = rows * n_heads * head_dim;
+        let cache = pages * page_size * n_kv_heads * head_dim;
+        let (q, k, v) = (data(q_len, 61), data(cache, 62), data(cache, 63));
+        let (gt, ct) = indices(&g, &table, pages as u32);
+        let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
+        let none = c.alloc_indices(0).unwrap();
+        let gnone = g.alloc_indices(0).unwrap();
+        for dtype in Dtype::ALL {
+            let stored = |x: &[f32]| -> Vec<f32> {
+                match dtype {
+                    Dtype::F32 => x.to_vec(),
+                    Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
+                }
+            };
+            let (ks, vs) = (stored(&k), stored(&v));
+            let mut p = PagedAttention {
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                page_size,
+                max_pages,
+                kernel: AttentionKernel::Reference,
+                kv_dtype: dtype,
+            };
+            let mut expected = vec![0.0; q_len];
+            let mut scratch = vec![0.0; p.scratch(rows).unwrap()];
+            c.paged_attention(
+                &q,
+                &ks,
+                &vs,
+                &p,
+                &ct,
+                &cl,
+                &none,
+                &mut scratch,
+                &mut expected,
+            )
+            .unwrap();
+            let (gk, gv, gq) = (
+                g.upload_as(&ks, dtype).unwrap(),
+                g.upload_as(&vs, dtype).unwrap(),
+                up(&g, &q),
+            );
+            for kernel in [AttentionKernel::FlashDecode, AttentionKernel::BatchDecode] {
+                p.kernel = kernel;
+                let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
+                let mut out = g.alloc(q_len).unwrap();
+                g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gnone, &mut scores, &mut out)
+                    .unwrap();
+                let what = format!(
+                    "{kernel:?}, {n_heads}/{n_kv_heads} heads, {} cache, 96 rows",
+                    dtype.name()
+                );
+                assert_close(&what, &down(&g, &out, q_len), &expected, TOL);
+            }
+        }
     }
 }

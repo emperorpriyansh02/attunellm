@@ -686,9 +686,15 @@ impl Backend for CudaBackend {
             AttentionKernel::SplitKv => 2,
             AttentionKernel::Tiled => 3,
             AttentionKernel::FlashDecode => 4,
+            AttentionKernel::BatchDecode => 5,
         };
         let splits = match p.kernel {
-            AttentionKernel::FlashDecode => p.flash_splits(),
+            // As many splits per row as the scratch holds for these rows (at
+            // least one: check_paged_attention proved scratch(rows) fits).
+            AttentionKernel::FlashDecode | AttentionKernel::BatchDecode => {
+                let per_split = (batch * p.n_heads * (p.head_dim + 2)).max(1);
+                p.flash_splits().min(scores.len() / per_split).max(1)
+            }
             _ => p.splits(),
         };
         let (splits, tile_rows) = (int(op, splits)?, int(op, p.tile_rows())?);

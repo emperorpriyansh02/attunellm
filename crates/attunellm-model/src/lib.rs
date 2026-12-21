@@ -15,5 +15,5 @@ pub mod weights;
 pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
 pub use config::{Architecture, LlamaConfig};
 pub use error::ModelError;
-pub use llama::Llama;
+pub use llama::{Llama, SCRATCH_ROWS};
 pub use weights::{LayerWeights, LlamaWeights, TensorKind};

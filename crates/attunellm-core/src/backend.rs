@@ -133,15 +133,22 @@ pub enum AttentionKernel {
     /// (coalesced) with an online softmax for the head's whole query group;
     /// the last block of a row merges the splits.
     FlashDecode,
+    /// Flash-decode's splits and merge, for many sequences at once: each
+    /// lane scores a whole key against every query head of the group (the
+    /// queries in shared memory, no shuffle per key), the softmax runs once
+    /// per tile of 32 keys, and the values are summed with lanes across the
+    /// head.
+    BatchDecode,
 }
 
 impl AttentionKernel {
-    pub const ALL: [AttentionKernel; 5] = [
+    pub const ALL: [AttentionKernel; 6] = [
         AttentionKernel::Reference,
         AttentionKernel::Grouped,
         AttentionKernel::SplitKv,
         AttentionKernel::Tiled,
         AttentionKernel::FlashDecode,
+        AttentionKernel::BatchDecode,
     ];
 
     pub fn name(self) -> &'static str {
@@ -151,6 +158,7 @@ impl AttentionKernel {
             AttentionKernel::SplitKv => "split-kv",
             AttentionKernel::Tiled => "tiled",
             AttentionKernel::FlashDecode => "flash-decode",
+            AttentionKernel::BatchDecode => "batch-decode",
         }
     }
 
@@ -168,6 +176,11 @@ pub const FLASH_KEYS: usize = 32;
 
 /// The most splits of one row in the flash-decode kernel.
 pub const FLASH_MAX_SPLITS: usize = 32;
+
+/// Split results beyond one per row that the flash- and batch-decode
+/// scratch holds: with many rows the grid needs no more splits than this to
+/// fill a GPU, so the scratch need not grow with rows × splits.
+pub const FLASH_SPLIT_ROWS: usize = 512;
 
 /// The most query heads per KV head the flash-decode kernel holds.
 pub const FLASH_MAX_GROUP: usize = 8;
@@ -253,7 +266,7 @@ impl PagedAttention {
                     && self.group() <= TILED_MAX_QUERIES
                     && self.head_dim <= TILED_MAX_HEAD_DIM
             }
-            AttentionKernel::FlashDecode => {
+            AttentionKernel::FlashDecode | AttentionKernel::BatchDecode => {
                 self.head_dim.is_multiple_of(32)
                     && (32..=FLASH_MAX_HEAD_DIM).contains(&self.head_dim)
                     && self.group() <= FLASH_MAX_GROUP
@@ -275,10 +288,17 @@ impl PagedAttention {
                 .checked_mul(self.splits())?
                 .checked_mul(self.head_dim + 2)?,
             AttentionKernel::Tiled => 0,
-            AttentionKernel::FlashDecode => self
-                .n_heads
-                .checked_mul(self.flash_splits())?
-                .checked_mul(self.head_dim + 2)?,
+            AttentionKernel::FlashDecode | AttentionKernel::BatchDecode => {
+                // One partial result per (row, head, split), for at most
+                // rows + FLASH_SPLIT_ROWS split-rows: few rows may split far,
+                // many rows need no splits to fill the GPU.
+                let split_rows = rows
+                    .checked_mul(self.flash_splits())?
+                    .min(rows.checked_add(FLASH_SPLIT_ROWS)?);
+                return split_rows
+                    .checked_mul(self.n_heads)?
+                    .checked_mul(self.head_dim + 2);
+            }
         };
         rows.checked_mul(per_row)
     }
@@ -1033,6 +1053,20 @@ mod tests {
         assert_eq!(
             long.scratch(2),
             Some(2 * long.n_heads * FLASH_MAX_SPLITS * (long.head_dim + 2))
+        );
+        // Many rows: at most rows + FLASH_SPLIT_ROWS split results.
+        assert_eq!(
+            long.scratch(1000),
+            Some((1000 + FLASH_SPLIT_ROWS) * long.n_heads * (long.head_dim + 2))
+        );
+        let batch = PagedAttention {
+            kernel: AttentionKernel::BatchDecode,
+            ..long
+        };
+        assert_eq!(batch.scratch(1000), long.scratch(1000));
+        assert_eq!(
+            AttentionKernel::from_name("batch-decode"),
+            Some(AttentionKernel::BatchDecode)
         );
         assert!(!p.supported()); // a head of 8 is not a whole warp
         let wide = PagedAttention {

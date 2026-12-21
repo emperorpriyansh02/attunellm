@@ -455,3 +455,34 @@ fn backends_without_graphs_run_every_step_kernel_by_kernel() {
         expected
     );
 }
+
+#[test]
+fn a_step_too_big_for_the_planned_kernels_scratch_falls_back() {
+    // 8 prompts of 40 tokens in one step: 320 rows, more than the reference
+    // kernel's scratch is sized for (SCRATCH_ROWS), so the step runs on a
+    // kernel whose scratch fits, with the same logits.
+    const { assert!(8 * 40 > attunellm_model::SCRATCH_ROWS) };
+    let layout = KvLayout {
+        max_tokens: 320,
+        ..KvLayout::for_batch(8, 64, 4)
+    };
+    let prompts: Vec<Vec<u32>> = (0..8u32)
+        .map(|s| (0..40).map(|i| (s * 11 + i * 7) % 96).collect())
+        .collect();
+    let pages: Vec<Vec<u32>> = (0..8u32).map(|s| (s * 10..s * 10 + 10).collect()).collect();
+    let chunks: Vec<SeqChunk> = prompts
+        .iter()
+        .zip(&pages)
+        .map(|(p, pg)| SeqChunk {
+            tokens: p,
+            pos: 0,
+            pages: pg,
+        })
+        .collect();
+    let mut planned = tiny_with(layout);
+    planned.set_attention_plan(AttentionPlan::only(AttentionKernel::Reference));
+    let got = planned.step_logits(&chunks).unwrap().to_vec();
+    let mut tiled = tiny_with(layout);
+    tiled.set_attention_plan(AttentionPlan::only(AttentionKernel::Tiled));
+    assert_eq!(got, tiled.step_logits(&chunks).unwrap());
+}

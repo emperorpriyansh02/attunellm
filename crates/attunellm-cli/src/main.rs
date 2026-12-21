@@ -34,10 +34,10 @@ options:
   --users N              serve N requests at once, cycling through the prompts
                          (default: one per prompt)
   --max-batch N|auto     most sequences in one step (default: the requests;
-                         64 for bench and calibrate). auto: the largest batch
+                         256 for serve and bench, 64 for calibrate). auto: the largest batch
                          whose step stays within --target-ms, from calibration
   --target-ms T          the step time auto aims for (default 10)
-  --max-tokens N         most tokens in one step, prompt chunks included (default 256)
+  --max-tokens N         most tokens in one step, prompt chunks included (default 2048)
   --max-context N        most tokens per sequence (default 2048)
   --page-size N          tokens per KV cache page (default 16)
   --kv-pages N           KV cache pages (default: max-batch full sequences)
@@ -113,6 +113,10 @@ struct Args {
     served_name: Option<String>,
 }
 
+/// Sequences in one step for serve and bench when `--max-batch` is not given:
+/// enough that the step, not the cap, limits throughput.
+const DEFAULT_BATCH: usize = 256;
+
 fn number(flag: &str, value: Option<String>) -> Result<usize, String> {
     value
         .and_then(|v| v.parse().ok())
@@ -137,7 +141,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         users: None,
         max_batch: None,
         target_ms: 10.0,
-        max_tokens: 256,
+        max_tokens: 2048,
         max_context: 2048,
         page_size: 16,
         kv_pages: None,
@@ -324,7 +328,7 @@ fn generate(a: &Args) -> Result<(), EngineError> {
 }
 
 fn bench(a: &Args) -> Result<(), EngineError> {
-    let mut engine = open(a, 64)?;
+    let mut engine = open(a, DEFAULT_BATCH)?;
     let load = LoadSpec {
         requests: a.requests,
         rate: a.rate,
@@ -599,7 +603,7 @@ fn serve(a: &Args) -> Result<(), EngineError> {
     let fail = |e: String| EngineError::Server(e);
     let args = a.clone();
     let engine = EngineThread::start(move || {
-        open(&args, 64)
+        open(&args, DEFAULT_BATCH)
             .map(|e| Box::new(e) as Box<dyn LiveEngine>)
             .map_err(|e| e.to_string())
     })

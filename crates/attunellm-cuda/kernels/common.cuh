@@ -43,6 +43,12 @@ inline int blocks_for(int n) {
 }
 
 // Sum of `v` across the 32 lanes of a warp; lane 0 holds the result.
+// Two neighbouring values as floats (p even-indexed, so 8- or 4-byte aligned).
+__device__ inline float2 ld2(const float* p) { return *reinterpret_cast<const float2*>(p); }
+__device__ inline float2 ld2(const __half* p) {
+    return __half22float2(*reinterpret_cast<const __half2*>(p));
+}
+
 __device__ inline float warp_sum(float v) {
     for (int offset = WARP / 2; offset > 0; offset /= 2) {
         v += __shfl_down_sync(0xffffffff, v, offset);

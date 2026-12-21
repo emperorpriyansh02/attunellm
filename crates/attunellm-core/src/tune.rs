@@ -428,6 +428,7 @@ mod tests {
                 // Fastest for one sequence, slow for a batch.
                 (AttentionKernel::FlashDecode, true) if alone => 1,
                 (AttentionKernel::FlashDecode, _) => 7,
+                (AttentionKernel::BatchDecode, _) => 9,
             };
             std::thread::sleep(Duration::from_millis(ms));
             kernel

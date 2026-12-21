@@ -27,9 +27,9 @@
 use std::collections::HashMap;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, Dtype, GenerateError,
-    LanguageModel, PagedAttention, Precision, QkvLayout, QkvPrep, SeqChunk, WeightSource,
-    attention_tiles,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeviceBuffer, Dtype,
+    GenerateError, LanguageModel, PagedAttention, Precision, QkvLayout, QkvPrep, SeqChunk,
+    WeightSource, attention_tiles,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -450,10 +450,7 @@ impl<B: Backend> Llama<B> {
         let rows = self.prepare(chunks)?;
         let outs = chunks.len();
         let decode = rows == outs; // every chunk is one token
-        let mut attn = self.attention(self.plan.kernel_for(rows, decode));
-        if !attn.supported() {
-            attn.kernel = AttentionKernel::Reference;
-        }
+        let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
         if decode && self.use_graphs && self.replay((rows, attn.kernel), &attn)? {
             return Ok(outs);
         }
@@ -598,6 +595,26 @@ impl<B: Backend> Llama<B> {
         Ok(())
     }
 
+    /// The attention for a step of `rows` rows: the planned kernel if it can
+    /// run this shape within the scratch, else the first of `FALLBACKS` that
+    /// can.
+    fn fit_kernel(
+        &self,
+        wanted: AttentionKernel,
+        rows: usize,
+    ) -> Result<PagedAttention, ModelError> {
+        let room = self.scores.len();
+        std::iter::once(wanted)
+            .chain(FALLBACKS)
+            .map(|k| self.attention(k))
+            .find(|p| p.supported() && p.scratch(rows).is_some_and(|need| need <= room))
+            .ok_or_else(|| {
+                ModelError::Batch(format!(
+                    "no attention kernel fits a step of {rows} rows in {room} scratch values"
+                ))
+            })
+    }
+
     /// This model's attention shape, run with `kernel`.
     fn attention(&self, kernel: AttentionKernel) -> PagedAttention {
         let c = &self.config;
@@ -701,12 +718,27 @@ fn pages_that_fit(asked: usize, page_bytes: usize, free: Option<usize>) -> usize
     }
 }
 
-/// Scratch values for `rows` rows, enough for every attention kernel.
+/// The most rows a step gives the attention kernels whose scratch holds a
+/// value per row and position (reference, grouped, split-KV). A bigger step
+/// (a 2,048-token prompt chunk, 256 sequences decoding) runs on a kernel
+/// whose scratch does not grow that way; see `Llama::fit_kernel`.
+pub const SCRATCH_ROWS: usize = 256;
+
+/// The kernels to try, in order, when the planned one cannot run a step.
+const FALLBACKS: [AttentionKernel; 4] = [
+    AttentionKernel::Tiled,
+    AttentionKernel::BatchDecode,
+    AttentionKernel::FlashDecode,
+    AttentionKernel::Reference,
+];
+
+/// Scratch values for steps of up to `rows` rows: every kernel's need, with
+/// the row-hungry ones counted for at most `SCRATCH_ROWS` rows.
 fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: usize) -> usize {
     AttentionKernel::ALL
         .into_iter()
         .filter_map(|kernel| {
-            PagedAttention {
+            let p = PagedAttention {
                 n_heads: c.n_heads,
                 n_kv_heads: c.n_kv_heads,
                 head_dim: c.head_dim,
@@ -714,8 +746,13 @@ fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: 
                 max_pages,
                 kernel,
                 kv_dtype: Dtype::F32,
+            };
+            match kernel {
+                AttentionKernel::Reference
+                | AttentionKernel::Grouped
+                | AttentionKernel::SplitKv => p.scratch(rows.min(SCRATCH_ROWS)),
+                _ => p.scratch(rows),
             }
-            .scratch(rows)
         })
         .max()
         .unwrap_or(0)
