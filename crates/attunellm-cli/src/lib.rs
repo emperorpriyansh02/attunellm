@@ -21,11 +21,11 @@ use attunellm_core::{
     Arrival, AttentionKernel, AttentionPlan, Backend, BackendError, BatchLanguageModel, Dtype,
     GenerateError, LanguageModel, LineFit, LiveIo, LoadReport, Policy, Precision, PrecisionCheck,
     Request, RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock, TextTokenizer,
-    TokenizerError, TuneReport, TuneSpec, WeightError, compare_logits, fit_line, generate,
+    TokenizerError, TuneReport, TuneSpec, WeightError, argmax, compare_logits, fit_line, generate,
     logits_along, measure_steps, poisson_arrivals, serve, serve_live, tune_attention,
 };
 use attunellm_cpu::CpuBackend;
-use attunellm_loader::WeightFile;
+use attunellm_loader::open_model_weights;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError};
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
@@ -286,10 +286,18 @@ pub struct Engine {
     tuned: Option<TuneReport>,
     /// How `f16` compared with `f32`, if the check ran.
     precision_check: Option<PrecisionCheck>,
+    /// Why auto chose a precision without checking it, if it did.
+    precision_note: Option<String>,
 }
 
-/// A model built, and how `f16` fared against `f32` if that was checked.
-type Built = (Box<dyn ServingModel>, String, Option<PrecisionCheck>);
+/// A model built, how `f16` fared against `f32` if that was checked, and why
+/// it was not checked if auto chose without checking.
+type Built = (
+    Box<dyn ServingModel>,
+    String,
+    Option<PrecisionCheck>,
+    Option<String>,
+);
 
 /// Builds the model on `backend` as `choice` says. For auto, the `f32` model
 /// continues each probe and records its logits; it is then dropped, so the
@@ -315,7 +323,20 @@ fn build_on<B: Backend + Clone + 'static>(
         PrecisionChoice::Auto => None,
     };
     if let Some(precision) = fixed {
-        return Ok((Box::new(build(precision)?), name, None));
+        return Ok((Box::new(build(precision)?), name, None, None));
+    }
+    // The check needs the f32 model on the device; a bigger model than fits
+    // (a 4B model on a 15 GB GPU) gets f16 unchecked, and says so.
+    let f32_bytes = weights.values() * 4;
+    if let Some(free) = backend.free_memory()
+        && f32_bytes > free / 10 * 8
+    {
+        let note = format!(
+            "f16 unchecked: the f32 model ({:.1} GB) does not fit in {:.1} GB free to check against",
+            f32_bytes as f64 / 1e9,
+            free as f64 / 1e9
+        );
+        return Ok((Box::new(build(half)?), name, None, Some(note)));
     }
     let mut model = build(full)?;
     let vocab = config.vocab_size;
@@ -339,10 +360,10 @@ fn build_on<B: Backend + Clone + 'static>(
     }
     let check = compare_logits(&reference, &candidate, vocab);
     if check.passes() {
-        Ok((Box::new(model), name, Some(check)))
+        Ok((Box::new(model), name, Some(check), None))
     } else {
         drop(model);
-        Ok((Box::new(build(full)?), name, Some(check)))
+        Ok((Box::new(build(full)?), name, Some(check), None))
     }
 }
 
@@ -411,6 +432,7 @@ pub(crate) fn read(path: &Path) -> Result<String, EngineError> {
 
 impl Engine {
     /// Opens a Hugging Face model folder: `config.json`, `model.safetensors`
+    /// (or shards with `model.safetensors.index.json`)
     /// and `tokenizer.json`, on `device`, with room for `limits`.
     pub fn open(
         dir: impl AsRef<Path>,
@@ -425,13 +447,14 @@ impl Engine {
         if device == Device::Cuda && !cfg!(feature = "cuda") {
             return Err(EngineError::NoCuda);
         }
-        let file = WeightFile::open(dir.join("model.safetensors"))?;
+        let file = open_model_weights(dir)?;
         let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
-        let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config)?;
+        let weights =
+            LlamaWeights::load(file.as_ref(), &DequantRegistry::with_defaults(), &config)?;
         drop(file);
         let layout = limits.layout();
         let choice = limits.precision;
-        let (mut model, device, precision_check) = match device {
+        let (mut model, device, precision_check, precision_note) = match device {
             Device::Cpu => build_on(CpuBackend, &weights, config, layout, choice.on_cpu(), &[])?,
             Device::Cuda => {
                 let probes = PROBE_TEXTS
@@ -452,6 +475,7 @@ impl Engine {
             limits,
             tuned: None,
             precision_check,
+            precision_note,
         })
         .and_then(|mut engine| {
             match limits.attention {
@@ -516,6 +540,11 @@ impl Engine {
         self.precision_check.as_ref()
     }
 
+    /// Why auto chose the precision without checking it, if it did.
+    pub fn precision_note(&self) -> Option<&str> {
+        self.precision_note.as_deref()
+    }
+
     /// Whether decode steps are replayed from device graphs.
     pub fn graphs_enabled(&self) -> bool {
         self.model.graphs_enabled()
@@ -529,6 +558,20 @@ impl Engine {
     /// The device the model runs on, as its backend names it.
     pub fn device(&self) -> &str {
         &self.device
+    }
+
+    /// The most likely next token after each of `tokens`, read one at a
+    /// time from position 0 (teacher forcing): how a model is compared with
+    /// a reference sequence without one early difference spoiling the rest.
+    pub fn next_tokens_along(&mut self, tokens: &[u32]) -> Result<Vec<u32>, EngineError> {
+        let vocab = LanguageModel::vocab_size(self.model.as_ref());
+        let rows = logits_along(self.model.as_mut(), tokens)?;
+        Ok(rows.chunks(vocab).map(argmax).collect())
+    }
+
+    /// Token ids for `text`.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>, EngineError> {
+        Ok(self.tokenizer.encode(text)?)
     }
 
     /// Encodes the prompt, generates up to `max_new` tokens greedily and decodes them.
@@ -641,11 +684,12 @@ impl Engine {
     /// attention.
     pub fn description(&self) -> String {
         format!(
-            "{}, {}, cuda graphs {}, up to {} sequences, attention: {}",
+            "{}, {}, cuda graphs {}, up to {} sequences, KV cache of {} tokens, attention: {}",
             self.device,
             self.precision().name(),
             if self.graphs_enabled() { "on" } else { "off" },
             self.batch,
+            self.model.total_pages() * self.model.page_size(),
             self.attention_plan().describe()
         )
     }
@@ -706,6 +750,7 @@ impl server::LiveEngine for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use attunellm_loader::WeightFile;
 
     #[test]
     fn reads_one_or_many_stop_tokens() {
@@ -782,7 +827,7 @@ mod tests {
             LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
         let layout = KvLayout::for_batch(1, 64, 4);
         let probes = vec![vec![1, 5, 9, 13], vec![2, 4, 6]];
-        let (model, _, check) = build_on(
+        let (model, _, check, _) = build_on(
             CpuBackend,
             &weights,
             config.clone(),
@@ -795,7 +840,7 @@ mod tests {
         assert_eq!(check.positions, 4 + PROBE_TOKENS + 3 + PROBE_TOKENS);
         assert!(check.passes(), "{check:?}");
         assert_eq!(model.precision(), Precision::all(Dtype::F16));
-        let (model, _, check) = build_on(
+        let (model, _, check, _) = build_on(
             CpuBackend,
             &weights,
             config,

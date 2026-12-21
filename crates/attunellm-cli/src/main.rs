@@ -425,7 +425,10 @@ fn storage(engine: &Engine) -> String {
             c.agreement() * 100.0,
             c.worst_relative * 100.0
         ),
-        None => String::new(),
+        None => engine
+            .precision_note()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default(),
     };
     format!(
         "precision: {}{checked}; cuda graphs: {}",

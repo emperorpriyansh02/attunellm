@@ -15,7 +15,6 @@ use attunellm_core::{
     AttentionPlan, Dtype, PagePool, Precision, SeqChunk, SeqPages, TuneSpec, tune_attention,
 };
 use attunellm_cuda::{CudaBackend, OpTime};
-use attunellm_loader::WeightFile;
 use attunellm_model::{Llama, LlamaConfig, LlamaWeights, ModelError};
 use attunellm_quant::DequantRegistry;
 
@@ -65,8 +64,8 @@ pub fn profile_decode(
     steps: usize,
 ) -> Result<ProfileReport, EngineError> {
     let config = LlamaConfig::from_json(&read(&dir.join("config.json"))?)?;
-    let file = WeightFile::open(dir.join("model.safetensors"))?;
-    let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config)?;
+    let file = attunellm_loader::open_model_weights(dir)?;
+    let weights = LlamaWeights::load(file.as_ref(), &DequantRegistry::with_defaults(), &config)?;
     let precision = match limits.precision {
         PrecisionChoice::Auto => Precision::all(Dtype::F16),
         PrecisionChoice::Fixed(p) => p,

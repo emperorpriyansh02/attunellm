@@ -9,7 +9,9 @@ pub mod gguf;
 pub mod index;
 pub mod reader;
 pub mod safetensors;
+pub mod sharded;
 pub mod storage;
 
 pub use file::{Container, WeightFile};
 pub use index::TensorIndex;
+pub use sharded::{ShardedWeights, open_model_weights};
