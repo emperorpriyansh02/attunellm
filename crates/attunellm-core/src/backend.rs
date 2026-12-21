@@ -332,6 +332,30 @@ impl QkvLayout {
     }
 }
 
+/// What a fused query/key/value row gets before rotary: a bias on every
+/// value (Qwen2), and an RMSNorm over each query and key head with its own
+/// weights (Qwen3's QK-norm). Both are optional; both norms or neither.
+pub struct QkvPrep<'a, B> {
+    /// One value per row value (`QkvLayout::width`).
+    pub bias: Option<&'a B>,
+    /// `head_dim` weights each, for query heads and key heads.
+    pub q_norm: Option<&'a B>,
+    pub k_norm: Option<&'a B>,
+    pub norm_eps: f32,
+}
+
+impl<B> QkvPrep<'_, B> {
+    /// Nothing before rotary.
+    pub fn none() -> Self {
+        Self {
+            bias: None,
+            q_norm: None,
+            k_norm: None,
+            norm_eps: 0.0,
+        }
+    }
+}
+
 /// The port. One implementation per device.
 pub trait Backend {
     type Buffer: DeviceBuffer;
@@ -351,6 +375,12 @@ pub trait Backend {
 
     /// Copies host values into a new buffer.
     fn upload(&self, data: &[f32]) -> Result<Self::Buffer, BackendError>;
+
+    /// Bytes of device memory free now, if the backend knows (the KV cache
+    /// is sized from it).
+    fn free_memory(&self) -> Option<usize> {
+        None
+    }
 
     /// The storage types this backend can hold weights and the KV cache in.
     fn dtypes(&self) -> Vec<Dtype> {
@@ -511,15 +541,18 @@ pub trait Backend {
         cache_dtype: Dtype,
     ) -> Result<(), BackendError>;
 
-    /// For each row `r` of `qkv` (laid out as `layout` says): rotates its
-    /// query and key heads by `positions[r]` as `rope` does, writes the
-    /// queries to row `r` of `q`, and stores the keys and values in cache
-    /// slot `slots[r]` as `write_kv` does. One pass instead of three.
+    /// For each row `r` of `qkv` (laid out as `layout` says): adds `prep`'s
+    /// bias and norms each query and key head with its weights (when given),
+    /// rotates the query and key heads by `positions[r]` as `rope` does,
+    /// writes the queries to row `r` of `q`, and stores the keys and values in
+    /// cache slot `slots[r]` as `write_kv` does. One pass instead of up to
+    /// five.
     #[allow(clippy::too_many_arguments)]
     fn rope_write_kv(
         &self,
         _qkv: &Self::Buffer,
         _layout: QkvLayout,
+        _prep: QkvPrep<'_, Self::Buffer>,
         _positions: &Self::Indices,
         _theta: f32,
         _slots: &Self::Indices,
@@ -714,6 +747,7 @@ pub fn check_rope(
 pub fn check_rope_write_kv(
     qkv: usize,
     layout: QkvLayout,
+    prep: QkvPrep<'_, usize>,
     positions: usize,
     slots: usize,
     slots_limit: u32,
@@ -736,6 +770,19 @@ pub fn check_rope_write_kv(
     }
     check_rows(op, slots, layout.width(), &[qkv])?;
     check_rows(op, slots, layout.q_dim(), &[q])?;
+    if let Some(&bias) = prep.bias {
+        check_rows(op, 1, layout.width(), &[bias])?;
+    }
+    match (prep.q_norm, prep.k_norm) {
+        (None, None) => {}
+        (Some(&qn), Some(&kn)) => check_rows(op, 1, layout.head_dim, &[qn, kn])?,
+        _ => {
+            return Err(shape(
+                op,
+                "a norm for queries or keys but not both".to_string(),
+            ));
+        }
+    }
     check_rows(
         op,
         slots_limit as usize,
@@ -938,14 +985,32 @@ mod tests {
             head_dim: 8,
         };
         assert_eq!((l.q_dim(), l.kv_dim(), l.width()), (32, 16, 64));
+        let none = QkvPrep::none;
         // 2 rows; caches of 6 slots.
-        assert!(check_rope_write_kv(128, l, 2, 2, 6, 64, 96, 96).is_ok());
-        assert!(check_rope_write_kv(127, l, 2, 2, 6, 64, 96, 96).is_err()); // qkv short
-        assert!(check_rope_write_kv(128, l, 2, 2, 6, 63, 96, 96).is_err()); // q short
-        assert!(check_rope_write_kv(128, l, 2, 2, 7, 64, 96, 96).is_err()); // slot 6 past the cache
-        assert!(check_rope_write_kv(128, l, 1, 2, 6, 64, 96, 96).is_err()); // a position missing
+        assert!(check_rope_write_kv(128, l, none(), 2, 2, 6, 64, 96, 96).is_ok());
+        assert!(check_rope_write_kv(127, l, none(), 2, 2, 6, 64, 96, 96).is_err()); // qkv short
+        assert!(check_rope_write_kv(128, l, none(), 2, 2, 6, 63, 96, 96).is_err()); // q short
+        assert!(check_rope_write_kv(128, l, none(), 2, 2, 7, 64, 96, 96).is_err()); // slot 6 past
+        assert!(check_rope_write_kv(128, l, none(), 1, 2, 6, 64, 96, 96).is_err()); // a position missing
         let odd = QkvLayout { head_dim: 7, ..l };
-        assert!(check_rope_write_kv(1000, odd, 1, 1, 1, 100, 100, 100).is_err());
+        assert!(check_rope_write_kv(1000, odd, none(), 1, 1, 1, 100, 100, 100).is_err());
+        let with = |bias, qn, kn| QkvPrep {
+            bias: Some(bias),
+            q_norm: qn,
+            k_norm: kn,
+            norm_eps: 1e-6,
+        };
+        assert!(
+            check_rope_write_kv(128, l, with(&64, Some(&8), Some(&8)), 2, 2, 6, 64, 96, 96).is_ok()
+        );
+        assert!(check_rope_write_kv(128, l, with(&63, None, None), 2, 2, 6, 64, 96, 96).is_err()); // bias short
+        assert!(
+            check_rope_write_kv(128, l, with(&64, Some(&7), Some(&8)), 2, 2, 6, 64, 96, 96)
+                .is_err()
+        );
+        assert!(
+            check_rope_write_kv(128, l, with(&64, Some(&8), None), 2, 2, 6, 64, 96, 96).is_err()
+        );
         assert!(check_swiglu(24, 4, 3, 12).is_ok());
         assert!(check_swiglu(23, 4, 3, 12).is_err());
         assert!(check_swiglu(24, 4, 3, 11).is_err());

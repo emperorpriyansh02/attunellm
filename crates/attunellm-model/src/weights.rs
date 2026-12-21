@@ -1,4 +1,4 @@
-//! A Llama model's weights, read through the `WeightSource` port and decoded
+//! A Llama-layout model's weights (Llama, Qwen2, Qwen3), read through the `WeightSource` port and decoded
 //! to `f32` once at load. Every tensor's shape is checked against the config,
 //! so a mismatched file fails at load, not halfway through a forward pass.
 //!
@@ -22,6 +22,13 @@ pub struct LayerWeights<T = Vec<f32>> {
     pub w_gate: T,
     pub w_up: T,
     pub w_down: T,
+    /// Qwen2's biases on q, k and v.
+    pub bq: Option<T>,
+    pub bk: Option<T>,
+    pub bv: Option<T>,
+    /// Qwen3's RMSNorm weights over each query and key head (`head_dim`).
+    pub q_norm: Option<T>,
+    pub k_norm: Option<T>,
 }
 
 pub struct LlamaWeights<T = Vec<f32>> {
@@ -48,6 +55,14 @@ fn tensor(
         });
     }
     Ok(load_f32(source, registry, name)?)
+}
+
+/// `load()` when `wanted`, else nothing.
+fn optional<T>(
+    wanted: bool,
+    load: impl FnOnce() -> Result<T, ModelError>,
+) -> Result<Option<T>, ModelError> {
+    if wanted { load().map(Some) } else { Ok(None) }
 }
 
 impl LlamaWeights {
@@ -116,6 +131,46 @@ impl LlamaWeights {
                     &format!("{p}.mlp.down_proj.weight"),
                     &[d, ff],
                 )?,
+                bq: optional(c.attention_bias, || {
+                    tensor(
+                        source,
+                        registry,
+                        &format!("{p}.self_attn.q_proj.bias"),
+                        &[q],
+                    )
+                })?,
+                bk: optional(c.attention_bias, || {
+                    tensor(
+                        source,
+                        registry,
+                        &format!("{p}.self_attn.k_proj.bias"),
+                        &[kv],
+                    )
+                })?,
+                bv: optional(c.attention_bias, || {
+                    tensor(
+                        source,
+                        registry,
+                        &format!("{p}.self_attn.v_proj.bias"),
+                        &[kv],
+                    )
+                })?,
+                q_norm: optional(c.qk_norm, || {
+                    tensor(
+                        source,
+                        registry,
+                        &format!("{p}.self_attn.q_norm.weight"),
+                        &[c.head_dim],
+                    )
+                })?,
+                k_norm: optional(c.qk_norm, || {
+                    tensor(
+                        source,
+                        registry,
+                        &format!("{p}.self_attn.k_norm.weight"),
+                        &[c.head_dim],
+                    )
+                })?,
             });
         }
         let lm_head = if c.tie_word_embeddings {
@@ -148,10 +203,44 @@ pub enum TensorKind {
     /// A weight matrix a matmul reads whole: projections, feed-forward and
     /// the output layer.
     Matrix,
-    /// A norm's weights: one value per hidden unit.
+    /// A norm's weights: one value per hidden unit (or per head value).
     Norm,
+    /// A projection's bias.
+    Bias,
     /// The embedding table, read one row per token.
     Embedding,
+}
+
+impl LlamaWeights {
+    /// Every weight value, all tensors together: the model's size in values.
+    pub fn values(&self) -> usize {
+        let sizes = self
+            .map(|t| Ok::<usize, ()>(t.len()))
+            .unwrap_or_else(|()| unreachable!());
+        let layer = |l: &LayerWeights<usize>| {
+            [
+                l.attn_norm,
+                l.wq,
+                l.wk,
+                l.wv,
+                l.wo,
+                l.mlp_norm,
+                l.w_gate,
+                l.w_up,
+                l.w_down,
+            ]
+            .iter()
+            .sum::<usize>()
+                + [l.bq, l.bk, l.bv, l.q_norm, l.k_norm]
+                    .iter()
+                    .flatten()
+                    .sum::<usize>()
+        };
+        sizes.embed
+            + sizes.final_norm
+            + sizes.lm_head.unwrap_or(0)
+            + sizes.layers.iter().map(layer).sum::<usize>()
+    }
 }
 
 impl<T> LlamaWeights<T> {
@@ -172,9 +261,12 @@ impl<T> LlamaWeights<T> {
         &self,
         mut f: impl FnMut(&T, TensorKind) -> Result<U, E>,
     ) -> Result<LlamaWeights<U>, E> {
-        use TensorKind::{Embedding, Matrix, Norm};
+        use TensorKind::{Bias, Embedding, Matrix, Norm};
         let mut layers = Vec::with_capacity(self.layers.len());
         for l in &self.layers {
+            let mut opt = |t: &Option<T>, kind| t.as_ref().map(|t| f(t, kind)).transpose();
+            let (bq, bk, bv) = (opt(&l.bq, Bias)?, opt(&l.bk, Bias)?, opt(&l.bv, Bias)?);
+            let (q_norm, k_norm) = (opt(&l.q_norm, Norm)?, opt(&l.k_norm, Norm)?);
             layers.push(LayerWeights {
                 attn_norm: f(&l.attn_norm, Norm)?,
                 wq: f(&l.wq, Matrix)?,
@@ -185,6 +277,11 @@ impl<T> LlamaWeights<T> {
                 w_gate: f(&l.w_gate, Matrix)?,
                 w_up: f(&l.w_up, Matrix)?,
                 w_down: f(&l.w_down, Matrix)?,
+                bq,
+                bk,
+                bv,
+                q_norm,
+                k_norm,
             });
         }
         let lm_head = match &self.lm_head {
@@ -215,7 +312,12 @@ mod tests {
             mlp_norm: t.clone(),
             w_gate: t.clone(),
             w_up: t.clone(),
-            w_down: t,
+            w_down: t.clone(),
+            bq: Some(t.clone()),
+            bk: Some(t.clone()),
+            bv: Some(t.clone()),
+            q_norm: Some(t.clone()),
+            k_norm: Some(t),
         }
     }
 
@@ -235,6 +337,18 @@ mod tests {
     }
 
     #[test]
+    fn values_count_every_tensor_once() {
+        let w = LlamaWeights {
+            embed: vec![1.0; 10],
+            layers: vec![layer(1.0), layer(2.0)],
+            final_norm: vec![1.0; 2],
+            lm_head: None,
+        };
+        // Each test layer has 14 one-value tensors.
+        assert_eq!(w.values(), 10 + 2 + 2 * 14);
+    }
+
+    #[test]
     fn map_kinds_tells_matrices_from_norms_and_the_table() {
         let w = LlamaWeights {
             embed: vec![1.0],
@@ -250,5 +364,7 @@ mod tests {
         assert_eq!(kinds.layers[0].wq, TensorKind::Matrix);
         assert_eq!(kinds.layers[0].w_down, TensorKind::Matrix);
         assert_eq!(kinds.lm_head, Some(TensorKind::Matrix));
+        assert_eq!(kinds.layers[0].bq, Some(TensorKind::Bias));
+        assert_eq!(kinds.layers[0].k_norm, Some(TensorKind::Norm));
     }
 }

@@ -10,10 +10,11 @@ use attunellm_core::backend::{
 };
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceIndices, Dtype, HostIndices, PagedAttention,
-    QkvLayout, round_to_f16,
+    QkvLayout, QkvPrep, round_to_f16,
 };
 
 use crate::batch;
+use crate::norm::rms_norm;
 use crate::rope::rope;
 use crate::{add_in_place, silu_mul};
 
@@ -163,6 +164,7 @@ impl Backend for CpuBackend {
         &self,
         qkv: &Vec<f32>,
         layout: QkvLayout,
+        prep: QkvPrep<'_, Vec<f32>>,
         positions: &HostIndices,
         theta: f32,
         slots: &HostIndices,
@@ -171,9 +173,21 @@ impl Backend for CpuBackend {
         v_cache: &mut Vec<f32>,
         cache_dtype: Dtype,
     ) -> Result<(), BackendError> {
+        let lens = (
+            prep.bias.map(Vec::len),
+            prep.q_norm.map(Vec::len),
+            prep.k_norm.map(Vec::len),
+        );
+        let len_prep = QkvPrep {
+            bias: lens.0.as_ref(),
+            q_norm: lens.1.as_ref(),
+            k_norm: lens.2.as_ref(),
+            norm_eps: prep.norm_eps,
+        };
         check_rope_write_kv(
             qkv.len(),
             layout,
+            len_prep,
             positions.count(),
             slots.count(),
             slots.limit(),
@@ -182,17 +196,39 @@ impl Backend for CpuBackend {
             v_cache.len(),
         )?;
         let (qd, kvd, hd) = (layout.q_dim(), layout.kv_dim(), layout.head_dim);
+        let mut biased = vec![0.0; layout.width()];
+        let mut normed = vec![0.0; hd];
+        // RMSNorm of every head of `x` with weights `w`, in place.
+        let mut norm_heads = |x: &mut [f32], w: Option<&Vec<f32>>| {
+            if let Some(w) = w {
+                for head in x.chunks_exact_mut(hd) {
+                    rms_norm(head, w, prep.norm_eps, &mut normed);
+                    head.copy_from_slice(&normed);
+                }
+            }
+        };
         let rows = qkv.chunks_exact(layout.width());
         for (r, (row, (&pos, &slot))) in rows
             .zip(positions.values().iter().zip(slots.values()))
             .enumerate()
         {
+            let row = match prep.bias {
+                Some(bias) => {
+                    for ((o, x), b) in biased.iter_mut().zip(row).zip(bias) {
+                        *o = x + b;
+                    }
+                    &biased[..]
+                }
+                None => row,
+            };
             let qr = &mut q[r * qd..(r + 1) * qd];
             qr.copy_from_slice(&row[..qd]);
+            norm_heads(qr, prep.q_norm);
             rope(qr, layout.n_heads, hd, pos as usize, theta);
             let at = slot as usize * kvd..(slot as usize + 1) * kvd;
             let k = &mut k_cache[at.clone()];
             k.copy_from_slice(&row[qd..qd + kvd]);
+            norm_heads(k, prep.k_norm);
             rope(k, layout.n_kv_heads, hd, pos as usize, theta);
             let v = &mut v_cache[at];
             v.copy_from_slice(&row[qd + kvd..qd + 2 * kvd]);
@@ -430,8 +466,19 @@ mod tests {
             // The fused way.
             let mut q2 = vec![0.0; rows * qd];
             let (mut kc2, mut vc2) = (vec![0.0; 8 * kvd], vec![0.0; 8 * kvd]);
-            b.rope_write_kv(&qkv, l, &pos, 1e4, &sl, &mut q2, &mut kc2, &mut vc2, dtype)
-                .unwrap();
+            b.rope_write_kv(
+                &qkv,
+                l,
+                QkvPrep::none(),
+                &pos,
+                1e4,
+                &sl,
+                &mut q2,
+                &mut kc2,
+                &mut vc2,
+                dtype,
+            )
+            .unwrap();
             assert_eq!((q2, kc2, vc2), (q, kc, vc), "{dtype:?}");
         }
         let mut short = vec![0.0; 1];
@@ -440,10 +487,85 @@ mod tests {
             b.rope_write_kv(
                 &qkv,
                 l,
+                QkvPrep::none(),
                 &pos,
                 1e4,
                 &sl,
                 &mut short,
+                &mut kc,
+                &mut vc,
+                Dtype::F32
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rope_write_kv_adds_the_bias_and_norms_each_head_first() {
+        let l = QkvLayout {
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 4,
+        };
+        let qkv: Vec<f32> = (0..l.width()).map(|i| i as f32 * 0.5 - 2.0).collect();
+        let bias: Vec<f32> = (0..l.width()).map(|i| (i % 3) as f32 - 1.0).collect();
+        let (qn, kn) = (vec![1.0, 2.0, 0.5, 1.5], vec![0.25, 1.0, 1.0, 3.0]);
+        let b = CpuBackend;
+        let mut pos = b.alloc_indices(1).unwrap();
+        b.write_indices(&[3], 8, &mut pos).unwrap();
+        let mut sl = b.alloc_indices(1).unwrap();
+        b.write_indices(&[1], 2, &mut sl).unwrap();
+        let mut q = vec![0.0; l.q_dim()];
+        let (mut kc, mut vc) = (vec![0.0; 2 * l.kv_dim()], vec![0.0; 2 * l.kv_dim()]);
+        let prep = QkvPrep {
+            bias: Some(&bias),
+            q_norm: Some(&qn),
+            k_norm: Some(&kn),
+            norm_eps: 1e-6,
+        };
+        b.rope_write_kv(
+            &qkv,
+            l,
+            prep,
+            &pos,
+            1e4,
+            &sl,
+            &mut q,
+            &mut kc,
+            &mut vc,
+            Dtype::F32,
+        )
+        .unwrap();
+        // By hand: bias, then a norm per head, then rope.
+        let x: Vec<f32> = qkv.iter().zip(&bias).map(|(a, b)| a + b).collect();
+        let normed = |h: &[f32], w: &[f32]| -> Vec<f32> {
+            let mut o = vec![0.0; 4];
+            rms_norm(h, w, 1e-6, &mut o);
+            o
+        };
+        let mut want_q: Vec<f32> = [normed(&x[0..4], &qn), normed(&x[4..8], &qn)].concat();
+        rope(&mut want_q, 2, 4, 3, 1e4);
+        let mut want_k = normed(&x[8..12], &kn);
+        rope(&mut want_k, 1, 4, 3, 1e4);
+        assert_eq!(q, want_q);
+        assert_eq!(kc[4..8], want_k[..]);
+        assert_eq!(vc[4..8], x[12..16]); // values: the bias only
+        // A norm for queries without one for keys is refused.
+        let half = QkvPrep {
+            bias: None,
+            q_norm: Some(&qn),
+            k_norm: None,
+            norm_eps: 1e-6,
+        };
+        assert!(
+            b.rope_write_kv(
+                &qkv,
+                l,
+                half,
+                &pos,
+                1e4,
+                &sl,
+                &mut q,
                 &mut kc,
                 &mut vc,
                 Dtype::F32

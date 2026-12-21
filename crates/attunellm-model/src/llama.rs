@@ -28,7 +28,8 @@ use std::collections::HashMap;
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, Dtype, GenerateError,
-    LanguageModel, PagedAttention, Precision, QkvLayout, SeqChunk, WeightSource, attention_tiles,
+    LanguageModel, PagedAttention, Precision, QkvLayout, QkvPrep, SeqChunk, WeightSource,
+    attention_tiles,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -46,6 +47,11 @@ struct DeviceLayer<T> {
     mlp_norm: T,
     w_gate_up: T,
     w_down: T,
+    /// Qwen2's q, k and v biases, stacked like `wqkv`'s rows.
+    bqkv: Option<T>,
+    /// Qwen3's QK-norm weights.
+    q_norm: Option<T>,
+    k_norm: Option<T>,
 }
 
 /// The weights as a step uses them.
@@ -214,6 +220,12 @@ impl<B: Backend> Llama<B> {
                 mlp_norm: b.upload(&l.mlp_norm)?,
                 w_gate_up: b.upload_as(&stack(&[&l.w_gate, &l.w_up]), wd)?,
                 w_down: b.upload_as(&l.w_down, wd)?,
+                bqkv: match (&l.bq, &l.bk, &l.bv) {
+                    (Some(q), Some(k), Some(v)) => Some(b.upload(&stack(&[q, k, v]))?),
+                    _ => None,
+                },
+                q_norm: l.q_norm.as_ref().map(|w| b.upload(w)).transpose()?,
+                k_norm: l.k_norm.as_ref().map(|w| b.upload(w)).transpose()?,
             });
         }
         // A tied output layer reads the whole table every step, so with f16
@@ -223,38 +235,64 @@ impl<B: Backend> Llama<B> {
             (None, Dtype::F16) => Some(b.upload_as(&weights.embed, wd)?),
             (None, _) => None,
         };
+        let weights = DeviceWeights {
+            embed: b.upload(&weights.embed)?,
+            layers,
+            final_norm: b.upload(&weights.final_norm)?,
+            output,
+        };
+        let x = b.alloc(rows * c.hidden_size)?;
+        let xb = b.alloc(rows * c.hidden_size)?;
+        let qkv = b.alloc(rows * (c.q_dim() + 2 * c.kv_dim()))?;
+        let q = b.alloc(rows * c.q_dim())?;
+        let att = b.alloc(rows * c.q_dim())?;
+        let scores = b.alloc(attention_scratch(
+            &config,
+            layout.page_size,
+            max_pages,
+            rows,
+        ))?;
+        let gate_up = b.alloc(rows * 2 * c.intermediate_size)?;
+        let ffn = b.alloc(rows * c.intermediate_size)?;
+        let proj = b.alloc(rows * c.hidden_size)?;
+        let last = b.alloc(n * c.hidden_size)?;
+        let last_normed = b.alloc(n * c.hidden_size)?;
+        let logits = b.alloc(n * c.vocab_size)?;
+        // The cache last, in what memory is left.
+        let page_bytes =
+            2 * c.n_layers * layout.page_size * c.kv_dim() * precision.kv_cache.bytes();
+        let pages = pages_that_fit(layout.pages, page_bytes, b.free_memory());
+        if pages == 0 {
+            return Err(ModelError::Batch(format!(
+                "no room on the device for even one KV page of {page_bytes} bytes"
+            )));
+        }
+        let cache = PagedKvCache::new_as(
+            b,
+            c.n_layers,
+            c.kv_dim(),
+            layout.page_size,
+            pages,
+            precision.kv_cache,
+        )?;
+        // A smaller cache may hold fewer tokens than one sequence wanted.
+        let max_context = max_context.min(pages * layout.page_size);
+        let max_pages = max_context.div_ceil(layout.page_size);
         Ok(Self {
-            weights: DeviceWeights {
-                embed: b.upload(&weights.embed)?,
-                layers,
-                final_norm: b.upload(&weights.final_norm)?,
-                output,
-            },
-            cache: PagedKvCache::new_as(
-                b,
-                c.n_layers,
-                c.kv_dim(),
-                layout.page_size,
-                layout.pages,
-                precision.kv_cache,
-            )?,
-            x: b.alloc(rows * c.hidden_size)?,
-            xb: b.alloc(rows * c.hidden_size)?,
-            qkv: b.alloc(rows * (c.q_dim() + 2 * c.kv_dim()))?,
-            q: b.alloc(rows * c.q_dim())?,
-            att: b.alloc(rows * c.q_dim())?,
-            scores: b.alloc(attention_scratch(
-                &config,
-                layout.page_size,
-                max_pages,
-                rows,
-            ))?,
-            gate_up: b.alloc(rows * 2 * c.intermediate_size)?,
-            ffn: b.alloc(rows * c.intermediate_size)?,
-            proj: b.alloc(rows * c.hidden_size)?,
-            last: b.alloc(n * c.hidden_size)?,
-            last_normed: b.alloc(n * c.hidden_size)?,
-            logits: b.alloc(n * c.vocab_size)?,
+            weights,
+            cache,
+            x,
+            xb,
+            qkv,
+            q,
+            att,
+            scores,
+            gate_up,
+            ffn,
+            proj,
+            last,
+            last_normed,
+            logits,
             ids: b.alloc_indices(rows)?,
             positions: b.alloc_indices(rows)?,
             slots: b.alloc_indices(rows)?,
@@ -489,9 +527,16 @@ impl<B: Backend> Llama<B> {
             // write in one kernel.
             b.matmul(&layer.wqkv, &self.xb, n, d, &mut self.qkv)?;
             let (k_cache, v_cache) = self.cache.layer_mut(l);
+            let prep = QkvPrep {
+                bias: layer.bqkv.as_ref(),
+                q_norm: layer.q_norm.as_ref(),
+                k_norm: layer.k_norm.as_ref(),
+                norm_eps: eps,
+            };
             b.rope_write_kv(
                 &self.qkv,
                 layout,
+                prep,
                 &self.positions,
                 theta,
                 &self.slots,
@@ -640,6 +685,22 @@ impl<B: Backend> Llama<B> {
     }
 }
 
+/// The device memory kept free beside the KV cache, for cuBLAS, recorded
+/// graphs, the half-precision scratch and fragmentation: a tenth of what is
+/// free, and at least 512 MiB.
+fn reserve(free: usize) -> usize {
+    (free / 10).max(512 << 20)
+}
+
+/// KV pages to allocate: as many as asked, or as many as fit in the device's
+/// free memory after the reserve, if the backend knows it.
+fn pages_that_fit(asked: usize, page_bytes: usize, free: Option<usize>) -> usize {
+    match free {
+        None => asked,
+        Some(free) => asked.min(free.saturating_sub(reserve(free)) / page_bytes.max(1)),
+    }
+}
+
 /// Scratch values for `rows` rows, enough for every attention kernel.
 fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: usize) -> usize {
     AttentionKernel::ALL
@@ -733,5 +794,25 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn graphs_enabled(&self) -> bool {
         self.use_graphs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_takes_what_is_asked_or_what_fits() {
+        let gib = 1usize << 30;
+        assert_eq!(pages_that_fit(100, 1 << 20, None), 100);
+        // 8 GiB free: 0.8 GiB kept, 7.2 GiB for pages of 1 MiB.
+        assert_eq!(
+            pages_that_fit(100_000, 1 << 20, Some(8 * gib)),
+            (8 * gib - 8 * gib / 10) >> 20
+        );
+        assert_eq!(pages_that_fit(100, 1 << 20, Some(8 * gib)), 100);
+        // 600 MiB free: 512 MiB kept.
+        assert_eq!(pages_that_fit(1000, 1 << 20, Some(600 << 20)), 88);
+        assert_eq!(pages_that_fit(1000, 1 << 20, Some(100 << 20)), 0);
     }
 }
