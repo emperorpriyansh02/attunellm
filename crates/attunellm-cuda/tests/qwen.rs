@@ -18,6 +18,14 @@ use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
+
+/// f16 on the GPU against f16 on the CPU. Both store the same halves and sum
+/// in f32, but in a different order: a key or value the GPU computes a few
+/// f32 ulps away can land on the other side of a half rounding boundary and
+/// be stored one half ulp (about 1e-3 relative) apart, which then moves the
+/// logits by up to about 1e-4 of their size (Qwen2 on a T4: 1.9e-4 with
+/// logits up to 8.3). A real bug moves them by about 1.
+const F16_TOLERANCE: f32 = 1e-3;
 const MODELS: [&str; 2] = ["qwen2", "qwen3"];
 
 fn fixture(name: &str) -> PathBuf {
@@ -150,7 +158,7 @@ fn qwen_f16_on_the_gpu_matches_f16_on_the_cpu() {
             let expected = on_cpu.forward(token, pos).unwrap().to_vec();
             let diff = max_difference(on_gpu.forward(token, pos).unwrap(), &expected);
             assert!(
-                diff < TOLERANCE,
+                diff < F16_TOLERANCE,
                 "{name}, position {pos}: largest difference {diff}"
             );
         }
