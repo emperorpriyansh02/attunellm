@@ -16,6 +16,12 @@
 //! (and the same one after a preemption) can reuse it. With the
 //! longest-prefix policy, the waiting request with the most cached tokens
 //! joins first, as in SGLang.
+//!
+//! Requests that arrive together often share a start that is not cached
+//! yet (a chat template's system prompt). One computes it; a request whose
+//! next `SHARED_PREFIX_WAIT` tokens or more repeat what a running sequence
+//! still reading its prompt has yet to compute waits a step, then takes
+//! those pages from the cache (SGLang's in-batch prefix caching).
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -59,6 +65,11 @@ pub enum Policy {
 /// How far down the queue the longest-prefix policy looks, and how many
 /// requests it lets go before the one at the head.
 pub const LPM_WINDOW: usize = 128;
+
+/// A joining request waits a step when at least this many of the tokens it
+/// would compute are ones a running sequence still reading its prompt has
+/// yet to compute (SGLang's threshold).
+pub const SHARED_PREFIX_WAIT: usize = 32;
 
 /// The limits the scheduler plans within.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +210,9 @@ pub struct Scheduler {
     next_logprobs: Vec<Option<TokenLogprobs>>,
     sampler: Sampler,
     events: Vec<Event>,
+    /// Requests left waiting this step because a running sequence computes
+    /// their start (`SHARED_PREFIX_WAIT`).
+    deferred: Vec<usize>,
 }
 
 impl Scheduler {
@@ -213,6 +227,7 @@ impl Scheduler {
             next_logprobs: Vec::new(),
             sampler: Sampler::new(),
             events: Vec::new(),
+            deferred: Vec::with_capacity(LPM_WINDOW),
             config,
         }
     }
@@ -373,6 +388,7 @@ impl Scheduler {
         // for those with media, encoder room in this step).
         let mut budget = c.max_tokens - self.plan.iter().map(|p| p.1).sum::<usize>();
         let mut media = 0;
+        self.deferred.clear();
         while self.running.len() < c.max_batch && budget > 0 {
             let Some(k) = self.next_waiting() else {
                 break;
@@ -384,7 +400,16 @@ impl Scheduler {
                 media += 1;
             }
             let mut s = self.waiting.remove(k).expect("an index from next_waiting");
+            let first_join = s.cached_tokens;
             self.attach_prefix(&mut s);
+            if self.start_is_being_computed(&s) {
+                // It has not joined: what it finds in the cache counts later.
+                s.cached_tokens = first_join;
+                s.release(&mut self.cache, &mut self.free_slots);
+                self.deferred.push(s.id);
+                self.waiting.insert(k, s);
+                continue;
+            }
             let n = s.remaining().min(budget);
             // The model puts the media's rows in place of prompt tokens, so a
             // sequence with media starts with its whole prompt or waits.
@@ -405,19 +430,51 @@ impl Scheduler {
         }
     }
 
-    /// The index of the waiting request to admit next, if any.
+    /// The index of the waiting request to admit next, if any, past those
+    /// deferred this step.
     fn next_waiting(&self) -> Option<usize> {
+        let open = |s: &Sequence| !self.deferred.contains(&s.id);
         match self.config.policy {
-            Policy::Fcfs => (!self.waiting.is_empty()).then_some(0),
-            Policy::LongestPrefix if self.waiting.front()?.passed_over >= LPM_WINDOW => Some(0),
+            Policy::Fcfs => self.waiting.iter().position(open),
+            Policy::LongestPrefix
+                if self
+                    .waiting
+                    .front()
+                    .is_some_and(|s| s.passed_over >= LPM_WINDOW && open(s)) =>
+            {
+                Some(0)
+            }
             Policy::LongestPrefix => self
                 .waiting
                 .iter()
                 .take(LPM_WINDOW)
                 .enumerate()
+                .filter(|(_, s)| open(s))
                 .max_by_key(|&(k, s)| (self.cache.match_len(&s.tokens), Reverse(k)))
                 .map(|(k, _)| k),
         }
+    }
+
+    /// Whether a running sequence still reading its prompt has yet to
+    /// compute `SHARED_PREFIX_WAIT` or more of the tokens joining `s` would
+    /// compute: the same tokens after the same start. Then `s` had better
+    /// wait and take them from the cache.
+    fn start_is_being_computed(&self, s: &Sequence) -> bool {
+        if !self.config.prefix_cache || s.media.is_some() {
+            return false;
+        }
+        self.running
+            .iter()
+            .filter(|o| o.media.is_none() && o.remaining() > 1)
+            .any(|o| {
+                let common = s
+                    .tokens
+                    .iter()
+                    .zip(&o.tokens)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                common.saturating_sub(s.computed.max(o.computed)) >= SHARED_PREFIX_WAIT
+            })
     }
 
     /// Starts a joining sequence from the longest run of cached pages its
@@ -930,6 +987,46 @@ mod tests {
         assert_eq!(first[0], (vec![10, 11], 0, 0));
         assert_eq!(second[0], (vec![10, 11], 0, 8));
         assert_eq!(m.fed - fed, 3);
+    }
+
+    #[test]
+    fn requests_sharing_an_uncached_start_wait_for_the_first_to_compute_it() {
+        // Four 41-token prompts that share their first 40 tokens arrive
+        // together. The first computes them; the others wait a step, then
+        // take 40 from the cache and compute one prompt token each.
+        for prefix_cache in [true, false] {
+            let mut m = Counter::new(4, 64);
+            m.max_tokens = 64;
+            let mut s = Scheduler::new(config(&m, prefix_cache, Policy::LongestPrefix));
+            for id in 0..4 {
+                let prompt = (0..40).chain([50 + id as u32]).collect();
+                s.submit(request(id, prompt, 2)).unwrap();
+            }
+            let out = run_all_cached(&mut s, &mut m, 4);
+            for (id, (tokens, _, cached)) in out.iter().enumerate() {
+                assert_eq!(tokens, &[51 + id as u32, 52 + id as u32]);
+                let want = if prefix_cache && id > 0 { 40 } else { 0 };
+                assert_eq!(*cached, want, "request {id}, cache {prefix_cache}");
+            }
+            if prefix_cache {
+                // 41 + 1 for the first, 1 + 1 for each of the others.
+                assert_eq!(m.fed, 42 + 3 * 2);
+                assert_eq!(m.biggest_step, 41);
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_shared_start_does_not_make_a_request_wait() {
+        // Fewer than SHARED_PREFIX_WAIT tokens in common: both join at once.
+        let mut m = Counter::new(2, 64);
+        m.max_tokens = 64;
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        s.submit(request(0, (0..20).collect(), 1)).unwrap();
+        s.submit(request(1, (0..20).chain([77]).collect(), 1))
+            .unwrap();
+        s.step(&mut m).unwrap();
+        assert_eq!((s.running() + s.waiting(), m.biggest_batch), (0, 2));
     }
 
     #[test]
