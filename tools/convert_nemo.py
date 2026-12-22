@@ -193,11 +193,15 @@ def from_torchscript(code, consts, folder):
 
 def rename(sd):
     """NeMo's names to transformers' Parakeet names; what the model does not
-    use (the position table, BatchNorm counters, the losses) is dropped."""
+    use is dropped."""
     out = {}
     for k, v in sd.items():
         k = re.sub(r"^decoder_joint\.", "", k)
-        if k.endswith("num_batches_tracked") or k.startswith(("encoder.pos_enc.", "joint._loss", "joint._wer")):
+        # Not weights: the position table, BatchNorm counters, the losses, and
+        # the preprocessor's window and filters (a .nemo keeps them; the
+        # features are checked against its settings instead).
+        if k.endswith("num_batches_tracked") or k.startswith(
+                ("encoder.pos_enc.", "joint._loss", "joint._wer", "preprocessor.")):
             continue
         n = k
         n = re.sub(r"^encoder\.pre_encode\.conv\.", "encoder.subsampling.layers.", n)
@@ -353,7 +357,9 @@ def convert(src, out):
                "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2,
                "num_mel_bins": feat["feature_size"], "scale_input": bool(settings.scale_input),
                "hidden_act": "silu", "subsampler_hidden_act": "relu",
-               "attention_bias": True, "convolution_bias": True}
+               # Some models have no biases on these layers (parakeet-tdt-0.6b-v2).
+               "attention_bias": "encoder.layers.0.self_attn.q_proj.bias" in w,
+               "convolution_bias": "encoder.layers.0.conv.pointwise_conv1.bias" in w}
     if "ctc_head.weight" in w:
         vocab = w["ctc_head.weight"].shape[0]
         config = {"model_type": "parakeet_ctc", "architectures": ["ParakeetForCTC"], "vocab_size": vocab,
