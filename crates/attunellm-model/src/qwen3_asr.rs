@@ -560,6 +560,7 @@ impl<B: Backend> Qwen3Asr<B> {
                 max_pages: layout.max_context.div_ceil(layout.page_size),
                 kernel: AttentionKernel::Reference,
                 kv_dtype: precision.kv_cache,
+                rules: Default::default(),
             },
         );
         let tower_plan = AttentionPlan::default_for(
@@ -572,6 +573,7 @@ impl<B: Backend> Qwen3Asr<B> {
                 max_pages: window.div_ceil(PAGE),
                 kernel: AttentionKernel::Reference,
                 kv_dtype: precision.kv_cache,
+                rules: Default::default(),
             },
         );
         llm.set_attention_plan(decoder_plan);

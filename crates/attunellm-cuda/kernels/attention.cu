@@ -37,13 +37,27 @@ __device__ inline size_t slot_of(const unsigned int* pages, int t, int page_size
     return static_cast<size_t>(pages[t / page_size]) * page_size + t % page_size;
 }
 
+// How scores differ from plain scaled dot products (Gemma): a row sees only
+// its last `window` positions (0: all), scores are soft-capped to
+// softcap * tanh(s / softcap) (0: not), and q . k is multiplied by `scale`
+// (resolved by the launcher: head_dim^-1/2 unless the model says).
+struct ScoreRules {
+    int window;
+    float softcap;
+    float scale;
+    __device__ int first(int seq_len) const {
+        return window > 0 && seq_len > window ? seq_len - window : 0;
+    }
+    __device__ float cap(float s) const { return softcap > 0.0f ? softcap * tanhf(s / softcap) : s; }
+};
+
 // ---------------------------------------------------------------- reference
 
 template <typename KV>
 __global__ void reference_kernel(const float* q, const KV* k_cache, const KV* v_cache,
                                  const unsigned int* page_table, const unsigned int* seq_lens,
                                  float* scores, float* out, int n_heads, int n_kv_heads,
-                                 int head_dim, int page_size, int max_pages) {
+                                 int head_dim, int page_size, int max_pages, ScoreRules r) {
     int h = blockIdx.x;
     int b = blockIdx.y;
     int seq_len = static_cast<int>(seq_lens[b]);
@@ -53,28 +67,28 @@ __global__ void reference_kernel(const float* q, const KV* k_cache, const KV* v_
     const unsigned int* pages = page_table + static_cast<size_t>(b) * max_pages;
     const float* q_head = q + static_cast<size_t>(b) * q_dim + h * head_dim;
     float* s = scores + (static_cast<size_t>(b) * n_heads + h) * max_pages * page_size;
-    float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+    int first = r.first(seq_len);
 
     float local_max = -INFINITY;
-    for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
+    for (int t = first + threadIdx.x; t < seq_len; t += blockDim.x) {
         const KV* k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
         float dot = 0.0f;
         for (int d = 0; d < head_dim; ++d) dot += q_head[d] * ld(k + d);
-        s[t] = dot * scale;
+        s[t] = r.cap(dot * r.scale);
         local_max = fmaxf(local_max, s[t]);
     }
     float max_score = block_max(local_max);
     float local_sum = 0.0f;
-    for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
+    for (int t = first + threadIdx.x; t < seq_len; t += blockDim.x) {
         s[t] = expf(s[t] - max_score);
         local_sum += s[t];
     }
     float sum = block_sum(local_sum);
-    for (int t = threadIdx.x; t < seq_len; t += blockDim.x) s[t] /= sum;
+    for (int t = first + threadIdx.x; t < seq_len; t += blockDim.x) s[t] /= sum;
     __syncthreads();
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         float acc = 0.0f;
-        for (int t = 0; t < seq_len; ++t) {
+        for (int t = first; t < seq_len; ++t) {
             acc += s[t] * ld(v_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset + d);
         }
         out[static_cast<size_t>(b) * q_dim + h * head_dim + d] = acc;
@@ -90,7 +104,7 @@ __global__ void reference_kernel(const float* q, const KV* k_cache, const KV* v_
 template <typename KV>
 __device__ void group_scores(const float* qs, const KV* k_cache, const unsigned int* pages,
                              float* s, int stride, int start, int end, int group, int head_dim,
-                             int kv_dim, int kv_offset, int page_size, float scale) {
+                             int kv_dim, int kv_offset, int page_size, ScoreRules r) {
     int lane = threadIdx.x % WARP;
     for (int t = start + threadIdx.x / WARP; t < end; t += WARPS) {
         const KV* k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
@@ -98,7 +112,7 @@ __device__ void group_scores(const float* qs, const KV* k_cache, const unsigned 
             float dot = 0.0f;
             for (int d = lane; d < head_dim; d += WARP) dot += qs[j * head_dim + d] * ld(k + d);
             dot = warp_sum(dot);
-            if (lane == 0) s[j * stride + (t - start)] = dot * scale;
+            if (lane == 0) s[j * stride + (t - start)] = r.cap(dot * r.scale);
         }
     }
 }
@@ -107,7 +121,7 @@ template <typename KV>
 __global__ void grouped_kernel(const float* q, const KV* k_cache, const KV* v_cache,
                                const unsigned int* page_table, const unsigned int* seq_lens,
                                float* scores, float* out, int n_heads, int n_kv_heads,
-                               int head_dim, int page_size, int max_pages) {
+                               int head_dim, int page_size, int max_pages, ScoreRules r) {
     extern __shared__ float qs[];  // the group's queries: group × head_dim
     int kvh = blockIdx.x;
     int b = blockIdx.y;
@@ -121,25 +135,27 @@ __global__ void grouped_kernel(const float* q, const KV* k_cache, const KV* v_ca
     const float* q_group = q + static_cast<size_t>(b) * q_dim + kvh * group * head_dim;
     // Head j's scores: the reference layout, row b, query head kvh * group + j.
     float* s = scores + (static_cast<size_t>(b) * n_heads + kvh * group) * max_len;
-    float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+    int first = r.first(seq_len);
 
     for (int i = threadIdx.x; i < group * head_dim; i += blockDim.x) qs[i] = q_group[i];
     __syncthreads();
-    group_scores(qs, k_cache, pages, s, max_len, 0, seq_len, group, head_dim, kv_dim, kv_offset,
-                 page_size, scale);
+    // Scores of positions [first, seq_len) at s[j * max_len + t - first].
+    group_scores(qs, k_cache, pages, s, max_len, first, seq_len, group, head_dim, kv_dim,
+                 kv_offset, page_size, r);
     __syncthreads();
+    int n = seq_len - first;
     for (int j = 0; j < group; ++j) {
         float* sj = s + static_cast<size_t>(j) * max_len;
         float local_max = -INFINITY;
-        for (int t = threadIdx.x; t < seq_len; t += blockDim.x) local_max = fmaxf(local_max, sj[t]);
+        for (int t = threadIdx.x; t < n; t += blockDim.x) local_max = fmaxf(local_max, sj[t]);
         float max_score = block_max(local_max);
         float local_sum = 0.0f;
-        for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
+        for (int t = threadIdx.x; t < n; t += blockDim.x) {
             sj[t] = expf(sj[t] - max_score);
             local_sum += sj[t];
         }
         float sum = block_sum(local_sum);
-        for (int t = threadIdx.x; t < seq_len; t += blockDim.x) sj[t] /= sum;
+        for (int t = threadIdx.x; t < n; t += blockDim.x) sj[t] /= sum;
     }
     __syncthreads();
     for (int i = threadIdx.x; i < group * head_dim; i += blockDim.x) {
@@ -147,8 +163,8 @@ __global__ void grouped_kernel(const float* q, const KV* k_cache, const KV* v_ca
         int d = i % head_dim;
         const float* sj = s + static_cast<size_t>(j) * max_len;
         float acc = 0.0f;
-        for (int t = 0; t < seq_len; ++t) {
-            acc += sj[t] * ld(v_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset + d);
+        for (int t = first; t < seq_len; ++t) {
+            acc += sj[t - first] * ld(v_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset + d);
         }
         out[static_cast<size_t>(b) * q_dim + (kvh * group + j) * head_dim + d] = acc;
     }
@@ -165,20 +181,20 @@ template <typename KV>
 __global__ void split_kernel(const float* q, const KV* k_cache, const KV* v_cache,
                              const unsigned int* page_table, const unsigned int* seq_lens,
                              float* partial, int n_heads, int n_kv_heads, int head_dim,
-                             int page_size, int max_pages, int splits) {
+                             int page_size, int max_pages, int splits, ScoreRules r) {
     extern __shared__ float shared[];
     int kvh = blockIdx.x;
     int b = blockIdx.y;
     int split = blockIdx.z;
     int group = n_heads / n_kv_heads;
     int seq_len = static_cast<int>(seq_lens[b]);
-    int start = split * SPLIT_KEYS;
-    int end = min(start + SPLIT_KEYS, seq_len);
+    int end = min(split * SPLIT_KEYS + SPLIT_KEYS, seq_len);
+    int start = max(split * SPLIT_KEYS, r.first(seq_len));
     int stride = head_dim + 2;
     auto part = [&](int j) {
         return partial + ((static_cast<size_t>(b) * n_heads + kvh * group + j) * splits + split) * stride;
     };
-    if (start >= seq_len) {
+    if (start >= end) {
         for (int j = threadIdx.x; j < group; j += blockDim.x) {
             part(j)[0] = -INFINITY;
             part(j)[1] = 0.0f;
@@ -192,12 +208,11 @@ __global__ void split_kernel(const float* q, const KV* k_cache, const KV* v_cach
     int n = end - start;
     const unsigned int* pages = page_table + static_cast<size_t>(b) * max_pages;
     const float* q_group = q + static_cast<size_t>(b) * n_heads * head_dim + kvh * group * head_dim;
-    float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
 
     for (int i = threadIdx.x; i < group * head_dim; i += blockDim.x) qs[i] = q_group[i];
     __syncthreads();
     group_scores(qs, k_cache, pages, s, SPLIT_KEYS, start, end, group, head_dim, kv_dim, kv_offset,
-                 page_size, scale);
+                 page_size, r);
     __syncthreads();
     for (int j = 0; j < group; ++j) {
         float* sj = s + j * SPLIT_KEYS;
@@ -472,7 +487,7 @@ __global__ void flash_decode_kernel(const float* q, const KV* k_cache, const KV*
                                     const unsigned int* page_table,
                                     const unsigned int* seq_lens, float* scratch, float* out,
                                     unsigned int* tickets, int n_heads, int n_kv_heads,
-                                    int page_size, int max_pages, int max_splits) {
+                                    int page_size, int max_pages, int max_splits, ScoreRules r) {
     constexpr int HD = DPL * WARP;
     // FLASH_WARPS * group * (HD + 2) to merge the warps; with BATCH also the
     // group's queries (group * HD) and each warp's tile of weights
@@ -484,15 +499,18 @@ __global__ void flash_decode_kernel(const float* q, const KV* k_cache, const KV*
     int lane = threadIdx.x % WARP;
     int warp = threadIdx.x / WARP;
     int seq_len = static_cast<int>(seq_lens[b]);
-    int used = flash_used(seq_len, static_cast<int>(gridDim.z));
+    // The row's positions [first, seq_len), split evenly.
+    int first = r.first(seq_len);
+    int len = seq_len - first;
+    int used = flash_used(len, static_cast<int>(gridDim.z));
     if (split >= used) return;
-    int per = (seq_len + used - 1) / used;
-    int start = split * per;
+    int per = (len + used - 1) / used;
+    int start = first + split * per;
     int end = start + per < seq_len ? start + per : seq_len;
     int group = n_heads / n_kv_heads;
     int kv_dim = n_kv_heads * HD;
     const unsigned int* pages = page_table + static_cast<size_t>(b) * max_pages;
-    float scale = 1.0f / sqrtf(static_cast<float>(HD));
+    float scale = r.scale;
 
     float qv[FLASH_MAX_GROUP][DPL];
     float m[FLASH_MAX_GROUP];
@@ -540,7 +558,7 @@ __global__ void flash_decode_kernel(const float* q, const KV* k_cache, const KV*
 #pragma unroll
             for (int g = 0; g < FLASH_MAX_GROUP; ++g) {
                 if (g >= group) break;
-                float s_g = valid ? sc[g] : -INFINITY;
+                float s_g = valid ? r.cap(sc[g]) : -INFINITY;
                 float m_new = fmaxf(m[g], warp_max_all(s_g));
                 float keep = expf(m[g] - m_new);  // 0 for the first tile
                 float p = valid ? expf(s_g - m_new) : 0.0f;
@@ -585,7 +603,7 @@ __global__ void flash_decode_kernel(const float* q, const KV* k_cache, const KV*
             float dot = 0.0f;
 #pragma unroll
             for (int i = 0; i < DPL; ++i) dot += qv[g][i] * kr[i];
-            float score = warp_sum_all(dot);
+            float score = r.cap(warp_sum_all(dot));
             float m_new = fmaxf(m[g], score);
             float keep = expf(m[g] - m_new);  // 0 for the first key
             float p = expf(score - m_new);
@@ -617,10 +635,11 @@ template <typename KV, int DPL, bool BATCH>
 static void launch_flash(dim3 grid, size_t shared, const float* q, const KV* k_cache,
                          const KV* v_cache, const unsigned int* page_table,
                          const unsigned int* seq_lens, float* scratch, float* out, int n_heads,
-                         int n_kv_heads, int page_size, int max_pages, int max_splits) {
+                         int n_kv_heads, int page_size, int max_pages, int max_splits,
+                         ScoreRules r) {
     flash_decode_kernel<KV, DPL, BATCH><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
         q, k_cache, v_cache, page_table, seq_lens, scratch, out, g_flash_tickets, n_heads,
-        n_kv_heads, page_size, max_pages, max_splits);
+        n_kv_heads, page_size, max_pages, max_splits, r);
 }
 
 // Splits so that the grid has about two blocks per SM, at most max_splits.
@@ -628,7 +647,8 @@ template <typename KV>
 static int flash_decode(const float* q, const KV* k_cache, const KV* v_cache,
                         const unsigned int* page_table, const unsigned int* seq_lens,
                         float* scratch, float* out, int n_heads, int n_kv_heads, int head_dim,
-                        int page_size, int max_pages, int batch, int max_splits, bool tiles) {
+                        int page_size, int max_pages, int batch, int max_splits, bool tiles,
+                        ScoreRules r) {
     if (head_dim % WARP != 0 || head_dim > 8 * WARP || n_heads / n_kv_heads > FLASH_MAX_GROUP)
         return static_cast<int>(cudaErrorInvalidValue);
     if (static_cast<size_t>(batch) * n_kv_heads > FLASH_TICKETS)
@@ -646,11 +666,11 @@ static int flash_decode(const float* q, const KV* k_cache, const KV* v_cache,
         if (tiles)                                                                             \
             launch_flash<KV, D, true>(grid, shared, q, k_cache, v_cache, page_table, seq_lens, \
                                       scratch, out, n_heads, n_kv_heads, page_size, max_pages,  \
-                                      max_splits);                                             \
+                                      max_splits, r);                                          \
         else                                                                                   \
             launch_flash<KV, D, false>(grid, shared, q, k_cache, v_cache, page_table, seq_lens,\
                                        scratch, out, n_heads, n_kv_heads, page_size, max_pages, \
-                                       max_splits);                                            \
+                                       max_splits, r);                                         \
         break;
         FLASH_CASE(1)
         FLASH_CASE(2)
@@ -1196,15 +1216,20 @@ static int paged_attention(const float* q, const KV* k_cache, const KV* v_cache,
                            const unsigned int* page_table, const unsigned int* seq_lens,
                            const unsigned int* tiles, float* scores, float* out, int n_heads,
                            int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
-                           int kernel, int splits, int n_tiles, int tile_rows) {
+                           int kernel, int splits, int n_tiles, int tile_rows, int window,
+                           float softcap, float scale) {
     if (n_heads == 0 || batch == 0) return 0;
     int group = n_heads / n_kv_heads;
+    bool plain = window == 0 && softcap == 0.0f && scale == 0.0f;
+    ScoreRules r{window, softcap, scale > 0.0f ? scale : 1.0f / sqrtf(static_cast<float>(head_dim))};
+    // The tiled and tensor-core kernels have no windows, caps or scales.
+    if (!plain && (kernel == 3 || kernel == 6 || kernel == 7)) return static_cast<int>(cudaErrorInvalidValue);
     switch (kernel) {
         case 0: {
             dim3 grid(n_heads, batch);
             reference_kernel<<<grid, BLOCK, 0, g_stream>>>(q, k_cache, v_cache, page_table, seq_lens, scores,
                                               out, n_heads, n_kv_heads, head_dim, page_size,
-                                              max_pages);
+                                              max_pages, r);
             break;
         }
         case 1: {
@@ -1212,7 +1237,7 @@ static int paged_attention(const float* q, const KV* k_cache, const KV* v_cache,
             size_t shared = static_cast<size_t>(group) * head_dim * sizeof(float);
             grouped_kernel<<<grid, BLOCK, shared, g_stream>>>(q, k_cache, v_cache, page_table, seq_lens,
                                                     scores, out, n_heads, n_kv_heads, head_dim,
-                                                    page_size, max_pages);
+                                                    page_size, max_pages, r);
             break;
         }
         case 2: {
@@ -1220,7 +1245,7 @@ static int paged_attention(const float* q, const KV* k_cache, const KV* v_cache,
             size_t shared = static_cast<size_t>(group) * (head_dim + SPLIT_KEYS) * sizeof(float);
             split_kernel<<<grid, BLOCK, shared, g_stream>>>(q, k_cache, v_cache, page_table, seq_lens,
                                                   scores, n_heads, n_kv_heads, head_dim, page_size,
-                                                  max_pages, splits);
+                                                  max_pages, splits, r);
             int status = launch_status();
             if (status != 0) return status;
             dim3 merge_grid(n_heads, batch);
@@ -1244,7 +1269,7 @@ static int paged_attention(const float* q, const KV* k_cache, const KV* v_cache,
         case 5:
             return flash_decode(q, k_cache, v_cache, page_table, seq_lens, scores, out, n_heads,
                                 n_kv_heads, head_dim, page_size, max_pages, batch, splits,
-                                kernel == 5);
+                                kernel == 5, r);
         case 6:
             return tensor_decode(q, k_cache, v_cache, page_table, seq_lens, scores, out, n_heads,
                                  n_kv_heads, head_dim, page_size, max_pages, batch, splits);
@@ -1261,14 +1286,16 @@ int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache
                         const unsigned int* page_table, const unsigned int* seq_lens,
                         const unsigned int* tiles, float* scores, float* out, int n_heads,
                         int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
-                        int kernel, int splits, int n_tiles, int tile_rows, int kv_half) {
+                        int kernel, int splits, int n_tiles, int tile_rows, int kv_half,
+                        int window, float softcap, float scale) {
     if (kv_half) {
         return paged_attention(q, static_cast<const __half*>(k_cache),
                                static_cast<const __half*>(v_cache), page_table, seq_lens, tiles,
                                scores, out, n_heads, n_kv_heads, head_dim, page_size, max_pages,
-                               batch, kernel, splits, n_tiles, tile_rows);
+                               batch, kernel, splits, n_tiles, tile_rows, window, softcap, scale);
     }
     return paged_attention(q, static_cast<const float*>(k_cache), static_cast<const float*>(v_cache),
                            page_table, seq_lens, tiles, scores, out, n_heads, n_kv_heads, head_dim,
-                           page_size, max_pages, batch, kernel, splits, n_tiles, tile_rows);
+                           page_size, max_pages, batch, kernel, splits, n_tiles, tile_rows, window,
+                           softcap, scale);
 }

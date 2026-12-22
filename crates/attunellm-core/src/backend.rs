@@ -224,6 +224,71 @@ pub const TILED_MAX_QUERIES: usize = 64;
 /// queries and scores (48 KB).
 const SPLIT_SHARED: usize = 12 * 1024;
 
+/// How a model's attention scores differ from plain scaled dot products
+/// (Gemma): each row sees only its last `window` positions (0: all of them,
+/// a sliding window otherwise), scores are soft-capped to
+/// `softcap · tanh(s / softcap)` (0: not capped), and `q · k` is multiplied by
+/// `scale` (0: by `head_dim^-1/2`). Not every kernel has these:
+/// `PagedAttention::supported` says which.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScoreRules {
+    pub window: usize,
+    pub softcap: f32,
+    pub scale: f32,
+}
+
+impl PartialEq for ScoreRules {
+    fn eq(&self, other: &Self) -> bool {
+        self.window == other.window
+            && self.softcap.to_bits() == other.softcap.to_bits()
+            && self.scale.to_bits() == other.scale.to_bits()
+    }
+}
+
+impl Eq for ScoreRules {}
+
+impl std::hash::Hash for ScoreRules {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.window.hash(state);
+        self.softcap.to_bits().hash(state);
+        self.scale.to_bits().hash(state);
+    }
+}
+
+impl ScoreRules {
+    /// Plain attention: every position, no cap, `head_dim^-1/2`.
+    pub fn is_plain(&self) -> bool {
+        self.window == 0 && self.softcap == 0.0 && self.scale == 0.0
+    }
+
+    /// The scale of `q · k` for heads of `head_dim`.
+    pub fn scale_for(&self, head_dim: usize) -> f32 {
+        if self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0 / (head_dim as f32).sqrt()
+        }
+    }
+
+    /// The first position a row of `seq_len` positions attends to.
+    pub fn first(&self, seq_len: usize) -> usize {
+        if self.window > 0 && seq_len > self.window {
+            seq_len - self.window
+        } else {
+            0
+        }
+    }
+
+    /// A scaled score after soft-capping.
+    pub fn cap(&self, s: f32) -> f32 {
+        if self.softcap > 0.0 {
+            self.softcap * (s / self.softcap).tanh()
+        } else {
+            s
+        }
+    }
+}
+
 /// The shape of one paged-attention call, and the kernel to run it with.
 ///
 /// Sequence `b`'s keys and values live in the cache pages listed in row `b`
@@ -241,6 +306,8 @@ pub struct PagedAttention {
     pub kernel: AttentionKernel,
     /// How the KV cache stores its values.
     pub kv_dtype: Dtype,
+    /// Windows, soft-capping and the scale (plain unless a model says).
+    pub rules: ScoreRules,
 }
 
 impl PagedAttention {
@@ -283,12 +350,15 @@ impl PagedAttention {
     /// keeps a head's output in registers.
     pub fn supported(&self) -> bool {
         let group_fits = self.group() * self.head_dim <= QUERY_TILE;
+        // The tiled and tensor-core kernels have no windows, caps or scales.
+        let plain = self.rules.is_plain();
         match self.kernel {
             AttentionKernel::Reference => true,
             AttentionKernel::Grouped => group_fits,
             AttentionKernel::SplitKv => self.group() * (SPLIT_KEYS + self.head_dim) <= SPLIT_SHARED,
             AttentionKernel::Tiled => {
-                group_fits
+                plain
+                    && group_fits
                     && self.group() <= TILED_MAX_QUERIES
                     && self.head_dim <= TILED_MAX_HEAD_DIM
             }
@@ -298,12 +368,13 @@ impl PagedAttention {
                     && self.group() <= FLASH_MAX_GROUP
             }
             AttentionKernel::TensorDecode => {
-                self.kv_dtype == Dtype::F16
+                plain
+                    && self.kv_dtype == Dtype::F16
                     && TENSOR_HEAD_DIMS.contains(&self.head_dim)
                     && self.group() <= FLASH_MAX_GROUP
             }
             AttentionKernel::TensorPrefill => {
-                self.kv_dtype == Dtype::F16 && TENSOR_HEAD_DIMS.contains(&self.head_dim)
+                plain && self.kv_dtype == Dtype::F16 && TENSOR_HEAD_DIMS.contains(&self.head_dim)
             }
         }
     }
@@ -913,6 +984,15 @@ pub trait Backend {
         Err(BackendError::Shape {
             op: "gelu",
             detail: "this backend has no GELU".to_string(),
+        })
+    }
+
+    /// Soft-capping of the first `n` values in place: `cap · tanh(x / cap)`
+    /// (Gemma 2's and 4's final logits).
+    fn softcap(&self, _x: &mut Self::Buffer, _n: usize, _cap: f32) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "softcap",
+            detail: "this backend has no soft-capping".to_string(),
         })
     }
 
@@ -1862,6 +1942,7 @@ mod tests {
             max_pages: 3,
             kernel: AttentionKernel::Reference,
             kv_dtype: Dtype::F32,
+            rules: Default::default(),
         }
     }
 
@@ -1967,6 +2048,7 @@ mod tests {
             max_pages: 64,
             kernel: AttentionKernel::TensorDecode,
             kv_dtype: Dtype::F16,
+            rules: Default::default(),
         };
         assert!(p.supported());
         assert!(PagedAttention { head_dim: 64, ..p }.supported());
@@ -2185,6 +2267,7 @@ mod tests {
             max_pages: 94,
             kernel: AttentionKernel::TensorPrefill,
             kv_dtype,
+            rules: Default::default(),
         };
         assert!(p(64, Dtype::F16).supported() && p(128, Dtype::F16).supported());
         assert!(!p(64, Dtype::F32).supported()); // tensor cores read halves
@@ -2213,6 +2296,7 @@ mod tests {
             max_pages: 128,
             kernel: AttentionKernel::Tiled,
             kv_dtype: Dtype::F32,
+            rules: Default::default(),
         };
         assert_eq!((smol.group(), smol.tile_rows(), smol.splits()), (3, 16, 8));
         assert!(smol.supported());

@@ -908,6 +908,20 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn softcap(&self, x: &mut CudaBuffer, n: usize, cap: f32) -> Result<(), BackendError> {
+        let op = "softcap";
+        check_rows(op, 1, n, &[x.len()])?;
+        f32s(op, &[x])?;
+        let n32 = int(op, n)?;
+        if cap <= 0.0 {
+            return Ok(());
+        }
+        // SAFETY: `x` holds at least `n` floats (checked above).
+        self.timed(op, [n, 0, 0], n * 8, || {
+            check(unsafe { ffi::atl_softcap(x.as_mut_ptr(), n32, cap) })
+        })
+    }
+
     fn activate(&self, x: &mut CudaBuffer, n: usize, act: Activation) -> Result<(), BackendError> {
         let op = "activate";
         check_rows(op, 1, n, &[x.len()])?;
@@ -1481,6 +1495,13 @@ impl Backend for CudaBackend {
         let (heads, kv_heads) = (int(op, p.n_heads)?, int(op, p.n_kv_heads)?);
         let (dim, page_size) = (int(op, p.head_dim)?, int(op, p.page_size)?);
         let (max_pages, b) = (int(op, p.max_pages)?, int(op, batch)?);
+        let window = int(op, p.rules.window)?;
+        if !p.supported() {
+            return Err(BackendError::Shape {
+                op,
+                detail: format!("{:?} cannot run {:?}", p.kernel, p),
+            });
+        }
         let kernel = match p.kernel {
             AttentionKernel::Reference => 0,
             AttentionKernel::Grouped => 1,
@@ -1536,6 +1557,9 @@ impl Backend for CudaBackend {
                         n_tiles,
                         tile_rows,
                         half,
+                        window,
+                        p.rules.softcap,
+                        p.rules.scale,
                     )
                 })
             },

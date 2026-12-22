@@ -87,7 +87,10 @@ int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache
                         const unsigned int* page_table, const unsigned int* seq_lens,
                         const unsigned int* tiles, float* scores, float* out, int n_heads,
                         int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
-                        int kernel, int splits, int n_tiles, int tile_rows, int kv_half);
+                        int kernel, int splits, int n_tiles, int tile_rows, int kv_half,
+                        int window, float softcap, float scale);
+// Soft-capping in place: x = cap * tanh(x / cap) for the first n values.
+int atl_softcap(float* x, int n, float cap);
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
 // Rows of fused q|k|v: plus `bias` (may be null), each query and key head
 // RMS-normed with q_norm / k_norm (both null, or both head_dim long; then

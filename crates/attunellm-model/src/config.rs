@@ -10,11 +10,13 @@
 //! | `qwen2` | Qwen1.5, Qwen2, Qwen2.5 (and Coder, Math) | biases on q, k and v |
 //! | `qwen3` | Qwen3 (and 2507) | RMSNorm on each query and key head (QK-norm); `head_dim` set apart from `hidden_size / heads` |
 //! | `qwen3_5` | Qwen3.5 (its text model) | three of every four layers are Gated DeltaNet (linear attention with a recurrent state); the others are QK-normed attention with an output gate and rotary over a quarter of each head; every RMSNorm but the DeltaNet's scales by `1 + w` |
-//! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer) | embeddings scaled by √hidden; QK-norm; a norm after attention and after the feed-forward as well as before each; GELU (tanh) gates the feed-forward; five of every six layers attend within a sliding window with their own RoPE theta; every RMSNorm scales by `1 + w` |
+//! | `gemma` | Gemma 1 (2B, 7B) | embeddings scaled by √hidden; GELU (tanh) gates the feed-forward; every RMSNorm scales by `1 + w`; head of 256 (2B: one KV head) |
+//! | `gemma2` | Gemma 2 (2B, 9B) | Gemma 1's, plus a norm after attention and after the feed-forward as well as before each; every other layer attends within a sliding window; attention scores and the final logits soft-capped (`cap · tanh(x / cap)`); queries scaled by `query_pre_attn_scalar^-1/2` |
+//! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer; 4B's language model) | Gemma 2's norms, plus QK-norm; five of every six layers slide, with their own RoPE theta; no soft-capping |
 //!
-//! Sliding-window attention is not in the kernels yet, so a model with
-//! sliding layers runs sequences of up to its window, where windowed and
-//! full attention agree (`context_limit`).
+//! Sliding windows, soft-capped scores and a query scale of a model's own
+//! are `ScoreRules` of the attention kernels (only some kernels have them;
+//! the plan picks among those).
 //!
 //! Qwen3.5's `config.json` nests the text model's numbers in `text_config`
 //! (beside a vision tower this engine does not run); `tie_word_embeddings`
@@ -39,6 +41,8 @@ pub enum Architecture {
     Qwen2,
     Qwen3,
     Qwen35,
+    Gemma,
+    Gemma2,
     Gemma3,
 }
 
@@ -49,6 +53,8 @@ impl Architecture {
             Architecture::Qwen2 => "qwen2",
             Architecture::Qwen3 => "qwen3",
             Architecture::Qwen35 => "qwen3_5",
+            Architecture::Gemma => "gemma",
+            Architecture::Gemma2 => "gemma2",
             Architecture::Gemma3 => "gemma3",
         }
     }
@@ -121,6 +127,13 @@ pub struct LlamaConfig {
     /// each joins the residual (Gemma's post-attention and post-feedforward
     /// norms), beside the usual ones before them.
     pub sandwich_norms: bool,
+    /// Attention scores soft-capped to `cap · tanh(s / cap)` (Gemma 2).
+    pub attn_softcap: Option<f32>,
+    /// The final logits soft-capped the same way (Gemma 2).
+    pub final_softcap: Option<f32>,
+    /// The scale of `q · k` when it is not `head_dim^-1/2`
+    /// (`query_pre_attn_scalar^-1/2`).
+    pub attn_scale: Option<f32>,
 }
 
 /// The JSON file as written, before checks. Unknown keys are ignored.
@@ -197,12 +210,18 @@ impl LlamaConfig {
             "qwen2" => Architecture::Qwen2,
             "qwen3" => Architecture::Qwen3,
             "qwen3_5" | "qwen3_5_text" => Architecture::Qwen35,
+            "gemma" => Architecture::Gemma,
+            "gemma2" => Architecture::Gemma2,
             "gemma3_text" => Architecture::Gemma3,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
             }
         };
-        let gemma = architecture == Architecture::Gemma3;
+        let gemma = matches!(
+            architecture,
+            Architecture::Gemma | Architecture::Gemma2 | Architecture::Gemma3
+        );
+        let gemma3 = architecture == Architecture::Gemma3;
         let activation = raw
             .hidden_activation
             .clone()
@@ -211,11 +230,14 @@ impl LlamaConfig {
         let mlp_activation = match activation.as_str() {
             "silu" => MlpActivation::Silu,
             "gelu_pytorch_tanh" | "gelu_new" if gemma => MlpActivation::GeluTanh,
+            // Gemma 1's configs say "gelu"; transformers runs the tanh form.
+            "gelu" if architecture == Architecture::Gemma => MlpActivation::GeluTanh,
             other => {
                 return Err(ModelError::Unsupported(format!("activation `{other}`")));
             }
         };
-        if raw.final_logit_softcapping.is_some() || raw.attn_logit_softcapping.is_some() {
+        if !gemma && (raw.final_logit_softcapping.is_some() || raw.attn_logit_softcapping.is_some())
+        {
             return Err(ModelError::Unsupported("logit softcapping".to_string()));
         }
         // Qwen2's q, k and v always have biases (its config has no switch);
@@ -237,12 +259,20 @@ impl LlamaConfig {
         let mut sliding_layers = vec![false; raw.num_hidden_layers];
         // As transformers fills them in for a Gemma 3 config without them.
         let derived: Vec<String>;
-        let layer_types = match (&raw.layer_types, gemma) {
+        let sliding_by_default =
+            matches!(architecture, Architecture::Gemma2 | Architecture::Gemma3);
+        let layer_types = match (&raw.layer_types, sliding_by_default) {
             (None, true) => {
+                // Gemma 2: every other layer slides; Gemma 3: five of six.
+                let default = if architecture == Architecture::Gemma2 {
+                    2
+                } else {
+                    6
+                };
                 let pattern = raw
                     .sliding_window_pattern
                     .or(raw.sliding_window_pattern_saved)
-                    .unwrap_or(6)
+                    .unwrap_or(default)
                     .max(1);
                 derived = (0..raw.num_hidden_layers)
                     .map(|i| {
@@ -333,7 +363,7 @@ impl LlamaConfig {
             }
             // Unset, Gemma 3's bases are transformers' defaults: 1e6 for the
             // global layers, 1e4 for the sliding ones.
-            None if gemma => (
+            None if gemma3 => (
                 raw.rope_theta.unwrap_or(1_000_000.0),
                 1.0,
                 Some(raw.rope_local_base_freq.unwrap_or(10_000.0)),
@@ -357,16 +387,16 @@ impl LlamaConfig {
                 "head_dim {head_dim} must be even"
             )));
         }
-        // Gemma scales queries by query_pre_attn_scalar^-1/2; the kernels
-        // use head_dim^-1/2, the same when the two are equal (Gemma 3 up
-        // to 12B).
-        if let Some(q) = raw.query_pre_attn_scalar
-            && q != head_dim as f32
-        {
-            return Err(ModelError::Unsupported(format!(
-                "query_pre_attn_scalar {q} with heads of {head_dim}"
-            )));
-        }
+        // Gemma scales queries by query_pre_attn_scalar^-1/2: the kernels'
+        // own head_dim^-1/2 unless the two differ.
+        let attn_scale = match raw.query_pre_attn_scalar {
+            Some(q) if q <= 0.0 => {
+                return Err(ModelError::Config(format!("query_pre_attn_scalar {q}")));
+            }
+            Some(q) if q != head_dim as f32 => Some(1.0 / q.sqrt()),
+            _ => None,
+        };
+        let cap = |c: Option<f32>| c.filter(|&v| v > 0.0);
         let rotary_dim = (head_dim as f32 * rotary_factor) as usize;
         if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
             return Err(ModelError::Config(format!(
@@ -401,6 +431,9 @@ impl LlamaConfig {
                 architecture,
                 Architecture::Qwen3 | Architecture::Qwen35 | Architecture::Gemma3
             ),
+            attn_softcap: cap(raw.attn_logit_softcapping),
+            final_softcap: cap(raw.final_logit_softcapping),
+            attn_scale,
             layer_kinds,
             rotary_dim,
             attn_output_gate: hybrid,
@@ -409,9 +442,9 @@ impl LlamaConfig {
             mlp_activation,
             sliding_window,
             sliding_layers,
-            rope_theta_local: if gemma { rope_theta_local } else { None },
+            rope_theta_local: if gemma3 { rope_theta_local } else { None },
             embed_scale: gemma.then(|| (raw.hidden_size as f32).sqrt()),
-            sandwich_norms: gemma,
+            sandwich_norms: gemma && architecture != Architecture::Gemma,
             vocab_size: raw.vocab_size,
             hidden_size: raw.hidden_size,
             intermediate_size: raw.intermediate_size,
@@ -426,14 +459,33 @@ impl LlamaConfig {
         })
     }
 
-    /// The longest sequence this engine runs exactly: the sliding window
-    /// when there are sliding layers (until the kernels have windows), else
-    /// the model's positions.
+    /// The longest sequence this engine runs: the model's positions (the
+    /// kernels the plan picks for a model with sliding layers have windows).
     pub fn context_limit(&self) -> usize {
-        self.sliding_window
-            .map_or(self.max_position_embeddings, |w| {
-                w.min(self.max_position_embeddings)
-            })
+        self.max_position_embeddings
+    }
+
+    /// The score rules of every layer together, for choosing kernels: the
+    /// sliding window if any layer slides, the soft-cap and the scale.
+    pub fn score_rules(&self) -> attunellm_core::ScoreRules {
+        attunellm_core::ScoreRules {
+            window: self.sliding_window.unwrap_or(0),
+            softcap: self.attn_softcap.unwrap_or(0.0),
+            scale: self.attn_scale.unwrap_or(0.0),
+        }
+    }
+
+    /// Layer `l`'s score rules: the window only if it slides.
+    pub fn layer_rules(&self, l: usize) -> attunellm_core::ScoreRules {
+        let slides = self.sliding_layers.get(l).copied().unwrap_or(false);
+        attunellm_core::ScoreRules {
+            window: if slides {
+                self.sliding_window.unwrap_or(0)
+            } else {
+                0
+            },
+            ..self.score_rules()
+        }
     }
 
     /// RoPE's theta in layer `l`.

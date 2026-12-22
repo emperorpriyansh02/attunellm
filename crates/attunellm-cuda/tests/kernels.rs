@@ -284,6 +284,7 @@ fn every_attention_kernel_matches_the_cpu() {
             max_pages,
             kernel: AttentionKernel::Reference,
             kv_dtype: Dtype::F32,
+            rules: Default::default(),
         };
         let q_len = rows * n_heads * head_dim;
         let cache = pages * page_size * n_kv_heads * head_dim;
@@ -860,6 +861,7 @@ fn flash_decode_merges_its_splits_launch_after_launch() {
         max_pages,
         kernel: AttentionKernel::Reference,
         kv_dtype: Dtype::F32,
+        rules: Default::default(),
     };
     let (gt, ct) = indices(&g, &table, pages as u32);
     let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
@@ -1151,6 +1153,7 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
                 max_pages,
                 kernel: AttentionKernel::Reference,
                 kv_dtype: dtype,
+                rules: Default::default(),
             };
             let mut expected = vec![0.0; q_len];
             let mut scratch = vec![0.0; p.scratch(rows).unwrap()];
@@ -1194,6 +1197,130 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
     }
 }
 
+/// Gemma's score rules on every kernel that has them: sliding windows
+/// shorter and longer than the rows, soft-capping small enough to bite, and a
+/// scale of its own; heads of 256 (Gemma's) and 128, groups of 1, 2 and 4,
+/// f32 and f16 caches. The kernels without the rules are refused.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn the_score_rules_match_the_cpu() {
+    use attunellm_core::ScoreRules;
+    let (g, c) = (gpu(), CpuBackend);
+    let rule_sets = [
+        ScoreRules {
+            window: 7,
+            softcap: 0.0,
+            scale: 0.0,
+        },
+        ScoreRules {
+            window: 0,
+            softcap: 2.0,
+            scale: 0.0,
+        },
+        ScoreRules {
+            window: 40,
+            softcap: 3.0,
+            scale: 1.0,
+        },
+        ScoreRules {
+            window: 300,
+            softcap: 0.0,
+            scale: 0.0625,
+        },
+    ];
+    for (n_heads, n_kv_heads, head_dim) in [(8, 2, 256), (4, 1, 256), (8, 8, 128)] {
+        let (page_size, max_pages) = (16, 40);
+        // Prefill-like rows (lengths 1..) and decode rows of up to 600.
+        let lens: Vec<u32> = [1u32, 5, 7, 8, 33, 64, 257, 300, 301, 599, 600]
+            .into_iter()
+            .collect();
+        let rows = lens.len();
+        let pages = rows * max_pages;
+        let table: Vec<u32> = (0..pages).map(|i| ((i * 37) % pages) as u32).collect();
+        let q_len = rows * n_heads * head_dim;
+        let cache = pages * page_size * n_kv_heads * head_dim;
+        let (q, k, v) = (data(q_len, 71), data(cache, 72), data(cache, 73));
+        let (gt, ct) = indices(&g, &table, pages as u32);
+        let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
+        let none = c.alloc_indices(0).unwrap();
+        let gnone = g.alloc_indices(0).unwrap();
+        for dtype in Dtype::ALL {
+            let stored = |x: &[f32]| -> Vec<f32> {
+                match dtype {
+                    Dtype::F32 => x.to_vec(),
+                    Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
+                }
+            };
+            let (ks, vs) = (stored(&k), stored(&v));
+            let (gk, gv, gq) = (
+                g.upload_as(&ks, dtype).unwrap(),
+                g.upload_as(&vs, dtype).unwrap(),
+                up(&g, &q),
+            );
+            for rules in rule_sets {
+                let mut p = PagedAttention {
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    page_size,
+                    max_pages,
+                    kernel: AttentionKernel::Reference,
+                    kv_dtype: dtype,
+                    rules,
+                };
+                let mut expected = vec![0.0; q_len];
+                let mut scratch = vec![0.0; p.scratch(rows).unwrap()];
+                c.paged_attention(
+                    &q,
+                    &ks,
+                    &vs,
+                    &p,
+                    &ct,
+                    &cl,
+                    &none,
+                    &mut scratch,
+                    &mut expected,
+                )
+                .unwrap();
+                for kernel in AttentionKernel::ALL {
+                    p.kernel = kernel;
+                    let with_rules = matches!(
+                        kernel,
+                        AttentionKernel::Reference
+                            | AttentionKernel::Grouped
+                            | AttentionKernel::SplitKv
+                            | AttentionKernel::FlashDecode
+                            | AttentionKernel::BatchDecode
+                    );
+                    if !with_rules {
+                        assert!(!p.supported(), "{kernel:?} has no rules");
+                        continue;
+                    }
+                    if !p.supported() {
+                        continue;
+                    }
+                    let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
+                    let mut out = g.alloc(q_len).unwrap();
+                    g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gnone, &mut scores, &mut out)
+                        .unwrap();
+                    let what = format!(
+                        "{kernel:?}, {n_heads}/{n_kv_heads} heads of {head_dim}, {} cache, {rules:?}",
+                        dtype.name()
+                    );
+                    assert_close(&what, &down(&g, &out, q_len), &expected, TOL);
+                }
+            }
+        }
+    }
+    // Soft-capping logits.
+    let x = data(1000, 74);
+    let mut want = x.clone();
+    c.softcap(&mut want, 1000, 0.5).unwrap();
+    let mut gx = up(&g, &x);
+    g.softcap(&mut gx, 1000, 0.5).unwrap();
+    assert_close("softcap", &down(&g, &gx, 1000), &want, TOL);
+}
+
 /// Encoder windows (an audio encoder's, an embedding model's): every row of
 /// a window attends to all of it. The tensor-prefill kernel against the CPU,
 /// with windows longer than a tile, shorter than a warp's 16 rows and of one
@@ -1233,6 +1360,7 @@ fn tensor_prefill_matches_the_cpu_on_encoder_windows() {
             max_pages,
             kernel: AttentionKernel::Reference,
             kv_dtype: Dtype::F16,
+            rules: Default::default(),
         };
         let q_len = rows * n_heads * head_dim;
         let cache = pages * page_size * n_kv_heads * head_dim;

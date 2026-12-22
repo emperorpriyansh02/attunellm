@@ -81,29 +81,34 @@ pub fn paged_attention(
         head_dim,
         page_size,
         max_pages,
+        rules,
         ..
     } = *p;
     let kv_dim = n_kv_heads * head_dim;
     let q_dim = n_heads * head_dim;
     let group = n_heads / n_kv_heads;
     let max_len = max_pages * page_size;
-    let scale = 1.0 / (head_dim as f32).sqrt();
+    let scale = rules.scale_for(head_dim);
     for (b, &len) in seq_lens.iter().enumerate() {
         let len = len as usize;
+        // A sliding window: only the last `window` positions.
+        let first = rules.first(len);
         let pages = &page_table[b * max_pages..(b + 1) * max_pages];
         let slot = |t: usize| pages[t / page_size] as usize * page_size + t % page_size;
         for h in 0..n_heads {
             let kv_offset = (h / group) * head_dim;
             let q_head = &q[b * q_dim + h * head_dim..][..head_dim];
-            let s = &mut scores[(b * n_heads + h) * max_len..][..len];
-            for (t, st) in s.iter_mut().enumerate() {
-                let k = &k_cache[slot(t) * kv_dim + kv_offset..][..head_dim];
-                *st = q_head.iter().zip(k).map(|(a, c)| a * c).sum::<f32>() * scale;
+            let s = &mut scores[(b * n_heads + h) * max_len..][first..len];
+            for (i, st) in s.iter_mut().enumerate() {
+                let k = &k_cache[slot(first + i) * kv_dim + kv_offset..][..head_dim];
+                let dot = q_head.iter().zip(k).map(|(a, c)| a * c).sum::<f32>() * scale;
+                *st = rules.cap(dot);
             }
             softmax_in_place(s);
             let o = &mut out[b * q_dim + h * head_dim..][..head_dim];
             o.fill(0.0);
-            for (t, &w) in s.iter().enumerate() {
+            for (i, &w) in s.iter().enumerate() {
+                let t = first + i;
                 let v = &v_cache[slot(t) * kv_dim + kv_offset..][..head_dim];
                 for (oo, &vv) in o.iter_mut().zip(v) {
                     *oo += w * vv;
@@ -123,6 +128,59 @@ pub fn argmax_rows(logits: &[f32], vocab: usize, rows: usize, out: &mut [u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gemma's rules: a window of 1 sees only the newest position; a cap far
+    /// above every score changes nothing; a scale of its own is used.
+    #[test]
+    fn score_rules_window_cap_and_scale() {
+        use attunellm_core::ScoreRules;
+        let run = |rules: ScoreRules| {
+            let p = PagedAttention {
+                n_heads: 1,
+                n_kv_heads: 1,
+                head_dim: 2,
+                page_size: 4,
+                max_pages: 1,
+                kernel: Default::default(),
+                kv_dtype: Default::default(),
+                rules,
+            };
+            // Positions 0..3: keys along the query, values 1, 2, 3.
+            let k = [1.0, 0.0, 2.0, 0.0, 3.0, 0.0];
+            let v = [1.0, 0.0, 2.0, 0.0, 3.0, 0.0];
+            let (mut kc, mut vc) = (vec![0.0; 8], vec![0.0; 8]);
+            kc[..6].copy_from_slice(&k);
+            vc[..6].copy_from_slice(&v);
+            let mut out = vec![0.0; 2];
+            let mut scores = vec![0.0; 4];
+            paged_attention(&[1.0, 0.0], &kc, &vc, &p, &[0], &[3], &mut scores, &mut out);
+            out[0]
+        };
+        let plain = run(ScoreRules::default());
+        assert_eq!(
+            run(ScoreRules {
+                window: 1,
+                ..Default::default()
+            }),
+            3.0
+        );
+        let wide_cap = run(ScoreRules {
+            softcap: 1e6,
+            ..Default::default()
+        });
+        assert!((wide_cap - plain).abs() < 1e-5);
+        // Scale 0 (default 1/√2) against an explicit 1/√2, and a cap that bites.
+        let explicit = run(ScoreRules {
+            scale: 1.0 / 2f32.sqrt(),
+            ..Default::default()
+        });
+        assert!((explicit - plain).abs() < 1e-6);
+        let capped = run(ScoreRules {
+            softcap: 0.1,
+            ..Default::default()
+        });
+        assert!((capped - 2.0).abs() < 0.05, "{capped}"); // nearly even weights
+    }
     use crate::attention;
 
     #[test]
@@ -192,6 +250,7 @@ mod tests {
             max_pages: 3,
             kernel: Default::default(),
             kv_dtype: Default::default(),
+            rules: Default::default(),
         };
         let mut out = vec![0.0; 8];
         let mut scores = vec![0.0; 2 * 6];

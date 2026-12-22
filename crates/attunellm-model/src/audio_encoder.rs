@@ -63,6 +63,7 @@ pub(crate) fn scratch(
                 max_pages,
                 kernel,
                 kv_dtype: Dtype::F32,
+                rules: Default::default(),
             };
             match kernel {
                 AttentionKernel::Reference
@@ -157,6 +158,7 @@ impl<B: Backend> LayerBuffers<B> {
             max_pages,
             kernel: AttentionKernel::Tiled,
             kv_dtype,
+            rules: Default::default(),
         };
         Ok(Self {
             h: b.alloc(rows * d)?,

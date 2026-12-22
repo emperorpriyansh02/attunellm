@@ -741,6 +741,9 @@ impl<B: Backend> Llama<B> {
         )?;
         let output = self.weights.output.as_ref().unwrap_or(&self.weights.embed);
         b.matmul(output, &self.last_normed, outs, d, &mut self.logits)?;
+        if let Some(cap) = self.config.final_softcap {
+            b.softcap(&mut self.logits, outs * self.config.vocab_size, cap)?;
+        }
         Ok(())
     }
 
@@ -815,11 +818,16 @@ impl<B: Backend> Llama<B> {
                         kv_dtype,
                     )?;
                     let (k_cache, v_cache) = self.cache.layer(*cache_layer);
+                    // This layer's window (none unless it slides).
+                    let layer_attn = PagedAttention {
+                        rules: c.layer_rules(l),
+                        ..*attn
+                    };
                     b.paged_attention(
                         &self.q,
                         k_cache,
                         v_cache,
-                        attn,
+                        &layer_attn,
                         &self.table,
                         &self.lens,
                         &self.tiles,
@@ -957,6 +965,8 @@ impl<B: Backend> Llama<B> {
             max_pages: self.max_pages,
             kernel,
             kv_dtype: self.precision.kv_cache,
+            // Every layer's rules together, so that the kernel can run them all.
+            rules: c.score_rules(),
         }
     }
 
@@ -1112,6 +1122,7 @@ fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: 
                 max_pages,
                 kernel,
                 kv_dtype: Dtype::F32,
+                rules: Default::default(),
             };
             match kernel {
                 AttentionKernel::Reference

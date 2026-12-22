@@ -27,7 +27,7 @@ pub use attunellm_quant::NumberFormat;
 pub use backend::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
     DeviceIndices, HostIndices, PagedAttention, QkvLayout, QkvPrep, RelPosAttention, SPAN,
-    attention_tiles,
+    ScoreRules, attention_tiles,
 };
 pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};

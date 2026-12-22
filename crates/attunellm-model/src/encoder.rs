@@ -556,6 +556,7 @@ impl<B: Backend> Encoder<B> {
             max_pages,
             kernel: AttentionKernel::FlashDecode,
             kv_dtype: Dtype::F32,
+            rules: Default::default(),
         };
         if !b.attention_kernels().contains(&attn.kernel) || !attn.supported() {
             attn.kernel = AttentionKernel::Reference;

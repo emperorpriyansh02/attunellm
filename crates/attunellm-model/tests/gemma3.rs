@@ -44,8 +44,10 @@ fn reads_gemma3_s_config() {
     assert_eq!((c.theta(0), c.theta(5)), (10_000.0, 1_000_000.0));
     assert_eq!(c.embed_scale, Some(8.0));
     assert!(c.sandwich_norms && c.zero_centered_norms && c.qk_norm);
-    // Until the kernels have windows: sequences up to the window.
-    assert_eq!(c.context_limit(), 64);
+    // The kernels have windows: sequences up to the model's positions, the
+    // sliding layers within 64 of them.
+    assert_eq!(c.context_limit(), c.max_position_embeddings);
+    assert_eq!((c.layer_rules(0).window, c.layer_rules(5).window), (64, 0));
 }
 
 #[test]
