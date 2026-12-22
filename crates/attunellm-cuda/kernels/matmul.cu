@@ -929,6 +929,8 @@ int atl_matmul_q(int code, const void* codes, const void* scales, const void* ze
             return matmul_q<Q_U4>(m, x, out, rows, cols, outs);
         case Q_U8:
             return matmul_q<Q_U8>(m, x, out, rows, cols, outs);
+        case Q_F8:
+            return matmul_q<Q_F8>(m, x, out, rows, cols, outs);
         // GGUF blocks: 100 + the ggml type.
         case 102: return matmul_g<2>(m.codes, x, out, rows, cols, outs);
         case 103: return matmul_g<3>(m.codes, x, out, rows, cols, outs);

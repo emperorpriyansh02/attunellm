@@ -242,8 +242,14 @@ impl Backend for CudaBackend {
     }
 
     fn quant_codes(&self) -> Vec<QuantCode> {
-        // int8, AWQ and GPTQ 4-bit (U4), GPTQ 8-bit (U8), and GGUF's blocks.
-        let mut codes = vec![QuantCode::I8, QuantCode::U4, QuantCode::U8];
+        // int8, AWQ and GPTQ 4-bit (U4), GPTQ 8-bit (U8), FP8 (dequantized to f16
+        // or f32 as read: the T4 has no fp8 math), and GGUF's blocks.
+        let mut codes = vec![
+            QuantCode::I8,
+            QuantCode::U4,
+            QuantCode::U8,
+            QuantCode::F8E4M3,
+        ];
         codes.extend(
             NumberFormat::ALL
                 .into_iter()
