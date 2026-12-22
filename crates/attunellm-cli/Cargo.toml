@@ -29,4 +29,7 @@ axum = { version = "0.8", features = ["multipart"] }
 futures-util = "0.3"
 minijinja = { version = "2", features = ["loader"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
+# Hima's text form (clean_text): NFC and Unicode categories.
+unicode-normalization = "0.1"
+unicode-general-category = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }

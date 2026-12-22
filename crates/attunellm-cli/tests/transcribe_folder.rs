@@ -175,3 +175,62 @@ fn a_qwen3_asr_folder_transcribes_a_file_as_transformers_does() {
             .is_err()
     );
 }
+
+#[test]
+fn a_hima_folder_writes_what_hima_writes() {
+    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_hima"]);
+    assert!(is_speech_model(&dir));
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir(&[
+            "attunellm-model",
+            "tests",
+            "fixtures",
+            "tiny_hima_ref.json",
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let front = SpeechFront::open(&dir).unwrap();
+    let wav = std::fs::read(crate_dir(&[
+        "attunellm-audio",
+        "tests",
+        "fixtures",
+        "speech.wav",
+    ]))
+    .unwrap();
+    let samples = front.load_audio(&wav).unwrap();
+    let requests = front
+        .requests(
+            &samples,
+            None,
+            Task::Transcribe,
+            SamplingParams::default(),
+            || 0,
+        )
+        .unwrap();
+    // [bos], then one place per bridged row and one for "now write".
+    let rows = reference["a"]["rows"].as_u64().unwrap() as usize;
+    assert_eq!(requests[0].prompt.len(), rows + 2);
+    assert_eq!(requests[0].max_new, 57);
+    assert!(requests[0].sampling.stop_loops);
+    let layout = WhisperLayout {
+        page_size: 16,
+        max_batch: 4,
+        max_tokens: 160,
+        max_media: 2,
+    };
+    let (mut model, description) =
+        open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
+    println!("{description}");
+    let texts = transcribe(
+        model.as_mut(),
+        &front,
+        &[samples.clone(), samples],
+        None,
+        Task::Transcribe,
+        SamplingParams::default(),
+    )
+    .unwrap();
+    let text = reference["a"]["text"].as_str().unwrap();
+    assert_eq!(texts, [text, text]);
+}

@@ -372,6 +372,7 @@ fn start(st: &AppState, prompt: &str, spec: Generation, kind: Kind) -> Result<Jo
         top_p: spec.top_p,
         repetition_penalty: spec.repetition_penalty,
         seed: spec.seed.unwrap_or_else(|| random_seed(id)),
+        stop_loops: false,
     };
     let request = Request {
         id,

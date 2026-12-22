@@ -26,6 +26,7 @@ use crate::batch::{BatchLanguageModel, Media, SeqChunk};
 use crate::generate::{GenerateError, argmax};
 use crate::kv::{PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
+use crate::sampling::loop_length;
 use crate::sampling::{Rng, Sampler, SamplingParams};
 
 /// One request for text.
@@ -145,7 +146,9 @@ impl Sequence {
 
     fn is_finished(&self) -> bool {
         let new = self.generated();
-        new.len() >= self.max_new || new.last().is_some_and(|t| self.stop.contains(t))
+        new.len() >= self.max_new
+            || new.last().is_some_and(|t| self.stop.contains(t))
+            || (self.sampling.stop_loops && loop_length(new) > 0)
     }
 
     /// Takes the pages for `n` more tokens. All or nothing: on failure the
@@ -760,6 +763,23 @@ mod tests {
         assert!(m.media_steps.iter().all(|step| step.len() <= 1));
         // A prompt longer than any step is refused at once.
         assert!(s.submit(with_media(2, vec![1; 9], 2, 3)).is_err());
+    }
+
+    #[test]
+    fn a_request_that_stops_loops_ends_when_its_text_loops() {
+        // The counter writes 1, 2, 3, ... modulo 100: no loop, so it runs to
+        // max_new; a prompt ending in 99 then 0 makes it count on.
+        let mut m = Counter::new(2, 64);
+        m.vocab = 2; // 0, 1, 0, 1, ...: a loop of 2
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        let mut r = request(0, vec![1], 20);
+        r.sampling.stop_loops = true;
+        s.submit(r).unwrap();
+        s.submit(request(1, vec![1], 20)).unwrap();
+        let out = run_all_cached(&mut s, &mut m, 2);
+        // 0 1 0 1 0 1 0 1: the 2-token run 4 times.
+        assert_eq!(out[0].0, [0, 1, 0, 1, 0, 1, 0, 1]);
+        assert_eq!(out[1].0.len(), 20);
     }
 
     #[test]

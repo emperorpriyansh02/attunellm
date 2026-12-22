@@ -175,11 +175,13 @@ pub struct AudioTowerWeights {
     pub ln_post: (Vec<f32>, Vec<f32>),
 }
 
-/// The projector into the decoder: linear, GELU, linear.
+/// The projector into the decoder: linear, GELU, linear, and (Hima's
+/// bridge) a LayerNorm.
 #[derive(Clone, Debug)]
 pub struct ProjectorWeights {
     pub l1: (Vec<f32>, Vec<f32>),
     pub l2: (Vec<f32>, Vec<f32>),
+    pub ln: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 struct Reader<'a> {
@@ -310,7 +312,35 @@ impl ProjectorWeights {
         Ok(Self {
             l1: r.linear("linear_1", c.d_model, c.d_model)?,
             l2: r.linear("linear_2", c.output_dim, c.d_model)?,
+            ln: None,
         })
+    }
+
+    /// Hima's bridge under `prefix`: `d_model` to `hidden` to `out`, then a
+    /// LayerNorm.
+    pub fn load_bridge(
+        source: &dyn WeightSource,
+        registry: &DequantRegistry,
+        prefix: &str,
+        d_model: usize,
+        hidden: usize,
+        out: usize,
+    ) -> Result<Self, ModelError> {
+        let r = Reader {
+            source,
+            registry,
+            prefix: prefix.to_string(),
+        };
+        Ok(Self {
+            l1: r.linear("linear_1", hidden, d_model)?,
+            l2: r.linear("linear_2", out, hidden)?,
+            ln: Some(r.ln("norm", out)?),
+        })
+    }
+
+    /// The width between the two linear layers.
+    pub fn hidden(&self) -> usize {
+        self.l1.1.len()
     }
 }
 
@@ -340,6 +370,9 @@ struct DeviceTower<T> {
     ln_post: (T, T),
     l1: (T, T),
     l2: (T, T),
+    ln: Option<(T, T)>,
+    /// A learned row put after each clip's rows (Hima's "now write").
+    trailing: Option<T>,
 }
 
 /// The tower's buffers, for `max_chunks` chunks a step.
@@ -355,7 +388,11 @@ struct TowerScratch<B: Backend> {
     layers: LayerBuffers<B>,
     valid: B::Indices,
     mid: B::Buffer,
+    /// The projector's output before its LayerNorm, when it has one.
+    pre: Option<B::Buffer>,
     audio: B::Buffer,
+    /// Each clip's rows and its trailing row, when there is one.
+    joined: Option<B::Buffer>,
     at: B::Indices,
 }
 
@@ -468,6 +505,12 @@ impl<B: Backend> Qwen3Asr<B> {
             ln_post: (up(&tower.ln_post.0)?, up(&tower.ln_post.1)?),
             l1: (b.upload_as(&projector.l1.0, wd)?, up(&projector.l1.1)?),
             l2: (b.upload_as(&projector.l2.0, wd)?, up(&projector.l2.1)?),
+            ln: projector
+                .ln
+                .as_ref()
+                .map(|(w, bias)| Ok::<_, ModelError>((up(w)?, up(bias)?)))
+                .transpose()?,
+            trailing: None,
         };
         let window = c.window_rows();
         let windows = max_rows.div_ceil(window) + max_media;
@@ -482,9 +525,15 @@ impl<B: Backend> Qwen3Asr<B> {
             conv_rows: b.alloc(max_rows * d)?,
             layers: LayerBuffers::new(b, max_rows, windows, window, d, c.heads, c.ffn)?,
             valid: b.alloc_indices(max_rows)?,
-            mid: b.alloc(max_rows * d)?,
+            mid: b.alloc(max_rows * projector.hidden())?,
+            pre: if projector.ln.is_some() {
+                Some(b.alloc(max_rows * c.output_dim)?)
+            } else {
+                None
+            },
             audio: b.alloc(max_rows * c.output_dim)?,
-            at: b.alloc_indices(max_rows)?,
+            joined: None,
+            at: b.alloc_indices(max_rows + max_media)?,
         };
         let llm = Llama::with_precision(backend, config.text.clone(), decoder, layout, precision)?;
         Ok(Self {
@@ -624,12 +673,22 @@ impl<B: Backend> Qwen3Asr<B> {
         let (n, attn) = l.set_windows(b, &h.windows, self.plan)?;
         debug_assert_eq!(n, rows);
         l.run(b, &t.layers, &t.ln_post, rows, &attn, 1e-5)?;
-        // The projector.
+        // The projector: linear, GELU, linear, and its LayerNorm if any.
+        let hidden = t.l1.1.len();
         b.matmul(&t.l1.0, &l.xb, rows, d, &mut s.mid)?;
         b.bias_add(&mut s.mid, &t.l1.1, rows)?;
-        b.gelu(&mut s.mid, rows * d, false)?;
-        b.matmul(&t.l2.0, &s.mid, rows, d, &mut s.audio)?;
-        b.bias_add(&mut s.audio, &t.l2.1, rows)?;
+        b.gelu(&mut s.mid, rows * hidden, false)?;
+        match (&t.ln, &mut s.pre) {
+            (Some((w, bias)), Some(pre)) => {
+                b.matmul(&t.l2.0, &s.mid, rows, hidden, pre)?;
+                b.bias_add(pre, &t.l2.1, rows)?;
+                b.layer_norm(pre, w, bias, 1e-5, rows, &mut s.audio)?;
+            }
+            _ => {
+                b.matmul(&t.l2.0, &s.mid, rows, hidden, &mut s.audio)?;
+                b.bias_add(&mut s.audio, &t.l2.1, rows)?;
+            }
+        }
         Ok(rows)
     }
 
@@ -671,6 +730,7 @@ impl<B: Backend> Qwen3Asr<B> {
             return Ok(false);
         }
         let rows = self.run_tower(&media)?;
+        let trailing = usize::from(self.tower.trailing.is_some());
         let h = &mut self.host;
         h.at.clear();
         let mut first = 0;
@@ -684,7 +744,7 @@ impl<B: Backend> Qwen3Asr<B> {
                         .filter(|&(_, &t)| t == token)
                         .map(|(i, _)| (first + i) as u32),
                 );
-                let want = self.config.tower.rows(m.frames);
+                let want = self.config.tower.rows(m.frames) + trailing;
                 if h.at.len() - before != want {
                     return Err(ModelError::Batch(format!(
                         "a prompt with {} audio tokens for a clip of {want} rows",
@@ -698,17 +758,47 @@ impl<B: Backend> Qwen3Asr<B> {
             }
             first += c.tokens.len();
         }
-        debug_assert_eq!(h.at.len(), rows);
-        self.llm
-            .backend()
-            .write_indices(&h.at, first as u32, &mut self.s.at)?;
+        debug_assert_eq!(h.at.len(), rows + trailing * media.len());
+        let b = self.llm.backend();
+        b.write_indices(&h.at, first as u32, &mut self.s.at)?;
+        // Each clip's rows, then the trailing row, in the prompt's order.
+        if let (Some(row), Some(joined)) = (&self.tower.trailing, &mut self.s.joined) {
+            let w = self.config.tower.output_dim;
+            let (mut from, mut to) = (0, 0);
+            for m in &media {
+                let n = self.config.tower.rows(m.frames);
+                b.copy(&self.s.audio, from * w, joined, to * w, n * w)?;
+                b.copy(row, 0, joined, (to + n) * w, w)?;
+                from += n;
+                to += n + 1;
+            }
+        }
         Ok(true)
+    }
+
+    /// Puts `row` after each clip's rows (Hima's learned "now write"
+    /// vector), where the prompt has one more audio token.
+    pub fn set_trailing_row(&mut self, row: &[f32]) -> Result<(), ModelError> {
+        let c = &self.config.tower;
+        if row.len() != c.output_dim {
+            return Err(ModelError::Config(format!(
+                "a trailing row of {} values; the decoder reads {}",
+                row.len(),
+                c.output_dim
+            )));
+        }
+        let b = self.llm.backend();
+        let rows = self.max_chunks * c.chunk_positions() + self.max_media;
+        self.s.joined = Some(b.alloc(rows * c.output_dim)?);
+        self.tower.trailing = Some(b.upload(row)?);
+        Ok(())
     }
 
     pub fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], ModelError> {
         if self.place_audio(chunks)? {
+            let rows = self.s.joined.as_ref().unwrap_or(&self.s.audio);
             let inject = Injection {
-                rows: &self.s.audio,
+                rows,
                 at: &self.s.at,
             };
             self.llm.step_with(chunks, Some(inject))
@@ -719,8 +809,9 @@ impl<B: Backend> Qwen3Asr<B> {
 
     pub fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], ModelError> {
         if self.place_audio(chunks)? {
+            let rows = self.s.joined.as_ref().unwrap_or(&self.s.audio);
             let inject = Injection {
-                rows: &self.s.audio,
+                rows,
                 at: &self.s.at,
             };
             self.llm.step_logits_with(chunks, Some(inject))

@@ -164,10 +164,11 @@ impl LlamaWeights {
         c: &LlamaConfig,
     ) -> Result<Self, ModelError> {
         // A model saved whole has `model.`; one inside a model with another
-        // modality (Qwen3.5, Qwen3-ASR) has `model.language_model.`; a bare
+        // modality has `model.language_model.` (Qwen3.5, Qwen3-ASR) or
+        // `language_model.` (Hima, as converted); a bare
         // decoder (Qwen3Model, as sentence-transformers saves
         // Qwen3-Embedding) has none.
-        let prefix = ["model.", "model.language_model.", ""]
+        let prefix = ["model.", "model.language_model.", "language_model.", ""]
             .into_iter()
             .find(|p| {
                 source
