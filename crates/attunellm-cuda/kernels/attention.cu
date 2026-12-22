@@ -20,6 +20,9 @@
 //   tensor-decode  flash-decode's grid and merge with tensor cores: each warp
 //              takes 16 keys at a time, scores the whole query group with
 //              mma.m16n8k8 and sums values the same way (f16 caches only)
+//   tensor-prefill  one block per (query head, tile of up to 64 of a chunk's
+//              rows), 16 rows a warp: flash-attention 2 on tensor cores, keys
+//              and values through shared memory 64 at a time (f16 caches only)
 
 #include <type_traits>
 
@@ -921,6 +924,271 @@ static int tensor_decode(const float* q, const KV* k_cache, const KV* v_cache,
     }
 }
 
+// ---------------------------------------------------------------- tensor-prefill
+
+constexpr int TP_WARPS = 4;             // warps per block, 16 rows each
+constexpr int TP_ROWS = TP_WARPS * 16;  // must match attunellm_core::backend::TENSOR_PREFILL_ROWS
+constexpr int TP_KEYS = 64;             // keys per shared-memory tile
+
+// D (16x8, f32) += A (16x8, f16, row) x B (8x8, f16, col), with all 16 rows
+// of A: rows 0-7 in a0, rows 8-15 in a1.
+__device__ inline void mma_16x8x8_rows(float (&d)[4], unsigned int a0, unsigned int a1,
+                                       unsigned int b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(b));
+}
+
+// Four 8x8 tiles of halves from shared memory: lanes 8i to 8i + 7 give the
+// addresses of tile i's rows (16 bytes each), and lane l gets tile i's
+// (row l / 4, columns 2 (l % 4), +1) in r[i]; transposed, its (rows
+// 2 (l % 4), +1, column l / 4). Either is an mma B fragment.
+__device__ inline void ldmatrix_x4(unsigned int (&r)[4], const __half* row) {
+    unsigned int at = static_cast<unsigned int>(__cvta_generic_to_shared(row));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(at)
+                 : "memory");
+}
+
+__device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row) {
+    unsigned int at = static_cast<unsigned int>(__cvta_generic_to_shared(row));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(at)
+                 : "memory");
+}
+
+// Flash-attention 2 for a tile of up to TP_ROWS consecutive rows of one chunk
+// (they share its page table), one query head per block. Warp w owns rows
+// 16 w to 16 w + 15. In mma terms they are the M rows; for the scores 8 keys
+// are the N columns and the head is the K reduction, for the output 8 head
+// values are the N columns and the keys are the K reduction:
+//   scores (rows x keys) = Q (rows x head) . K^T,   O += P (rows x keys) . V.
+// Keys and values come into shared memory TP_KEYS at a time, each row padded
+// to HD + 8 halves so ldmatrix reads 8 rows without bank conflicts: plain for
+// the keys (B is K^T, column-major), transposed for the values. Lane l (group
+// g = l / 4, thread t = l % 4) holds the scores of rows g and g + 8 for keys
+// 2t and 2t + 1 of every 8, which is also the A layout of the weights for the
+// output, so the softmax needs only shuffles within groups of 4 lanes. Query
+// and weights go in as hi + lo halves, so the result is as close to f32 as
+// the tiled kernel's. Rows attend to keys 0..seq_lens[row]: a chunk of a
+// prompt (each row one more) or an encoder window (every row all of it).
+template <int HD>
+__global__ void __launch_bounds__(TP_WARPS * WARP)
+    tensor_prefill_kernel(const float* q, const __half* k_cache, const __half* v_cache,
+                          const unsigned int* page_table, const unsigned int* seq_lens,
+                          const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
+                          int page_size, int max_pages, int rows) {
+    constexpr int KS = HD / 8;       // 8-value steps of the head
+    constexpr int STRIDE = HD + 8;   // halves per shared row
+    constexpr int NT = TP_KEYS / 8;  // 8-key columns of a key tile
+    __shared__ __align__(16) __half ks[TP_KEYS * STRIDE];
+    __shared__ __align__(16) __half vs[TP_KEYS * STRIDE];
+    __shared__ int lens_of[TP_WARPS];
+    int h = blockIdx.x;
+    int first = static_cast<int>(tiles[2 * blockIdx.y]);
+    int count = static_cast<int>(tiles[2 * blockIdx.y + 1]);
+    if (first >= rows) return;
+    count = min(min(count, rows - first), TP_ROWS);  // never past the rows or the warps
+    if (count <= 0) return;
+    int kvh = h / (n_heads / n_kv_heads);
+    int kv_dim = n_kv_heads * HD;
+    int q_dim = n_heads * HD;
+    int lane = threadIdx.x % WARP;
+    int warp = threadIdx.x / WARP;
+    int gid = lane >> 2;
+    int tig = lane & 3;
+    const unsigned int* pages = page_table + static_cast<size_t>(first) * max_pages;
+    float scale = 1.0f / sqrtf(static_cast<float>(HD));
+
+    // This lane's two rows of the tile, and the keys each attends to.
+    int r0 = warp * 16 + gid;
+    int r1 = r0 + 8;
+    int len0 = r0 < count ? static_cast<int>(seq_lens[first + r0]) : 0;
+    int len1 = r1 < count ? static_cast<int>(seq_lens[first + r1]) : 0;
+    // The keys this warp needs, then the keys any warp of the block needs.
+    int warp_len = max(len0, len1);
+#pragma unroll
+    for (int off = 1; off < WARP; off <<= 1)
+        warp_len = max(warp_len, __shfl_xor_sync(0xffffffffu, warp_len, off));
+    if (lane == 0) lens_of[warp] = warp_len;
+    __syncthreads();
+    int max_len = 0;
+#pragma unroll
+    for (int w = 0; w < TP_WARPS; ++w) max_len = max(max_len, lens_of[w]);
+
+    // A fragments of the scaled query: rows r0 (a0) and r1 (a1), head values
+    // 8 s + 2 t and + 1.
+    unsigned int qhi[KS][2];
+    unsigned int qlo[KS][2];
+    const float* q0 = q + static_cast<size_t>(first + min(r0, count - 1)) * q_dim + h * HD + 2 * tig;
+    const float* q1 = q + static_cast<size_t>(first + min(r1, count - 1)) * q_dim + h * HD + 2 * tig;
+#pragma unroll
+    for (int s = 0; s < KS; ++s) {
+        float2 a = r0 < count ? *reinterpret_cast<const float2*>(q0 + 8 * s) : make_float2(0.0f, 0.0f);
+        float2 b = r1 < count ? *reinterpret_cast<const float2*>(q1 + 8 * s) : make_float2(0.0f, 0.0f);
+        split_half2(a.x * scale, a.y * scale, qhi[s][0], qlo[s][0]);
+        split_half2(b.x * scale, b.y * scale, qhi[s][1], qlo[s][1]);
+    }
+
+    // Output n-tile s: rows r0 ([0], [1]) and r1 ([2], [3]), head values 8 s + 2 t, +1.
+    float o[KS][4];
+#pragma unroll
+    for (int s = 0; s < KS; ++s) o[s][0] = o[s][1] = o[s][2] = o[s][3] = 0.0f;
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f;  // this lane's part of each row's total
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int t0 = 0; t0 < max_len; t0 += TP_KEYS) {
+        __syncthreads();  // every warp is done with the previous tile
+        for (int c = threadIdx.x; c < TP_KEYS * KS; c += TP_WARPS * WARP) {
+            int key = c / KS;
+            int part = c % KS;
+            int t = t0 + key;
+            uint4 kv = zero;
+            uint4 vv = zero;
+            if (t < max_len) {
+                size_t at = slot_of(pages, t, page_size) * kv_dim + kvh * HD + part * 8;
+                kv = ld16(k_cache + at);
+                vv = ld16(v_cache + at);
+            }
+            *reinterpret_cast<uint4*>(ks + key * STRIDE + part * 8) = kv;
+            *reinterpret_cast<uint4*>(vs + key * STRIDE + part * 8) = vv;
+        }
+        __syncthreads();
+        if (t0 >= warp_len) continue;  // past every row of this warp (the same for the warp)
+
+        // Scores: sc[n] is rows r0, r1 against keys t0 + 8 n + 2 t, +1.
+        float sc[NT][4];
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
+#pragma unroll
+            for (int s4 = 0; s4 < KS; s4 += 4) {
+                unsigned int kb[4];  // head values 8 (s4 + j) of keys t0 + 8 n ..
+                ldmatrix_x4(kb, ks + (8 * n + (lane & 7)) * STRIDE + 8 * (s4 + (lane >> 3)));
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    mma_16x8x8_rows(sc[n], qhi[s4 + j][0], qhi[s4 + j][1], kb[j]);
+                    mma_16x8x8_rows(sc[n], qlo[s4 + j][0], qlo[s4 + j][1], kb[j]);
+                }
+            }
+        }
+        // Each row's keys end at its length; then the online softmax.
+        float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            int key = t0 + 8 * n + 2 * tig;
+            if (key >= len0) sc[n][0] = -INFINITY;
+            if (key + 1 >= len0) sc[n][1] = -INFINITY;
+            if (key >= len1) sc[n][2] = -INFINITY;
+            if (key + 1 >= len1) sc[n][3] = -INFINITY;
+            mx0 = fmaxf(mx0, fmaxf(sc[n][0], sc[n][1]));
+            mx1 = fmaxf(mx1, fmaxf(sc[n][2], sc[n][3]));
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        float new0 = fmaxf(m0, mx0);
+        float new1 = fmaxf(m1, mx1);
+        // A row with no key yet keeps its zeros.
+        float keep0 = new0 == -INFINITY ? 1.0f : expf(m0 - new0);
+        float keep1 = new1 == -INFINITY ? 1.0f : expf(m1 - new1);
+        float base0 = new0 == -INFINITY ? 0.0f : new0;
+        float base1 = new1 == -INFINITY ? 0.0f : new1;
+        float sum0 = 0.0f, sum1 = 0.0f;
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            sc[n][0] = expf(sc[n][0] - base0);
+            sc[n][1] = expf(sc[n][1] - base0);
+            sc[n][2] = expf(sc[n][2] - base1);
+            sc[n][3] = expf(sc[n][3] - base1);
+            sum0 += sc[n][0] + sc[n][1];
+            sum1 += sc[n][2] + sc[n][3];
+        }
+        l0 = l0 * keep0 + sum0;
+        l1 = l1 * keep1 + sum1;
+        m0 = new0;
+        m1 = new1;
+#pragma unroll
+        for (int s = 0; s < KS; ++s) {
+            o[s][0] *= keep0;
+            o[s][1] *= keep0;
+            o[s][2] *= keep1;
+            o[s][3] *= keep1;
+        }
+        // Values: A is the weights (the score layout), keys 8 j .. 8 j + 7.
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            unsigned int phi0, plo0, phi1, plo1;
+            split_half2(sc[j][0], sc[j][1], phi0, plo0);
+            split_half2(sc[j][2], sc[j][3], phi1, plo1);
+#pragma unroll
+            for (int d4 = 0; d4 < KS; d4 += 4) {
+                unsigned int vb[4];  // head values 8 (d4 + i) of keys t0 + 8 j ..
+                ldmatrix_x4_trans(vb, vs + (8 * j + (lane & 7)) * STRIDE + 8 * (d4 + (lane >> 3)));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    mma_16x8x8_rows(o[d4 + i], phi0, phi1, vb[i]);
+                    mma_16x8x8_rows(o[d4 + i], plo0, plo1, vb[i]);
+                }
+            }
+        }
+    }
+    // Each row's total over its 4 lanes; then the outputs.
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    if (r0 < count) {
+        float* row = out + static_cast<size_t>(first + r0) * q_dim + h * HD + 2 * tig;
+        float inv = 1.0f / l0;
+#pragma unroll
+        for (int s = 0; s < KS; ++s)
+            *reinterpret_cast<float2*>(row + 8 * s) = make_float2(o[s][0] * inv, o[s][1] * inv);
+    }
+    if (r1 < count) {
+        float* row = out + static_cast<size_t>(first + r1) * q_dim + h * HD + 2 * tig;
+        float inv = 1.0f / l1;
+#pragma unroll
+        for (int s = 0; s < KS; ++s)
+            *reinterpret_cast<float2*>(row + 8 * s) = make_float2(o[s][2] * inv, o[s][3] * inv);
+    }
+}
+
+// One block per (query head, tile).
+template <typename KV>
+static int tensor_prefill(const float* q, const KV* k_cache, const KV* v_cache,
+                          const unsigned int* page_table, const unsigned int* seq_lens,
+                          const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
+                          int head_dim, int page_size, int max_pages, int rows, int n_tiles) {
+    if constexpr (!std::is_same<KV, __half>::value) {
+        return static_cast<int>(cudaErrorInvalidValue);  // f16 caches only
+    } else {
+        if (n_tiles == 0) return 0;
+        dim3 grid(n_heads, n_tiles);
+        switch (head_dim) {
+            case 64:
+                tensor_prefill_kernel<64><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                    q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
+                    page_size, max_pages, rows);
+                break;
+            case 128:
+                tensor_prefill_kernel<128><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                    q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
+                    page_size, max_pages, rows);
+                break;
+            default:
+                return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return launch_status();
+    }
+}
+
 // ---------------------------------------------------------------- launcher
 
 template <typename KV>
@@ -980,6 +1248,9 @@ static int paged_attention(const float* q, const KV* k_cache, const KV* v_cache,
         case 6:
             return tensor_decode(q, k_cache, v_cache, page_table, seq_lens, scores, out, n_heads,
                                  n_kv_heads, head_dim, page_size, max_pages, batch, splits);
+        case 7:
+            return tensor_prefill(q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads,
+                                  n_kv_heads, head_dim, page_size, max_pages, batch, n_tiles);
         default:
             return static_cast<int>(cudaErrorInvalidValue);
     }

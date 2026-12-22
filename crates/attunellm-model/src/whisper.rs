@@ -649,7 +649,16 @@ impl<B: Backend> Whisper<B> {
             mel: b.alloc(m * frames * c.n_mels)?,
             cols: b.alloc((m * frames * 3 * c.n_mels).max(enc_rows * 3 * d))?,
             conv: b.alloc(m * frames * d)?,
-            layers: LayerBuffers::new(b, enc_rows, m, sp, d, c.encoder_heads, c.encoder_ffn)?,
+            layers: LayerBuffers::new(
+                b,
+                enc_rows,
+                m,
+                sp,
+                d,
+                c.encoder_heads,
+                c.encoder_ffn,
+                precision.kv_cache,
+            )?,
             cross_slots: b.alloc_indices(enc_rows)?,
         };
 
@@ -708,7 +717,7 @@ impl<B: Backend> Whisper<B> {
             slots * max_pages,
             precision.kv_cache,
         )?;
-        Ok(Self {
+        let mut whisper = Self {
             conv1: (mat(&weights.conv1.0)?, up(&weights.conv1.1)?),
             conv2: (mat(&weights.conv2.0)?, up(&weights.conv2.1)?),
             encoder_positions: up(&weights.encoder_positions)?,
@@ -764,7 +773,12 @@ impl<B: Backend> Whisper<B> {
             precision,
             config,
             backend,
-        })
+        };
+        // Untuned, each kind of step takes the kernel built for it.
+        let kernels = whisper.backend.attention_kernels();
+        let shape = whisper.self_attention(AttentionKernel::Reference);
+        whisper.plan = AttentionPlan::default_for(&kernels, &shape);
+        Ok(whisper)
     }
 
     pub fn config(&self) -> &WhisperConfig {
@@ -924,9 +938,14 @@ impl<B: Backend> Whisper<B> {
         Ok(())
     }
 
-    /// Checks the chunks and writes one row of indices per token, plus each
-    /// chunk's last row and its logit bias row. Returns the number of rows.
-    fn prepare(&mut self, chunks: &[SeqChunk<'_>]) -> Result<usize, ModelError> {
+    /// Checks the chunks, chooses the step's self- and cross-attention
+    /// kernels, and writes one row of indices per token, plus each chunk's
+    /// last row, its logit bias row and tiles both kernels can run. Returns
+    /// the number of rows and the two attentions.
+    fn prepare(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+    ) -> Result<(usize, PagedAttention, PagedAttention), ModelError> {
         if chunks.is_empty() || chunks.len() > self.max_batch {
             return Err(ModelError::Batch(format!(
                 "{} chunks in a step, between 1 and {} allowed",
@@ -944,7 +963,11 @@ impl<B: Backend> Whisper<B> {
         let ps = self.cache.page_size();
         let vocab = self.config.vocab_size;
         let sp = self.config.source_positions;
-        let tile = self.self_attention(AttentionKernel::Tiled).tile_rows();
+        let wanted = self.plan.kernel_for(rows, rows == chunks.len());
+        let room = self.scores.len();
+        let own = fit(self.self_attention(wanted), wanted, rows, room)?;
+        let cross = fit(self.cross_attention(wanted), wanted, rows, room)?;
+        let tile = own.tile_rows().min(cross.tile_rows());
         let h = &mut self.host;
         for v in [
             &mut h.ids,
@@ -1061,7 +1084,7 @@ impl<B: Backend> Whisper<B> {
         b.write_indices(&h.last_rows, rows as u32, &mut self.last_rows)?;
         b.write_indices(&h.bias_rows, 2, &mut self.bias_rows)?;
         b.write_indices(&h.tiles, rows as u32 + 1, &mut self.tiles)?;
-        Ok(rows)
+        Ok((rows, own, cross))
     }
 
     fn self_attention(&self, kernel: AttentionKernel) -> PagedAttention {
@@ -1087,15 +1110,11 @@ impl<B: Backend> Whisper<B> {
     /// One step: the encoder for the chunks that bring audio, then the
     /// decoder; each chunk's logits are left on the backend.
     fn run(&mut self, chunks: &[SeqChunk<'_>]) -> Result<usize, ModelError> {
-        let rows = self.prepare(chunks)?;
+        let (rows, own, cross) = self.prepare(chunks)?;
         if !self.host.media.is_empty() {
             self.encode_into_slots(chunks)?;
         }
         let outs = chunks.len();
-        let wanted = self.plan.kernel_for(rows, rows == outs);
-        let room = self.scores.len();
-        let own = fit(self.self_attention(wanted), wanted, rows, room)?;
-        let cross = fit(self.cross_attention(wanted), wanted, rows, room)?;
         self.decode(rows, outs, &own, &cross)?;
         Ok(outs)
     }

@@ -841,3 +841,113 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
         }
     }
 }
+
+/// Encoder windows (an audio encoder's, an embedding model's): every row of
+/// a window attends to all of it. The tensor-prefill kernel against the CPU,
+/// with windows longer than a tile, shorter than a warp's 16 rows and of one
+/// row, and with grouped heads of 128; then Whisper large-v3's two windows of
+/// 1,500 rows over 20 heads against the tiled kernel, with both timed.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn tensor_prefill_matches_the_cpu_on_encoder_windows() {
+    let (g, c) = (gpu(), CpuBackend);
+    // (heads, KV heads, head_dim, windows, compared with the CPU).
+    type Shape = (usize, usize, usize, Vec<usize>, bool);
+    let shapes: Vec<Shape> = vec![
+        (4, 4, 64, vec![1500, 104, 37, 1], true),
+        (16, 4, 128, vec![100, 64, 65, 15], true),
+        (20, 20, 64, vec![1500, 1500], false),
+    ];
+    let page_size = 16;
+    for (n_heads, n_kv_heads, head_dim, windows, on_cpu) in shapes {
+        let max_pages = windows.iter().max().unwrap().div_ceil(page_size);
+        // Each window's pages one after another, as the encoders lay them out.
+        let (mut table, mut lens, mut pages) = (Vec::new(), Vec::new(), 0);
+        for &w in &windows {
+            let n = w.div_ceil(page_size);
+            for _ in 0..w {
+                table.extend((pages..pages + n).map(|p| p as u32));
+                table.resize(table.len() + max_pages - n, 0);
+                lens.push(w as u32);
+            }
+            pages += n;
+        }
+        let rows = lens.len();
+        let mut p = PagedAttention {
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            page_size,
+            max_pages,
+            kernel: AttentionKernel::Reference,
+            kv_dtype: Dtype::F16,
+        };
+        let q_len = rows * n_heads * head_dim;
+        let cache = pages * page_size * n_kv_heads * head_dim;
+        let half = |x: Vec<f32>| -> Vec<f32> { x.into_iter().map(round_to_f16).collect() };
+        let (q, k, v) = (
+            data(q_len, 21),
+            half(data(cache, 22)),
+            half(data(cache, 23)),
+        );
+        let (gt, ct) = indices(&g, &table, pages as u32);
+        let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
+        let (gq, gk, gv) = (
+            up(&g, &q),
+            g.upload_as(&k, Dtype::F16).unwrap(),
+            g.upload_as(&v, Dtype::F16).unwrap(),
+        );
+        let what = format!("{n_heads}/{n_kv_heads} heads of {head_dim}, windows {windows:?}");
+        let mut run = |kernel: AttentionKernel| -> (Vec<f32>, f64) {
+            p.kernel = kernel;
+            assert!(p.supported(), "{kernel:?} for {what}");
+            let mut tile_values = Vec::new();
+            attention_tiles(windows.iter().copied(), p.tile_rows(), &mut tile_values);
+            let (gtiles, _) = indices(&g, &tile_values, rows as u32 + 1);
+            let mut scores = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
+            let mut out = g.alloc(q_len).unwrap();
+            let mut call = |out: &mut CudaBuffer| {
+                g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gtiles, &mut scores, out)
+                    .unwrap();
+                down(&g, out, 1) // waits for the kernel
+            };
+            call(&mut out);
+            let start = std::time::Instant::now();
+            for _ in 0..5 {
+                call(&mut out);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1e3 / 5.0;
+            (down(&g, &out, q_len), ms)
+        };
+        let (tensor, tensor_ms) = run(AttentionKernel::TensorPrefill);
+        let (tiled, tiled_ms) = run(AttentionKernel::Tiled);
+        println!("{what}: tensor-prefill {tensor_ms:.2} ms, tiled {tiled_ms:.2} ms");
+        if on_cpu {
+            p.kernel = AttentionKernel::Reference;
+            let mut expected = vec![0.0; q_len];
+            let mut cpu_scores = vec![0.0; p.scratch(rows).unwrap()];
+            let no_tiles = c.alloc_indices(0).unwrap();
+            c.paged_attention(
+                &q,
+                &k,
+                &v,
+                &p,
+                &ct,
+                &cl,
+                &no_tiles,
+                &mut cpu_scores,
+                &mut expected,
+            )
+            .unwrap();
+            assert_close(&format!("tensor-prefill, {what}"), &tensor, &expected, TOL);
+            assert_close(&format!("tiled, {what}"), &tiled, &expected, TOL);
+        } else {
+            assert_close(
+                &format!("tensor-prefill against tiled, {what}"),
+                &tensor,
+                &tiled,
+                TOL,
+            );
+        }
+    }
+}

@@ -542,9 +542,15 @@ impl<B: Backend> Llama<B> {
         &self.backend
     }
 
-    /// Checks the chunks and writes one row of indices per token, plus each
-    /// chunk's last row, to the backend. Returns the number of rows.
-    fn prepare(&mut self, chunks: &[SeqChunk<'_>]) -> Result<usize, ModelError> {
+    /// Checks the chunks, chooses the step's attention kernel (the prefill
+    /// one if `prefill`, else by the step) and writes one row of indices per
+    /// token, plus each chunk's last row and the kernel's tiles, to the
+    /// backend. Returns the number of rows and the attention.
+    fn prepare(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        prefill: bool,
+    ) -> Result<(usize, PagedAttention), ModelError> {
         if chunks.is_empty() || chunks.len() > self.max_batch {
             return Err(ModelError::Batch(format!(
                 "{} chunks in a step, between 1 and {} allowed",
@@ -559,9 +565,11 @@ impl<B: Backend> Llama<B> {
                 self.max_tokens
             )));
         }
+        let decode = !prefill && rows == chunks.len(); // every chunk is one token
+        let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
         let ps = self.cache.page_size();
         let vocab = self.config.vocab_size;
-        let tile = self.attention(AttentionKernel::Tiled).tile_rows();
+        let tile = attn.tile_rows();
         let recurrent = self.config.recurrent();
         let h = &mut self.host;
         h.ids.clear();
@@ -634,7 +642,7 @@ impl<B: Backend> Llama<B> {
         b.write_indices(&h.tiles, rows as u32 + 1, &mut self.tiles)?;
         let span_limit = self.max_tokens.max(self.max_batch) as u32 + 1;
         b.write_indices(&h.spans, span_limit, &mut self.spans)?;
-        Ok(rows)
+        Ok((rows, attn))
     }
 
     /// Runs one step for `chunks`, leaving each chunk's logits on the
@@ -644,10 +652,9 @@ impl<B: Backend> Llama<B> {
         chunks: &[SeqChunk<'_>],
         inject: Option<Injection<'_, B>>,
     ) -> Result<usize, ModelError> {
-        let rows = self.prepare(chunks)?;
+        let (rows, attn) = self.prepare(chunks, false)?;
         let outs = chunks.len();
         let decode = rows == outs; // every chunk is one token
-        let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
         if decode
             && inject.is_none()
             && self.use_graphs
@@ -887,8 +894,7 @@ impl<B: Backend> Llama<B> {
     /// Every token's hidden state after the final norm, for `chunks` (each a
     /// whole input from position 0): an embedding model's last hidden state.
     pub fn hidden_rows(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], ModelError> {
-        let rows = self.prepare(chunks)?;
-        let attn = self.fit_kernel(self.plan.kernel_for(rows, false), rows)?;
+        let (rows, attn) = self.prepare(chunks, true)?;
         self.layers(rows, &attn, None)?;
         let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
         self.backend
