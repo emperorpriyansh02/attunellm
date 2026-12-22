@@ -204,6 +204,27 @@ unsafe extern "C" {
         out_cols: i32,
         out: *mut f32,
     ) -> i32;
+    pub fn atl_channel_norm(
+        x: *const f32,
+        rows: i32,
+        channels: i32,
+        weight: *const f32,
+        bias: *const f32,
+        eps: f32,
+        out: *mut f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_grouped_conv1d(
+        x: *const f32,
+        w: *const f32,
+        bias: *const f32,
+        bounds: *const u32,
+        rows: i32,
+        channels: i32,
+        groups: i32,
+        kernel: i32,
+        out: *mut f32,
+    ) -> i32;
     pub fn atl_lstm_cell(
         gates: *const f32,
         rows: i32,

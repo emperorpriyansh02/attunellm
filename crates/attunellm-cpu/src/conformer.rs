@@ -81,6 +81,64 @@ pub fn depthwise_conv2d(
     }
 }
 
+/// GroupNorm with a group per channel: each column over the rows (channels
+/// last), population variance, then the column's weight and bias.
+pub fn channel_norm(
+    x: &[f32],
+    channels: usize,
+    weight: &[f32],
+    bias: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) {
+    let rows = x.len() / channels;
+    for c in 0..channels {
+        let col = (0..rows).map(|r| x[r * channels + c]);
+        let mean = col.clone().map(f64::from).sum::<f64>() / rows as f64;
+        let var = col.map(|v| (f64::from(v) - mean).powi(2)).sum::<f64>() / rows as f64;
+        let inv = 1.0 / (var + f64::from(eps)).sqrt();
+        for r in 0..rows {
+            let v = (f64::from(x[r * channels + c]) - mean) * inv;
+            out[r * channels + c] = v as f32 * weight[c] + bias[c];
+        }
+    }
+}
+
+/// `out[t][c] = bias[c] + Σ_j Σ_i w[c][i][j] · x[t + j − ⌊k/2⌋][g·n + i]`
+/// within each row's window, `n = channels / groups`.
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_conv1d(
+    x: &[f32],
+    w: &[f32],
+    bias: &[f32],
+    channels: usize,
+    groups: usize,
+    kernel: usize,
+    bounds: &[u32],
+    out: &mut [f32],
+) {
+    let n = channels / groups;
+    let half = (kernel / 2) as isize;
+    for (t, row) in out.chunks_exact_mut(channels).enumerate() {
+        let (first, end) = (bounds[2 * t] as isize, bounds[2 * t + 1] as isize);
+        for (c, o) in row.iter_mut().enumerate() {
+            let g = c / n;
+            let mut acc = bias[c];
+            for j in 0..kernel {
+                let s = t as isize + j as isize - half;
+                if s < first || s >= end {
+                    continue;
+                }
+                let input = &x[s as usize * channels + g * n..][..n];
+                for (i, &v) in input.iter().enumerate() {
+                    acc += w[(c * n + i) * kernel + j] * v;
+                }
+            }
+            *o = acc;
+        }
+    }
+}
+
 /// One LSTM cell step per row (gates i, f, g, o, each `hidden` wide).
 pub fn lstm_cell(gates: &[f32], hidden: usize, c: &mut [f32], h: &mut [f32]) {
     let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
@@ -150,6 +208,27 @@ pub fn rel_pos_attention(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_norm_normalizes_each_column_over_the_rows() {
+        let x = [1.0, 10.0, 3.0, 10.0];
+        let mut out = [0.0; 4];
+        channel_norm(&x, 2, &[1.0, 2.0], &[0.0, 5.0], 1e-12, &mut out);
+        // Column 0: mean 2, variance 1 → −1, 1; column 1: constant → bias.
+        assert_eq!(out, [-1.0, 5.0, 1.0, 5.0]);
+    }
+
+    #[test]
+    fn grouped_conv1d_reads_its_group_and_pads_same() {
+        // 2 channels, 2 groups (each its own input), kernel 2: out[t] reads
+        // x[t − 1] and x[t]; the even kernel's extra output is gone.
+        let x = [1.0, 10.0, 2.0, 20.0, 3.0, 30.0];
+        let w = [1.0, 100.0, 1.0, 0.0]; // c0: x[t−1] + 100·x[t]; c1: x[t−1]
+        let bounds = [0, 3, 0, 3, 0, 3];
+        let mut out = [0.0; 6];
+        grouped_conv1d(&x, &w, &[0.0, 0.5], 2, 2, 2, &bounds, &mut out);
+        assert_eq!(out, [100.0, 0.5, 201.0, 10.5, 302.0, 20.5]);
+    }
 
     #[test]
     fn an_lstm_cell_steps_as_pytorch_does() {

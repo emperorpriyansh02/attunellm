@@ -11,6 +11,61 @@ __global__ void activate_kernel(float* x, int n, int act) {
     x[i] = act == 0 ? fmaxf(v, 0.0f) : v / (1.0f + expf(-v));
 }
 
+// One block per channel: its mean and variance over the rows (two passes),
+// then every row of it normalized (GroupNorm with a group per channel).
+__global__ void channel_norm_kernel(const float* x, int rows, int channels, const float* weight,
+                                    const float* bias, float eps, float* out) {
+    __shared__ float part[BLOCK];
+    int c = blockIdx.x;
+    float sum = 0.0f;
+    for (int r = threadIdx.x; r < rows; r += BLOCK) sum += x[static_cast<size_t>(r) * channels + c];
+    part[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = BLOCK / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) part[threadIdx.x] += part[threadIdx.x + s];
+        __syncthreads();
+    }
+    float mean = part[0] / rows;
+    __syncthreads();
+    float sq = 0.0f;
+    for (int r = threadIdx.x; r < rows; r += BLOCK) {
+        float d = x[static_cast<size_t>(r) * channels + c] - mean;
+        sq += d * d;
+    }
+    part[threadIdx.x] = sq;
+    __syncthreads();
+    for (int s = BLOCK / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) part[threadIdx.x] += part[threadIdx.x + s];
+        __syncthreads();
+    }
+    float inv = rsqrtf(part[0] / rows + eps);
+    for (int r = threadIdx.x; r < rows; r += BLOCK) {
+        size_t i = static_cast<size_t>(r) * channels + c;
+        out[i] = (x[i] - mean) * inv * weight[c] + bias[c];
+    }
+}
+
+// One thread per (row, channel): the channel's group of inputs over the
+// kernel's taps, `same` length, within the row's window.
+__global__ void grouped_conv1d_kernel(const float* x, const float* w, const float* bias,
+                                      const unsigned int* bounds, int rows, int channels, int groups,
+                                      int kernel, float* out) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(rows) * channels) return;
+    int t = static_cast<int>(i / channels), c = static_cast<int>(i % channels);
+    int n = channels / groups, g = c / n, half = kernel / 2;
+    int first = static_cast<int>(bounds[2 * t]), end = static_cast<int>(bounds[2 * t + 1]);
+    float acc = bias[c];
+    const float* wc = w + static_cast<size_t>(c) * n * kernel;
+    for (int j = 0; j < kernel; ++j) {
+        int s = t + j - half;
+        if (s < first || s >= end) continue;
+        const float* in = x + static_cast<size_t>(s) * channels + static_cast<size_t>(g) * n;
+        for (int k = 0; k < n; ++k) acc += wc[k * kernel + j] * in[k];
+    }
+    out[i] = acc;
+}
+
 // One thread per (row, unit) of an LSTM cell step.
 __global__ void lstm_cell_kernel(const float* gates, int rows, int hidden, float* c, float* h) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -129,6 +184,22 @@ __global__ void rel_pos_attention_kernel(const float* qkv, const float* p, const
 int atl_activate(float* x, int n, int act) {
     if (n == 0) return 0;
     activate_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n, act);
+    return launch_status();
+}
+
+int atl_channel_norm(const float* x, int rows, int channels, const float* weight, const float* bias,
+                     float eps, float* out) {
+    if (rows == 0 || channels == 0) return 0;
+    channel_norm_kernel<<<channels, BLOCK, 0, g_stream>>>(x, rows, channels, weight, bias, eps, out);
+    return launch_status();
+}
+
+int atl_grouped_conv1d(const float* x, const float* w, const float* bias, const unsigned int* bounds,
+                       int rows, int channels, int groups, int kernel, float* out) {
+    size_t n = static_cast<size_t>(rows) * channels;
+    if (n == 0) return 0;
+    grouped_conv1d_kernel<<<static_cast<unsigned int>((n + BLOCK - 1) / BLOCK), BLOCK, 0, g_stream>>>(
+        x, w, bias, bounds, rows, channels, groups, kernel, out);
     return launch_status();
 }
 

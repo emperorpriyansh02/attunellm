@@ -441,3 +441,53 @@ fn tdt_folder(folder: &str, kind: &str) {
     .unwrap();
     assert_eq!(texts, [want.clone(), want]);
 }
+
+/// wav2vec2 folders (make_wav2vec2_fixtures.py), base-style and MMS-style:
+/// the samples normalized, the characters of vocab.json, as transformers'
+/// processor decodes them.
+#[test]
+fn wav2vec2_folders_transcribe_a_file_as_transformers_does() {
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir(&[
+            "attunellm-model",
+            "tests",
+            "fixtures",
+            "tiny_wav2vec2_ref.json",
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let wav = std::fs::read(crate_dir(&[
+        "attunellm-audio",
+        "tests",
+        "fixtures",
+        "speech.wav",
+    ]))
+    .unwrap();
+    for folder in ["tiny_wav2vec2", "tiny_wav2vec2_stable"] {
+        let dir = crate_dir(&["attunellm-model", "tests", "fixtures", folder]);
+        assert!(is_speech_model(&dir));
+        let front = SpeechFront::open(&dir).unwrap();
+        let samples = front.load_audio(&wav).unwrap();
+        let layout = WhisperLayout {
+            page_size: 16,
+            max_batch: 4,
+            max_tokens: 64,
+            max_media: 2,
+        };
+        let (mut model, description) =
+            open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
+        println!("{description}");
+        let texts = transcribe(
+            &mut model,
+            &front,
+            &[samples.clone(), samples],
+            None,
+            Task::Transcribe,
+            SamplingParams::default(),
+        )
+        .unwrap();
+        let want = reference[folder]["a"]["text"].as_str().unwrap();
+        assert_eq!(texts, [want, want], "{folder}");
+    }
+}

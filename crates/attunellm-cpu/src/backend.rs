@@ -5,11 +5,12 @@
 //! size is an error here, never a panic.
 
 use attunellm_core::backend::{
-    check_argmax, check_bias_add, check_bounds, check_conv1d, check_copy, check_delta_rule,
-    check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm, check_gather,
-    check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_lstm_cell, check_matmul,
-    check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
-    check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
+    check_argmax, check_bias_add, check_bounds, check_channel_norm, check_conv1d, check_copy,
+    check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm,
+    check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d, check_indices,
+    check_layer_norm, check_lstm_cell, check_matmul, check_paged_attention,
+    check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
+    check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
@@ -452,6 +453,59 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         check_depthwise_conv2d(x.len(), w.len(), bias.len(), conv, batch, out.len())?;
         conformer::depthwise_conv2d(x, w, bias, conv, batch, out);
+        Ok(())
+    }
+
+    fn channel_norm(
+        &self,
+        x: &Vec<f32>,
+        rows: usize,
+        channels: usize,
+        weight: &Vec<f32>,
+        bias: &Vec<f32>,
+        eps: f32,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_channel_norm(x.len(), rows, channels, weight.len(), bias.len(), out.len())?;
+        let n = rows * channels;
+        conformer::channel_norm(&x[..n], channels, weight, bias, eps, &mut out[..n]);
+        Ok(())
+    }
+
+    fn grouped_conv1d(
+        &self,
+        x: &Vec<f32>,
+        w: &Vec<f32>,
+        bias: &Vec<f32>,
+        rows: usize,
+        channels: usize,
+        groups: usize,
+        kernel: usize,
+        bounds: &HostIndices,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_grouped_conv1d(
+            x.len(),
+            w.len(),
+            bias.len(),
+            rows,
+            channels,
+            groups,
+            kernel,
+            out.len(),
+        )?;
+        check_bounds("grouped_conv1d", bounds.count(), bounds.limit(), rows)?;
+        let n = rows * channels;
+        conformer::grouped_conv1d(
+            &x[..n],
+            w,
+            bias,
+            channels,
+            groups,
+            kernel,
+            bounds.values(),
+            &mut out[..n],
+        );
         Ok(())
     }
 

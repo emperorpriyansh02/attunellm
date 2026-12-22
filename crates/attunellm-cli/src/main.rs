@@ -758,9 +758,9 @@ fn speech_layout(a: &Args) -> WhisperLayout {
 /// Transcribes every `--audio` file; with `--requests N`, N files (cycled)
 /// at once, timed.
 fn transcribe(a: &Args) -> Result<(), EngineError> {
-    use attunellm_cli::speech::{SpeechFront, open_model, transcribe};
+    use attunellm_cli::speech::{SpeechFront, open_model_with_language, transcribe};
     let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
-    let front = SpeechFront::open(&dir)?;
+    let front = SpeechFront::open_with_language(&dir, a.language.as_deref())?;
     if a.print_prompt {
         for path in &a.audio {
             let bytes = std::fs::read(path).map_err(|source| EngineError::Read {
@@ -775,7 +775,13 @@ fn transcribe(a: &Args) -> Result<(), EngineError> {
         }
         return Ok(());
     }
-    let (mut model, description) = open_model(&dir, a.device, a.precision, speech_layout(a))?;
+    let (mut model, description) = open_model_with_language(
+        &dir,
+        a.device,
+        a.precision,
+        speech_layout(a),
+        a.language.as_deref(),
+    )?;
     eprintln!("speech model: {description}");
     let mut audios = Vec::new();
     for path in &a.audio {
@@ -841,15 +847,20 @@ fn transcribe(a: &Args) -> Result<(), EngineError> {
 fn serve_speech(a: &Args) -> Result<(), EngineError> {
     use attunellm_cli::server::speech::{SpeechEngine, router};
     use attunellm_cli::server::{self, EngineThread, LiveEngine};
-    use attunellm_cli::speech::{SpeechFront, open_model};
+    use attunellm_cli::speech::{SpeechFront, open_model_with_language};
     let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
     let fail = |e: String| EngineError::Server(e);
-    let front = std::sync::Arc::new(SpeechFront::open(&dir)?);
+    let front = std::sync::Arc::new(SpeechFront::open_with_language(
+        &dir,
+        a.language.as_deref(),
+    )?);
     let (model_dir, device, precision, layout) =
         (dir.clone(), a.device, a.precision, speech_layout(a));
+    let language = a.language.clone();
     let engine = EngineThread::start(move || {
         let (model, description) =
-            open_model(&model_dir, device, precision, layout).map_err(|e| e.to_string())?;
+            open_model_with_language(&model_dir, device, precision, layout, language.as_deref())
+                .map_err(|e| e.to_string())?;
         Ok(Box::new(SpeechEngine { model, description }) as Box<dyn LiveEngine>)
     })
     .map_err(fail)?;
