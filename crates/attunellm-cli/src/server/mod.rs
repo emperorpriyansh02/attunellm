@@ -12,6 +12,7 @@
 pub mod chat;
 pub mod embeddings;
 pub mod openai;
+pub mod speech;
 pub mod text;
 
 use std::collections::HashMap;

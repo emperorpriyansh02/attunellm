@@ -13,6 +13,7 @@ path = "src/main.rs"
 cuda = ["dep:attunellm-cuda", "attunellm-cuda/cuda"]
 
 [dependencies]
+attunellm-audio.workspace = true
 attunellm-core.workspace = true
 attunellm-cpu.workspace = true
 attunellm-cuda = { workspace = true, optional = true }
@@ -24,7 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 # The OpenAI-compatible HTTP server (`attunellm serve`).
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 futures-util = "0.3"
 minijinja = { version = "2", features = ["loader"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }

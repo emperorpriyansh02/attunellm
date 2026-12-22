@@ -186,7 +186,10 @@ pub struct LogMel {
     pub rate: u32,
     /// Samples in one window (30 s for Whisper); audio is cut or padded to it.
     pub window_samples: usize,
-    filters: Vec<f32>,
+    /// Each mel filter's first FFT bin and its weights from there: the
+    /// triangles' nonzero part, so a frame costs hundreds of multiplies
+    /// instead of bins × mels.
+    filters: Vec<(usize, Vec<f32>)>,
     hann: Vec<f32>,
     fft: Arc<dyn Fft<f32>>,
 }
@@ -222,13 +225,22 @@ impl LogMel {
         let hann = (0..n_fft)
             .map(|n| (0.5 - 0.5 * (2.0 * PI * n as f64 / n_fft as f64).cos()) as f32)
             .collect();
+        let dense = mel_filters(n_bins, n_mels, rate, 0.0, f_max);
+        let filters = (0..n_mels)
+            .map(|m| {
+                let w: Vec<f32> = (0..n_bins).map(|k| dense[k * n_mels + m]).collect();
+                let first = w.iter().position(|&v| v != 0.0).unwrap_or(0);
+                let last = w.iter().rposition(|&v| v != 0.0).map_or(first, |k| k + 1);
+                (first, w[first..last].to_vec())
+            })
+            .collect();
         Self {
             n_mels,
             n_fft,
             hop,
             rate,
             window_samples,
-            filters: mel_filters(n_bins, n_mels, rate, 0.0, f_max),
+            filters,
             hann,
             fft: FftPlanner::new().plan_fft_forward(n_fft),
         }
@@ -310,14 +322,12 @@ impl LogMel {
                 *p = buf[k].norm_sqr();
             }
             let row = &mut out[t * self.n_mels..(t + 1) * self.n_mels];
-            for (k, &p) in power.iter().enumerate() {
-                let f = &self.filters[k * self.n_mels..(k + 1) * self.n_mels];
-                for (r, w) in row.iter_mut().zip(f) {
-                    *r += w * p;
+            for (r, (first, w)) in row.iter_mut().zip(&self.filters) {
+                let mut acc = 0.0f32;
+                for (wk, p) in w.iter().zip(&power[*first..]) {
+                    acc += wk * p;
                 }
-            }
-            for r in row.iter_mut() {
-                *r = r.max(1e-10).log10();
+                *r = acc.max(1e-10).log10();
                 max = max.max(*r);
             }
         }

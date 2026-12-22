@@ -6,10 +6,12 @@ and run by Hugging Face transformers (CPU, float32).
   ../../../attunellm-audio/tests/fixtures/features.safetensors
                                                          WhisperFeatureExtractor's
                                                          log-mel of it: 80 and 128 bins
-  tiny_whisper/                 WhisperForConditionalGeneration (2 + 2 layers, 1 s windows)
+  tiny_whisper/                 WhisperForConditionalGeneration (2 + 2 layers, 1 s windows),
+                                a word-level tokenizer and Whisper's generation settings
   tiny_whisper_ref.safetensors  for two audios: features, encoder output,
                                 teacher-forced logits
-  tiny_whisper_ref.json         the decoder ids, greedy tokens, versions
+  tiny_whisper_ref.json         the decoder ids, greedy tokens, the transcript of all of
+                                speech.wav in 1 s windows, versions
 
 Run with any Python that has torch, transformers and safetensors:
     python make_whisper_fixtures.py
@@ -103,7 +105,40 @@ for key, audio in audios.items():
         ids.append(nxt)
     greedy[key] = ids[len(PROMPT):]
 save_file(out, os.path.join(HERE, "tiny_whisper_ref.safetensors"))
+
+# A tokenizer and Whisper's decoding settings for the tiny model, then the
+# transcript of all of speech.wav as AttuneLLM's CLI makes it: 1 s windows
+# side by side, greedy until <|endoftext|>, special tokens left out, joined.
+from tokenizers import Tokenizer, models, pre_tokenizers
+special = ["<|pad|>", "<|startoftranscript|>", "<|endoftext|>", "<|s3|>", "<|s4|>",
+           "<|en|>", "<|transcribe|>", "<|notimestamps|>"]
+vocab = {t: i for i, t in enumerate(special)}
+vocab.update({f"w{i}": i for i in range(len(special), cfg.vocab_size)})
+tok = Tokenizer(models.WordLevel(vocab, unk_token="<|pad|>"))
+tok.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+tok.add_special_tokens(special)
+tok.save(os.path.join(HERE, "tiny_whisper", "tokenizer.json"))
+generation = {"decoder_start_token_id": 1, "eos_token_id": 2, "pad_token_id": 0,
+              "is_multilingual": True, "lang_to_id": {"<|en|>": 5},
+              "task_to_id": {"transcribe": 6}, "no_timestamps_token_id": 7,
+              "suppress_tokens": [], "begin_suppress_tokens": [], "max_length": 32}
+with open(os.path.join(HERE, "tiny_whisper", "generation_config.json"), "w") as f:
+    json.dump(generation, f, indent=1)
+texts, window_ids = [], []
+for start in range(0, len(speech), rate):
+    x = fe(speech[start:start + rate], sampling_rate=rate, return_tensors="pt").input_features
+    ids = list(PROMPT)
+    while len(ids) < cfg.max_target_positions:
+        nxt = int(model(input_features=x, decoder_input_ids=torch.tensor([ids])).logits[0, -1].argmax())
+        ids.append(nxt)
+        if nxt == 2:
+            break
+    window_ids.append(ids[len(PROMPT):])
+    texts.append(tok.decode(ids[len(PROMPT):], skip_special_tokens=True))
+transcript = "".join(texts).strip()
 with open(os.path.join(HERE, "tiny_whisper_ref.json"), "w") as f:
-    json.dump({"versions": versions, "forced": FORCED, "prompt": PROMPT, "greedy_12": greedy}, f, indent=1)
+    json.dump({"versions": versions, "forced": FORCED, "prompt": PROMPT, "greedy_12": greedy,
+               "windows": window_ids, "transcript": transcript}, f, indent=1)
+print("transcript", repr(transcript), [len(w) for w in window_ids])
 print("greedy", greedy)
 print([n for n, _ in model.named_parameters()][:12])

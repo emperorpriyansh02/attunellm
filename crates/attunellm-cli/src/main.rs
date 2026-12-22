@@ -5,12 +5,15 @@
 //! attunellm bench --model-dir DIR --prompt TEXT [...] --rate R --requests N [options]
 //! attunellm calibrate --model-dir DIR [options]
 //! attunellm serve --model-dir DIR [--host H] [--port P] [options]
+//! attunellm embed --model-dir DIR --prompt TEXT [...]
+//! attunellm transcribe --model-dir DIR --audio FILE [...]
 //! ```
 //!
 //! Generates text from a Hugging Face model folder on the CPU or a CUDA GPU,
 //! for one prompt or many served together; runs a load test with requests
 //! arriving over time (`bench`); or measures the device's step time against
-//! the batch size (`calibrate`); or serves the OpenAI API over HTTP (`serve`).
+//! the batch size (`calibrate`); or serves the OpenAI API over HTTP (`serve`):
+//! text, embeddings (`embed`) or speech (`transcribe`), by the model.
 
 use std::process::ExitCode;
 
@@ -19,6 +22,7 @@ use attunellm_cli::{
     PrecisionChoice,
 };
 use attunellm_core::{Percentiles, Policy, SamplingParams};
+use attunellm_model::{Task, WhisperLayout};
 
 const USAGE: &str = "\
 usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
@@ -28,11 +32,18 @@ usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
        attunellm serve --model-dir DIR [--host H] [--port P] [options]
        attunellm profile --model-dir DIR --device cuda [--max-batch B] [--context C] [--steps N]
        attunellm embed --model-dir DIR --prompt TEXT [--prompt TEXT ...] [--requests N] [--json]
+       attunellm transcribe --model-dir DIR --audio FILE [--audio FILE ...] [--language L]
+                            [--task transcribe|translate] [--requests N] [--json]
 
 An embedding model (BERT, XLM-RoBERTa such as bge-m3, NomicBERT, or any folder
 with sentence-transformers' modules.json such as Qwen3-Embedding) is served
 on /v1/embeddings by `serve`; `embed` prints its vectors' cosine similarities,
 and with --requests N times N inputs (the prompts, cycled).
+
+A speech model (Whisper: any size, .en, large-v3, turbo, distil-whisper) is
+served on /v1/audio/transcriptions and /v1/audio/translations by `serve`;
+`transcribe` prints each file's text (WAV, FLAC, MP3 or Ogg; longer than 30 s
+is cut into 30 s windows), and with --requests N times N files (cycled).
 
 options:
   --device cpu|cuda      where the model runs (default cpu)
@@ -69,7 +80,11 @@ options:
   --steps N              calibrate: steps timed per batch size (default 16)
   --host H               serve: the address to listen on (default 127.0.0.1)
   --port P               serve: the port (default 8000)
-  --served-model-name M  serve: the name clients use as `model` (default: the folder's name)";
+  --served-model-name M  serve: the name clients use as `model` (default: the folder's name)
+  --audio FILE           transcribe: an audio file (repeatable)
+  --language L           speech: the language spoken, as a code such as en or hi (default en)
+  --task T               speech: transcribe (the default) or translate (into English)
+  --max-media N          speech: audio windows the encoder reads in one step (default 4)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
@@ -80,6 +95,7 @@ enum Command {
     Serve,
     Profile,
     Embed,
+    Transcribe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,6 +136,10 @@ struct Args {
     host: String,
     port: u16,
     served_name: Option<String>,
+    audio: Vec<String>,
+    language: Option<String>,
+    task: Task,
+    max_media: usize,
 }
 
 /// Sequences in one step for serve and bench when `--max-batch` is not given:
@@ -171,6 +191,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         host: "127.0.0.1".to_string(),
         port: 8000,
         served_name: None,
+        audio: Vec::new(),
+        language: None,
+        task: Task::Transcribe,
+        max_media: 4,
     };
     let mut first = true;
     while let Some(arg) = args.next() {
@@ -182,6 +206,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "serve" if first => a.command = Command::Serve,
             "profile" if first => a.command = Command::Profile,
             "embed" if first => a.command = Command::Embed,
+            "transcribe" if first => a.command = Command::Transcribe,
+            "--audio" => a.audio.push(args.next().ok_or("--audio needs a file")?),
+            "--language" => a.language = Some(args.next().ok_or("--language needs a code")?),
+            "--task" => {
+                a.task = match args.next().as_deref() {
+                    Some("transcribe") => Task::Transcribe,
+                    Some("translate") => Task::Translate,
+                    _ => return Err("--task needs transcribe or translate".to_string()),
+                }
+            }
+            "--max-media" => a.max_media = number(&arg, args.next())?,
             "--host" => a.host = args.next().ok_or("--host needs an address")?,
             "--port" => {
                 a.port = args
@@ -265,6 +300,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     // serve and profile need none: prompts come over HTTP, or are made up.
     if needs_prompts && a.prompts.is_empty() {
         return Err("give at least one --prompt".to_string());
+    }
+    if a.command == Command::Transcribe && a.audio.is_empty() {
+        return Err("give at least one --audio file".to_string());
     }
     Ok(a)
 }
@@ -697,11 +735,141 @@ fn serve_embeddings(a: &Args) -> Result<(), EngineError> {
     result.map_err(|e| fail(e.to_string()))
 }
 
+/// A speech model's sizes from the options: `--max-batch` sequences (256
+/// unless given; fewer if the device has no room), `--max-tokens` decoder
+/// tokens and `--max-media` windows a step.
+fn speech_layout(a: &Args) -> WhisperLayout {
+    let max_batch = match a.max_batch {
+        Some(BatchChoice::Fixed(n)) => n,
+        _ => DEFAULT_BATCH,
+    };
+    WhisperLayout {
+        page_size: a.page_size,
+        max_batch,
+        max_tokens: a.max_tokens.max(max_batch),
+        max_media: a.max_media,
+    }
+}
+
+/// Transcribes every `--audio` file; with `--requests N`, N files (cycled)
+/// at once, timed.
+fn transcribe(a: &Args) -> Result<(), EngineError> {
+    use attunellm_cli::speech::{SpeechFront, open_model, transcribe};
+    let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
+    let front = SpeechFront::open(&dir)?;
+    let (mut model, description) = open_model(&dir, a.device, a.precision, speech_layout(a))?;
+    eprintln!("speech model: {description}");
+    let mut audios = Vec::new();
+    for path in &a.audio {
+        let bytes = std::fs::read(path).map_err(|source| EngineError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        audios.push(front.load_audio(&bytes)?);
+    }
+    let names: Vec<&String> = if a.requests_given {
+        a.audio.iter().cycle().take(a.requests).collect()
+    } else {
+        a.audio.iter().collect()
+    };
+    let inputs: Vec<Vec<f32>> = if a.requests_given {
+        audios.iter().cycle().take(a.requests).cloned().collect()
+    } else {
+        audios
+    };
+    let language = a.language.as_deref();
+    if a.requests_given {
+        // Warm up on the first file.
+        transcribe(
+            model.as_mut(),
+            &front,
+            &inputs[..1],
+            language,
+            a.task,
+            a.sampling,
+        )?;
+    }
+    let start = std::time::Instant::now();
+    let texts = transcribe(
+        model.as_mut(),
+        &front,
+        &inputs,
+        language,
+        a.task,
+        a.sampling,
+    )?;
+    let wall = start.elapsed().as_secs_f64();
+    let seconds: f64 = inputs.iter().map(|s| front.seconds(s)).sum();
+    for (name, text) in names.iter().zip(&texts) {
+        if a.json {
+            println!("{}", serde_json::json!({"file": name, "text": text}));
+        } else {
+            println!("{name}: {text}");
+        }
+    }
+    let summary = format!(
+        "{} files, {seconds:.1} s of audio in {wall:.3} s: {:.1}x real time, {:.2} files/s",
+        inputs.len(),
+        seconds / wall,
+        inputs.len() as f64 / wall
+    );
+    if a.json {
+        println!(
+            "{}",
+            serde_json::json!({"files": inputs.len(), "audio_seconds": seconds,
+                "wall_seconds": wall, "real_time_factor": seconds / wall,
+                "files_per_second": inputs.len() as f64 / wall})
+        );
+    } else {
+        eprintln!("{summary}");
+    }
+    Ok(())
+}
+
+/// Serves the audio routes for a speech model until Ctrl-C.
+fn serve_speech(a: &Args) -> Result<(), EngineError> {
+    use attunellm_cli::server::speech::{SpeechEngine, router};
+    use attunellm_cli::server::{self, EngineThread, LiveEngine};
+    use attunellm_cli::speech::{SpeechFront, open_model};
+    let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
+    let fail = |e: String| EngineError::Server(e);
+    let front = std::sync::Arc::new(SpeechFront::open(&dir)?);
+    let (model_dir, device, precision, layout) =
+        (dir.clone(), a.device, a.precision, speech_layout(a));
+    let engine = EngineThread::start(move || {
+        let (model, description) =
+            open_model(&model_dir, device, precision, layout).map_err(|e| e.to_string())?;
+        Ok(Box::new(SpeechEngine { model, description }) as Box<dyn LiveEngine>)
+    })
+    .map_err(fail)?;
+    let name = a.served_name.clone().unwrap_or_else(|| {
+        dir.file_name()
+            .map_or("model".to_string(), |n| n.to_string_lossy().into_owned())
+    });
+    eprintln!("speech model: {}", engine.facts.description);
+    eprintln!("serving `{name}` on /v1/audio/transcriptions and /v1/audio/translations");
+    let routes = router(name, front, &engine);
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(e.to_string()))?;
+    let result = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((a.host.as_str(), a.port)).await?;
+        eprintln!("listening on http://{}", listener.local_addr()?);
+        server::run(listener, routes, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+    });
+    engine.stop();
+    result.map_err(|e| fail(e.to_string()))
+}
+
 fn serve(a: &Args) -> Result<(), EngineError> {
     use attunellm_cli::server::{self, EngineThread, LiveEngine, Served};
     let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
     if attunellm_cli::embed::is_embedding_model(&dir) {
         return serve_embeddings(a);
+    }
+    if attunellm_cli::speech::is_speech_model(&dir) {
+        return serve_speech(a);
     }
     let fail = |e: String| EngineError::Server(e);
     let args = a.clone();
@@ -768,6 +936,7 @@ fn main() -> ExitCode {
         Command::Serve => serve(&a),
         Command::Profile => profile(&a),
         Command::Embed => embed(&a),
+        Command::Transcribe => transcribe(&a),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

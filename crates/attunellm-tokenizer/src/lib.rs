@@ -23,6 +23,16 @@ impl HfTokenizer {
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.inner.token_to_id(token)
     }
+
+    /// The text of `ids` without the special tokens (a transcript without
+    /// Whisper's task and end tokens).
+    pub fn decode_text(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        let mut options = DecodeOptions::default();
+        options.skip_special_tokens = true;
+        self.inner
+            .decode(ids, &options)
+            .map_err(|e| TokenizerError(e.to_string()))
+    }
 }
 
 impl TextTokenizer for HfTokenizer {
@@ -114,6 +124,17 @@ mod tests {
         let tok = HfTokenizer::from_file(fixture("tiny_tokenizer.json")).unwrap();
         assert_eq!(tok.token_id("<|endoftext|>"), Some(0));
         assert_eq!(tok.token_id("not a token"), None);
+    }
+
+    #[test]
+    fn decode_text_leaves_special_tokens_out() {
+        let tok = HfTokenizer::from_file(fixture("tiny_tokenizer.json")).unwrap();
+        let eos = tok.token_id("<|endoftext|>").unwrap();
+        let mut ids = tok.encode("hello").unwrap();
+        let plain = tok.decode_text(&ids).unwrap();
+        ids.push(eos);
+        assert!(tok.decode(&ids).unwrap().ends_with("<|endoftext|>"));
+        assert_eq!(tok.decode_text(&ids).unwrap(), plain);
     }
 
     #[test]

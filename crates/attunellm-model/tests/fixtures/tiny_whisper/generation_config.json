@@ -1,11 +1,16 @@
 {
-  "_from_model_config": true,
-  "bos_token_id": 1,
-  "decoder_start_token_id": 1,
-  "eos_token_id": 2,
-  "output_attentions": false,
-  "output_hidden_states": false,
-  "pad_token_id": 0,
-  "transformers_version": "5.27.1",
-  "use_cache": true
+ "decoder_start_token_id": 1,
+ "eos_token_id": 2,
+ "pad_token_id": 0,
+ "is_multilingual": true,
+ "lang_to_id": {
+  "<|en|>": 5
+ },
+ "task_to_id": {
+  "transcribe": 6
+ },
+ "no_timestamps_token_id": 7,
+ "suppress_tokens": [],
+ "begin_suppress_tokens": [],
+ "max_length": 32
 }
