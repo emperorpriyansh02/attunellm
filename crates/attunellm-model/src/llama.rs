@@ -28,8 +28,8 @@ use std::collections::HashMap;
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
-    GenerateError, LanguageModel, PagedAttention, Precision, QkvLayout, QkvPrep, SPAN, SeqChunk,
-    WeightSource, attention_tiles,
+    EmbedSpec, EmbeddingModel, GenerateError, LanguageModel, PagedAttention, Pooling, Precision,
+    QkvLayout, QkvPrep, SPAN, SeqChunk, WeightSource, attention_tiles, pool,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -139,6 +139,9 @@ struct HostSteps {
     last_rows: Vec<u32>,
     tiles: Vec<u32>,
     spans: Vec<u32>,
+    /// Every row's final hidden state, and the pooled vectors (embeddings).
+    hidden: Vec<f32>,
+    embedded: Vec<f32>,
     /// Which state slots this step's chunks use (recurrent models).
     slot_used: Vec<bool>,
     next: Vec<u32>,
@@ -205,6 +208,8 @@ pub struct Llama<B: Backend> {
     solo: Solo,
     /// Whether decode steps are recorded and replayed as graphs.
     use_graphs: bool,
+    /// How `embed` turns hidden states into a vector.
+    embed_spec: EmbedSpec,
     graphs: HashMap<GraphKey, Recording<B::Graph>>,
 }
 
@@ -441,6 +446,10 @@ impl<B: Backend> Llama<B> {
             max_context,
             max_pages,
             use_graphs: true,
+            embed_spec: EmbedSpec {
+                pooling: Pooling::LastToken,
+                normalize: true,
+            },
             graphs: HashMap::new(),
             precision,
             config,
@@ -646,6 +655,26 @@ impl<B: Backend> Llama<B> {
     /// Every kernel of one step over `rows` prepared rows, of which `outs`
     /// go on to the logits.
     fn compute(&mut self, n: usize, outs: usize, attn: &PagedAttention) -> Result<(), ModelError> {
+        self.layers(n, attn)?;
+        let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
+        let b = &self.backend;
+        // Only each chunk's last token goes on to the logits.
+        b.gather_rows(&self.x, d, &self.last_rows, &mut self.last)?;
+        b.rms_norm(
+            &self.last,
+            &self.weights.final_norm,
+            eps,
+            outs,
+            &mut self.last_normed,
+        )?;
+        let output = self.weights.output.as_ref().unwrap_or(&self.weights.embed);
+        b.matmul(output, &self.last_normed, outs, d, &mut self.logits)?;
+        Ok(())
+    }
+
+    /// The embedding lookup and every layer over `n` prepared rows: the
+    /// residual stream ends in `x`, before the final norm.
+    fn layers(&mut self, n: usize, attn: &PagedAttention) -> Result<(), ModelError> {
         let c = &self.config;
         let (d, ff, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
         let (eps, theta) = (c.rms_norm_eps, c.rope_theta);
@@ -785,18 +814,31 @@ impl<B: Backend> Llama<B> {
                 None => b.add_in_place(&mut self.x, &self.proj, n * d)?,
             }
         }
-        // Only each chunk's last token goes on to the logits.
-        b.gather_rows(&self.x, d, &self.last_rows, &mut self.last)?;
-        b.rms_norm(
-            &self.last,
-            &self.weights.final_norm,
-            eps,
-            outs,
-            &mut self.last_normed,
-        )?;
-        let output = self.weights.output.as_ref().unwrap_or(&self.weights.embed);
-        b.matmul(output, &self.last_normed, outs, d, &mut self.logits)?;
         Ok(())
+    }
+
+    /// Every token's hidden state after the final norm, for `chunks` (each a
+    /// whole input from position 0): an embedding model's last hidden state.
+    pub fn hidden_rows(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], ModelError> {
+        let rows = self.prepare(chunks)?;
+        let attn = self.fit_kernel(self.plan.kernel_for(rows, false), rows)?;
+        self.layers(rows, &attn)?;
+        let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
+        self.backend
+            .rms_norm(&self.x, &self.weights.final_norm, eps, rows, &mut self.xb)?;
+        self.host.hidden.resize(rows * d, 0.0);
+        self.backend.download(&self.xb, &mut self.host.hidden)?;
+        Ok(&self.host.hidden)
+    }
+
+    /// How `embed` pools and scales its vectors (last token, unit length by
+    /// default).
+    pub fn set_embed_spec(&mut self, spec: EmbedSpec) {
+        self.embed_spec = spec;
+    }
+
+    pub fn embed_spec(&self) -> EmbedSpec {
+        self.embed_spec
     }
 
     /// The attention for a step of `rows` rows: the planned kernel if it can
@@ -988,6 +1030,71 @@ impl<B: Backend> LanguageModel for Llama<B> {
 
     fn forward(&mut self, token: u32, pos: usize) -> Result<&[f32], GenerateError> {
         Ok(Llama::forward(self, token, pos)?)
+    }
+}
+
+/// A decoder as an embedding model (Qwen3-Embedding, gte-Qwen2): each
+/// input runs whole from position 0, in a slot and pages of its own.
+impl<B: Backend> EmbeddingModel for Llama<B> {
+    fn dim(&self) -> usize {
+        self.config.hidden_size
+    }
+
+    fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    fn max_context(&self) -> usize {
+        self.max_context
+    }
+
+    fn embed(&mut self, inputs: &[&[u32]]) -> Result<&[f32], GenerateError> {
+        let ps = self.cache.page_size();
+        let mut pages = Vec::with_capacity(inputs.len());
+        let mut next = 0u32;
+        for input in inputs {
+            let n = input.len().div_ceil(ps) as u32;
+            pages.push((next..next + n).collect::<Vec<u32>>());
+            next += n;
+        }
+        if next as usize > self.cache.pages() {
+            return Err(GenerateError::Model(format!(
+                "{} KV pages for one call, the cache has {}",
+                next,
+                self.cache.pages()
+            )));
+        }
+        let chunks: Vec<SeqChunk<'_>> = inputs
+            .iter()
+            .zip(&pages)
+            .enumerate()
+            .map(|(slot, (tokens, pages))| SeqChunk {
+                tokens,
+                pos: 0,
+                pages,
+                slot,
+            })
+            .collect();
+        self.hidden_rows(&chunks)?;
+        let d = self.config.hidden_size;
+        let spec = self.embed_spec;
+        let h = &mut self.host;
+        h.embedded.resize(inputs.len() * d, 0.0);
+        let mut first = 0;
+        for (input, out) in inputs.iter().zip(h.embedded.chunks_exact_mut(d)) {
+            pool(
+                &h.hidden[first * d..(first + input.len()) * d],
+                d,
+                spec,
+                out,
+            );
+            first += input.len();
+        }
+        Ok(&self.host.embedded)
     }
 }
 

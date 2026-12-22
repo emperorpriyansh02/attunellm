@@ -57,3 +57,34 @@ mod tests {
         assert_eq!(x, [11.0, 22.0, 33.0]);
     }
 }
+
+/// LayerNorm of one row: `(x - mean) / √(var + eps) · weight + bias`, with
+/// the population variance, as PyTorch's `nn.LayerNorm`.
+pub fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], eps: f32, out: &mut [f32]) {
+    assert!(
+        x.len() == weight.len() && x.len() == bias.len() && x.len() == out.len(),
+        "layer_norm: lengths differ"
+    );
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let inv = 1.0 / (var + eps).sqrt();
+    for (((o, v), w), b) in out.iter_mut().zip(x).zip(weight).zip(bias) {
+        *o = (v - mean) * inv * w + b;
+    }
+}
+
+#[cfg(test)]
+mod layer_norm_tests {
+    use super::*;
+
+    #[test]
+    fn layer_norm_centres_scales_and_shifts() {
+        let mut out = [0.0; 4];
+        layer_norm(&[1.0, 2.0, 3.0, 4.0], &[1.0; 4], &[0.5; 4], 0.0, &mut out);
+        // mean 2.5, variance 1.25
+        let inv = 1.0 / 1.25f32.sqrt();
+        assert!((out[0] - (-1.5 * inv + 0.5)).abs() < 1e-6);
+        assert!((out[3] - (1.5 * inv + 0.5)).abs() < 1e-6);
+    }
+}

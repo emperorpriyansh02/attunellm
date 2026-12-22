@@ -5,18 +5,19 @@
 //! size is an error here, never a panic.
 
 use attunellm_core::backend::{
-    check_argmax, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm, check_gather,
-    check_indices, check_matmul, check_paged_attention, check_rope, check_rope_write_kv,
-    check_rows, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
+    check_argmax, check_bias_add, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm,
+    check_gather, check_indices, check_layer_norm, check_matmul, check_paged_attention, check_rope,
+    check_rope_write_kv, check_rows, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeltaNet, DeviceIndices, Dtype, HostIndices,
     PagedAttention, QkvLayout, QkvPrep, round_to_f16,
 };
 
+use crate::activation::gelu;
 use crate::batch;
 use crate::deltanet;
-use crate::norm::rms_norm;
+use crate::norm::{layer_norm, rms_norm};
 use crate::rope::rope_partial;
 use crate::{add_in_place, silu_mul};
 
@@ -260,6 +261,72 @@ impl Backend for CpuBackend {
         {
             silu_mul(&gu[..ff], &gu[ff..], o);
         }
+        Ok(())
+    }
+
+    fn layer_norm(
+        &self,
+        x: &Vec<f32>,
+        weight: &Vec<f32>,
+        bias: &Vec<f32>,
+        eps: f32,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_layer_norm(
+            "layer_norm",
+            x.len(),
+            weight.len(),
+            bias.len(),
+            rows,
+            out.len(),
+        )?;
+        let d = weight.len();
+        for (xr, o) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)).take(rows) {
+            layer_norm(xr, weight, bias, eps, o);
+        }
+        Ok(())
+    }
+
+    fn add_layer_norm(
+        &self,
+        x: &mut Vec<f32>,
+        y: &Vec<f32>,
+        weight: &Vec<f32>,
+        bias: &Vec<f32>,
+        eps: f32,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        check_layer_norm(
+            "add_layer_norm",
+            x.len(),
+            weight.len(),
+            bias.len(),
+            rows,
+            y.len(),
+        )?;
+        let d = weight.len();
+        let mut sum = vec![0.0; d];
+        for (xr, yr) in x.chunks_exact_mut(d).zip(y.chunks_exact(d)).take(rows) {
+            for ((s, a), b) in sum.iter_mut().zip(xr.iter()).zip(yr) {
+                *s = a + b;
+            }
+            layer_norm(&sum, weight, bias, eps, xr);
+        }
+        Ok(())
+    }
+
+    fn bias_add(&self, x: &mut Vec<f32>, bias: &Vec<f32>, rows: usize) -> Result<(), BackendError> {
+        check_bias_add(x.len(), bias.len(), rows)?;
+        for row in x.chunks_exact_mut(bias.len()).take(rows) {
+            add_in_place(row, bias);
+        }
+        Ok(())
+    }
+
+    fn gelu(&self, x: &mut Vec<f32>, n: usize, tanh: bool) -> Result<(), BackendError> {
+        check_rows("gelu", 1, n, &[x.len()])?;
+        gelu(&mut x[..n], tanh);
         Ok(())
     }
 

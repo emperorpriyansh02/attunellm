@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod batch;
 pub mod calibrate;
+pub mod embed;
 pub mod generate;
 pub mod half;
 pub mod kv;
@@ -26,6 +27,7 @@ pub use backend::{
 };
 pub use batch::{BatchLanguageModel, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
+pub use embed::{EmbedSpec, EmbeddingModel, Pooling, cosine, embed_all, normalize, pool};
 pub use generate::{GenerateError, LanguageModel, argmax, generate};
 pub use half::{Dtype, Precision, f16_to_f32, f32_to_f16, round_to_f16};
 pub use kv::{PagePool, PageSource, SeqPages};

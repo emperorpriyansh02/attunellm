@@ -708,6 +708,64 @@ pub trait Backend {
         })
     }
 
+    /// LayerNorm (mean and variance, then `weight` and `bias`) of each of the
+    /// first `rows` rows of `x`, each `weight.len()` long.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm(
+        &self,
+        _x: &Self::Buffer,
+        _weight: &Self::Buffer,
+        _bias: &Self::Buffer,
+        _eps: f32,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "layer_norm",
+            detail: "this backend has no LayerNorm".to_string(),
+        })
+    }
+
+    /// A post-norm residual (BERT): `x = LayerNorm(x + y)` on the first
+    /// `rows` rows, in place.
+    fn add_layer_norm(
+        &self,
+        _x: &mut Self::Buffer,
+        _y: &Self::Buffer,
+        _weight: &Self::Buffer,
+        _bias: &Self::Buffer,
+        _eps: f32,
+        _rows: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "add_layer_norm",
+            detail: "this backend has no LayerNorm".to_string(),
+        })
+    }
+
+    /// Adds `bias` to each of the first `rows` rows of `x` (each
+    /// `bias.len()` long).
+    fn bias_add(
+        &self,
+        _x: &mut Self::Buffer,
+        _bias: &Self::Buffer,
+        _rows: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "bias_add",
+            detail: "this backend has no bias add".to_string(),
+        })
+    }
+
+    /// GELU of the first `n` values, in place: the exact one with erf, or
+    /// the tanh approximation (`gelu_new`, `gelu_pytorch_tanh`).
+    fn gelu(&self, _x: &mut Self::Buffer, _n: usize, _tanh: bool) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "gelu",
+            detail: "this backend has no GELU".to_string(),
+        })
+    }
+
     /// `x[i] *= sigmoid(gate[i])` for the first `n` values: the output gate
     /// of Qwen3.5's attention.
     fn sigmoid_mul(
@@ -1016,6 +1074,30 @@ pub fn check_swiglu(
 ) -> Result<(), BackendError> {
     check_rows("swiglu", rows, product("swiglu", 2, ff)?, &[gate_up])?;
     check_rows("swiglu", rows, ff, &[out])
+}
+
+/// LayerNorm sizes: `x` and `out` hold `rows` rows of the weight's length,
+/// and the bias is as long as the weight.
+pub fn check_layer_norm(
+    op: &'static str,
+    x: usize,
+    weight: usize,
+    bias: usize,
+    rows: usize,
+    out: usize,
+) -> Result<(), BackendError> {
+    if weight == 0 || bias != weight {
+        return Err(shape(op, format!("weight of {weight} and bias of {bias}")));
+    }
+    check_rows(op, rows, weight, &[x, out])
+}
+
+/// `x` holds `rows` rows of the bias's length.
+pub fn check_bias_add(x: usize, bias: usize, rows: usize) -> Result<(), BackendError> {
+    if bias == 0 {
+        return Err(shape("bias_add", "an empty bias".to_string()));
+    }
+    check_rows("bias_add", rows, bias, &[x])
 }
 
 /// `x` and `gate` hold `n` values each.
