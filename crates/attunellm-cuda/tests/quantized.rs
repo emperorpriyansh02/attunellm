@@ -77,7 +77,15 @@ fn decoder<B: Backend>(backend: B, name: &str, precision: Precision) -> Llama<B>
 fn every_decoder_with_quantized_weights_matches_the_cpu() {
     let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 90).collect();
     let pages: Vec<u32> = (16..26).collect();
-    for name in ["llama", "qwen2", "qwen3", "qwen35", "gemma3"] {
+    for name in [
+        "llama",
+        "qwen2",
+        "qwen3",
+        "qwen35",
+        "gemma3",
+        "mistral",
+        "ministral3",
+    ] {
         for precision in quantized() {
             let (mut g, mut c) = (
                 decoder(gpu(), name, precision),
