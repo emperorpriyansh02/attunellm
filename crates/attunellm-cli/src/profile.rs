@@ -174,6 +174,7 @@ fn decode(
                 pages: s.pages(),
                 slot,
                 media: None,
+                prompt_len: 0,
             }])?;
         }
     }
@@ -195,6 +196,7 @@ fn decode(
                 pages: s.pages(),
                 slot,
                 media: None,
+                prompt_len: 0,
             })
             .collect();
         let start = Instant::now();

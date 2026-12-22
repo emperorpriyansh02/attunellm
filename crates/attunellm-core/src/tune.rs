@@ -152,6 +152,7 @@ fn fill(
             pages: pages.pages(),
             slot,
             media: None,
+            prompt_len: 0,
         }])?;
     }
     Ok(())
@@ -188,6 +189,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             pages: pages_b.pages(),
             slot: 0,
             media: None,
+            prompt_len: 0,
         },
         SeqChunk {
             tokens: &a_tokens,
@@ -195,6 +197,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             pages: pages_a.pages(),
             slot: 1,
             media: None,
+            prompt_len: 0,
         },
         SeqChunk {
             tokens: &c_token,
@@ -202,6 +205,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             pages: pages_c.pages(),
             slot: 2,
             media: None,
+            prompt_len: 0,
         },
     ];
     let n = chunks.len().min(model.max_batch());
@@ -340,6 +344,7 @@ pub fn tune_attention(
                         pages: p.pages(),
                         slot,
                         media: None,
+                        prompt_len: 0,
                     })
                     .collect();
                 m.step(&batch).map(|_| ())
@@ -368,6 +373,7 @@ pub fn tune_attention(
                 pages: pages.pages(),
                 slot: 0,
                 media: None,
+                prompt_len: 0,
             }])
             .map(|_| ())
         });

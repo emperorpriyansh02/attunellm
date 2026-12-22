@@ -193,6 +193,7 @@ fn a_batch_gives_each_sequence_its_own_logits() {
                 pages: pages[s],
                 slot: s,
                 media: None,
+                prompt_len: 0,
             })
             .collect();
         let logits = model.step_logits(&batch).unwrap();
@@ -219,6 +220,7 @@ fn a_greedy_step_returns_each_sequences_best_token() {
                 pages: p,
                 slot,
                 media: None,
+                prompt_len: 0,
             })
             .collect();
         next = model.step(&batch).unwrap().to_vec();
@@ -263,6 +265,7 @@ fn a_prompt_read_in_chunks_gives_the_logits_of_one_token_at_a_time() {
             pages,
             slot: 0,
             media: None,
+            prompt_len: 0,
         }])
         .unwrap();
     assert!(max_difference(whole, expected(7)) < TOLERANCE);
@@ -276,6 +279,7 @@ fn a_prompt_read_in_chunks_gives_the_logits_of_one_token_at_a_time() {
                 pages,
                 slot: 0,
                 media: None,
+                prompt_len: 0,
             }])
             .unwrap();
         let diff = max_difference(logits, expected(end - 1));
@@ -299,6 +303,7 @@ fn a_prompt_chunk_and_a_generating_sequence_share_a_step() {
             pages: pages_a,
             slot: 0,
             media: None,
+            prompt_len: 0,
         }])
         .unwrap();
     let logits = model
@@ -309,6 +314,7 @@ fn a_prompt_chunk_and_a_generating_sequence_share_a_step() {
                 pages: pages_a,
                 slot: 0,
                 media: None,
+                prompt_len: 0,
             },
             SeqChunk {
                 tokens: b,
@@ -316,6 +322,7 @@ fn a_prompt_chunk_and_a_generating_sequence_share_a_step() {
                 pages: pages_b,
                 slot: 1,
                 media: None,
+                prompt_len: 0,
             },
         ])
         .unwrap();
@@ -338,6 +345,7 @@ fn a_step_checks_its_chunks() {
         pages,
         slot: 0,
         media: None,
+        prompt_len: 0,
     };
     assert!(matches!(model.step(&[]), Err(ModelError::Batch(_))));
     let three = [chunk(&[1], 0, &[0]); 3];
@@ -501,6 +509,7 @@ fn a_step_too_big_for_the_planned_kernels_scratch_falls_back() {
             pages: pg,
             slot,
             media: None,
+            prompt_len: 0,
         })
         .collect();
     let mut planned = tiny_with(layout);

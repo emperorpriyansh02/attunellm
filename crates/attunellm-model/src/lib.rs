@@ -1,5 +1,6 @@
-//! Model architectures for AttuneLLM. Slice 3 has one: Llama (SmolLM2,
-//! Llama 2 and 3, Qwen2-style models without biases share this layout).
+//! Model architectures for AttuneLLM: Llama-style decoders (SmolLM2, Llama,
+//! Qwen2, Qwen3, Qwen3.5), encoders for embeddings (BERT, XLM-R, NomicBERT)
+//! and Whisper for speech.
 //!
 //! A model reads its config, loads its weights through the core's
 //! `WeightSource` port, and implements the core's `LanguageModel` port.
@@ -12,6 +13,7 @@ pub mod encoder;
 pub mod error;
 pub mod llama;
 pub mod weights;
+pub mod whisper;
 
 pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
 pub use config::{Architecture, LayerKind, LlamaConfig};
@@ -19,3 +21,4 @@ pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeight
 pub use error::ModelError;
 pub use llama::{Llama, SCRATCH_ROWS};
 pub use weights::{AttentionWeights, LayerWeights, LinearWeights, LlamaWeights, Mixer, TensorKind};
+pub use whisper::{Task, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout, WhisperWeights};

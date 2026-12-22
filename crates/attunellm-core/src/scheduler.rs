@@ -385,9 +385,15 @@ impl Scheduler {
     /// Starts a joining sequence from the longest run of cached pages its
     /// tokens begin with. At least one token is left to compute: the model
     /// must see a token to give the next one.
+    /// A sequence with media takes nothing: its keys and values depend on
+    /// the media, which the cache's token keys do not hold.
     fn attach_prefix(&mut self, s: &mut Sequence) {
         let ps = self.config.page_size;
-        let whole = (s.tokens.len() - 1) / ps * ps;
+        let whole = if s.media.is_some() {
+            0
+        } else {
+            (s.tokens.len() - 1) / ps * ps
+        };
         for page in self.cache.lookup(&s.tokens[..whole]) {
             s.pages.adopt(page);
         }
@@ -402,6 +408,9 @@ impl Scheduler {
     fn cache_full_pages(&mut self, i: usize) {
         let ps = self.config.page_size;
         let s = &mut self.running[i];
+        if s.media.is_some() {
+            return; // its pages depend on its media (see attach_prefix)
+        }
         while (s.cached + 1) * ps <= s.computed {
             let j = s.cached;
             let after = j.checked_sub(1).map(|k| s.pages.pages()[k]);
@@ -448,6 +457,7 @@ impl Scheduler {
                     } else {
                         None
                     },
+                    prompt_len: s.prompt_len,
                 }
             })
             .collect();
@@ -684,6 +694,53 @@ mod tests {
         let out = run_all(&mut s, &mut m, 2);
         assert_eq!(out[0].0, vec![4, 5, 6]);
         assert_eq!(out[1].0, vec![42, 43]);
+    }
+
+    fn with_media(id: usize, prompt: Vec<u32>, max_new: usize, frames: usize) -> Request {
+        Request {
+            media: Some(Arc::new(Media {
+                features: vec![0.5; frames * 2],
+                frames,
+                bins: 2,
+            })),
+            ..request(id, prompt, max_new)
+        }
+    }
+
+    #[test]
+    fn media_comes_with_the_first_chunk_only_and_nothing_is_cached() {
+        // The same 10-token prompt twice, each time with its media: the
+        // second computes everything again, because cached pages would hold
+        // keys and values made from the first one's media.
+        let mut m = Counter::new(2, 16);
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        let prompt: Vec<u32> = (0..10).collect();
+        for _ in 0..2 {
+            let fed = m.fed;
+            m.media_steps.clear();
+            s.submit(with_media(0, prompt.clone(), 3, 7)).unwrap();
+            let out = run_all_cached(&mut s, &mut m, 1);
+            assert_eq!(out[0], (vec![10, 11, 12], 0, 0));
+            assert_eq!(m.fed - fed, 12);
+            let with: Vec<_> = m.media_steps.iter().flatten().collect();
+            assert_eq!(with, [&(0, 10, 7)]);
+        }
+    }
+
+    #[test]
+    fn at_most_max_media_sequences_with_media_join_a_step() {
+        let mut m = Counter::new(4, 64);
+        m.max_media = 1;
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        for id in 0..3 {
+            s.submit(with_media(id, vec![id as u32 * 10], 2, 3))
+                .unwrap();
+        }
+        s.submit(request(3, vec![90], 2)).unwrap();
+        let out = run_all_cached(&mut s, &mut m, 4);
+        assert_eq!(out[2].0, vec![21, 22]);
+        assert!(m.media_steps.iter().all(|step| step.len() <= 1));
+        assert_eq!(m.media_steps.iter().flatten().count(), 3);
     }
 
     #[test]

@@ -22,8 +22,8 @@ pub mod tune;
 pub mod weights;
 
 pub use backend::{
-    AttentionKernel, Backend, BackendError, DeltaNet, DeviceBuffer, DeviceIndices, HostIndices,
-    PagedAttention, QkvLayout, QkvPrep, SPAN, attention_tiles,
+    AttentionKernel, Backend, BackendError, Conv1d, DeltaNet, DeviceBuffer, DeviceIndices,
+    HostIndices, PagedAttention, QkvLayout, QkvPrep, SPAN, attention_tiles,
 };
 pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};

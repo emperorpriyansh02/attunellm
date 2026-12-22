@@ -1,0 +1,223 @@
+//! Speech models on the GPU: im2col and write against the CPU, then the tiny
+//! Whisper (attunellm-model's make_whisper_fixtures.py) against transformers.
+//!
+//! Needs a CUDA GPU: `cargo test -p attunellm-cuda --features cuda -- --ignored`
+
+#![cfg(feature = "cuda")]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use attunellm_core::{
+    Backend, Conv1d, Dtype, Event, Media, Precision, Request, SamplingParams, Scheduler,
+    SchedulerConfig, SeqChunk, load_f32,
+};
+use attunellm_cpu::CpuBackend;
+use attunellm_cuda::CudaBackend;
+use attunellm_loader::WeightFile;
+use attunellm_model::{Whisper, WhisperConfig, WhisperLayout, WhisperWeights};
+use attunellm_quant::DequantRegistry;
+
+const VOCAB: usize = 96;
+const FRAMES: usize = 100;
+const MELS: usize = 80;
+
+fn data(n: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (0..n)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+        })
+        .collect()
+}
+
+fn gpu() -> CudaBackend {
+    CudaBackend::new().expect("a CUDA GPU")
+}
+
+fn largest_difference(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn im2col_matches_the_cpu() {
+    let g = gpu();
+    // Whisper's stem (both layers, large-v3's 128 bins and d_model 1280,
+    // two windows), and odd small shapes.
+    let shapes = [
+        (3000, 128, 1, 2),
+        (3000, 1280, 2, 2),
+        (7, 3, 1, 3),
+        (8, 5, 2, 1),
+    ];
+    for (rows, channels, stride, batch) in shapes {
+        let conv = Conv1d {
+            rows,
+            channels,
+            kernel: 3,
+            stride,
+            pad: 1,
+        };
+        let x = data(batch * rows * channels, rows as u64);
+        let n = batch * conv.out_rows().unwrap() * conv.width();
+        let mut want = vec![f32::NAN; n];
+        CpuBackend.im2col(&x, conv, batch, &mut want).unwrap();
+        let xg = g.upload(&x).unwrap();
+        let mut out = g.upload(&vec![f32::NAN; n]).unwrap();
+        g.im2col(&xg, conv, batch, &mut out).unwrap();
+        let mut got = vec![0.0; n];
+        g.download(&out, &mut got).unwrap();
+        println!("im2col {conv:?} × {batch}: {} values", got.len());
+        assert_eq!(got, want, "{conv:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn write_puts_host_values_into_a_buffer() {
+    let g = gpu();
+    let mut buf = g.upload(&[9.0; 8]).unwrap();
+    g.write(&[1.0, 2.0, 3.0], &mut buf).unwrap();
+    let mut got = vec![0.0; 8];
+    g.download(&buf, &mut got).unwrap();
+    assert_eq!(got, [1.0, 2.0, 3.0, 9.0, 9.0, 9.0, 9.0, 9.0]);
+    assert!(g.write(&[0.0; 9], &mut buf).is_err());
+}
+
+fn fixture(name: &str) -> PathBuf {
+    [
+        env!("CARGO_MANIFEST_DIR"),
+        "..",
+        "attunellm-model",
+        "tests",
+        "fixtures",
+        name,
+    ]
+    .iter()
+    .collect()
+}
+
+fn tensor(file: &WeightFile, name: &str) -> Vec<f32> {
+    load_f32(file, &DequantRegistry::with_defaults(), name).unwrap()
+}
+
+fn media(file: &WeightFile, key: &str) -> Media {
+    let mel_major = tensor(file, &format!("features_{key}"));
+    let mut features = vec![0.0; FRAMES * MELS];
+    for m in 0..MELS {
+        for t in 0..FRAMES {
+            features[t * MELS + m] = mel_major[m * FRAMES + t];
+        }
+    }
+    Media {
+        features,
+        frames: FRAMES,
+        bins: MELS,
+    }
+}
+
+fn whisper(precision: Precision) -> Whisper<CudaBackend> {
+    let dir = fixture("tiny_whisper");
+    let config =
+        WhisperConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+            .unwrap();
+    let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+    let weights = WhisperWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+    let layout = WhisperLayout {
+        page_size: 16,
+        max_batch: 4,
+        max_tokens: 64,
+        max_media: 2,
+    };
+    Whisper::new(gpu(), config, &weights, layout, precision).unwrap()
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn tiny_whisper_on_the_gpu_matches_transformers() {
+    let file = WeightFile::open(fixture("tiny_whisper_ref.safetensors")).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("tiny_whisper_ref.json")).unwrap())
+            .unwrap();
+    let forced: Vec<u32> = serde_json::from_value(json["forced"].clone()).unwrap();
+    let prompt: Vec<u32> = serde_json::from_value(json["prompt"].clone()).unwrap();
+    let (a, b) = (media(&file, "a"), media(&file, "b"));
+    for (precision, tolerance) in [
+        (Precision::all(Dtype::F32), 1e-3),
+        (Precision::all(Dtype::F16), 0.25),
+    ] {
+        let mut m = whisper(precision);
+        let enc = m.encode(&[&a, &b]).unwrap().to_vec();
+        let want: Vec<f32> = [tensor(&file, "encoder_a"), tensor(&file, "encoder_b")].concat();
+        let diff = largest_difference(&enc, &want);
+        println!("{precision:?} encoder: largest difference {diff:.2e}");
+        assert!(diff < tolerance, "{diff}");
+        // Every position's logits, one token a step, two sequences at once.
+        let (la, lb) = (tensor(&file, "logits_a"), tensor(&file, "logits_b"));
+        let mut worst = 0.0f32;
+        for (i, t) in forced.iter().enumerate() {
+            let first = i == 0;
+            let chunks = [
+                SeqChunk {
+                    tokens: std::slice::from_ref(t),
+                    pos: i,
+                    pages: &[0],
+                    slot: 0,
+                    media: first.then_some(&a),
+                    prompt_len: 0,
+                },
+                SeqChunk {
+                    tokens: std::slice::from_ref(t),
+                    pos: i,
+                    pages: &[1],
+                    slot: 1,
+                    media: first.then_some(&b),
+                    prompt_len: 0,
+                },
+            ];
+            let got = m.step_logits(&chunks).unwrap();
+            let row = |w: &[f32]| w[i * VOCAB..(i + 1) * VOCAB].to_vec();
+            worst = worst
+                .max(largest_difference(&got[..VOCAB], &row(&la)))
+                .max(largest_difference(&got[VOCAB..], &row(&lb)));
+        }
+        println!("{precision:?} logits: largest difference {worst:.2e}");
+        assert!(worst < tolerance, "{worst}");
+    }
+    // Greedy through the scheduler, in f32, gives transformers' tokens.
+    let mut m = whisper(Precision::all(Dtype::F32));
+    let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+    for (id, audio) in [a, b].into_iter().enumerate() {
+        s.submit(Request {
+            id,
+            prompt: prompt.clone(),
+            max_new: 12,
+            stop: Vec::new(),
+            sampling: SamplingParams::default(),
+            media: Some(Arc::new(audio)),
+        })
+        .unwrap();
+    }
+    let mut out = vec![Vec::new(); 2];
+    while !s.is_idle() {
+        for e in s.step(&mut m).unwrap() {
+            if let Event::Finished { id, tokens, .. } = e {
+                out[*id] = tokens.clone();
+            }
+        }
+    }
+    for (id, key) in ["a", "b"].into_iter().enumerate() {
+        let want: Vec<u32> = serde_json::from_value(json["greedy_12"][key].clone()).unwrap();
+        assert_eq!(out[id], want, "{key}");
+    }
+}

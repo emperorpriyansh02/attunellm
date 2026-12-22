@@ -9,11 +9,12 @@ use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm,
-    check_gather, check_indices, check_layer_norm, check_matmul, check_paged_attention, check_rope,
-    check_rope_write_kv, check_rows, check_sigmoid_mul, check_swiglu, check_write_kv,
+    check_gather, check_im2col, check_indices, check_layer_norm, check_matmul,
+    check_paged_attention, check_rope, check_rope_write_kv, check_rows, check_sigmoid_mul,
+    check_swiglu, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, DeltaNet, DeviceBuffer, DeviceIndices, Dtype,
+    AttentionKernel, Backend, BackendError, Conv1d, DeltaNet, DeviceBuffer, DeviceIndices, Dtype,
     PagedAttention, QkvLayout, QkvPrep, SPAN, f32_to_f16,
 };
 
@@ -257,6 +258,15 @@ impl Backend for CudaBackend {
         // SAFETY: `buf` holds data.len() floats, and `data` is a valid host slice.
         check(unsafe { ffi::atl_upload(buf.as_mut_ptr(), data.as_ptr(), data.len()) })?;
         Ok(buf)
+    }
+
+    fn write(&self, data: &[f32], dst: &mut CudaBuffer) -> Result<(), BackendError> {
+        check_rows("write", 1, data.len(), &[dst.len()])?;
+        f32s("write", &[dst])?;
+        // SAFETY: `dst` holds at least data.len() floats (checked above).
+        self.timed("write", [data.len(), 0, 0], data.len() * 4, || {
+            check(unsafe { ffi::atl_upload(dst.as_mut_ptr(), data.as_ptr(), data.len()) })
+        })
     }
 
     fn download(&self, buf: &CudaBuffer, out: &mut [f32]) -> Result<(), BackendError> {
@@ -652,6 +662,45 @@ impl Backend for CudaBackend {
         // SAFETY: `x` holds `rows` rows of the bias's length (checked above).
         self.timed(op, [rows, bias.len(), 0], rows * bias.len() * 8, || {
             check(unsafe { ffi::atl_bias_add(x.as_mut_ptr(), bias.as_ptr(), r, c) })
+        })
+    }
+
+    fn im2col(
+        &self,
+        x: &CudaBuffer,
+        conv: Conv1d,
+        batch: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "im2col";
+        let rows = check_im2col(x.len(), conv, batch, out.len())?;
+        f32s(op, &[x, out])?;
+        let n = batch * rows * conv.width();
+        let args = [
+            int(op, batch)?,
+            int(op, conv.rows)?,
+            int(op, conv.channels)?,
+            int(op, conv.kernel)?,
+            int(op, conv.stride)?,
+            int(op, conv.pad)?,
+            int(op, rows)?,
+        ];
+        // SAFETY: `x` holds `batch` sequences of the input and `out` as many
+        // of the unfolded output (checked above).
+        self.timed(op, [batch, rows, conv.width()], n * 8, || {
+            check(unsafe {
+                ffi::atl_im2col(
+                    x.as_ptr(),
+                    args[0],
+                    args[1],
+                    args[2],
+                    args[3],
+                    args[4],
+                    args[5],
+                    args[6],
+                    out.as_mut_ptr(),
+                )
+            })
         })
     }
 

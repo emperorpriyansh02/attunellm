@@ -38,6 +38,10 @@ pub struct SeqChunk<'a> {
     /// The sequence's media (an encoder-decoder model's input), given with
     /// its chunk at position 0 only.
     pub media: Option<&'a Media>,
+    /// How many of the sequence's first tokens are its prompt: the row at
+    /// position `prompt_len - 1` gives the first generated token (Whisper
+    /// suppresses some tokens there). 0 when not known.
+    pub prompt_len: usize,
 }
 
 /// A model that runs many sequences per step over a paged KV cache.
@@ -162,6 +166,10 @@ pub(crate) mod tests {
         pub recurrent: bool,
         /// Where each slot's sequence has got to.
         slot_ends: Vec<Option<usize>>,
+        /// The most chunks with media in a step.
+        pub max_media: usize,
+        /// Per step, each chunk with media: (position, prompt length, frames).
+        pub media_steps: Vec<Vec<(usize, usize, usize)>>,
         out: Vec<u32>,
         logits: Vec<f32>,
     }
@@ -179,6 +187,8 @@ pub(crate) mod tests {
                 fed: 0,
                 recurrent: false,
                 slot_ends: vec![None; max_batch],
+                max_media: usize::MAX,
+                media_steps: Vec::new(),
                 out: Vec::new(),
                 logits: Vec::new(),
             }
@@ -193,6 +203,12 @@ pub(crate) mod tests {
             self.steps += 1;
             self.fed += tokens;
             self.out.clear();
+            self.media_steps.push(
+                chunks
+                    .iter()
+                    .filter_map(|c| c.media.map(|m| (c.pos, c.prompt_len, m.frames)))
+                    .collect(),
+            );
             let mut seen = vec![false; self.max_batch];
             for c in chunks {
                 assert!(
@@ -238,6 +254,9 @@ pub(crate) mod tests {
         }
         fn max_context(&self) -> usize {
             64
+        }
+        fn max_media(&self) -> usize {
+            self.max_media
         }
         fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
             self.run(chunks);
