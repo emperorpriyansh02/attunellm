@@ -129,6 +129,10 @@ impl TextTokenizer for HfTokenizer {
         Ok(first.ids().to_vec())
     }
 
+    fn encode_rendered(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        self.encode_plain(text)
+    }
+
     /// Decodes like `transformers`, which keeps special tokens by default (this
     /// crate drops them by default, so the option is set explicitly).
     fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {

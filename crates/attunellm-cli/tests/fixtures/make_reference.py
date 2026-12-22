@@ -2,19 +2,22 @@
 float32, for tests/reference_model.rs.
 
     python make_reference.py MODEL_DIR OUT.json [--device cpu|cuda|auto] [--new 32]
-        [--chat] [--dtype float32|float16|bfloat16]
+        [--chat [--long-tokens 1200]] [--dtype float32|float16|bfloat16]
 
---chat uses real chat questions through the model's own chat template
-(thinking off where the template has the switch) in place of the plain
-prompts; the rendered text is the prompt. --device auto spreads the model
-over every GPU (and the CPU if need be), for a model one GPU cannot hold;
---dtype float16 is for a model whose float32 copy no machine here holds.
+--device auto spreads the model over every GPU (and the CPU if need be), for
+a model one GPU cannot hold; --dtype float16 or bfloat16 is for a model
+whose float32 copy no machine here holds.
 
 Each prompt is tokenized as transformers does, then extended one token at a
 time by the most likely next token (a plain loop over the model with its
 KV cache, so end-of-sequence is chosen like any other token and never
 stops it). Writes the model name, versions, and per prompt its ids and the
 new ids.
+
+With --chat the prompts are chat messages through the model's chat template
+(apply_chat_template, no special tokens added): an English question, code,
+maths, Hindi, and a long prompt of about --long-tokens tokens (past a
+sliding window) that asks about one of its first lines.
 """
 
 import argparse
@@ -34,25 +37,46 @@ PROMPTS = [
     "1, 2, 3, 4,",
 ]
 
-# Real questions: general knowledge, code, arithmetic, explanation, Hindi.
-CHAT = [
-    "What causes the seasons on Earth? Answer in three sentences.",
-    "Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation.",
-    "A train travels 180 km in 2.5 hours. What is its average speed in km/h? Show the calculation.",
-    "Explain the difference between TCP and UDP to a beginner.",
-    "भारत की राजधानी क्या है और वह किस नदी के किनारे बसी है?",
-    "Give three tips for writing clear technical documentation.",
-    "Summarize the plot of Romeo and Juliet in two sentences.",
-]
-
-
-def chat_text(tok, question):
-    messages = [{"role": "user", "content": question}]
+def chat_text(tok, messages):
+    """The chat template's text for `messages`, thinking off where the
+    template has the switch (Qwen3)."""
     try:
         return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                        enable_thinking=False)
     except TypeError:
         return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
+
+CHAT = [
+    ("english", "Why is the sky blue? Answer in three sentences."),
+    ("code", "Write a Python function is_palindrome(s) that ignores case, spaces and punctuation, "
+             "and show two example calls."),
+    ("maths", "A shop sells pencils at 7 rupees each and notebooks at 45 rupees each. Riya buys 6 "
+              "pencils and 3 notebooks and pays with a 500 rupee note. How much change does she get? "
+              "Show each step."),
+    ("hindi", "भारत में मानसून का मौसम किसानों के लिए क्यों महत्वपूर्ण है? तीन वाक्यों में उत्तर दीजिए।"),
+]
+NAMES = ["Asha", "Ravi", "Meera", "John", "Fatima", "Wei", "Lucia", "Kofi", "Anil", "Sara", "Tomas", "Priya"]
+TITLES = ["The Blue Lantern", "Rivers of Salt", "A Quiet Engine", "The Glass Orchard", "Seven Winters",
+          "Paper Moons", "The Last Ferry", "Songs of the Delta", "Iron and Ivy", "The Silent Map"]
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September",
+          "October", "November", "December"]
+
+
+def long_prompt(tok, tokens):
+    """Library records until the text has about `tokens` tokens, then a
+    question about the third record (far behind a sliding window)."""
+    lines, i = [], 0
+    while True:
+        i += 1
+        name, title = NAMES[(i * 7) % len(NAMES)], TITLES[(i * 3) % len(TITLES)]
+        line = (f"Record {i}: {name} borrowed \"{title}\" from shelf {chr(65 + i % 6)}{i % 9 + 1} on "
+                f"{i % 28 + 1} {MONTHS[i % 12]} and returned it after {i % 19 + 2} days.")
+        lines.append(line)
+        if len(tok("\n".join(lines)).input_ids) >= tokens:
+            break
+    return ("Here are a library's lending records.\n\n" + "\n".join(lines) +
+            "\n\nAccording to Record 3, who borrowed which book, from which shelf, and for how many days?")
 
 
 def main():
@@ -62,8 +86,11 @@ def main():
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--new", type=int, default=32)
     ap.add_argument("--name", default=None)
-    ap.add_argument("--chat", action="store_true", help="chat questions through the chat template")
+    ap.add_argument("--chat", action="store_true", help="chat prompts through the chat template")
+    ap.add_argument("--long-tokens", type=int, default=1200)
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
+    ap.add_argument("--prompts-only", action="store_true",
+                    help="write the prompts and their ids, without a model (tests/chat_template.rs)")
     ap.add_argument("--raw-tokenizer", action="store_true",
                     help="read tokenizer.json as-is (for hand-made test tokenizers), not the "
                          "tokenizer class transformers picks for the model type")
@@ -83,7 +110,9 @@ def main():
     else:
         Auto = AutoModelForCausalLM
     dtype = getattr(torch, a.dtype)
-    if a.device == "auto":
+    if a.prompts_only:
+        model, first = None, a.device
+    elif a.device == "auto":
         model = Auto.from_pretrained(a.model_dir, dtype=dtype, attn_implementation="eager",
                                      device_map="auto").eval()
         first = next(model.parameters()).device
@@ -91,12 +120,26 @@ def main():
         model = Auto.from_pretrained(a.model_dir, dtype=dtype,
                                      attn_implementation="eager").to(a.device).eval()
         first = a.device
-    prompts = [chat_text(tok, q) for q in CHAT] if a.chat else PROMPTS
+    if a.chat:
+        prompts = [(name, [{"role": "user", "content": text}]) for name, text in CHAT]
+        prompts.append(("long", [{"role": "user", "content": long_prompt(tok, a.long_tokens)}]))
+    else:
+        prompts = [(None, p) for p in PROMPTS]
     items = []
     start = time.time()
-    for p in prompts:
-        # The chat template's text already holds its special tokens.
-        ids = tok(p, return_tensors="pt", add_special_tokens=not a.chat).input_ids.to(first)
+    for name, p in prompts:
+        item = {}
+        if a.chat:
+            item = {"name": name, "messages": p}
+            p = chat_text(tok, p)
+            # The chat template's text already holds its special tokens.
+            ids = tok(p, add_special_tokens=False, return_tensors="pt").input_ids.to(first)
+        else:
+            ids = tok(p, return_tensors="pt").input_ids.to(first)
+        if model is None:
+            item.update({"prompt": p, "prompt_ids": ids[0].tolist()})
+            items.append(item)
+            continue
         out = model(ids, use_cache=True)
         cache = out.past_key_values
         new = []
@@ -106,9 +149,10 @@ def main():
             out = model(torch.tensor([[nxt]], device=first), past_key_values=cache, use_cache=True)
             cache = out.past_key_values
             nxt = int(out.logits[0, -1].argmax())
-        items.append({"prompt": p, "prompt_ids": ids[0].tolist(), "generated_ids": new,
-                      "text": tok.decode(new)})
-        print(repr(p), "->", repr(tok.decode(new)), flush=True)
+        item.update({"prompt": p, "prompt_ids": ids[0].tolist(), "generated_ids": new,
+                     "text": tok.decode(new)})
+        items.append(item)
+        print(name, len(item["prompt_ids"]), repr(p[-80:]), "->", repr(tok.decode(new)), flush=True)
     ref = {"model": a.name or os.path.basename(os.path.normpath(a.model_dir)), "dtype": a.dtype,
            "chat": a.chat,
            "device": a.device, "max_new_tokens": a.new, "seconds": round(time.time() - start, 1),

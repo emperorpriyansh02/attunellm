@@ -1257,8 +1257,14 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
         self.config.recurrent()
     }
 
+    /// The backend's kernels that can run this model's attention (with its
+    /// windows, soft-cap and scale), so that the tuner only picks those.
     fn attention_kernels(&self) -> Vec<AttentionKernel> {
-        self.backend.attention_kernels()
+        self.backend
+            .attention_kernels()
+            .into_iter()
+            .filter(|&k| self.attention(k).supported())
+            .collect()
     }
 
     fn set_attention_plan(&mut self, plan: AttentionPlan) {

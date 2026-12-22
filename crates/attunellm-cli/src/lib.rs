@@ -706,6 +706,11 @@ impl Engine {
         Ok(self.tokenizer.encode(text)?)
     }
 
+    /// Token ids for a prompt a chat template wrote (no special tokens added).
+    pub fn encode_rendered(&self, text: &str) -> Result<Vec<u32>, EngineError> {
+        Ok(self.tokenizer.encode_rendered(text)?)
+    }
+
     /// Encodes the prompt, generates up to `max_new` tokens greedily and decodes them.
     pub fn complete(&mut self, prompt: &str, max_new: usize) -> Result<Completion, EngineError> {
         let prompt_ids = self.tokenizer.encode(prompt)?;
@@ -748,6 +753,16 @@ impl Engine {
             .iter()
             .map(|p| self.tokenizer.encode(p))
             .collect::<Result<Vec<_>, _>>()?;
+        self.serve_load_ids(&encoded, load, options)
+    }
+
+    /// `serve_load` with prompts already tokenized (chat prompts, say).
+    pub fn serve_load_ids(
+        &mut self,
+        encoded: &[Vec<u32>],
+        load: &LoadSpec,
+        options: &GenOptions,
+    ) -> Result<BatchCompletion, EngineError> {
         let stop = if options.ignore_eos {
             Vec::new()
         } else {

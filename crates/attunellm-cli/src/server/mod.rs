@@ -335,13 +335,15 @@ struct Job {
     rx: UnboundedReceiver<FromEngine>,
 }
 
-/// Tokenizes `prompt`, checks it fits, and hands it to the engine.
+/// Tokenizes `prompt`, checks it fits, and hands it to the engine. A chat
+/// prompt, which its template wrote, gets no special tokens added.
 fn start(st: &AppState, prompt: &str, spec: Generation, kind: Kind) -> Result<Job, ApiError> {
-    let ids = st
-        .served
-        .tokenizer
-        .encode(prompt)
-        .map_err(|e| ApiError::bad(e.to_string()))?;
+    let tokenizer = &st.served.tokenizer;
+    let ids = match kind {
+        Kind::Completion => tokenizer.encode(prompt),
+        Kind::Chat => tokenizer.encode_rendered(prompt),
+    }
+    .map_err(|e| ApiError::bad(e.to_string()))?;
     if ids.is_empty() {
         return Err(ApiError::bad("the prompt has no tokens"));
     }
