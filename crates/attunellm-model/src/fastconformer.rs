@@ -50,6 +50,11 @@ pub struct FastConformerConfig {
     /// A CTC head (`parakeet_ctc`); otherwise a transducer's decoder reads
     /// the encoder (`parakeet_tdt`, `parakeet_rnnt`).
     pub ctc: bool,
+    /// Biases on the attention and feed-forward linears, and on the
+    /// convolution module's convolutions (parakeet-tdt-0.6b-v3 has neither:
+    /// they are zeros then).
+    pub attention_bias: bool,
+    pub convolution_bias: bool,
     /// The feed-forwards' activation is SiLU, and the subsampling's ReLU.
     pub eps: f32,
 }
@@ -121,13 +126,6 @@ impl FastConformerConfig {
                 "grouped key and value heads are not supported".to_string(),
             ));
         }
-        if e["attention_bias"].as_bool() == Some(false)
-            || e["convolution_bias"].as_bool() == Some(false)
-        {
-            return Err(ModelError::Config(
-                "layers without biases are not supported".to_string(),
-            ));
-        }
         let d_model = num(e, "hidden_size", Some(1024))?;
         let conv_kernel = num(e, "conv_kernel_size", Some(9))?;
         if d_model % heads != 0 || conv_kernel % 2 == 0 {
@@ -160,6 +158,8 @@ impl FastConformerConfig {
             vocab,
             blank: blank as u32,
             ctc,
+            attention_bias: e["attention_bias"].as_bool().unwrap_or(true),
+            convolution_bias: e["convolution_bias"].as_bool().unwrap_or(true),
             eps: 1e-5,
         })
     }
@@ -309,6 +309,15 @@ impl FastConformerWeights {
         c: &FastConformerConfig,
     ) -> Result<Self, ModelError> {
         let get = |name: &str, shape: &[usize]| tensor(source, registry, name, shape);
+        // A bias the config leaves out is zeros.
+        let bias = |name: &str, n: usize, present: bool| {
+            if present {
+                get(name, &[n])
+            } else {
+                Ok(vec![0.0; n])
+            }
+        };
+        let (ab, cb) = (c.attention_bias, c.convolution_bias);
         let (d, ch, ff, k) = (c.d_model, c.channels, c.ffn, c.conv_kernel);
         let s = "encoder.subsampling.layers";
         let first = (
@@ -361,11 +370,11 @@ impl FastConformerWeights {
                 };
                 let feed_forward = |name: &str| {
                     let mut w2 = get(&format!("{p}.{name}.linear2.weight"), &[d, ff])?;
-                    let mut b2 = get(&format!("{p}.{name}.linear2.bias"), &[d])?;
+                    let mut b2 = bias(&format!("{p}.{name}.linear2.bias"), d, ab)?;
                     w2.iter_mut().chain(b2.iter_mut()).for_each(|x| *x *= 0.5);
                     Ok::<_, ModelError>((
                         get(&format!("{p}.{name}.linear1.weight"), &[ff, d])?,
-                        get(&format!("{p}.{name}.linear1.bias"), &[ff])?,
+                        bias(&format!("{p}.{name}.linear1.bias"), ff, ab)?,
                         w2,
                         b2,
                     ))
@@ -375,14 +384,14 @@ impl FastConformerWeights {
                 let mut bqkv = Vec::with_capacity(3 * d);
                 for name in ["q_proj", "k_proj", "v_proj"] {
                     wqkv.extend(get(&format!("{a}.{name}.weight"), &[d, d])?);
-                    bqkv.extend(get(&format!("{a}.{name}.bias"), &[d])?);
+                    bqkv.extend(bias(&format!("{a}.{name}.bias"), d, ab)?);
                 }
                 let cv = format!("{p}.conv");
                 let pw1 = get(&format!("{cv}.pointwise_conv1.weight"), &[2 * d, d, 1])?;
-                let pb1 = get(&format!("{cv}.pointwise_conv1.bias"), &[2 * d])?;
+                let pb1 = bias(&format!("{cv}.pointwise_conv1.bias"), 2 * d, cb)?;
                 // BatchNorm (running statistics) folded into the depthwise.
                 let mut dw = get(&format!("{cv}.depthwise_conv.weight"), &[d, 1, k])?;
-                let mut db = get(&format!("{cv}.depthwise_conv.bias"), &[d])?;
+                let mut db = bias(&format!("{cv}.depthwise_conv.bias"), d, cb)?;
                 let gamma = get(&format!("{cv}.norm.weight"), &[d])?;
                 let beta = get(&format!("{cv}.norm.bias"), &[d])?;
                 let mean = get(&format!("{cv}.norm.running_mean"), &[d])?;
@@ -399,7 +408,7 @@ impl FastConformerWeights {
                     wqkv,
                     bqkv,
                     wo: get(&format!("{a}.o_proj.weight"), &[d, d])?,
-                    bo: get(&format!("{a}.o_proj.bias"), &[d])?,
+                    bo: bias(&format!("{a}.o_proj.bias"), d, ab)?,
                     wpos: get(&format!("{a}.relative_k_proj.weight"), &[d, d])?,
                     bias_u: get(&format!("{a}.bias_u"), &[c.heads, c.head_dim()])?,
                     bias_v: get(&format!("{a}.bias_v"), &[c.heads, c.head_dim()])?,
@@ -413,7 +422,7 @@ impl FastConformerWeights {
                     depthwise: (dw, db),
                     pw2: (
                         get(&format!("{cv}.pointwise_conv2.weight"), &[d, d, 1])?,
-                        get(&format!("{cv}.pointwise_conv2.bias"), &[d])?,
+                        bias(&format!("{cv}.pointwise_conv2.bias"), d, cb)?,
                     ),
                     ff2_ln: ln("norm_feed_forward2")?,
                     ff2: feed_forward("feed_forward2")?,

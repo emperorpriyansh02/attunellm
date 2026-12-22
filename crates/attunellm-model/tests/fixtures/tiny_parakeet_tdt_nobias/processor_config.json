@@ -1,0 +1,15 @@
+{
+ "feature_extractor": {
+  "feature_size": 80,
+  "sampling_rate": 16000,
+  "padding_value": 0.0,
+  "padding_side": "right",
+  "return_attention_mask": true,
+  "hop_length": 160,
+  "n_fft": 512,
+  "win_length": 400,
+  "preemphasis": 0.97,
+  "feature_extractor_type": "ParakeetFeatureExtractor"
+ },
+ "processor_class": "ParakeetProcessor"
+}

@@ -345,6 +345,24 @@ pub fn qwen3_asr_text(raw: &str) -> String {
     out.trim().to_string()
 }
 
+/// A folder's feature-extractor settings: `preprocessor_config.json`, or the
+/// `feature_extractor` of `processor_config.json` (parakeet-tdt-0.6b-v3 has
+/// only the latter).
+fn feature_config(dir: &Path) -> Result<String, EngineError> {
+    if let Ok(text) = std::fs::read_to_string(dir.join("preprocessor_config.json")) {
+        return Ok(text);
+    }
+    let text = read(&dir.join("processor_config.json"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(audio_error)?;
+    if v["feature_extractor"].is_object() {
+        Ok(v["feature_extractor"].to_string())
+    } else {
+        Err(audio_error(
+            "neither preprocessor_config.json nor a processor_config.json with a feature_extractor",
+        ))
+    }
+}
+
 fn audio_error(e: impl std::fmt::Display) -> EngineError {
     EngineError::Model(ModelError::Config(format!("audio: {e}")))
 }
@@ -393,8 +411,7 @@ impl SpeechFront {
         {
             let config = FastConformerConfig::from_json(&text)?;
             let features =
-                NemoMel::from_preprocessor_json(&read(&dir.join("preprocessor_config.json"))?)
-                    .map_err(audio_error)?;
+                NemoMel::from_preprocessor_json(&feature_config(dir)?).map_err(audio_error)?;
             if features.n_mels != config.n_mels {
                 return Err(audio_error(format!(
                     "the preprocessor makes {} bins; the model reads {}",
@@ -871,8 +888,7 @@ fn open_clip_model(
     device: Device,
     precision: Precision,
 ) -> Result<(Box<dyn ClipModel>, String), EngineError> {
-    let features = NemoMel::from_preprocessor_json(&read(&dir.join("preprocessor_config.json"))?)
-        .map_err(audio_error)?;
+    let features = NemoMel::from_preprocessor_json(&feature_config(dir)?).map_err(audio_error)?;
     let file = open_model_weights(dir)?;
     let registry = DequantRegistry::with_defaults();
     let (encoder, parts, kind) = if FastConformerConfig::is_transducer(text) {
