@@ -753,7 +753,7 @@ impl Engine {
             rate: 0.0,
             seed: 0,
         };
-        self.serve_load_ids(prompts.to_vec(), &load, options)
+        self.serve_load_ids(prompts, &load, options)
     }
 
     /// A load test: `load.requests` requests, cycling through `prompts`,
@@ -768,12 +768,13 @@ impl Engine {
             .iter()
             .map(|p| self.tokenizer.encode(p))
             .collect::<Result<Vec<_>, _>>()?;
-        self.serve_load_ids(encoded, load, options)
+        self.serve_load_ids(&encoded, load, options)
     }
 
-    fn serve_load_ids(
+    /// `serve_load` with prompts already tokenized (chat prompts, say).
+    pub fn serve_load_ids(
         &mut self,
-        encoded: Vec<Vec<u32>>,
+        encoded: &[Vec<u32>],
         load: &LoadSpec,
         options: &GenOptions,
     ) -> Result<BatchCompletion, EngineError> {
