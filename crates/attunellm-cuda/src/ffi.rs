@@ -129,6 +129,7 @@ unsafe extern "C" {
         splits: i32,
         n_tiles: i32,
         tile_rows: i32,
+        window: i32,
         kv_half: i32,
     ) -> i32;
     pub fn atl_argmax_rows(logits: *const f32, vocab: i32, rows: i32, out: *mut u32) -> i32;

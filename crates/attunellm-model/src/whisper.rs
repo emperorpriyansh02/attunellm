@@ -1221,6 +1221,7 @@ impl<B: Backend> Whisper<B> {
             max_pages: self.max_pages,
             kernel,
             kv_dtype: self.precision.kv_cache,
+            window: 0,
         }
     }
 

@@ -574,6 +574,7 @@ mod tests {
             max_pages: 94,
             kernel: AttentionKernel::Reference,
             kv_dtype,
+            window: 0,
         };
         let all = AttentionKernel::ALL;
         let half = AttentionPlan::default_for(&all, &shape(64, Dtype::F16));

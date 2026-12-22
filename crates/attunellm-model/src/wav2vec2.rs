@@ -511,6 +511,7 @@ impl<B: Backend> Wav2Vec2<B> {
                 max_pages: per_clip.div_ceil(PAGE),
                 kernel: AttentionKernel::Reference,
                 kv_dtype: precision.kv_cache,
+                window: 0,
             },
         )
         .prefill;

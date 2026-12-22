@@ -22,7 +22,7 @@
     "rope_theta": 10000.0,
     "rope_type": "default"
   },
-  "sliding_window": 64,
+  "sliding_window": 16,
   "tie_word_embeddings": false,
   "transformers_version": "5.27.1",
   "use_cache": true,

@@ -1515,6 +1515,7 @@ impl Backend for CudaBackend {
         };
         let (splits, tile_rows) = (int(op, splits)?, int(op, p.tile_rows())?);
         let n_tiles = int(op, tiles.count() / 2)?;
+        let window = int(op, p.window)?;
         // SAFETY: check_paged_attention proved every buffer is large enough
         // for this shape and kernel (including the split-KV scratch), every
         // page id names a page inside both caches, no sequence is longer than
@@ -1546,6 +1547,7 @@ impl Backend for CudaBackend {
                         splits,
                         n_tiles,
                         tile_rows,
+                        window,
                         half,
                     )
                 })
