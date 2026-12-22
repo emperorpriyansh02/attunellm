@@ -113,6 +113,19 @@ int atl_scatter_rows(const float* src, int row_len, const unsigned int* rows, in
                      float* out);
 // x[i] *= sigmoid(gate[i]) for the first n values.
 int atl_sigmoid_mul(float* x, const float* gate, int n);
+
+// FastConformer (conformer.cu). `act`: 0 ReLU, 1 SiLU. `bounds`: each row's
+// window as first row and end row.
+int atl_activate(float* x, int n, int act);
+int atl_depthwise_conv1d(const float* x, const float* w, const float* bias,
+                         const unsigned int* bounds, int rows, int channels, int kernel,
+                         float* out);
+int atl_depthwise_conv2d(const float* x, const float* w, const float* bias, int batch, int rows,
+                         int cols, int channels, int kernel, int stride, int pad, int out_rows,
+                         int out_cols, float* out);
+int atl_rel_pos_attention(const float* qkv, const float* p, const float* u, const float* v,
+                          const unsigned int* bounds, int rows, int heads, int head_dim,
+                          int centre, int max_window, float* out);
 // Causal depthwise convolution (kernel taps per channel) and SiLU over the
 // first conv_dim values of each row; state: slots x conv_dim x (kernel - 1).
 // Chunks are clamped to max_rows rows; a chunk naming a slot beyond `slots`

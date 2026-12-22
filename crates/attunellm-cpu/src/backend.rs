@@ -5,18 +5,20 @@
 //! size is an error here, never a panic.
 
 use attunellm_core::backend::{
-    check_argmax, check_bias_add, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm,
-    check_gather, check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_matmul,
-    check_paged_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
-    check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
+    check_argmax, check_bias_add, check_bounds, check_conv1d, check_copy, check_delta_rule,
+    check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm, check_gather,
+    check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_matmul,
+    check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
+    check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices, Dtype,
-    HostIndices, PagedAttention, QkvLayout, QkvPrep, round_to_f16,
+    Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
+    Dtype, HostIndices, PagedAttention, QkvLayout, QkvPrep, RelPosAttention, round_to_f16,
 };
 
 use crate::activation::gelu;
 use crate::batch;
+use crate::conformer;
 use crate::conv;
 use crate::deltanet;
 use crate::norm::{layer_norm, rms_norm};
@@ -397,6 +399,93 @@ impl Backend for CpuBackend {
             out[r * row_len..(r + 1) * row_len]
                 .copy_from_slice(&src[i * row_len..(i + 1) * row_len]);
         }
+        Ok(())
+    }
+
+    fn activate(&self, x: &mut Vec<f32>, n: usize, act: Activation) -> Result<(), BackendError> {
+        check_rows("activate", 1, n, &[x.len()])?;
+        conformer::activate(&mut x[..n], act);
+        Ok(())
+    }
+
+    fn depthwise_conv1d(
+        &self,
+        x: &Vec<f32>,
+        w: &Vec<f32>,
+        bias: &Vec<f32>,
+        rows: usize,
+        channels: usize,
+        kernel: usize,
+        bounds: &HostIndices,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_depthwise_conv1d(
+            x.len(),
+            w.len(),
+            bias.len(),
+            rows,
+            channels,
+            kernel,
+            out.len(),
+        )?;
+        check_bounds("depthwise_conv1d", bounds.count(), bounds.limit(), rows)?;
+        conformer::depthwise_conv1d(
+            x,
+            w,
+            bias,
+            channels,
+            kernel,
+            bounds.values(),
+            &mut out[..rows * channels],
+        );
+        Ok(())
+    }
+
+    fn depthwise_conv2d(
+        &self,
+        x: &Vec<f32>,
+        w: &Vec<f32>,
+        bias: &Vec<f32>,
+        conv: Conv2d,
+        batch: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_depthwise_conv2d(x.len(), w.len(), bias.len(), conv, batch, out.len())?;
+        conformer::depthwise_conv2d(x, w, bias, conv, batch, out);
+        Ok(())
+    }
+
+    fn rel_pos_attention(
+        &self,
+        qkv: &Vec<f32>,
+        p: &Vec<f32>,
+        u: &Vec<f32>,
+        v: &Vec<f32>,
+        shape: RelPosAttention,
+        bounds: &HostIndices,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_rel_pos_attention(qkv.len(), p.len(), u.len(), v.len(), shape, out.len())?;
+        check_bounds(
+            "rel_pos_attention",
+            bounds.count(),
+            bounds.limit(),
+            shape.rows,
+        )?;
+        let b = bounds.values();
+        // Every window must fit the position table: |i − j| ≤ centre.
+        if b.chunks_exact(2)
+            .any(|w| (w[1] - w[0]) as usize > shape.centre() + 1)
+        {
+            return Err(BackendError::Shape {
+                op: "rel_pos_attention",
+                detail: format!(
+                    "a window longer than the table's {} distances",
+                    shape.centre() + 1
+                ),
+            });
+        }
+        conformer::rel_pos_attention(qkv, p, u, v, shape, b, out);
         Ok(())
     }
 

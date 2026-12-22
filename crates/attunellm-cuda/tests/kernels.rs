@@ -951,3 +951,126 @@ fn tensor_prefill_matches_the_cpu_on_encoder_windows() {
         }
     }
 }
+
+/// FastConformer's ops against the CPU: ReLU and SiLU, the depthwise
+/// convolutions (over time within windows of 7, 1 and 12 rows; over images
+/// at stride 2), and relative-position attention in the same windows.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn the_conformer_ops_match_the_cpu() {
+    use attunellm_core::{Activation, Conv2d, RelPosAttention};
+    let (g, c) = (gpu(), CpuBackend);
+    let n = 1000;
+    for act in [Activation::Relu, Activation::Silu] {
+        let x = data(n, 31);
+        let mut cx = x.clone();
+        c.activate(&mut cx, n, act).unwrap();
+        let mut gx = up(&g, &x);
+        g.activate(&mut gx, n, act).unwrap();
+        assert_close(&format!("{act:?}"), &down(&g, &gx, n), &cx, TOL);
+    }
+    // Windows of 7, 1 and 12 rows.
+    let windows = [7usize, 1, 12];
+    let rows: usize = windows.iter().sum();
+    let mut bounds = Vec::new();
+    let mut first = 0;
+    for &w in &windows {
+        for _ in 0..w {
+            bounds.extend([first as u32, (first + w) as u32]);
+        }
+        first += w;
+    }
+    let (gb, cb) = indices(&g, &bounds, rows as u32 + 1);
+    let (channels, kernel) = (24, 9);
+    let (x, w, bias) = (
+        data(rows * channels, 32),
+        data(channels * kernel, 33),
+        data(channels, 34),
+    );
+    let mut want = vec![0.0; rows * channels];
+    c.depthwise_conv1d(&x, &w, &bias, rows, channels, kernel, &cb, &mut want)
+        .unwrap();
+    let mut got = g.alloc(rows * channels).unwrap();
+    g.depthwise_conv1d(
+        &up(&g, &x),
+        &up(&g, &w),
+        &up(&g, &bias),
+        rows,
+        channels,
+        kernel,
+        &gb,
+        &mut got,
+    )
+    .unwrap();
+    assert_close(
+        "depthwise_conv1d",
+        &down(&g, &got, rows * channels),
+        &want,
+        TOL,
+    );
+
+    let conv = Conv2d {
+        rows: 37,
+        cols: 20,
+        channels: 16,
+        kernel: 3,
+        stride: 2,
+        pad: 1,
+    };
+    let (orows, ocols) = conv.out_shape().unwrap();
+    let batch = 2;
+    let x2 = data(batch * conv.rows * conv.cols * conv.channels, 35);
+    let w2 = data(conv.channels * 9, 36);
+    let b2 = data(conv.channels, 37);
+    let len = batch * orows * ocols * conv.channels;
+    let mut want2 = vec![0.0; len];
+    c.depthwise_conv2d(&x2, &w2, &b2, conv, batch, &mut want2)
+        .unwrap();
+    let mut got2 = g.alloc(len).unwrap();
+    g.depthwise_conv2d(
+        &up(&g, &x2),
+        &up(&g, &w2),
+        &up(&g, &b2),
+        conv,
+        batch,
+        &mut got2,
+    )
+    .unwrap();
+    assert_close("depthwise_conv2d", &down(&g, &got2, len), &want2, TOL);
+
+    for head_dim in [64, 128] {
+        let a = RelPosAttention {
+            rows,
+            heads: 4,
+            head_dim,
+            positions: 2 * 12 - 1,
+        };
+        let width = a.width();
+        let (qkv, p, u, v) = (
+            data(rows * 3 * width, 38),
+            data(a.positions * width, 39),
+            data(width, 40),
+            data(width, 41),
+        );
+        let mut want = vec![0.0; rows * width];
+        c.rel_pos_attention(&qkv, &p, &u, &v, a, &cb, &mut want)
+            .unwrap();
+        let mut got = g.alloc(rows * width).unwrap();
+        g.rel_pos_attention(
+            &up(&g, &qkv),
+            &up(&g, &p),
+            &up(&g, &u),
+            &up(&g, &v),
+            a,
+            &gb,
+            &mut got,
+        )
+        .unwrap();
+        assert_close(
+            &format!("rel_pos_attention, heads of {head_dim}"),
+            &down(&g, &got, rows * width),
+            &want,
+            TOL,
+        );
+    }
+}

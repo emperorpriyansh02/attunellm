@@ -456,6 +456,35 @@ impl Conv1d {
     }
 }
 
+/// Elementwise activations of `activate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Relu,
+    /// x · sigmoid(x).
+    Silu,
+}
+
+/// The shape of a relative-position attention call (FastConformer's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelPosAttention {
+    pub rows: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    /// Rows of the position table: `2 c + 1`, row `c − r` for distance r.
+    pub positions: usize,
+}
+
+impl RelPosAttention {
+    pub fn width(&self) -> usize {
+        self.heads * self.head_dim
+    }
+
+    /// The table's row for distance 0.
+    pub fn centre(&self) -> usize {
+        self.positions / 2
+    }
+}
+
 /// A 2-D convolution over images of `rows` × `cols` positions of `channels`
 /// values, stored row by row with the channels last: a square kernel of
 /// `kernel` taps, the same `stride` and `pad` both ways (Qwen3-ASR's audio
@@ -871,6 +900,82 @@ pub trait Backend {
         Err(BackendError::Shape {
             op: "gelu",
             detail: "this backend has no GELU".to_string(),
+        })
+    }
+
+    /// The first `n` values through `act`.
+    fn activate(
+        &self,
+        _x: &mut Self::Buffer,
+        _n: usize,
+        _act: Activation,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "activate",
+            detail: "this backend has no activations".to_string(),
+        })
+    }
+
+    /// Depthwise convolution over rows with `same` padding, each row within
+    /// its window (`bounds`: each row's window as first row and end row):
+    /// `out[t][c] = bias[c] + Σ_k w[c][k] · x[t + k − (kernel − 1) / 2][c]`,
+    /// zero outside the window. `x` and `out` hold `rows` rows of
+    /// `channels`; `kernel` is odd.
+    #[allow(clippy::too_many_arguments)]
+    fn depthwise_conv1d(
+        &self,
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _bias: &Self::Buffer,
+        _rows: usize,
+        _channels: usize,
+        _kernel: usize,
+        _bounds: &Self::Indices,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "depthwise_conv1d",
+            detail: "this backend has no depthwise convolution".to_string(),
+        })
+    }
+
+    /// Depthwise 2-D convolution of `batch` images of `conv.rows ×
+    /// conv.cols` positions, channels last: `out[r][q][c] = bias[c] +
+    /// Σ_ij w[c][i][j] · x[r·stride − pad + i][q·stride − pad + j][c]`.
+    fn depthwise_conv2d(
+        &self,
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _bias: &Self::Buffer,
+        _conv: Conv2d,
+        _batch: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "depthwise_conv2d",
+            detail: "this backend has no depthwise convolution".to_string(),
+        })
+    }
+
+    /// Attention with Transformer-XL's relative positions (FastConformer):
+    /// row i, head h, attends to every row j of its window (`bounds`) with
+    /// score `((q_i + u_h)·k_j + (q_i + v_h)·p[centre − (i − j)]) / √head_dim`.
+    /// `qkv` holds each row's queries, keys and values, `p` the projected
+    /// position table, `u` and `v` a row each; `out` gets each row's heads.
+    #[allow(clippy::too_many_arguments)]
+    fn rel_pos_attention(
+        &self,
+        _qkv: &Self::Buffer,
+        _p: &Self::Buffer,
+        _u: &Self::Buffer,
+        _v: &Self::Buffer,
+        _shape: RelPosAttention,
+        _bounds: &Self::Indices,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "rel_pos_attention",
+            detail: "this backend has no relative-position attention".to_string(),
         })
     }
 
@@ -1303,6 +1408,92 @@ pub fn check_im2col_2d(
     let outs = product(op, batch, product(op, rows, cols)?)?;
     check_rows(op, outs, conv.width(), &[out])?;
     Ok((rows, cols))
+}
+
+/// `bounds` holds a (first, end) pair for each of `rows` rows, each a
+/// window that contains its row (the values are below `rows + 1`).
+pub fn check_bounds(
+    op: &'static str,
+    count: usize,
+    limit: u32,
+    rows: usize,
+) -> Result<(), BackendError> {
+    if count != 2 * rows || limit as usize > rows + 1 {
+        return Err(shape(
+            op,
+            format!("{count} bound values below {limit} are not windows of {rows} rows"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_depthwise_conv1d(
+    x: usize,
+    w: usize,
+    bias: usize,
+    rows: usize,
+    channels: usize,
+    kernel: usize,
+    out: usize,
+) -> Result<(), BackendError> {
+    let op = "depthwise_conv1d";
+    if kernel == 0 || kernel.is_multiple_of(2) {
+        return Err(shape(op, format!("a kernel of {kernel}: it must be odd")));
+    }
+    check_rows(op, rows, channels, &[x, out])?;
+    check_rows(op, channels, kernel, &[w])?;
+    check_rows(op, 1, channels, &[bias])
+}
+
+/// Returns each image's output rows and columns.
+pub fn check_depthwise_conv2d(
+    x: usize,
+    w: usize,
+    bias: usize,
+    conv: Conv2d,
+    batch: usize,
+    out: usize,
+) -> Result<(usize, usize), BackendError> {
+    let op = "depthwise_conv2d";
+    let (rows, cols) = conv
+        .out_shape()
+        .ok_or_else(|| shape(op, format!("{conv:?} has no output")))?;
+    if conv.channels == 0 {
+        return Err(shape(op, "no channels".to_string()));
+    }
+    let images = product(op, batch, product(op, conv.rows, conv.cols)?)?;
+    check_rows(op, images, conv.channels, &[x])?;
+    check_rows(
+        op,
+        product(op, batch, product(op, rows, cols)?)?,
+        conv.channels,
+        &[out],
+    )?;
+    check_rows(op, conv.channels, conv.kernel * conv.kernel, &[w])?;
+    check_rows(op, 1, conv.channels, &[bias])?;
+    Ok((rows, cols))
+}
+
+pub fn check_rel_pos_attention(
+    qkv: usize,
+    p: usize,
+    u: usize,
+    v: usize,
+    a: RelPosAttention,
+    out: usize,
+) -> Result<(), BackendError> {
+    let op = "rel_pos_attention";
+    let width = product(op, a.heads, a.head_dim)?;
+    if width == 0 || a.positions.is_multiple_of(2) {
+        return Err(shape(
+            op,
+            format!("{a:?}: heads and an odd position table are needed"),
+        ));
+    }
+    check_rows(op, a.rows, 3 * width, &[qkv])?;
+    check_rows(op, a.rows, width, &[out])?;
+    check_rows(op, a.positions, width, &[p])?;
+    check_rows(op, 1, width, &[u, v])
 }
 
 /// `src` holds a row for each index in use, every index names a row of
@@ -1808,6 +1999,40 @@ mod tests {
         assert!(fits(&tensor, 2, 3));
         assert!(!fits(&tensor, 0, 0)); // no tiles
         assert!(!fits(&tensor, 2, 4)); // past the rows
+    }
+
+    #[test]
+    fn the_conformer_ops_check_their_shapes() {
+        // Kernels must be odd; buffers must hold their rows.
+        assert!(check_depthwise_conv1d(12, 6, 2, 6, 2, 3, 12).is_ok());
+        assert!(check_depthwise_conv1d(12, 8, 2, 6, 2, 4, 12).is_err());
+        assert!(check_depthwise_conv1d(11, 6, 2, 6, 2, 3, 12).is_err());
+        let conv = Conv2d {
+            rows: 5,
+            cols: 4,
+            channels: 3,
+            kernel: 3,
+            stride: 2,
+            pad: 1,
+        };
+        // 5 × 4 → 3 × 2 positions, twice.
+        assert_eq!(check_depthwise_conv2d(120, 27, 3, conv, 2, 36), Ok((3, 2)));
+        assert!(check_depthwise_conv2d(120, 27, 3, conv, 2, 35).is_err());
+        let a = RelPosAttention {
+            rows: 4,
+            heads: 2,
+            head_dim: 3,
+            positions: 7,
+        };
+        assert_eq!((a.width(), a.centre()), (6, 3));
+        assert!(check_rel_pos_attention(72, 42, 6, 6, a, 24).is_ok());
+        assert!(
+            check_rel_pos_attention(72, 42, 6, 6, RelPosAttention { positions: 6, ..a }, 24)
+                .is_err()
+        );
+        assert!(check_rel_pos_attention(71, 42, 6, 6, a, 24).is_err());
+        assert!(check_bounds("x", 8, 5, 4).is_ok());
+        assert!(check_bounds("x", 8, 6, 4).is_err());
     }
 
     #[test]

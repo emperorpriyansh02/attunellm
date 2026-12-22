@@ -178,6 +178,45 @@ unsafe extern "C" {
         out: *mut f32,
     ) -> i32;
     pub fn atl_sigmoid_mul(x: *mut f32, gate: *const f32, n: i32) -> i32;
+    pub fn atl_activate(x: *mut f32, n: i32, act: i32) -> i32;
+    pub fn atl_depthwise_conv1d(
+        x: *const f32,
+        w: *const f32,
+        bias: *const f32,
+        bounds: *const u32,
+        rows: i32,
+        channels: i32,
+        kernel: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub fn atl_depthwise_conv2d(
+        x: *const f32,
+        w: *const f32,
+        bias: *const f32,
+        batch: i32,
+        rows: i32,
+        cols: i32,
+        channels: i32,
+        kernel: i32,
+        stride: i32,
+        pad: i32,
+        out_rows: i32,
+        out_cols: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub fn atl_rel_pos_attention(
+        qkv: *const f32,
+        p: *const f32,
+        u: *const f32,
+        v: *const f32,
+        bounds: *const u32,
+        rows: i32,
+        heads: i32,
+        head_dim: i32,
+        centre: i32,
+        max_window: i32,
+        out: *mut f32,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_conv1d_silu(
         input: *const f32,
