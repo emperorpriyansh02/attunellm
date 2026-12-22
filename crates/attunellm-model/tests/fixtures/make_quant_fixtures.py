@@ -171,6 +171,10 @@ def fp8_dequantize(t, block):
 FORMATS = {
     "awq": ({"quant_method": "awq", "bits": 4, "group_size": GROUP, "zero_point": True, "version": "gemm"},
             awq_pack, awq_dequantize),
+    "gptq4": ({"quant_method": "gptq", "bits": 4, "group_size": GROUP, "sym": True, "desc_act": False},
+              lambda w: gptq_pack(w, 4, True), lambda t: gptq_dequantize(t, 4)),
+    "gptq8": ({"quant_method": "gptq", "bits": 8, "group_size": GROUP, "sym": False, "desc_act": False},
+              lambda w: gptq_pack(w, 8, False), lambda t: gptq_dequantize(t, 8)),
 }
 
 
@@ -204,6 +208,18 @@ def main():
             if ref:
                 save_file(ref, os.path.join(OUT, f"qwen3_{fmt}_ref.safetensors"))
             print(family, fmt, sum(v.numel() * v.element_size() for v in out.values()), "bytes")
+    # An act-order GPTQ checkpoint (groups not contiguous): refused at load.
+    d = os.path.join(OUT, "qwen3_gptq4_actorder")
+    shutil.copytree(os.path.join(OUT, "qwen3_gptq4"), d)
+    t = load_file(os.path.join(d, "model.safetensors"))
+    for k in t:
+        if k.endswith(".g_idx"):
+            n = t[k].numel()
+            t[k] = torch.tensor([(i * 7) % (n // GROUP) for i in range(n)], dtype=torch.int32)
+    save_file(t, os.path.join(d, "model.safetensors"))
+    cfg = json.load(open(os.path.join(d, "config.json")))
+    cfg["quantization_config"]["desc_act"] = True
+    json.dump(cfg, open(os.path.join(d, "config.json"), "w"), indent=1)
 
 
 if __name__ == "__main__":

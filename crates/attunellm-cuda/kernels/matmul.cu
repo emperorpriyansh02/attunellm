@@ -607,6 +607,8 @@ int atl_matmul_q(int code, const void* codes, const void* scales, const void* ze
             return matmul_q<Q_I8>(m, x, out, rows, cols, outs);
         case Q_U4:
             return matmul_q<Q_U4>(m, x, out, rows, cols, outs);
+        case Q_U8:
+            return matmul_q<Q_U8>(m, x, out, rows, cols, outs);
         default:
             return cudaErrorNotSupported;
     }
