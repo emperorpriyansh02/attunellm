@@ -1,0 +1,103 @@
+//! A Whisper folder transcribes an audio file as transformers does: the
+//! tiny model (attunellm-model's make_whisper_fixtures.py), its 1 s windows
+//! of speech.wav side by side, greedy until the end token.
+
+use std::path::PathBuf;
+
+use attunellm_cli::speech::{SpeechFront, is_speech_model, open_model, transcribe};
+use attunellm_cli::{Device, PrecisionChoice};
+use attunellm_core::SamplingParams;
+use attunellm_model::{Task, WhisperLayout};
+
+fn crate_dir(parts: &[&str]) -> PathBuf {
+    let mut p: PathBuf = [env!("CARGO_MANIFEST_DIR"), ".."].iter().collect();
+    p.extend(parts);
+    p
+}
+
+#[test]
+fn a_whisper_folder_transcribes_a_file_as_transformers_does() {
+    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_whisper"]);
+    assert!(is_speech_model(&dir));
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir(&[
+            "attunellm-model",
+            "tests",
+            "fixtures",
+            "tiny_whisper_ref.json",
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let want = reference["transcript"].as_str().unwrap();
+    let front = SpeechFront::open(&dir).unwrap();
+    let wav = std::fs::read(crate_dir(&[
+        "attunellm-audio",
+        "tests",
+        "fixtures",
+        "speech.wav",
+    ]))
+    .unwrap();
+    let samples = front.load_audio(&wav).unwrap();
+    assert_eq!(samples.len(), 40_000);
+    assert!((front.seconds(&samples) - 2.5).abs() < 1e-9);
+    let layout = WhisperLayout {
+        page_size: 16,
+        max_batch: 4,
+        max_tokens: 64,
+        max_media: 2,
+    };
+    let (mut model, description) =
+        open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
+    println!("{description}");
+    // The same file twice: six windows, two encoded a step.
+    let texts = transcribe(
+        model.as_mut(),
+        &front,
+        &[samples.clone(), samples],
+        None,
+        Task::Transcribe,
+        SamplingParams::default(),
+    )
+    .unwrap();
+    assert_eq!(texts, [want, want]);
+}
+
+#[test]
+fn the_prompt_follows_the_generation_config() {
+    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_whisper"]);
+    let front = SpeechFront::open(&dir).unwrap();
+    let mut next = 7;
+    let requests = front
+        .requests(
+            &[0.0; 20_000],
+            Some("en"),
+            Task::Transcribe,
+            SamplingParams::default(),
+            || {
+                next += 1;
+                next
+            },
+        )
+        .unwrap();
+    // 1.25 s in 1 s windows.
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].id, 9);
+    assert_eq!(requests[0].prompt, [1, 5, 6, 7]);
+    assert_eq!(requests[0].stop, [2]);
+    assert_eq!(requests[0].max_new, 28);
+    let media = requests[0].media.as_ref().unwrap();
+    assert_eq!((media.frames, media.bins), (100, 80));
+    assert!(
+        front
+            .requests(
+                &[0.0; 10],
+                Some("fr"),
+                Task::Transcribe,
+                SamplingParams::default(),
+                || 0
+            )
+            .is_err()
+    );
+    assert!(front.load_audio(b"not audio").is_err());
+}

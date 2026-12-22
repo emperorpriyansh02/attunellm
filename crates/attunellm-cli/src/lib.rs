@@ -14,6 +14,7 @@ pub mod embed;
 #[cfg(feature = "cuda")]
 pub mod profile;
 pub mod server;
+pub mod speech;
 
 use std::path::Path;
 use std::time::Instant;
