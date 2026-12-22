@@ -113,6 +113,18 @@ impl WhisperConfig {
         Ok(c)
     }
 
+    pub fn encoder_shape(&self) -> EncoderShape {
+        EncoderShape {
+            n_mels: self.n_mels,
+            d_model: self.d_model,
+            layers: self.encoder_layers,
+            heads: self.encoder_heads,
+            ffn: self.encoder_ffn,
+            source_positions: self.source_positions,
+            eps: self.layer_norm_eps,
+        }
+    }
+
     /// Mel frames in one window: twice the encoder positions.
     pub fn frames(&self) -> usize {
         2 * self.source_positions
@@ -276,19 +288,97 @@ pub struct DecoderLayer<T> {
 /// Every weight of a Whisper model, in f32 on the host.
 #[derive(Clone, Debug)]
 pub struct WhisperWeights {
-    /// The stem's convolutions, laid out [out][kernel][in] for im2col.
-    pub conv1: (Vec<f32>, Vec<f32>),
-    pub conv2: (Vec<f32>, Vec<f32>),
-    /// [source positions][d].
-    pub encoder_positions: Vec<f32>,
-    pub encoder: Vec<EncoderLayer<Vec<f32>>>,
-    pub encoder_ln: (Vec<f32>, Vec<f32>),
+    pub encoder: EncoderWeights,
     /// The token table, also the output layer: [vocab][d].
     pub embed: Vec<f32>,
     /// [target positions][d].
     pub decoder_positions: Vec<f32>,
     pub decoder: Vec<DecoderLayer<Vec<f32>>>,
     pub decoder_ln: (Vec<f32>, Vec<f32>),
+}
+
+/// The shape of Whisper's encoder (Voxtral's audio tower has the same).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EncoderShape {
+    pub n_mels: usize,
+    pub d_model: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub ffn: usize,
+    /// Positions of a window: half its mel frames.
+    pub source_positions: usize,
+    pub eps: f32,
+}
+
+impl EncoderShape {
+    /// Mel frames of one window (30 s).
+    pub fn frames(&self) -> usize {
+        2 * self.source_positions
+    }
+}
+
+/// Whisper's encoder: the convolution stem, the stored positions, the
+/// layers and the final norm.
+#[derive(Clone, Debug)]
+pub struct EncoderWeights {
+    /// The stem's convolutions, laid out [out][kernel][in] for im2col.
+    pub conv1: (Vec<f32>, Vec<f32>),
+    pub conv2: (Vec<f32>, Vec<f32>),
+    /// [source positions][d].
+    pub positions: Vec<f32>,
+    pub layers: Vec<EncoderLayer<Vec<f32>>>,
+    pub ln: (Vec<f32>, Vec<f32>),
+}
+
+impl EncoderWeights {
+    /// The encoder under `prefix` (Voxtral's is `audio_tower.`).
+    pub fn load(
+        source: &dyn WeightSource,
+        registry: &DequantRegistry,
+        shape: &EncoderShape,
+        prefix: &'static str,
+    ) -> Result<Self, ModelError> {
+        let r = Reader {
+            source,
+            registry,
+            prefix,
+        };
+        Self::read(&r, "", shape)
+    }
+
+    fn read(r: &Reader<'_>, base: &str, s: &EncoderShape) -> Result<Self, ModelError> {
+        let d = s.d_model;
+        let mut layers = Vec::with_capacity(s.layers);
+        for i in 0..s.layers {
+            let p = format!("{base}layers.{i}");
+            let (wqkv, bqkv) = r.qkv(&format!("{p}.self_attn"), d)?;
+            let (wo, bo) = r.linear(&format!("{p}.self_attn.out_proj"), d, d)?;
+            let (fc1, b1) = r.linear(&format!("{p}.fc1"), s.ffn, d)?;
+            let (fc2, b2) = r.linear(&format!("{p}.fc2"), d, s.ffn)?;
+            layers.push(EncoderLayer {
+                ln1: r.ln(&format!("{p}.self_attn_layer_norm"), d)?,
+                wqkv,
+                bqkv,
+                wo,
+                bo,
+                ln2: r.ln(&format!("{p}.final_layer_norm"), d)?,
+                fc1,
+                b1,
+                fc2,
+                b2,
+            });
+        }
+        Ok(Self {
+            conv1: r.conv(&format!("{base}conv1"), d, s.n_mels)?,
+            conv2: r.conv(&format!("{base}conv2"), d, d)?,
+            positions: r.get(
+                &format!("{base}embed_positions.weight"),
+                &[s.source_positions, d],
+            )?,
+            layers,
+            ln: r.ln(&format!("{base}layer_norm"), d)?,
+        })
+    }
 }
 
 /// Reads tensors under a prefix.
@@ -387,26 +477,7 @@ impl WhisperWeights {
             prefix,
         };
         let d = c.d_model;
-        let mut encoder = Vec::with_capacity(c.encoder_layers);
-        for i in 0..c.encoder_layers {
-            let p = format!("encoder.layers.{i}");
-            let (wqkv, bqkv) = r.qkv(&format!("{p}.self_attn"), d)?;
-            let (wo, bo) = r.linear(&format!("{p}.self_attn.out_proj"), d, d)?;
-            let (fc1, b1) = r.linear(&format!("{p}.fc1"), c.encoder_ffn, d)?;
-            let (fc2, b2) = r.linear(&format!("{p}.fc2"), d, c.encoder_ffn)?;
-            encoder.push(EncoderLayer {
-                ln1: r.ln(&format!("{p}.self_attn_layer_norm"), d)?,
-                wqkv,
-                bqkv,
-                wo,
-                bo,
-                ln2: r.ln(&format!("{p}.final_layer_norm"), d)?,
-                fc1,
-                b1,
-                fc2,
-                b2,
-            });
-        }
+        let encoder = EncoderWeights::read(&r, "encoder.", &c.encoder_shape())?;
         let mut decoder = Vec::with_capacity(c.decoder_layers);
         for i in 0..c.decoder_layers {
             let p = format!("decoder.layers.{i}");
@@ -441,16 +512,154 @@ impl WhisperWeights {
             });
         }
         Ok(Self {
-            conv1: r.conv("encoder.conv1", d, c.n_mels)?,
-            conv2: r.conv("encoder.conv2", d, d)?,
-            encoder_positions: r.get("encoder.embed_positions.weight", &[c.source_positions, d])?,
             encoder,
-            encoder_ln: r.ln("encoder.layer_norm", d)?,
             embed: r.get("decoder.embed_tokens.weight", &[c.vocab_size, d])?,
             decoder_positions: r.get("decoder.embed_positions.weight", &[c.target_positions, d])?,
             decoder,
             decoder_ln: r.ln("decoder.layer_norm", d)?,
         })
+    }
+}
+
+/// Whisper's encoder on a backend, for up to `max_media` windows a call.
+pub(crate) struct WhisperEncoder<B: Backend> {
+    shape: EncoderShape,
+    conv1: (B::Buffer, B::Buffer),
+    conv2: (B::Buffer, B::Buffer),
+    positions: B::Buffer,
+    layers: Vec<EncoderLayer<B::Buffer>>,
+    ln: (B::Buffer, B::Buffer),
+    mel: B::Buffer,
+    cols: B::Buffer,
+    conv: B::Buffer,
+    /// The layers' buffers; after a run the output (after the final norm)
+    /// is in `xb`, and the others are free for the caller.
+    pub(crate) buffers: LayerBuffers<B>,
+    max_media: usize,
+    host: Vec<f32>,
+}
+
+impl<B: Backend> WhisperEncoder<B> {
+    /// Uploads the weights (matrices as `precision.weights`) and allocates
+    /// the buffers for `max_media` windows.
+    pub(crate) fn new(
+        b: &B,
+        w: &EncoderWeights,
+        shape: EncoderShape,
+        max_media: usize,
+        precision: Precision,
+    ) -> Result<Self, ModelError> {
+        let wd = precision.weights;
+        let (m, frames, sp, d) = (
+            max_media,
+            shape.frames(),
+            shape.source_positions,
+            shape.d_model,
+        );
+        let rows = m * sp;
+        Ok(Self {
+            conv1: (b.upload_as(&w.conv1.0, wd)?, b.upload(&w.conv1.1)?),
+            conv2: (b.upload_as(&w.conv2.0, wd)?, b.upload(&w.conv2.1)?),
+            positions: b.upload(&w.positions)?,
+            layers: w
+                .layers
+                .iter()
+                .map(|l| upload_layer(b, l, wd))
+                .collect::<Result<Vec<_>, _>>()?,
+            ln: (b.upload(&w.ln.0)?, b.upload(&w.ln.1)?),
+            mel: b.alloc(m * frames * shape.n_mels)?,
+            cols: b.alloc((m * frames * 3 * shape.n_mels).max(rows * 3 * d))?,
+            conv: b.alloc(m * frames * d)?,
+            buffers: LayerBuffers::new(
+                b,
+                rows,
+                m,
+                sp,
+                d,
+                shape.heads,
+                shape.ffn,
+                precision.kv_cache,
+            )?,
+            shape,
+            max_media,
+            host: Vec::new(),
+        })
+    }
+
+    /// The encoder over `media` (whole windows), its output left in
+    /// `buffers.xb`, with `kernel` for attention if it fits. Returns its rows.
+    pub(crate) fn run(
+        &mut self,
+        b: &B,
+        media: &[&Media],
+        kernel: AttentionKernel,
+    ) -> Result<usize, ModelError> {
+        let c = self.shape;
+        let (frames, sp, d) = (c.frames(), c.source_positions, c.d_model);
+        let m = media.len();
+        if m == 0 || m > self.max_media {
+            return Err(ModelError::Batch(format!(
+                "{m} windows for the encoder, between 1 and {} allowed",
+                self.max_media
+            )));
+        }
+        self.host.clear();
+        for w in media {
+            if w.frames != frames || w.bins != c.n_mels || w.features.len() != frames * c.n_mels {
+                return Err(ModelError::Batch(format!(
+                    "a window of {} frames of {} bins ({} values); the model reads {frames} of {}",
+                    w.frames,
+                    w.bins,
+                    w.features.len(),
+                    c.n_mels
+                )));
+            }
+            self.host.extend_from_slice(&w.features);
+        }
+        // Each window attends within itself, on pages of its own.
+        let windows = vec![sp; m];
+        let (rows, attn) = self.buffers.set_windows(b, &windows, kernel)?;
+        b.write(&self.host, &mut self.mel)?;
+
+        // The stem: two convolutions with GELU, the second halving the
+        // frames, then the stored positions.
+        let conv1 = Conv1d {
+            rows: frames,
+            channels: c.n_mels,
+            kernel: 3,
+            stride: 1,
+            pad: 1,
+        };
+        b.im2col(&self.mel, conv1, m, &mut self.cols)?;
+        b.matmul(
+            &self.conv1.0,
+            &self.cols,
+            m * frames,
+            conv1.width(),
+            &mut self.conv,
+        )?;
+        b.bias_add(&mut self.conv, &self.conv1.1, m * frames)?;
+        b.gelu(&mut self.conv, m * frames * d, false)?;
+        let conv2 = Conv1d {
+            rows: frames,
+            channels: d,
+            kernel: 3,
+            stride: 2,
+            pad: 1,
+        };
+        if conv2.out_rows() != Some(sp) {
+            return Err(ModelError::Config(format!(
+                "{frames} frames do not halve to {sp} positions"
+            )));
+        }
+        let l = &mut self.buffers;
+        b.im2col(&self.conv, conv2, m, &mut self.cols)?;
+        b.matmul(&self.conv2.0, &self.cols, rows, conv2.width(), &mut l.h)?;
+        b.bias_add(&mut l.h, &self.conv2.1, rows)?;
+        b.gelu(&mut l.h, rows * d, false)?;
+        b.bias_add(&mut l.h, &self.positions, m)?;
+        l.run(b, &self.layers, &self.ln, rows, &attn, c.eps)?;
+        Ok(rows)
     }
 }
 
@@ -480,14 +689,6 @@ impl Default for WhisperLayout {
 }
 
 /// The encoder's buffers, for `max_media` windows.
-struct EncoderScratch<B: Backend> {
-    mel: B::Buffer,
-    cols: B::Buffer,
-    conv: B::Buffer,
-    layers: LayerBuffers<B>,
-    /// Each encoder row's place in the cross-attention cache.
-    cross_slots: B::Indices,
-}
 
 #[derive(Default)]
 struct Host {
@@ -504,7 +705,6 @@ struct Host {
     tiles: Vec<u32>,
     /// This step's windows: (chunk, slot).
     media: Vec<(usize, usize)>,
-    mel: Vec<f32>,
     cross_slots: Vec<u32>,
     slot_used: Vec<bool>,
     next: Vec<u32>,
@@ -517,11 +717,9 @@ pub struct Whisper<B: Backend> {
     backend: B,
     config: WhisperConfig,
     precision: Precision,
-    conv1: (B::Buffer, B::Buffer),
-    conv2: (B::Buffer, B::Buffer),
-    encoder_positions: B::Buffer,
-    encoder: Vec<EncoderLayer<B::Buffer>>,
-    encoder_ln: (B::Buffer, B::Buffer),
+    encoder: WhisperEncoder<B>,
+    /// Each encoder row's place in the cross-attention cache.
+    cross_slots: B::Indices,
     /// The token table in f32 (lookups), and in the weights' type for the
     /// output layer when that differs.
     embed: B::Buffer,
@@ -542,7 +740,6 @@ pub struct Whisper<B: Backend> {
     max_media: usize,
     max_context: usize,
     max_pages: usize,
-    e: EncoderScratch<B>,
     x: B::Buffer,
     xb: B::Buffer,
     qkv: B::Buffer,
@@ -605,11 +802,6 @@ impl<B: Backend> Whisper<B> {
         let up = |t: &Vec<f32>| b.upload(t);
         let mat = |t: &Vec<f32>| b.upload_as(t, wd);
         let ln = |t: &(Vec<f32>, Vec<f32>)| -> Result<_, ModelError> { Ok((up(&t.0)?, up(&t.1)?)) };
-        let encoder = weights
-            .encoder
-            .iter()
-            .map(|w| upload_layer(b, w, wd))
-            .collect::<Result<Vec<_>, _>>()?;
         let mut decoder = Vec::with_capacity(weights.decoder.len());
         for w in &weights.decoder {
             decoder.push(DecoderLayer {
@@ -642,25 +834,11 @@ impl<B: Backend> Whisper<B> {
 
         // The encoder's buffers, for max_media windows.
         let m = l.max_media;
-        let (frames, sp) = (c.frames(), c.source_positions);
+        let sp = c.source_positions;
         let enc_rows = m * sp;
         let enc_pages = sp.div_ceil(PAGE);
-        let e = EncoderScratch {
-            mel: b.alloc(m * frames * c.n_mels)?,
-            cols: b.alloc((m * frames * 3 * c.n_mels).max(enc_rows * 3 * d))?,
-            conv: b.alloc(m * frames * d)?,
-            layers: LayerBuffers::new(
-                b,
-                enc_rows,
-                m,
-                sp,
-                d,
-                c.encoder_heads,
-                c.encoder_ffn,
-                precision.kv_cache,
-            )?,
-            cross_slots: b.alloc_indices(enc_rows)?,
-        };
+        let encoder = WhisperEncoder::new(b, &weights.encoder, c.encoder_shape(), m, precision)?;
+        let cross_slots = b.alloc_indices(enc_rows)?;
 
         // The decoder's buffers, for max_tokens rows in up to max_batch
         // chunks.
@@ -718,11 +896,8 @@ impl<B: Backend> Whisper<B> {
             precision.kv_cache,
         )?;
         let mut whisper = Self {
-            conv1: (mat(&weights.conv1.0)?, up(&weights.conv1.1)?),
-            conv2: (mat(&weights.conv2.0)?, up(&weights.conv2.1)?),
-            encoder_positions: up(&weights.encoder_positions)?,
             encoder,
-            encoder_ln: ln(&weights.encoder_ln)?,
+            cross_slots,
             embed: up(&weights.embed)?,
             output,
             decoder_positions: up(&weights.decoder_positions)?,
@@ -737,7 +912,6 @@ impl<B: Backend> Whisper<B> {
             max_media: m,
             max_context,
             max_pages,
-            e,
             x,
             xb,
             qkv,
@@ -817,82 +991,14 @@ impl<B: Backend> Whisper<B> {
         let rows = self.run_encoder(media)?;
         self.host.out.resize(rows * self.config.d_model, 0.0);
         self.backend
-            .download(&self.e.layers.xb, &mut self.host.out)?;
+            .download(&self.encoder.buffers.xb, &mut self.host.out)?;
         Ok(&self.host.out)
     }
 
     /// The encoder over `media`, its output (after the final norm) left in
-    /// `e.xb`. Returns its rows.
+    /// `encoder.buffers.xb`. Returns its rows.
     fn run_encoder(&mut self, media: &[&Media]) -> Result<usize, ModelError> {
-        let c = &self.config;
-        let (frames, sp, d, eps) = (c.frames(), c.source_positions, c.d_model, c.layer_norm_eps);
-        let m = media.len();
-        if m == 0 || m > self.max_media {
-            return Err(ModelError::Batch(format!(
-                "{m} windows for the encoder, between 1 and {} allowed",
-                self.max_media
-            )));
-        }
-        let h = &mut self.host;
-        h.mel.clear();
-        for w in media {
-            if w.frames != frames || w.bins != c.n_mels || w.features.len() != frames * c.n_mels {
-                return Err(ModelError::Batch(format!(
-                    "a window of {} frames of {} bins ({} values); the model reads {frames} of {}",
-                    w.frames,
-                    w.bins,
-                    w.features.len(),
-                    c.n_mels
-                )));
-            }
-            h.mel.extend_from_slice(&w.features);
-        }
-        // Each window attends within itself, on pages of its own.
-        let windows = vec![sp; m];
-        let b = &self.backend;
-        let e = &mut self.e;
-        let (rows, attn) = e.layers.set_windows(b, &windows, self.plan.prefill)?;
-        b.write(&h.mel, &mut e.mel)?;
-
-        // The stem: two convolutions with GELU, the second halving the
-        // frames, then the stored positions.
-        let conv1 = Conv1d {
-            rows: frames,
-            channels: c.n_mels,
-            kernel: 3,
-            stride: 1,
-            pad: 1,
-        };
-        b.im2col(&e.mel, conv1, m, &mut e.cols)?;
-        b.matmul(
-            &self.conv1.0,
-            &e.cols,
-            m * frames,
-            conv1.width(),
-            &mut e.conv,
-        )?;
-        b.bias_add(&mut e.conv, &self.conv1.1, m * frames)?;
-        b.gelu(&mut e.conv, m * frames * d, false)?;
-        let conv2 = Conv1d {
-            rows: frames,
-            channels: d,
-            kernel: 3,
-            stride: 2,
-            pad: 1,
-        };
-        if conv2.out_rows() != Some(sp) {
-            return Err(ModelError::Config(format!(
-                "{frames} frames do not halve to {sp} positions"
-            )));
-        }
-        let l = &mut e.layers;
-        b.im2col(&e.conv, conv2, m, &mut e.cols)?;
-        b.matmul(&self.conv2.0, &e.cols, rows, conv2.width(), &mut l.h)?;
-        b.bias_add(&mut l.h, &self.conv2.1, rows)?;
-        b.gelu(&mut l.h, rows * d, false)?;
-        b.bias_add(&mut l.h, &self.encoder_positions, m)?;
-        l.run(b, &self.encoder, &self.encoder_ln, rows, &attn, eps)?;
-        Ok(rows)
+        self.encoder.run(&self.backend, media, self.plan.prefill)
     }
 
     /// Runs the encoder on this step's windows and stores every decoder
@@ -916,21 +1022,28 @@ impl<B: Backend> Whisper<B> {
             }
         }
         let b = &self.backend;
-        let e = &mut self.e;
         b.write_indices(
             &h.cross_slots,
             (self.cross.pages() * PAGE) as u32,
-            &mut e.cross_slots,
+            &mut self.cross_slots,
         )?;
         let kv_dtype = self.precision.kv_cache;
-        let x = &mut e.layers;
+        let x = &mut self.encoder.buffers;
         for (l, w) in self.decoder.iter().enumerate() {
             b.matmul(&w.wk_cross, &x.xb, rows, d, &mut x.q)?;
             b.bias_add(&mut x.q, &w.bk_cross, rows)?;
             b.matmul(&w.wv_cross, &x.xb, rows, d, &mut x.att)?;
             b.bias_add(&mut x.att, &w.bv_cross, rows)?;
             let (k_cache, v_cache) = self.cross.layer_mut(l);
-            b.write_kv(&x.q, &x.att, d, &e.cross_slots, k_cache, v_cache, kv_dtype)?;
+            b.write_kv(
+                &x.q,
+                &x.att,
+                d,
+                &self.cross_slots,
+                k_cache,
+                v_cache,
+                kv_dtype,
+            )?;
         }
         for &(_, slot) in &self.host.media {
             self.ready[slot] = true;
