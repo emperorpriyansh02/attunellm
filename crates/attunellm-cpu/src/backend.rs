@@ -24,7 +24,7 @@ use crate::conformer;
 use crate::conv;
 use crate::deltanet;
 use crate::norm::{layer_norm, rms_norm};
-use crate::rope::rope_partial;
+use crate::rope::{query_scale, rope_table};
 use crate::{add_in_place, silu_mul};
 
 /// The CPU, running the reference kernels on host memory.
@@ -207,6 +207,7 @@ impl Backend for CpuBackend {
             prep.bias.map(Vec::len),
             prep.q_norm.map(Vec::len),
             prep.k_norm.map(Vec::len),
+            prep.inv_freq.map(Vec::len),
         );
         let len_prep = QkvPrep {
             bias: lens.0.as_ref(),
@@ -214,6 +215,9 @@ impl Backend for CpuBackend {
             k_norm: lens.2.as_ref(),
             norm_eps: prep.norm_eps,
             rotary_dim: prep.rotary_dim,
+            inv_freq: lens.3.as_ref(),
+            rope_scale: prep.rope_scale,
+            query_scale: prep.query_scale,
         };
         check_rope_write_kv(
             qkv.len(),
@@ -228,6 +232,13 @@ impl Backend for CpuBackend {
         )?;
         let (qd, kvd, hd) = (layout.q_dim(), layout.kv_dim(), layout.head_dim);
         let rotary = prep.rotary(hd);
+        // RoPE's frequencies: YaRN's table, or theta's.
+        let freqs: Vec<f32> = match prep.inv_freq {
+            Some(f) => f.clone(),
+            None => (0..rotary / 2)
+                .map(|i| 1.0 / theta.powf((2 * i) as f32 / rotary as f32))
+                .collect(),
+        };
         let mut biased = vec![0.0; layout.width()];
         let mut normed = vec![0.0; hd];
         // RMSNorm of every head of `x` with weights `w`, in place.
@@ -256,12 +267,30 @@ impl Backend for CpuBackend {
             let qr = &mut q[r * qd..(r + 1) * qd];
             qr.copy_from_slice(&row[..qd]);
             norm_heads(qr, prep.q_norm);
-            rope_partial(qr, layout.n_heads, hd, rotary, pos as usize, theta);
+            rope_table(
+                qr,
+                layout.n_heads,
+                hd,
+                pos as usize,
+                &freqs,
+                prep.rope_scale,
+            );
+            if let Some((beta, original)) = prep.query_scale {
+                let s = query_scale(pos as usize, beta, original);
+                qr.iter_mut().for_each(|x| *x *= s);
+            }
             let at = slot as usize * kvd..(slot as usize + 1) * kvd;
             let k = &mut k_cache[at.clone()];
             k.copy_from_slice(&row[qd..qd + kvd]);
             norm_heads(k, prep.k_norm);
-            rope_partial(k, layout.n_kv_heads, hd, rotary, pos as usize, theta);
+            rope_table(
+                k,
+                layout.n_kv_heads,
+                hd,
+                pos as usize,
+                &freqs,
+                prep.rope_scale,
+            );
             let v = &mut v_cache[at];
             v.copy_from_slice(&row[qd + kvd..qd + 2 * kvd]);
             if cache_dtype == Dtype::F16 {
@@ -908,6 +937,7 @@ mod tests {
             k_norm: Some(&kn),
             norm_eps: 1e-6,
             rotary_dim: 0,
+            ..QkvPrep::none()
         };
         b.rope_write_kv(
             &qkv,
@@ -943,6 +973,7 @@ mod tests {
             k_norm: None,
             norm_eps: 1e-6,
             rotary_dim: 0,
+            ..QkvPrep::none()
         };
         assert!(
             b.rope_write_kv(

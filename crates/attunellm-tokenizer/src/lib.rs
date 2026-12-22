@@ -114,6 +114,10 @@ impl TextTokenizer for HfTokenizer {
         HfTokenizer::decode_text(self, ids)
     }
 
+    fn encode_rendered(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        self.encode_plain(text)
+    }
+
     /// Encodes like `transformers`: special tokens are added only if the
     /// tokenizer's own template adds them, and padding or truncation saved
     /// in the file is not applied (transformers applies it only when a call

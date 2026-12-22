@@ -2,19 +2,23 @@
 float32, for tests/reference_model.rs.
 
     python make_reference.py MODEL_DIR OUT.json [--device cpu|cuda|auto] [--new 32]
-        [--chat] [--dtype float32|float16|bfloat16]
-
---chat uses real chat questions through the model's own chat template
-(thinking off where the template has the switch) in place of the plain
-prompts; the rendered text is the prompt. --device auto spreads the model
-over every GPU (and the CPU if need be), for a model one GPU cannot hold;
---dtype float16 is for a model whose float32 copy no machine here holds.
+        [--chat [--long N]] [--prompts-only] [--dtype float32|float16|bfloat16]
 
 Each prompt is tokenized as transformers does, then extended one token at a
 time by the most likely next token (a plain loop over the model with its
 KV cache, so end-of-sequence is chosen like any other token and never
 stops it). Writes the model name, versions, and per prompt its ids and the
 new ids.
+
+With --chat the prompts are chats (English questions, code, maths, Hindi,
+two turns) put through the model's own chat template, as
+`apply_chat_template(add_generation_prompt=True)` writes and tokenizes
+them; each item also keeps the messages and the text. --long N adds a chat
+of a document over N tokens and a question about it (for sliding-window
+attention). --prompts-only writes the prompts without loading the model
+(to check a template and tokenizer alone). --device auto spreads the model
+over every GPU (and the CPU if need be), for a model one GPU cannot hold;
+--dtype float16 is for a model whose float32 copy no machine here holds.
 """
 
 import argparse
@@ -34,25 +38,34 @@ PROMPTS = [
     "1, 2, 3, 4,",
 ]
 
-# Real questions: general knowledge, code, arithmetic, explanation, Hindi.
-CHAT = [
-    "What causes the seasons on Earth? Answer in three sentences.",
-    "Write a Python function that checks whether a string is a palindrome, ignoring case and punctuation.",
-    "A train travels 180 km in 2.5 hours. What is its average speed in km/h? Show the calculation.",
-    "Explain the difference between TCP and UDP to a beginner.",
-    "भारत की राजधानी क्या है और वह किस नदी के किनारे बसी है?",
-    "Give three tips for writing clear technical documentation.",
-    "Summarize the plot of Romeo and Juliet in two sentences.",
+CHATS = [
+    [{"role": "user", "content": "What is the capital of Australia, and why was it chosen over Sydney and Melbourne?"}],
+    [{"role": "user", "content": "Write a Python function that checks whether a string is a palindrome, "
+                                 "ignoring case, spaces and punctuation."}],
+    [{"role": "user", "content": "A train travels 180 km in 2.5 hours, then 120 km in 1.5 hours. "
+                                 "What is its average speed for the whole journey? Show your working."}],
+    [{"role": "user", "content": "भारत की राजधानी क्या है? दो वाक्यों में उत्तर दीजिए।"}],
+    [{"role": "user", "content": "Give me one word that rhymes with 'light'."},
+     {"role": "assistant", "content": "Night."},
+     {"role": "user", "content": "Now use both words in a short sentence."}],
 ]
 
 
-def chat_text(tok, question):
-    messages = [{"role": "user", "content": question}]
-    try:
-        return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
-                                       enable_thinking=False)
-    except TypeError:
-        return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+def long_chat(tok, tokens):
+    """A chat over `tokens` tokens: numbered facts about a made-up town, and a
+    question whose answer is near the start (beyond a short window)."""
+    names = ["Alder", "Birch", "Cedar", "Dogwood", "Elm", "Fir", "Ginkgo", "Hazel", "Ivy", "Juniper"]
+    facts = ["The town of Lindenford keeps its spare bridge keys in the clock tower, behind the third bell."]
+    i = 0
+    while len(tok(" ".join(facts)).input_ids) < tokens:
+        street = names[i % len(names)]
+        facts.append(f"Fact {i + 1}: house {i * 7 % 97 + 1} on {street} Street was painted "
+                     f"{['blue', 'green', 'ochre', 'white', 'grey'][i % 5]} in {1900 + i % 120}, "
+                     f"and its garden has {i % 13 + 2} apple trees.")
+        i += 1
+    text = "Read these notes about the town of Lindenford.\n\n" + "\n".join(facts)
+    return [{"role": "user", "content": text + "\n\nQuestion: where does Lindenford keep its spare bridge keys, "
+                                        "and how many apple trees does house 8 on Birch Street have?"}]
 
 
 def main():
@@ -62,7 +75,9 @@ def main():
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--new", type=int, default=32)
     ap.add_argument("--name", default=None)
-    ap.add_argument("--chat", action="store_true", help="chat questions through the chat template")
+    ap.add_argument("--chat", action="store_true", help="chats through the model's chat template")
+    ap.add_argument("--long", type=int, default=0, help="with --chat, add a chat over this many tokens")
+    ap.add_argument("--prompts-only", action="store_true", help="write the prompts without running the model")
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
     ap.add_argument("--raw-tokenizer", action="store_true",
                     help="read tokenizer.json as-is (for hand-made test tokenizers), not the "
@@ -73,6 +88,22 @@ def main():
         tok = PreTrainedTokenizerFast(tokenizer_file=os.path.join(a.model_dir, "tokenizer.json"))
     else:
         tok = AutoTokenizer.from_pretrained(a.model_dir)
+    if a.chat:
+        chats = CHATS + ([long_chat(tok, a.long)] if a.long else [])
+        prompts = []
+        for messages in chats:
+            text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            ids = tok.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                          return_dict=True)["input_ids"]
+            prompts.append({"messages": messages, "prompt": text, "prompt_ids": list(ids)})
+    else:
+        prompts = [{"prompt": p, "prompt_ids": tok(p).input_ids} for p in PROMPTS]
+    if a.prompts_only:
+        with open(a.out, "w") as f:
+            json.dump({"model": a.name or os.path.basename(os.path.normpath(a.model_dir)),
+                       "versions": {"transformers": transformers.__version__},
+                       "items": prompts}, f, indent=1, ensure_ascii=False)
+        return
     # A model with a vision tower (Qwen3.5) runs as a whole: its text model
     # alone would read the text config's tie_word_embeddings, not the top
     # level's that the checkpoint was saved with.
@@ -91,12 +122,10 @@ def main():
         model = Auto.from_pretrained(a.model_dir, dtype=dtype,
                                      attn_implementation="eager").to(a.device).eval()
         first = a.device
-    prompts = [chat_text(tok, q) for q in CHAT] if a.chat else PROMPTS
     items = []
     start = time.time()
-    for p in prompts:
-        # The chat template's text already holds its special tokens.
-        ids = tok(p, return_tensors="pt", add_special_tokens=not a.chat).input_ids.to(first)
+    for item in prompts:
+        ids = torch.tensor([item["prompt_ids"]], device=first)
         out = model(ids, use_cache=True)
         cache = out.past_key_values
         new = []
@@ -106,16 +135,15 @@ def main():
             out = model(torch.tensor([[nxt]], device=first), past_key_values=cache, use_cache=True)
             cache = out.past_key_values
             nxt = int(out.logits[0, -1].argmax())
-        items.append({"prompt": p, "prompt_ids": ids[0].tolist(), "generated_ids": new,
-                      "text": tok.decode(new)})
-        print(repr(p), "->", repr(tok.decode(new)), flush=True)
+        items.append(dict(item, generated_ids=new, text=tok.decode(new)))
+        print(repr(item["prompt"][-80:]), len(item["prompt_ids"]), "->", repr(tok.decode(new)), flush=True)
     ref = {"model": a.name or os.path.basename(os.path.normpath(a.model_dir)), "dtype": a.dtype,
            "chat": a.chat,
            "device": a.device, "max_new_tokens": a.new, "seconds": round(time.time() - start, 1),
            "versions": {"torch": torch.__version__, "transformers": transformers.__version__},
            "items": items}
     with open(a.out, "w") as f:
-        json.dump(ref, f, indent=1)
+        json.dump(ref, f, indent=1, ensure_ascii=False)
 
 
 if __name__ == "__main__":

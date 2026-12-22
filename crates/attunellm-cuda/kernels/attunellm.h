@@ -97,7 +97,8 @@ int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out)
 // cache slot slots[r], stored as half when kv_half.
 int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
-                      const unsigned int* positions, float theta, int rotary,
+                      const unsigned int* positions, float theta, const float* inv_freq,
+                      float rope_scale, float q_beta, float q_original, int rotary,
                       const unsigned int* slots, int rows, float* q, void* k_cache, void* v_cache,
                       int kv_half);
 // Qwen3.5's Gated DeltaNet (deltanet.cu). `spans` holds n_spans chunks of 4

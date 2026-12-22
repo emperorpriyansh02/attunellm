@@ -389,11 +389,13 @@ fn start(
     let mut ready = Vec::with_capacity(prompts.len());
     for prompt in prompts {
         let ids = match prompt {
-            Prompt::Text(text) => st
-                .served
-                .tokenizer
-                .encode(text)
-                .map_err(|e| ApiError::bad(e.to_string()))?,
+            // A chat prompt holds the special tokens its template wrote, so
+            // none are added to it.
+            Prompt::Text(text) => match kind {
+                Kind::Chat => st.served.tokenizer.encode_rendered(text),
+                Kind::Completion => st.served.tokenizer.encode(text),
+            }
+            .map_err(|e| ApiError::bad(e.to_string()))?,
             Prompt::Ids(ids) => ids.clone(),
         };
         if ids.is_empty() {

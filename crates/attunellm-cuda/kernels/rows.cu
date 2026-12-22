@@ -85,11 +85,24 @@ __global__ void write_kv_kernel(const float* k, const float* v, int kv_dim,
 // rope_kernel does, writes the queries to q, and stores the keys and values
 // in cache slot slots[r] as KV. One thread per pair of values: a query or key
 // pair (i, i + half) of one head, or two values of a value head.
+// The angle's inverse frequency of rotated pair i (of `rotary` values): a
+// table's (YaRN), or theta's.
+__device__ inline float rope_inv_freq(const float* inv_freq, float theta, int i, int rotary) {
+    return inv_freq != nullptr ? inv_freq[i]
+                               : 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(rotary));
+}
+
+// Llama 4's attention temperature for a query at `pos` (1 when beta is 0).
+__device__ inline float rope_query_scale(float pos, float beta, float original) {
+    return beta == 0.0f ? 1.0f : 1.0f + beta * logf(1.0f + floorf(pos / original));
+}
+
 template <typename KV>
 __global__ void rope_write_kv_kernel(const float* qkv, const float* bias, int n_heads,
                                      int n_kv_heads, int head_dim, const unsigned int* positions,
-                                     float theta, const unsigned int* slots, int rows, float* q,
-                                     KV* k_cache, KV* v_cache) {
+                                     float theta, const float* inv_freq_table, float rope_scale,
+                                     float q_beta, float q_original, const unsigned int* slots,
+                                     int rows, float* q, KV* k_cache, KV* v_cache) {
     int half = head_dim / 2;
     int q_pairs = n_heads * half;
     int kv_pairs = n_kv_heads * half;
@@ -108,14 +121,20 @@ __global__ void rope_write_kv_kernel(const float* qkv, const float* bias, int n_
         bool is_q = j < q_pairs;
         int head = (is_q ? j : j - q_pairs) / half;
         int src = (is_q ? 0 : q_dim) + head * head_dim;
-        float inv_freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+        float inv_freq = rope_inv_freq(inv_freq_table, theta, i, head_dim);
         float sin_a, cos_a;
-        sincosf(static_cast<float>(positions[r]) * inv_freq, &sin_a, &cos_a);
+        float pos = static_cast<float>(positions[r]);
+        sincosf(pos * inv_freq, &sin_a, &cos_a);
+        sin_a *= rope_scale;
+        cos_a *= rope_scale;
         float a = at(src + i);
         float b = at(src + i + half);
         float x = a * cos_a - b * sin_a;
         float y = b * cos_a + a * sin_a;
         if (is_q) {
+            float s = rope_query_scale(pos, q_beta, q_original);
+            x *= s;
+            y *= s;
             float* dst = q + static_cast<size_t>(r) * q_dim + head * head_dim;
             dst[i] = x;
             dst[i + half] = y;
@@ -145,8 +164,10 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
                                           const float* q_norm, const float* k_norm, float eps,
                                           int n_heads, int n_kv_heads,
                                           const unsigned int* positions, float theta,
-                                          int rotary, const unsigned int* slots, int rows,
-                                          float* q, KV* k_cache, KV* v_cache) {
+                                          const float* inv_freq_table, float rope_scale,
+                                          float q_beta, float q_original, int rotary,
+                                          const unsigned int* slots, int rows, float* q,
+                                          KV* k_cache, KV* v_cache) {
     constexpr int HD = DPL * WARP;
     const int half = rotary / 2;
     const int apart = half / DPL;          // lanes between rotary partners
@@ -184,12 +205,18 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
 #pragma unroll
             for (int i = 0; i < DPL; ++i) {
                 int j = (lane * DPL + i) % half;
-                float inv_freq =
-                    1.0f / powf(theta, static_cast<float>(2 * j) / static_cast<float>(rotary));
+                float inv_freq = rope_inv_freq(inv_freq_table, theta, j, rotary);
                 float sin_a, cos_a;
                 sincosf(pos * inv_freq, &sin_a, &cos_a);
+                sin_a *= rope_scale;
+                cos_a *= rope_scale;
                 x[i] = first ? x[i] * cos_a - partner[i] * sin_a : x[i] * cos_a + partner[i] * sin_a;
             }
+        }
+        if (is_q) {
+            float s = rope_query_scale(pos, q_beta, q_original);
+#pragma unroll
+            for (int i = 0; i < DPL; ++i) x[i] *= s;
         }
     }
     size_t slot = static_cast<size_t>(slots[r]);
@@ -205,23 +232,32 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
     }
 }
 
+// YaRN's table, its scale and Llama 4's query temperature, passed through.
+struct RopeExtras {
+    const float* inv_freq;
+    float scale;
+    float q_beta;
+    float q_original;
+};
+
 template <typename KV, int DPL>
 static void launch_rope_norm(int warps, const float* qkv, const float* bias, const float* q_norm,
                              const float* k_norm, float eps, int n_heads, int n_kv_heads,
-                             const unsigned int* positions, float theta, int rotary,
+                             const unsigned int* positions, float theta, RopeExtras e, int rotary,
                              const unsigned int* slots, int rows, float* q, KV* k_cache,
                              KV* v_cache) {
     int blocks = (warps * WARP + BLOCK - 1) / BLOCK;
     rope_norm_write_kv_kernel<KV, DPL><<<blocks, BLOCK, 0, g_stream>>>(
-        qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, positions, theta, rotary, slots,
-        rows, q, k_cache, v_cache);
+        qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, positions, theta, e.inv_freq, e.scale,
+        e.q_beta, e.q_original, rotary, slots, rows, q, k_cache, v_cache);
 }
 
 template <typename KV>
 static int rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                          const float* k_norm, float eps, int n_heads, int n_kv_heads,
-                         int head_dim, const unsigned int* positions, float theta, int rotary,
-                         const unsigned int* slots, int rows, float* q, KV* k_cache, KV* v_cache) {
+                         int head_dim, const unsigned int* positions, float theta, RopeExtras e,
+                         int rotary, const unsigned int* slots, int rows, float* q, KV* k_cache,
+                         KV* v_cache) {
     // Partial rotary is built into the QK-norm kernel only, with rotary
     // partners a whole number of lanes apart.
     int dpl = head_dim / WARP;
@@ -232,8 +268,8 @@ static int rope_write_kv(const float* qkv, const float* bias, const float* q_nor
         int n = rows * (n_heads + 2 * n_kv_heads) * (head_dim / 2);
         if (n == 0) return 0;
         rope_write_kv_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(
-            qkv, bias, n_heads, n_kv_heads, head_dim, positions, theta, slots, rows, q, k_cache,
-            v_cache);
+            qkv, bias, n_heads, n_kv_heads, head_dim, positions, theta, e.inv_freq, e.scale,
+            e.q_beta, e.q_original, slots, rows, q, k_cache, v_cache);
         return launch_status();
     }
     int warps = rows * (n_heads + 2 * n_kv_heads);
@@ -242,7 +278,7 @@ static int rope_write_kv(const float* qkv, const float* bias, const float* q_nor
 #define NORM_CASE(D)                                                                           \
     case D * WARP:                                                                             \
         launch_rope_norm<KV, D>(warps, qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads,     \
-                                positions, theta, rotary, slots, rows, q, k_cache, v_cache);   \
+                                positions, theta, e, rotary, slots, rows, q, k_cache, v_cache); \
         break;
         NORM_CASE(1)
         NORM_CASE(2)
@@ -389,15 +425,17 @@ int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out)
 
 int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
-                      const unsigned int* positions, float theta, int rotary,
+                      const unsigned int* positions, float theta, const float* inv_freq,
+                      float rope_scale, float q_beta, float q_original, int rotary,
                       const unsigned int* slots, int rows, float* q, void* k_cache, void* v_cache,
                       int kv_half) {
+    RopeExtras e{inv_freq, rope_scale, q_beta, q_original};
     if (kv_half) {
         return rope_write_kv(qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, head_dim,
-                             positions, theta, rotary, slots, rows, q,
+                             positions, theta, e, rotary, slots, rows, q,
                              static_cast<__half*>(k_cache), static_cast<__half*>(v_cache));
     }
     return rope_write_kv(qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, head_dim, positions,
-                         theta, rotary, slots, rows, q, static_cast<float*>(k_cache),
+                         theta, e, rotary, slots, rows, q, static_cast<float*>(k_cache),
                          static_cast<float*>(v_cache));
 }

@@ -27,16 +27,45 @@ pub fn rope_partial(
         rotary.is_multiple_of(2) && rotary <= head_dim,
         "rope: rotary must be even and fit the head"
     );
-    let half = rotary / 2;
+    let freqs: Vec<f32> = (0..rotary / 2)
+        .map(|i| 1.0 / theta.powf((2 * i) as f32 / rotary as f32))
+        .collect();
+    rope_table(x, n_heads, head_dim, pos, &freqs, 1.0);
+}
+
+/// `rope_partial` with its inverse frequencies given (`rotary / 2` of them:
+/// YaRN's), the rotated values then multiplied by `scale` (YaRN's attention
+/// factor, which transformers puts on cos and sin).
+pub fn rope_table(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    inv_freq: &[f32],
+    scale: f32,
+) {
+    let half = inv_freq.len();
+    assert_eq!(
+        x.len(),
+        n_heads * head_dim,
+        "rope: x is not n_heads * head_dim"
+    );
+    assert!(2 * half <= head_dim, "rope: rotary must fit the head");
     for head in x.chunks_exact_mut(head_dim) {
-        for i in 0..half {
-            let inv_freq = 1.0 / theta.powf((2 * i) as f32 / rotary as f32);
-            let (sin, cos) = (pos as f32 * inv_freq).sin_cos();
+        for (i, &f) in inv_freq.iter().enumerate() {
+            let (sin, cos) = (pos as f32 * f).sin_cos();
+            let (sin, cos) = (sin * scale, cos * scale);
             let (a, b) = (head[i], head[i + half]);
             head[i] = a * cos - b * sin;
             head[i + half] = b * cos + a * sin;
         }
     }
+}
+
+/// Llama 4's attention temperature for a query at `pos`:
+/// `1 + beta · ln(1 + ⌊pos / original⌋)`.
+pub fn query_scale(pos: usize, beta: f32, original: f32) -> f32 {
+    1.0 + beta * (1.0 + (pos as f32 / original).floor()).ln()
 }
 
 #[cfg(test)]
@@ -56,6 +85,28 @@ mod tests {
         rope(&mut whole, 1, 4, 3, 100.0);
         rope_partial(&mut same, 1, 4, 4, 3, 100.0);
         assert_eq!(whole, same);
+    }
+
+    #[test]
+    fn a_table_of_theta_s_frequencies_is_plain_rope() {
+        let mut a = [0.3f32, -1.2, 0.7, 2.0, 1.0, 1.0, -1.0, 0.5];
+        let mut b = a;
+        rope_partial(&mut a, 1, 8, 8, 5, 500.0);
+        let freqs: Vec<f32> = (0..4)
+            .map(|i| 1.0 / 500f32.powf(2.0 * i as f32 / 8.0))
+            .collect();
+        rope_table(&mut b, 1, 8, 5, &freqs, 1.0);
+        assert_eq!(a, b);
+        rope_table(&mut b, 1, 8, 0, &freqs, 2.0);
+        assert_eq!(b, a.map(|v| v * 2.0));
+    }
+
+    #[test]
+    fn the_query_scale_is_one_until_the_original_length() {
+        assert_eq!(query_scale(0, 0.1, 16.0), 1.0);
+        assert_eq!(query_scale(15, 0.1, 16.0), 1.0);
+        assert!((query_scale(16, 0.1, 16.0) - (1.0 + 0.1 * 2f32.ln())).abs() < 1e-7);
+        assert!((query_scale(40, 0.1, 16.0) - (1.0 + 0.1 * 3f32.ln())).abs() < 1e-7);
     }
 
     #[test]

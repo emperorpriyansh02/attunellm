@@ -706,6 +706,12 @@ impl Engine {
         Ok(self.tokenizer.encode(text)?)
     }
 
+    /// Token ids for a prompt a chat template wrote: no special tokens
+    /// added, as the server's chat completions.
+    pub fn encode_rendered(&self, text: &str) -> Result<Vec<u32>, EngineError> {
+        Ok(self.tokenizer.encode_rendered(text)?)
+    }
+
     /// Encodes the prompt, generates up to `max_new` tokens greedily and decodes them.
     pub fn complete(&mut self, prompt: &str, max_new: usize) -> Result<Completion, EngineError> {
         let prompt_ids = self.tokenizer.encode(prompt)?;
@@ -736,6 +742,20 @@ impl Engine {
         self.serve_load(prompts, &load, options)
     }
 
+    /// `complete_batch` for prompts already tokenized.
+    pub fn complete_batch_ids(
+        &mut self,
+        prompts: &[Vec<u32>],
+        options: &GenOptions,
+    ) -> Result<BatchCompletion, EngineError> {
+        let load = LoadSpec {
+            requests: prompts.len(),
+            rate: 0.0,
+            seed: 0,
+        };
+        self.serve_load_ids(prompts.to_vec(), &load, options)
+    }
+
     /// A load test: `load.requests` requests, cycling through `prompts`,
     /// arriving over time as `load` says, served as they come.
     pub fn serve_load(
@@ -748,6 +768,15 @@ impl Engine {
             .iter()
             .map(|p| self.tokenizer.encode(p))
             .collect::<Result<Vec<_>, _>>()?;
+        self.serve_load_ids(encoded, load, options)
+    }
+
+    fn serve_load_ids(
+        &mut self,
+        encoded: Vec<Vec<u32>>,
+        load: &LoadSpec,
+        options: &GenOptions,
+    ) -> Result<BatchCompletion, EngineError> {
         let stop = if options.ignore_eos {
             Vec::new()
         } else {

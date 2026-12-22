@@ -202,6 +202,8 @@ pub struct Llama<B: Backend> {
     post: Option<B::Buffer>,
     /// The attention output gate, `q_dim` per row (Qwen3.5).
     gate: Option<B::Buffer>,
+    /// YaRN's inverse frequencies, one per rotated pair (Ministral 3).
+    inv_freq: Option<B::Buffer>,
     /// Gated DeltaNet scratch (Qwen3.5).
     linear: Option<LinearScratch<B::Buffer>>,
     /// Per linear layer, every slot's convolution state and recurrent state.
@@ -402,6 +404,10 @@ impl<B: Backend> Llama<B> {
         } else {
             None
         };
+        let inv_freq = match &c.yarn {
+            Some(y) => Some(b.upload(&y.inv_freq(c.rope_theta, c.rotary_dim))?),
+            None => None,
+        };
         let linear = match net {
             Some(net) => Some(LinearScratch {
                 input: b.alloc(rows * net.in_width())?,
@@ -466,6 +472,7 @@ impl<B: Backend> Llama<B> {
             proj,
             post,
             gate,
+            inv_freq,
             linear,
             conv_states,
             rec_states,
@@ -801,6 +808,9 @@ impl<B: Backend> Llama<B> {
                         k_norm: k_norm.as_ref(),
                         norm_eps: eps,
                         rotary_dim,
+                        inv_freq: self.inv_freq.as_ref(),
+                        rope_scale: c.yarn.as_ref().map_or(1.0, |y| y.attention_factor),
+                        query_scale: c.query_scale,
                     };
                     b.rope_write_kv(
                         &self.qkv,
