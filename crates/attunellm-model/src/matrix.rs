@@ -4,7 +4,7 @@
 //! names its matrices; `load_matrix` reads each, `upload_matrix` puts it on
 //! the device, so no model has code of its own for any format.
 
-use attunellm_core::{Backend, Dtype, QuantMatrix, WeightSource};
+use attunellm_core::{Backend, Dtype, QuantCode, QuantMatrix, RawTensor, WeightSource};
 use attunellm_quant::DequantRegistry;
 
 use crate::error::ModelError;
@@ -112,8 +112,8 @@ impl CheckpointQuant {
             },
             other => {
                 return Err(ModelError::Unsupported(format!(
-                    "quantization method `{other}` (AttuneLLM reads AWQ, GPTQ and FP8 \
-                     checkpoints, and GGUF files)"
+                    "quantization method `{other}` (AttuneLLM reads AWQ \
+                     checkpoints)"
                 )));
             }
         };
@@ -121,14 +121,16 @@ impl CheckpointQuant {
         Ok(scheme)
     }
 
-    /// Refuses what the loaders cannot read yet.
+    /// Refuses what the loaders cannot read.
     fn check(&self) -> Result<(), ModelError> {
-        match self {
-            Self::None => Ok(()),
-            other => Err(ModelError::Unsupported(format!(
-                "{} checkpoints: not read yet",
-                other.name()
-            ))),
+        let refuse = |what: String| Err(ModelError::Unsupported(what));
+        match *self {
+            Self::Gptq { .. } => refuse("GPTQ checkpoints: not read yet".to_string()),
+            Self::Fp8 { .. } => refuse("FP8 checkpoints: not read yet".to_string()),
+            Self::Awq { bits, group } if bits != 4 || group == 0 => refuse(format!(
+                "AWQ with {bits} bits and groups of {group} (4-bit only)"
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -158,18 +160,120 @@ pub fn load_matrix(
     name: &str,
     shape: [usize; 2],
 ) -> Result<Matrix, ModelError> {
-    match quant {
-        CheckpointQuant::None => Ok(Matrix::Dense(tensor(
+    let dense = || -> Result<Matrix, ModelError> {
+        Ok(Matrix::Dense(tensor(
             source,
             registry,
             &format!("{name}.weight"),
             &shape,
-        )?)),
-        other => Err(ModelError::Unsupported(format!(
-            "{} checkpoints: not read yet",
-            other.name()
-        ))),
+        )?))
+    };
+    // A quantized checkpoint keeps some matrices as values (its output
+    // layer, often): those read as values.
+    let m = match *quant {
+        CheckpointQuant::None => return dense(),
+        CheckpointQuant::Awq { bits, group } => match raw(source, &format!("{name}.qweight")) {
+            Some(_) => awq(source, registry, name, shape, bits, group)?,
+            None => return dense(),
+        },
+        CheckpointQuant::Gptq { .. } => {
+            return Err(ModelError::Unsupported(
+                "GPTQ checkpoints: not read yet".to_string(),
+            ));
+        }
+        CheckpointQuant::Fp8 { .. } => {
+            return Err(ModelError::Unsupported(
+                "FP8 checkpoints: not read yet".to_string(),
+            ));
+        }
+    };
+    m.validate()
+        .map_err(|e| ModelError::Config(format!("`{name}`: {e}")))?;
+    Ok(Matrix::Quantized(m))
+}
+
+fn raw<'a>(source: &'a dyn WeightSource, name: &str) -> Option<RawTensor<'a>> {
+    source.raw_tensor(name).ok()
+}
+
+fn shape_error(name: &str, expected: Vec<usize>, got: &[usize]) -> ModelError {
+    ModelError::Shape {
+        name: name.to_string(),
+        expected,
+        got: got.to_vec(),
     }
+}
+
+/// An `I32` tensor of `shape`, as unsigned words.
+fn words(source: &dyn WeightSource, name: &str, shape: &[usize]) -> Result<Vec<u32>, ModelError> {
+    let t = source.raw_tensor(name)?;
+    if t.kind != "I32" {
+        return Err(ModelError::Config(format!(
+            "`{name}` is {}, not I32",
+            t.kind
+        )));
+    }
+    if t.shape != shape {
+        return Err(shape_error(name, shape.to_vec(), t.shape));
+    }
+    Ok(t.bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
+}
+
+/// AWQ's GEMM packing (AutoAWQ; transformers' `dequantize_gemm`): `qweight`
+/// `[in, out/8]` and `qzeros` `[in/group, out/8]` pack 8 outputs a word in
+/// the order 0, 2, 4, 6, 1, 3, 5, 7 (output `t` of a word in nibble
+/// `[0, 4, 1, 5, 2, 6, 3, 7][t]`); `scales` is `[in/group, out]`. Weight
+/// (o, i) is `(q − zero) · scale` of group `i / group`.
+fn awq(
+    source: &dyn WeightSource,
+    registry: &DequantRegistry,
+    name: &str,
+    [outs, ins]: [usize; 2],
+    bits: usize,
+    group: usize,
+) -> Result<QuantMatrix, ModelError> {
+    const NIBBLE: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
+    debug_assert_eq!(bits, 4);
+    if !outs.is_multiple_of(8) || !ins.is_multiple_of(group) {
+        return Err(ModelError::Config(format!(
+            "`{name}`: AWQ needs outputs in eights and inputs in groups of {group}, not {outs} × {ins}"
+        )));
+    }
+    let groups = ins / group;
+    let q = words(source, &format!("{name}.qweight"), &[ins, outs / 8])?;
+    let z = words(source, &format!("{name}.qzeros"), &[groups, outs / 8])?;
+    let scales = tensor(source, registry, &format!("{name}.scales"), &[groups, outs])?;
+    let nibble = |w: &[u32], row: usize, o: usize| {
+        ((w[row * (outs / 8) + o / 8] >> (4 * NIBBLE[o % 8])) & 15) as u8
+    };
+    let mut codes = vec![0u8; (outs * ins).div_ceil(2)];
+    for o in 0..outs {
+        for i in 0..ins {
+            let v = nibble(&q, i, o);
+            let at = o * ins + i;
+            codes[at / 2] |= v << (4 * (at % 2));
+        }
+    }
+    let mut m = QuantMatrix {
+        code: QuantCode::U4,
+        rows: outs,
+        cols: ins,
+        group,
+        block_rows: 1,
+        codes,
+        scales: Vec::with_capacity(outs * groups),
+        zeros: Vec::with_capacity(outs * groups),
+    };
+    for o in 0..outs {
+        for g in 0..groups {
+            m.scales.push(scales[g * outs + o]);
+            m.zeros.push(nibble(&z, g, o));
+        }
+    }
+    Ok(m)
 }
 
 /// The storage, under weight precision `wd`, of what is not a matrix a

@@ -20,6 +20,16 @@ impl TensorInfo {
     }
 }
 
+/// A tensor of a type not decoded as weights (a quantized checkpoint's
+/// packed integers or 8-bit floats): its type as the file names it (`I32`,
+/// `F8_E4M3`, ...), its shape and its bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct RawTensor<'a> {
+    pub kind: &'a str,
+    pub shape: &'a [usize],
+    pub bytes: &'a [u8],
+}
+
 /// Everything that can go wrong while reading weights.
 #[derive(Debug, thiserror::Error)]
 pub enum WeightError {
@@ -60,6 +70,12 @@ pub trait WeightSource {
     /// values are not weights: the adapters that keep such tensors read
     /// them; the default has none.
     fn int_tensor(&self, name: &str) -> Result<Vec<i64>, WeightError> {
+        Err(WeightError::NotFound(name.to_string()))
+    }
+
+    /// A tensor of a type not decoded as weights, as the file stores it;
+    /// the default has none.
+    fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {
         Err(WeightError::NotFound(name.to_string()))
     }
 }

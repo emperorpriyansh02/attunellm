@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use attunellm_core::{TensorInfo, WeightError, WeightSource};
+use attunellm_core::{RawTensor, TensorInfo, WeightError, WeightSource};
 
 use crate::file::WeightFile;
 
@@ -53,6 +53,14 @@ impl ShardedWeights {
                     )));
                 }
                 infos.push(info.clone());
+            }
+            // Packed integers and 8-bit floats (a quantized checkpoint's).
+            for name in shard.raw_names() {
+                if owner.insert(name.to_string(), k).is_some() {
+                    return Err(WeightError::Malformed(format!(
+                        "tensor `{name}` is in two shards"
+                    )));
+                }
             }
             shards.push(shard);
         }
@@ -102,6 +110,14 @@ impl WeightSource for ShardedWeights {
             .get(name)
             .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
         self.shards[*k].int_tensor(name)
+    }
+
+    fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {
+        let k = self
+            .owner
+            .get(name)
+            .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
+        self.shards[*k].raw_tensor(name)
     }
 }
 

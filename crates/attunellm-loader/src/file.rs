@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use attunellm_core::{TensorInfo, WeightError, WeightSource};
+use attunellm_core::{RawTensor, TensorInfo, WeightError, WeightSource};
 
 use crate::index::TensorIndex;
 use crate::storage::Storage;
@@ -61,6 +61,11 @@ impl WeightFile {
     pub fn container(&self) -> Container {
         self.container
     }
+
+    /// The tensors of types not decoded as weights (see `raw_tensor`).
+    pub fn raw_names(&self) -> impl Iterator<Item = &str> {
+        self.index.skipped_names()
+    }
 }
 
 impl WeightSource for WeightFile {
@@ -106,6 +111,18 @@ impl WeightSource for WeightFile {
             }
         };
         Ok(values)
+    }
+
+    fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {
+        let (kind, range, shape) = self
+            .index
+            .skipped(name)
+            .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
+        Ok(RawTensor {
+            kind,
+            shape,
+            bytes: &self.storage[range],
+        })
     }
 }
 
