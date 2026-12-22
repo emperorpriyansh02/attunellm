@@ -1,0 +1,12 @@
+{
+ "transformers": "5.27.1",
+ "samples": 40000,
+ "parakeet_80": {
+  "frames": 251,
+  "real": 250
+ },
+ "parakeet_128": {
+  "frames": 251,
+  "real": 250
+ }
+}
