@@ -1,0 +1,9 @@
+{
+ "feature_extractor_type": "Qwen3ASRFeatureExtractor",
+ "feature_size": 128,
+ "hop_length": 160,
+ "min_length": 8000,
+ "n_fft": 400,
+ "n_window": 50,
+ "sampling_rate": 16000
+}

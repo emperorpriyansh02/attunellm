@@ -323,6 +323,13 @@ impl LlamaConfig {
                 let p = rope(v)?;
                 (p.rope_theta, p.partial_rotary_factor.unwrap_or(1.0), None)
             }
+            // Unset, Gemma 3's bases are transformers' defaults: 1e6 for the
+            // global layers, 1e4 for the sliding ones.
+            None if gemma => (
+                raw.rope_theta.unwrap_or(1_000_000.0),
+                1.0,
+                Some(raw.rope_local_base_freq.unwrap_or(10_000.0)),
+            ),
             None => (
                 raw.rope_theta.unwrap_or(10_000.0),
                 1.0,

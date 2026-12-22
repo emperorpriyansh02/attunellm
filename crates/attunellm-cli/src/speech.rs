@@ -88,6 +88,52 @@ impl VoxtralTokens {
     }
 }
 
+/// Hima's Malayalam step: a consonant of ണ ന ര ല ള ക with a virama (and a
+/// joiner) and no Malayalam letter after, nor a virama before, is the
+/// chillu letter (ൺ ൻ ർ ൽ ൾ ൿ).
+fn malayalam_chillu(text: &[char]) -> Vec<char> {
+    let chillu = |c: char| match c {
+        'ണ' => Some('ൺ'),
+        'ന' => Some('ൻ'),
+        'ര' => Some('ർ'),
+        'ല' => Some('ൽ'),
+        'ള' => Some('ൾ'),
+        'ക' => Some('ൿ'),
+        _ => None,
+    };
+    let (virama, joiner) = ('\u{0d4d}', '\u{200d}');
+    let malayalam = |c: char| ('\u{0d00}'..='\u{0d7f}').contains(&c);
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i];
+        if let Some(ch) = chillu(c)
+            && text.get(i + 1) == Some(&virama)
+            && (i == 0 || text[i - 1] != virama)
+        {
+            let mut end = i + 2;
+            if text.get(end) == Some(&joiner) {
+                end += 1;
+            }
+            // Python's regex backtracks past an optional joiner that a
+            // Malayalam letter follows: try without it too.
+            let after_ok = |at: usize| text.get(at).is_none_or(|&n| !malayalam(n));
+            if after_ok(end) {
+                out.push(ch);
+                i = end;
+                continue;
+            } else if end == i + 3 && after_ok(i + 2) {
+                out.push(ch);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// Hima's one form of text (its `clean_text`): NFC; tags such as `<noise>`
 /// or `[laugh]` out; letters, marks, digits and the two joiners of Indian
 /// scripts kept, and an apostrophe between letters; everything else a
@@ -95,7 +141,7 @@ impl VoxtralTokens {
 pub fn hima_clean_text(text: &str) -> String {
     use unicode_general_category::{GeneralCategory as G, get_general_category};
     use unicode_normalization::UnicodeNormalization;
-    let text: Vec<char> = text.nfc().collect();
+    let text: Vec<char> = malayalam_chillu(&text.nfc().collect::<Vec<char>>());
     // Tags: `<` to the next `>`, `[` to the next `]`.
     let mut untagged = Vec::with_capacity(text.len());
     let mut i = 0;
@@ -321,7 +367,13 @@ impl SpeechFront {
             });
         }
         if HimaConfig::is_hima(&text) {
-            let config = HimaConfig::from_json(&text)?;
+            let mut config = HimaConfig::from_json(&text)?;
+            if config.release {
+                // The trimmed table's ids, to write prompts in its rows.
+                let file = open_model_weights(dir)?;
+                let keep = file.int_tensor("keep_ids").ok();
+                config.set_keep_ids(keep.map(|k| k.into_iter().map(|x| x as u32).collect()))?;
+            }
             return Ok(Self {
                 mel: LogMel::whisper(config.tower.n_mels, WINDOW_SECONDS),
                 family: Family::Hima {
@@ -488,19 +540,32 @@ impl SpeechFront {
                     return Err(audio_error("Hima does not translate"));
                 }
                 let context = config.text.context_limit();
+                // The release's language label (`<hindi native>`), if given.
+                let label = match language {
+                    Some(code) if config.release => {
+                        let text = HimaConfig::label(code).ok_or_else(|| {
+                            audio_error(format!(
+                                "Hima knows the languages {}",
+                                attunellm_model::HIMA_LANGUAGES.map(|(c, _)| c).join(", ")
+                            ))
+                        })?;
+                        self.tokenizer.encode_plain(&text)?
+                    }
+                    _ => Vec::new(),
+                };
                 Ok(windows
                     .into_iter()
                     .map(|w| {
                         let (features, frames) =
                             self.mel.features_whole(w, QWEN3_ASR_MIN_SAMPLES, 1);
                         let rows = config.tower.rows(frames);
-                        let prompt = config.prompt(rows);
+                        let prompt = config.prompt(rows, &label);
                         let room = context.saturating_sub(prompt.len()).max(1);
                         Request {
                             id: next_id(),
                             max_new: config.limit(rows).min(room),
                             prompt,
-                            stop: vec![config.eos],
+                            stop: vec![config.row_of(config.eos)],
                             sampling: SamplingParams {
                                 stop_loops: true,
                                 ..sampling
@@ -564,12 +629,14 @@ impl SpeechFront {
             Family::Voxtral { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
             Family::Qwen3Asr { .. } => Ok(qwen3_asr_text(&self.tokenizer.decode(tokens)?)),
             Family::Hima { config } => {
-                let pieces = match tokens.split_last() {
-                    Some((&last, rest)) if last == config.eos => rest,
+                let end = config.row_of(config.eos);
+                let rows = match tokens.split_last() {
+                    Some((&last, rest)) if last == end => rest,
                     _ if tokens.len() < max_new => attunellm_core::cut_loop(tokens),
                     _ => tokens,
                 };
-                Ok(hima_clean_text(&self.tokenizer.decode_text(pieces)?))
+                let pieces: Vec<u32> = rows.iter().map(|&r| config.id_of(r)).collect();
+                Ok(hima_clean_text(&self.tokenizer.decode_text(&pieces)?))
             }
         }
     }
@@ -737,8 +804,9 @@ fn open_qwen3_asr(
     let file = open_model_weights(dir)?;
     let registry = DequantRegistry::with_defaults();
     let (parts, family) = if HimaConfig::is_hima(text) {
-        let hima = HimaConfig::from_json(text)?;
+        let mut hima = HimaConfig::from_json(text)?;
         let w = HimaWeights::load(file.as_ref(), &registry, &hima)?;
+        hima.set_keep_ids(w.keep_ids.clone())?;
         let parts = Qwen3AsrParts {
             config: hima.as_qwen3_asr(),
             tower: w.tower,
@@ -951,6 +1019,11 @@ mod tests {
         assert_eq!(hima_clean_text("क\u{200d}ष"), "क\u{200d}ष");
         // A tag that never closes is not a tag.
         assert_eq!(hima_clean_text("a < b"), "a b");
+        // Malayalam: ന് at a word's end is ൻ; inside a word it stays.
+        assert_eq!(hima_clean_text("അവന്"), "അവൻ");
+        assert_eq!(hima_clean_text("അവന്‍ പോയി"), "അവൻ പോയി");
+        assert_eq!(hima_clean_text("ന്ന"), "ന്ന");
+        assert_eq!(hima_clean_text("ന്\u{200d}ന"), "ൻ\u{200d}ന");
     }
 
     #[test]

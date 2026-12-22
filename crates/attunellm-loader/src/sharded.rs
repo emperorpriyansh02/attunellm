@@ -95,6 +95,14 @@ impl WeightSource for ShardedWeights {
             .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
         self.shards[*k].tensor_info(name)
     }
+
+    fn int_tensor(&self, name: &str) -> Result<Vec<i64>, WeightError> {
+        let k = self
+            .owner
+            .get(name)
+            .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
+        self.shards[*k].int_tensor(name)
+    }
 }
 
 /// A model folder's weights: sharded if it has an index, else one file.

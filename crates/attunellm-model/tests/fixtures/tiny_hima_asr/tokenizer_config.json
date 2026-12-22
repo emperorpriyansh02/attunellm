@@ -1,0 +1,6 @@
+{
+ "tokenizer_class": "GemmaTokenizer",
+ "bos_token": "<bos>",
+ "eos_token": "<eos>",
+ "pad_token": "<pad>"
+}

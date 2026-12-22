@@ -55,6 +55,13 @@ pub trait WeightSource {
             .find(|info| info.name == name)
             .ok_or_else(|| WeightError::NotFound(name.to_string()))
     }
+
+    /// A tensor of integers (I64 or I32, such as Hima's `keep_ids`), whose
+    /// values are not weights: the adapters that keep such tensors read
+    /// them; the default has none.
+    fn int_tensor(&self, name: &str) -> Result<Vec<i64>, WeightError> {
+        Err(WeightError::NotFound(name.to_string()))
+    }
 }
 
 /// Use case: read one tensor from any source and decode it to `f32`.

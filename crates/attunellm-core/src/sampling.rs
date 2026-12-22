@@ -38,12 +38,16 @@ impl Default for SamplingParams {
 }
 
 /// How many tokens the loop at the end of `tokens` has, or 0 if they do not
-/// end in one: the same 1 to 8 tokens again and again, one token 6 times or
-/// a longer run 4 times (Hima's rule).
+/// end in one: the same tokens again and again, one token 6 times, 2 to 8
+/// tokens 4 times, or 9 to 80 tokens 3 times (Hima's rule).
 pub fn loop_length(tokens: &[u32]) -> usize {
-    (1..=8)
+    (1..=80)
         .find(|&size| {
-            let times = if size == 1 { 6 } else { 4 };
+            let times = match size {
+                1 => 6,
+                2..=8 => 4,
+                _ => 3,
+            };
             tokens.len() >= size * times && {
                 let unit = &tokens[tokens.len() - size..];
                 tokens[tokens.len() - size * times..]
@@ -252,6 +256,13 @@ mod tests {
         assert_eq!(cut_loop(&[1, 2, 7, 7, 7, 7, 7, 7]), &[1, 2, 7]);
         assert_eq!(cut_loop(&[9, 3, 4, 3, 4, 3, 4, 3, 4]), &[9, 3, 4]);
         assert_eq!(cut_loop(&[1, 2, 3]), &[1, 2, 3]);
+        // A run of 10 three times is a loop; twice is not.
+        let unit: Vec<u32> = (10..20).collect();
+        let twice = [vec![1], unit.clone(), unit.clone()].concat();
+        assert_eq!(loop_length(&twice), 0);
+        let thrice = [twice.clone(), unit.clone()].concat();
+        assert_eq!(loop_length(&thrice), 10);
+        assert_eq!(cut_loop(&thrice), [vec![1], unit].concat().as_slice());
     }
 
     fn sampled(temperature: f32) -> SamplingParams {
