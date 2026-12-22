@@ -112,7 +112,7 @@ impl CheckpointQuant {
             },
             other => {
                 return Err(ModelError::Unsupported(format!(
-                    "quantization method `{other}` (AttuneLLM reads AWQ \
+                    "quantization method `{other}` (AttuneLLM reads AWQ and GPTQ \
                      checkpoints)"
                 )));
             }
@@ -125,11 +125,13 @@ impl CheckpointQuant {
     fn check(&self) -> Result<(), ModelError> {
         let refuse = |what: String| Err(ModelError::Unsupported(what));
         match *self {
-            Self::Gptq { .. } => refuse("GPTQ checkpoints: not read yet".to_string()),
             Self::Fp8 { .. } => refuse("FP8 checkpoints: not read yet".to_string()),
             Self::Awq { bits, group } if bits != 4 || group == 0 => refuse(format!(
                 "AWQ with {bits} bits and groups of {group} (4-bit only)"
             )),
+            Self::Gptq { bits, group, .. } if !matches!(bits, 4 | 8) || group == 0 => refuse(
+                format!("GPTQ with {bits} bits and groups of {group} (4 or 8 bits)"),
+            ),
             _ => Ok(()),
         }
     }
@@ -176,11 +178,12 @@ pub fn load_matrix(
             Some(_) => awq(source, registry, name, shape, bits, group)?,
             None => return dense(),
         },
-        CheckpointQuant::Gptq { .. } => {
-            return Err(ModelError::Unsupported(
-                "GPTQ checkpoints: not read yet".to_string(),
-            ));
-        }
+        CheckpointQuant::Gptq {
+            bits, group, v2, ..
+        } => match raw(source, &format!("{name}.qweight")) {
+            Some(_) => gptq(source, registry, name, shape, bits, group, v2)?,
+            None => return dense(),
+        },
         CheckpointQuant::Fp8 { .. } => {
             return Err(ModelError::Unsupported(
                 "FP8 checkpoints: not read yet".to_string(),
@@ -271,6 +274,81 @@ fn awq(
         for g in 0..groups {
             m.scales.push(scales[g * outs + o]);
             m.zeros.push(nibble(&z, g, o));
+        }
+    }
+    Ok(m)
+}
+
+/// GPTQ (AutoGPTQ, GPTQModel; exllama's layout): `qweight` `[in/(32/bits),
+/// out]` packs consecutive inputs a word (input `k` of a word at bits
+/// `bits·k`); `qzeros` `[groups, out/(32/bits)]` packs consecutive outputs
+/// the same way, each stored as zero − 1 unless the checkpoint is
+/// `gptq_v2`; `scales` is `[groups, out]`. Act-order checkpoints (`g_idx`
+/// not `i / group`) are refused: their groups are not contiguous.
+fn gptq(
+    source: &dyn WeightSource,
+    registry: &DequantRegistry,
+    name: &str,
+    [outs, ins]: [usize; 2],
+    bits: usize,
+    group: usize,
+    v2: bool,
+) -> Result<QuantMatrix, ModelError> {
+    let per = 32 / bits;
+    let mask = (1u32 << bits) - 1;
+    if !ins.is_multiple_of(group) || !ins.is_multiple_of(per) || !outs.is_multiple_of(per) {
+        return Err(ModelError::Config(format!(
+            "`{name}`: GPTQ {bits}-bit needs {outs} × {ins} in whole words and groups of {group}"
+        )));
+    }
+    let groups = ins / group;
+    if let Ok(g_idx) = source.int_tensor(&format!("{name}.g_idx"))
+        && g_idx
+            .iter()
+            .enumerate()
+            .any(|(i, &g)| g != (i / group) as i64)
+    {
+        return Err(ModelError::Unsupported(format!(
+            "`{name}`: a GPTQ act-order (desc_act) checkpoint whose groups are not contiguous"
+        )));
+    }
+    let q = words(source, &format!("{name}.qweight"), &[ins / per, outs])?;
+    let z = words(source, &format!("{name}.qzeros"), &[groups, outs / per])?;
+    let scales = tensor(source, registry, &format!("{name}.scales"), &[groups, outs])?;
+    let code = if bits == 4 {
+        QuantCode::U4
+    } else {
+        QuantCode::U8
+    };
+    let mut codes = vec![0u8; code.code_bytes(outs * ins).unwrap_or(0)];
+    for o in 0..outs {
+        for i in 0..ins {
+            let v = ((q[(i / per) * outs + o] >> (bits * (i % per))) & mask) as u8;
+            let at = o * ins + i;
+            if bits == 4 {
+                codes[at / 2] |= v << (4 * (at % 2));
+            } else {
+                codes[at] = v;
+            }
+        }
+    }
+    let mut m = QuantMatrix {
+        code,
+        rows: outs,
+        cols: ins,
+        group,
+        block_rows: 1,
+        codes,
+        scales: Vec::with_capacity(outs * groups),
+        zeros: Vec::with_capacity(outs * groups),
+    };
+    for o in 0..outs {
+        for g in 0..groups {
+            let stored = (z[g * (outs / per) + o / per] >> (bits * (o % per))) & mask;
+            // v1 stores zero − 1 (wrapping): add it back within the bits.
+            let zero = if v2 { stored } else { (stored + 1) & mask };
+            m.scales.push(scales[g * outs + o]);
+            m.zeros.push(zero as u8);
         }
     }
     Ok(m)

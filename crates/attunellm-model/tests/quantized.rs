@@ -175,14 +175,14 @@ fn whisper_transcribes_with_int8_weights_close_to_f32() {
     assert!(enc < 0.1 && worst < 0.1, "{enc} {worst}");
 }
 
-// ---------- Checkpoints stored quantized (AWQ) ----------
+// ---------- Checkpoints stored quantized (AWQ, GPTQ) ----------
 // tiny_quant/ is made by make_quant_fixtures.py from the families' own
 // fixtures.
 
 /// The checkpoint fixtures' formats made of every family, and those made
 /// of tiny_qwen3 alone.
-const FORMATS: &[&str] = &["awq"];
-const QWEN3_ONLY: &[&str] = &[];
+const FORMATS: &[&str] = &["awq", "gptq4"];
+const QWEN3_ONLY: &[&str] = &["gptq8"];
 
 /// (family, format) of every quantized checkpoint fixture.
 fn checkpoints() -> Vec<(&'static str, &'static str)> {
@@ -279,4 +279,24 @@ fn every_family_runs_every_checkpoint_format() {
         assert!(worst < 1e-5, "{family} {format}: {worst}");
         assert!(cos > 0.9999, "{family} {format}: {cos}");
     }
+}
+
+#[test]
+fn an_act_order_gptq_checkpoint_is_refused_by_name() {
+    let config = checkpoint_config("qwen3", "gptq4_actorder");
+    let file =
+        WeightFile::open(fixture("tiny_quant/qwen3_gptq4_actorder/model.safetensors")).unwrap();
+    let registry = DequantRegistry::with_defaults();
+    let lazy = LazyLlamaWeights::new(&file, &registry, &config);
+    let err = Llama::with_precision(
+        CpuBackend,
+        config.clone(),
+        &lazy,
+        KvLayout::for_batch(1, 64, 4),
+        Precision::all(Dtype::F16),
+    )
+    .err()
+    .expect("refused")
+    .to_string();
+    assert!(err.contains("act-order"), "{err}");
 }
