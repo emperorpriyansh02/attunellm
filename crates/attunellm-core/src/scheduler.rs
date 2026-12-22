@@ -237,6 +237,14 @@ impl Scheduler {
                 r.id
             )));
         }
+        if r.media.is_some() && r.prompt.len() > c.max_tokens {
+            return Err(GenerateError::Model(format!(
+                "request {}: a prompt with media is read in one step, and {} tokens do not fit in {}",
+                r.id,
+                r.prompt.len(),
+                c.max_tokens
+            )));
+        }
         let longest = r.prompt.len() + r.max_new;
         if longest > c.max_context {
             return Err(GenerateError::ContextFull { max: c.max_context });
@@ -355,7 +363,10 @@ impl Scheduler {
             let mut s = self.waiting.remove(k).expect("an index from next_waiting");
             self.attach_prefix(&mut s);
             let n = s.remaining().min(budget);
-            if !s.reserve(n, c.page_size, &mut self.cache) {
+            // The model puts the media's rows in place of prompt tokens, so a
+            // sequence with media starts with its whole prompt or waits.
+            let whole = s.media.is_none() || n >= s.prompt_len.min(s.remaining());
+            if !whole || !s.reserve(n, c.page_size, &mut self.cache) {
                 s.release(&mut self.cache, &mut self.free_slots);
                 self.waiting.insert(k, s);
                 break;
@@ -713,6 +724,7 @@ mod tests {
         // second computes everything again, because cached pages would hold
         // keys and values made from the first one's media.
         let mut m = Counter::new(2, 16);
+        m.max_tokens = 16; // the whole prompt in one step
         let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
         let prompt: Vec<u32> = (0..10).collect();
         for _ in 0..2 {
@@ -725,6 +737,29 @@ mod tests {
             let with: Vec<_> = m.media_steps.iter().flatten().collect();
             assert_eq!(with, [&(0, 10, 7)]);
         }
+    }
+
+    #[test]
+    fn a_prompt_with_media_is_never_split() {
+        // Steps of 8 tokens: the first 6-token prompt with media joins; the
+        // second waits for a step with room for all of its prompt.
+        let mut m = Counter::new(8, 64);
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        assert_eq!(m.max_tokens, 8);
+        s.submit(with_media(0, vec![1, 2, 3, 4, 5, 6], 2, 3))
+            .unwrap();
+        s.submit(with_media(1, vec![11, 12, 13, 14, 15, 16], 2, 3))
+            .unwrap();
+        let out = run_all_cached(&mut s, &mut m, 2);
+        assert_eq!(
+            (out[0].0.clone(), out[1].0.clone()),
+            (vec![7, 8], vec![17, 18])
+        );
+        let with: Vec<_> = m.media_steps.iter().flatten().collect();
+        assert_eq!(with, [&(0, 6, 3), &(0, 6, 3)]);
+        assert!(m.media_steps.iter().all(|step| step.len() <= 1));
+        // A prompt longer than any step is refused at once.
+        assert!(s.submit(with_media(2, vec![1; 9], 2, 3)).is_err());
     }
 
     #[test]

@@ -7,11 +7,13 @@
 //! The arithmetic runs on a `Backend` (the core's compute port): the CPU
 //! kernels of `attunellm-cpu`, or CUDA kernels on a GPU.
 
+pub mod audio_encoder;
 pub mod cache;
 pub mod config;
 pub mod encoder;
 pub mod error;
 pub mod llama;
+pub mod qwen3_asr;
 pub mod weights;
 pub mod whisper;
 
@@ -19,6 +21,9 @@ pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
 pub use config::{Architecture, LayerKind, LlamaConfig};
 pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeights};
 pub use error::ModelError;
-pub use llama::{Llama, SCRATCH_ROWS};
+pub use llama::{Injection, Llama, SCRATCH_ROWS};
+pub use qwen3_asr::{
+    AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,
+};
 pub use weights::{AttentionWeights, LayerWeights, LinearWeights, LlamaWeights, Mixer, TensorKind};
 pub use whisper::{Task, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout, WhisperWeights};

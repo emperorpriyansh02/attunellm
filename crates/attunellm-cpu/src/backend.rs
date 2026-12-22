@@ -6,13 +6,13 @@
 
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm,
-    check_gather, check_im2col, check_indices, check_layer_norm, check_matmul,
-    check_paged_attention, check_rope, check_rope_write_kv, check_rows, check_sigmoid_mul,
-    check_spans, check_swiglu, check_write_kv,
+    check_gather, check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_matmul,
+    check_paged_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
+    check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, Conv1d, DeltaNet, DeviceIndices, Dtype, HostIndices,
-    PagedAttention, QkvLayout, QkvPrep, round_to_f16,
+    AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices, Dtype,
+    HostIndices, PagedAttention, QkvLayout, QkvPrep, round_to_f16,
 };
 
 use crate::activation::gelu;
@@ -347,6 +347,34 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         check_im2col(x.len(), conv, batch, out.len())?;
         conv::im2col(x, conv, batch, out);
+        Ok(())
+    }
+
+    fn im2col_2d(
+        &self,
+        x: &Vec<f32>,
+        conv: Conv2d,
+        batch: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_im2col_2d(x.len(), conv, batch, out.len())?;
+        conv::im2col_2d(x, conv, batch, out);
+        Ok(())
+    }
+
+    fn scatter_rows(
+        &self,
+        src: &Vec<f32>,
+        row_len: usize,
+        rows: &HostIndices,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_scatter(src.len(), row_len, rows.count(), rows.limit(), out.len())?;
+        for (i, &r) in rows.values().iter().enumerate() {
+            let r = r as usize;
+            out[r * row_len..(r + 1) * row_len]
+                .copy_from_slice(&src[i * row_len..(i + 1) * row_len]);
+        }
         Ok(())
     }
 

@@ -63,7 +63,39 @@ __global__ void im2col_kernel(const float* x, int rows, int channels, int kernel
     out[i] = (src >= 0 && src < rows) ? x[(b * rows + src) * channels + c] : 0.0f;
 }
 
+// One thread per output value of im2col_2d: output position (b, r, q), tap
+// (i, j), channel c reads input position (r * stride - pad + i,
+// q * stride - pad + j) of image b, channels last, or zero outside it.
+__global__ void im2col_2d_kernel(const float* x, int rows, int cols, int channels, int kernel,
+                                 int stride, int pad, int out_rows, int out_cols, size_t n,
+                                 float* out) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int c = static_cast<int>(i % channels);
+    size_t rest = i / channels;
+    int taps = kernel * kernel;
+    int t = static_cast<int>(rest % taps);
+    size_t pos = rest / taps;  // (b * out_rows + r) * out_cols + q
+    int q = static_cast<int>(pos % out_cols);
+    size_t br = pos / out_cols;
+    int r = static_cast<int>(br % out_rows);
+    size_t b = br / out_rows;
+    int sr = r * stride - pad + t / kernel;
+    int sc = q * stride - pad + t % kernel;
+    bool inside = sr >= 0 && sr < rows && sc >= 0 && sc < cols;
+    out[i] = inside ? x[((b * rows + sr) * cols + sc) * channels + c] : 0.0f;
+}
+
 }  // namespace
+
+int atl_im2col_2d(const float* x, int batch, int rows, int cols, int channels, int kernel,
+                  int stride, int pad, int out_rows, int out_cols, float* out) {
+    size_t n = static_cast<size_t>(batch) * out_rows * out_cols * kernel * kernel * channels;
+    if (n == 0) return 0;
+    im2col_2d_kernel<<<static_cast<unsigned int>((n + BLOCK - 1) / BLOCK), BLOCK, 0, g_stream>>>(
+        x, rows, cols, channels, kernel, stride, pad, out_rows, out_cols, n, out);
+    return launch_status();
+}
 
 int atl_im2col(const float* x, int batch, int rows, int channels, int kernel, int stride, int pad,
                int out_rows, float* out) {

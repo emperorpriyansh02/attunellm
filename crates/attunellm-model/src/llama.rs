@@ -154,6 +154,22 @@ struct Solo {
     len: usize,
 }
 
+/// Rows to put in place of some tokens' embeddings in a step: row `i` of
+/// `rows` replaces the embedding of the step's row `at[i]` (audio in place of
+/// its placeholder tokens).
+pub struct Injection<'a, B: Backend> {
+    pub rows: &'a B::Buffer,
+    pub at: &'a B::Indices,
+}
+
+impl<B: Backend> Clone for Injection<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for Injection<'_, B> {}
+
 pub struct Llama<B: Backend> {
     backend: B,
     config: LlamaConfig,
@@ -600,15 +616,23 @@ impl<B: Backend> Llama<B> {
 
     /// Runs one step for `chunks`, leaving each chunk's logits on the
     /// backend. Returns the number of chunks.
-    fn run(&mut self, chunks: &[SeqChunk<'_>]) -> Result<usize, ModelError> {
+    fn run(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        inject: Option<Injection<'_, B>>,
+    ) -> Result<usize, ModelError> {
         let rows = self.prepare(chunks)?;
         let outs = chunks.len();
         let decode = rows == outs; // every chunk is one token
         let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
-        if decode && self.use_graphs && self.replay((rows, attn.kernel), &attn)? {
+        if decode
+            && inject.is_none()
+            && self.use_graphs
+            && self.replay((rows, attn.kernel), &attn)?
+        {
             return Ok(outs);
         }
-        self.compute(rows, outs, &attn)?;
+        self.compute(rows, outs, &attn, inject)?;
         Ok(outs)
     }
 
@@ -637,7 +661,7 @@ impl<B: Backend> Llama<B> {
             return Ok(false);
         }
         // Recording launches nothing, so a failure leaves no partial step.
-        let recorded = self.compute(key.0, key.0, attn);
+        let recorded = self.compute(key.0, key.0, attn, None);
         let graph = self.backend.end_capture();
         match (recorded, graph) {
             (Ok(()), Ok(graph)) => {
@@ -654,8 +678,14 @@ impl<B: Backend> Llama<B> {
 
     /// Every kernel of one step over `rows` prepared rows, of which `outs`
     /// go on to the logits.
-    fn compute(&mut self, n: usize, outs: usize, attn: &PagedAttention) -> Result<(), ModelError> {
-        self.layers(n, attn)?;
+    fn compute(
+        &mut self,
+        n: usize,
+        outs: usize,
+        attn: &PagedAttention,
+        inject: Option<Injection<'_, B>>,
+    ) -> Result<(), ModelError> {
+        self.layers(n, attn, inject)?;
         let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
         let b = &self.backend;
         // Only each chunk's last token goes on to the logits.
@@ -674,7 +704,12 @@ impl<B: Backend> Llama<B> {
 
     /// The embedding lookup and every layer over `n` prepared rows: the
     /// residual stream ends in `x`, before the final norm.
-    fn layers(&mut self, n: usize, attn: &PagedAttention) -> Result<(), ModelError> {
+    fn layers(
+        &mut self,
+        n: usize,
+        attn: &PagedAttention,
+        inject: Option<Injection<'_, B>>,
+    ) -> Result<(), ModelError> {
         let c = &self.config;
         let (d, ff, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
         let (eps, theta) = (c.rms_norm_eps, c.rope_theta);
@@ -692,6 +727,9 @@ impl<B: Backend> Llama<B> {
         let b = &self.backend;
         let layers = &self.weights.layers;
         b.gather_rows(&self.weights.embed, d, &self.ids, &mut self.x)?;
+        if let Some(i) = inject {
+            b.scatter_rows(i.rows, d, i.at, &mut self.x)?;
+        }
         if let Some(first) = layers.first() {
             b.rms_norm(&self.x, &first.attn_norm, eps, n, &mut self.xb)?;
         }
@@ -822,7 +860,7 @@ impl<B: Backend> Llama<B> {
     pub fn hidden_rows(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], ModelError> {
         let rows = self.prepare(chunks)?;
         let attn = self.fit_kernel(self.plan.kernel_for(rows, false), rows)?;
-        self.layers(rows, &attn)?;
+        self.layers(rows, &attn, None)?;
         let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
         self.backend
             .rms_norm(&self.x, &self.weights.final_norm, eps, rows, &mut self.xb)?;
@@ -888,7 +926,17 @@ impl<B: Backend> Llama<B> {
     /// One step: each chunk's greedy next token, in order. Only the tokens
     /// cross back to the host.
     pub fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], ModelError> {
-        let n = self.run(chunks)?;
+        self.step_with(chunks, None)
+    }
+
+    /// `step` with some rows' embeddings replaced (another modality's input,
+    /// such as audio, in place of its placeholder tokens).
+    pub fn step_with(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        inject: Option<Injection<'_, B>>,
+    ) -> Result<&[u32], ModelError> {
+        let n = self.run(chunks, inject)?;
         let vocab = self.config.vocab_size;
         self.backend
             .argmax_rows(&self.logits, vocab, n, &mut self.next)?;
@@ -899,7 +947,16 @@ impl<B: Backend> Llama<B> {
 
     /// One step: each chunk's logits, one row of `vocab` each.
     pub fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], ModelError> {
-        let n = self.run(chunks)?;
+        self.step_logits_with(chunks, None)
+    }
+
+    /// `step_logits` with some rows' embeddings replaced, as `step_with`.
+    pub fn step_logits_with(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        inject: Option<Injection<'_, B>>,
+    ) -> Result<&[f32], ModelError> {
+        let n = self.run(chunks, inject)?;
         self.download_logits(n)
     }
 
@@ -928,14 +985,17 @@ impl<B: Backend> Llama<B> {
         // they are moved out for the call and put back whatever happens.
         let pages = std::mem::take(&mut self.solo.pages);
         let used = pos / self.cache.page_size() + 1;
-        let result = self.run(&[SeqChunk {
-            tokens: &[token],
-            pos,
-            pages: &pages[..used],
-            slot: 0,
-            media: None,
-            prompt_len: 0,
-        }]);
+        let result = self.run(
+            &[SeqChunk {
+                tokens: &[token],
+                pos,
+                pages: &pages[..used],
+                slot: 0,
+                media: None,
+                prompt_len: 0,
+            }],
+            None,
+        );
         self.solo.pages = pages;
         let n = result?;
         self.solo.len = pos + 1;

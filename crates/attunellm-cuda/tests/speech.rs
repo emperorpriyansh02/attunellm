@@ -221,3 +221,161 @@ fn tiny_whisper_on_the_gpu_matches_transformers() {
         assert_eq!(out[id], want, "{key}");
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn im2col_2d_and_scatter_match_the_cpu() {
+    use attunellm_core::Conv2d;
+    let g = gpu();
+    // Qwen3-ASR-1.7B's convolutions on 8 one-second chunks, and odd shapes.
+    let shapes = [
+        (100, 128, 1, 8),
+        (50, 64, 480, 2),
+        (25, 32, 480, 8),
+        (7, 5, 3, 3),
+    ];
+    for (rows, cols, channels, batch) in shapes {
+        let conv = Conv2d {
+            rows,
+            cols,
+            channels,
+            kernel: 3,
+            stride: 2,
+            pad: 1,
+        };
+        let x = data(batch * rows * cols * channels, rows as u64 + 7);
+        let (r, q) = conv.out_shape().unwrap();
+        let n = batch * r * q * conv.width();
+        let mut want = vec![f32::NAN; n];
+        CpuBackend.im2col_2d(&x, conv, batch, &mut want).unwrap();
+        let xg = g.upload(&x).unwrap();
+        let mut out = g.upload(&vec![f32::NAN; n]).unwrap();
+        g.im2col_2d(&xg, conv, batch, &mut out).unwrap();
+        let mut got = vec![0.0; n];
+        g.download(&out, &mut got).unwrap();
+        println!("im2col_2d {conv:?} × {batch}: {n} values");
+        assert_eq!(got, want, "{conv:?}");
+    }
+    // Scatter: rows 2, 7 and 3 of a 9-row table, 1,024 values each.
+    let src = data(3 * 1024, 5);
+    let base = data(9 * 1024, 6);
+    let mut want = base.clone();
+    let rows = [2u32, 7, 3];
+    let mut idx = attunellm_core::HostIndices::new(3);
+    CpuBackend.write_indices(&rows, 9, &mut idx).unwrap();
+    CpuBackend
+        .scatter_rows(&src, 1024, &idx, &mut want)
+        .unwrap();
+    let mut gi = g.alloc_indices(3).unwrap();
+    g.write_indices(&rows, 9, &mut gi).unwrap();
+    let mut out = g.upload(&base).unwrap();
+    g.scatter_rows(&g.upload(&src).unwrap(), 1024, &gi, &mut out)
+        .unwrap();
+    let mut got = vec![0.0; 9 * 1024];
+    g.download(&out, &mut got).unwrap();
+    assert_eq!(got, want);
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn tiny_qwen3_asr_on_the_gpu_matches_transformers() {
+    use attunellm_model::{
+        AudioTowerWeights, KvLayout, LlamaWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,
+    };
+    const MELS: usize = 128;
+    let dir = fixture("tiny_qwen3_asr");
+    let file = WeightFile::open(fixture("tiny_qwen3_asr_ref.safetensors")).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("tiny_qwen3_asr_ref.json")).unwrap())
+            .unwrap();
+    let clip = |key: &str| {
+        let padded = tensor(&file, &format!("features_{key}"));
+        let total = padded.len() / MELS;
+        let frames = json[key]["frames"].as_u64().unwrap() as usize;
+        let mut features = vec![0.0; frames * MELS];
+        for m in 0..MELS {
+            for t in 0..frames {
+                features[t * MELS + m] = padded[m * total + t];
+            }
+        }
+        Media {
+            features,
+            frames,
+            bins: MELS,
+        }
+    };
+    let build = |precision: Precision| {
+        let config =
+            Qwen3AsrConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        let weights = WeightFile::open(dir.join("model.safetensors")).unwrap();
+        let registry = DequantRegistry::with_defaults();
+        let tower =
+            AudioTowerWeights::load(&weights, &registry, &config.tower, "model.audio_tower.")
+                .unwrap();
+        let projector = ProjectorWeights::load(
+            &weights,
+            &registry,
+            &config.tower,
+            "model.multi_modal_projector.",
+        )
+        .unwrap();
+        let decoder = LlamaWeights::load(&weights, &registry, &config.text).unwrap();
+        let layout = KvLayout {
+            page_size: 16,
+            pages: 64,
+            max_batch: 4,
+            max_tokens: 160,
+            max_context: 256,
+        };
+        Qwen3Asr::new(
+            gpu(),
+            config,
+            &tower,
+            &projector,
+            &decoder,
+            layout,
+            precision,
+            2,
+            8,
+        )
+        .unwrap()
+    };
+    let (a, b) = (clip("a"), clip("b"));
+    for (precision, tolerance) in [
+        (Precision::all(Dtype::F32), 1e-3),
+        (Precision::all(Dtype::F16), 0.25),
+    ] {
+        let mut m = build(precision);
+        let got = m.audio_rows(&[&a, &b], true).unwrap().to_vec();
+        let want = [tensor(&file, "audio_a"), tensor(&file, "audio_b")].concat();
+        let diff = largest_difference(&got, &want);
+        println!("{precision:?} audio rows: largest difference {diff:.2e}");
+        assert!(diff < tolerance, "{diff}");
+    }
+    let mut m = build(Precision::all(Dtype::F32));
+    let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+    for (id, (key, audio)) in [("a", a), ("b", b)].into_iter().enumerate() {
+        s.submit(Request {
+            id,
+            prompt: serde_json::from_value(json[key]["prompt"].clone()).unwrap(),
+            max_new: 10,
+            stop: Vec::new(),
+            sampling: SamplingParams::default(),
+            media: Some(Arc::new(audio)),
+        })
+        .unwrap();
+    }
+    let mut out = vec![Vec::new(); 2];
+    while !s.is_idle() {
+        for e in s.step(&mut m).unwrap() {
+            if let Event::Finished { id, tokens, .. } = e {
+                out[*id] = tokens.clone();
+            }
+        }
+    }
+    for (id, key) in ["a", "b"].into_iter().enumerate() {
+        let want: Vec<u32> = serde_json::from_value(json[key]["greedy_10"].clone()).unwrap();
+        assert_eq!(out[id], want, "{key}");
+    }
+}

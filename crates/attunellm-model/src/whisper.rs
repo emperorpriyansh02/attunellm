@@ -26,21 +26,11 @@ use attunellm_core::{
 use attunellm_quant::DequantRegistry;
 use serde_json::Value;
 
+pub use crate::audio_encoder::EncoderLayer;
+use crate::audio_encoder::{LayerBuffers, PAGE, fit, scratch, upload_layer};
 use crate::cache::PagedKvCache;
 use crate::error::ModelError;
-use crate::llama::{SCRATCH_ROWS, reserve};
-
-/// Tokens per page of the encoder's per-step cache and of the
-/// cross-attention cache.
-const PAGE: usize = 16;
-
-/// The kernels to try, in order, when the planned one cannot run a step.
-const FALLBACKS: [AttentionKernel; 4] = [
-    AttentionKernel::Tiled,
-    AttentionKernel::BatchDecode,
-    AttentionKernel::FlashDecode,
-    AttentionKernel::Reference,
-];
+use crate::llama::reserve;
 
 /// A Whisper model's shape (its `config.json`).
 #[derive(Clone, Debug, PartialEq)]
@@ -126,10 +116,6 @@ impl WhisperConfig {
     /// Mel frames in one window: twice the encoder positions.
     pub fn frames(&self) -> usize {
         2 * self.source_positions
-    }
-
-    fn encoder_head_dim(&self) -> usize {
-        self.d_model / self.encoder_heads
     }
 
     fn decoder_head_dim(&self) -> usize {
@@ -259,23 +245,6 @@ impl WhisperGeneration {
         out.extend(self.no_timestamps);
         Ok(out)
     }
-}
-
-/// One encoder layer's weights (`T` = host vectors or device buffers).
-#[derive(Clone, Debug)]
-pub struct EncoderLayer<T> {
-    pub ln1: (T, T),
-    /// Query, key and value projections stacked, [3·d][d].
-    pub wqkv: T,
-    /// Their biases; the key's is zero.
-    pub bqkv: T,
-    pub wo: T,
-    pub bo: T,
-    pub ln2: (T, T),
-    pub fc1: T,
-    pub b1: T,
-    pub fc2: T,
-    pub b2: T,
 }
 
 /// One decoder layer's weights.
@@ -515,21 +484,7 @@ struct EncoderScratch<B: Backend> {
     mel: B::Buffer,
     cols: B::Buffer,
     conv: B::Buffer,
-    h: B::Buffer,
-    xb: B::Buffer,
-    qkv: B::Buffer,
-    q: B::Buffer,
-    att: B::Buffer,
-    proj: B::Buffer,
-    up: B::Buffer,
-    scores: B::Buffer,
-    k_cache: B::Buffer,
-    v_cache: B::Buffer,
-    zeros: B::Indices,
-    slots: B::Indices,
-    table: B::Indices,
-    lens: B::Indices,
-    tiles: B::Indices,
+    layers: LayerBuffers<B>,
     /// Each encoder row's place in the cross-attention cache.
     cross_slots: B::Indices,
 }
@@ -550,11 +505,6 @@ struct Host {
     /// This step's windows: (chunk, slot).
     media: Vec<(usize, usize)>,
     mel: Vec<f32>,
-    enc_zeros: Vec<u32>,
-    enc_slots: Vec<u32>,
-    enc_table: Vec<u32>,
-    enc_lens: Vec<u32>,
-    enc_tiles: Vec<u32>,
     cross_slots: Vec<u32>,
     slot_used: Vec<bool>,
     next: Vec<u32>,
@@ -623,59 +573,6 @@ pub struct Whisper<B: Backend> {
     host: Host,
 }
 
-/// Attention scratch for steps of up to `rows` rows over sequences of up to
-/// `max_pages` pages: every kernel's need, the row-hungry ones counted for
-/// at most `SCRATCH_ROWS` rows.
-fn scratch(
-    heads: usize,
-    head_dim: usize,
-    page_size: usize,
-    max_pages: usize,
-    rows: usize,
-) -> usize {
-    AttentionKernel::ALL
-        .into_iter()
-        .filter_map(|kernel| {
-            let p = PagedAttention {
-                n_heads: heads,
-                n_kv_heads: heads,
-                head_dim,
-                page_size,
-                max_pages,
-                kernel,
-                kv_dtype: Dtype::F32,
-            };
-            match kernel {
-                AttentionKernel::Reference
-                | AttentionKernel::Grouped
-                | AttentionKernel::SplitKv => p.scratch(rows.min(SCRATCH_ROWS)),
-                _ => p.scratch(rows),
-            }
-        })
-        .max()
-        .unwrap_or(0)
-        .max(1)
-}
-
-/// `shape` run with `wanted` if that kernel can run it for `rows` rows within
-/// `room` scratch values, else with the first of `FALLBACKS` that can.
-fn fit(
-    shape: PagedAttention,
-    wanted: AttentionKernel,
-    rows: usize,
-    room: usize,
-) -> Result<PagedAttention, ModelError> {
-    std::iter::once(wanted)
-        .chain(FALLBACKS)
-        .map(|kernel| PagedAttention { kernel, ..shape })
-        .find(|p| p.supported() && p.scratch(rows).is_some_and(|need| need <= room))
-        .ok_or_else(|| {
-            ModelError::Batch(format!(
-                "no attention kernel fits {rows} rows in {room} scratch values"
-            ))
-        })
-}
-
 impl<B: Backend> Whisper<B> {
     /// Uploads the weights (matrices as `precision.weights`; tables, norms
     /// and biases in f32), allocates the encoder's and the decoder's buffers,
@@ -708,21 +605,11 @@ impl<B: Backend> Whisper<B> {
         let up = |t: &Vec<f32>| b.upload(t);
         let mat = |t: &Vec<f32>| b.upload_as(t, wd);
         let ln = |t: &(Vec<f32>, Vec<f32>)| -> Result<_, ModelError> { Ok((up(&t.0)?, up(&t.1)?)) };
-        let mut encoder = Vec::with_capacity(weights.encoder.len());
-        for w in &weights.encoder {
-            encoder.push(EncoderLayer {
-                ln1: ln(&w.ln1)?,
-                wqkv: mat(&w.wqkv)?,
-                bqkv: up(&w.bqkv)?,
-                wo: mat(&w.wo)?,
-                bo: up(&w.bo)?,
-                ln2: ln(&w.ln2)?,
-                fc1: mat(&w.fc1)?,
-                b1: up(&w.b1)?,
-                fc2: mat(&w.fc2)?,
-                b2: up(&w.b2)?,
-            });
-        }
+        let encoder = weights
+            .encoder
+            .iter()
+            .map(|w| upload_layer(b, w, wd))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut decoder = Vec::with_capacity(weights.decoder.len());
         for w in &weights.decoder {
             decoder.push(DecoderLayer {
@@ -758,40 +645,11 @@ impl<B: Backend> Whisper<B> {
         let (frames, sp) = (c.frames(), c.source_positions);
         let enc_rows = m * sp;
         let enc_pages = sp.div_ceil(PAGE);
-        let enc_shape = PagedAttention {
-            n_heads: c.encoder_heads,
-            n_kv_heads: c.encoder_heads,
-            head_dim: c.encoder_head_dim(),
-            page_size: PAGE,
-            max_pages: enc_pages,
-            kernel: AttentionKernel::Tiled,
-            kv_dtype: Dtype::F32,
-        };
         let e = EncoderScratch {
             mel: b.alloc(m * frames * c.n_mels)?,
             cols: b.alloc((m * frames * 3 * c.n_mels).max(enc_rows * 3 * d))?,
             conv: b.alloc(m * frames * d)?,
-            h: b.alloc(enc_rows * d)?,
-            xb: b.alloc(enc_rows * d)?,
-            qkv: b.alloc(enc_rows * 3 * d)?,
-            q: b.alloc(enc_rows * d)?,
-            att: b.alloc(enc_rows * d)?,
-            proj: b.alloc(enc_rows * d)?,
-            up: b.alloc(enc_rows * c.encoder_ffn)?,
-            scores: b.alloc(scratch(
-                enc_shape.n_heads,
-                enc_shape.head_dim,
-                PAGE,
-                enc_pages,
-                enc_rows,
-            ))?,
-            k_cache: b.alloc(m * enc_pages * PAGE * d)?,
-            v_cache: b.alloc(m * enc_pages * PAGE * d)?,
-            zeros: b.alloc_indices(enc_rows)?,
-            slots: b.alloc_indices(enc_rows)?,
-            table: b.alloc_indices(enc_rows * enc_pages)?,
-            lens: b.alloc_indices(enc_rows)?,
-            tiles: b.alloc_indices(2 * enc_rows)?,
+            layers: LayerBuffers::new(b, enc_rows, m, sp, d, c.encoder_heads, c.encoder_ffn)?,
             cross_slots: b.alloc_indices(enc_rows)?,
         };
 
@@ -944,7 +802,8 @@ impl<B: Backend> Whisper<B> {
     pub fn encode(&mut self, media: &[&Media]) -> Result<&[f32], ModelError> {
         let rows = self.run_encoder(media)?;
         self.host.out.resize(rows * self.config.d_model, 0.0);
-        self.backend.download(&self.e.xb, &mut self.host.out)?;
+        self.backend
+            .download(&self.e.layers.xb, &mut self.host.out)?;
         Ok(&self.host.out)
     }
 
@@ -952,13 +811,7 @@ impl<B: Backend> Whisper<B> {
     /// `e.xb`. Returns its rows.
     fn run_encoder(&mut self, media: &[&Media]) -> Result<usize, ModelError> {
         let c = &self.config;
-        let (frames, sp, d, ffn, eps) = (
-            c.frames(),
-            c.source_positions,
-            c.d_model,
-            c.encoder_ffn,
-            c.layer_norm_eps,
-        );
+        let (frames, sp, d, eps) = (c.frames(), c.source_positions, c.d_model, c.layer_norm_eps);
         let m = media.len();
         if m == 0 || m > self.max_media {
             return Err(ModelError::Batch(format!(
@@ -980,52 +833,12 @@ impl<B: Backend> Whisper<B> {
             }
             h.mel.extend_from_slice(&w.features);
         }
-        // Each window on pages of its own in the per-step cache; every row
-        // sees its whole window.
-        let pages = sp.div_ceil(PAGE);
-        for v in [
-            &mut h.enc_zeros,
-            &mut h.enc_slots,
-            &mut h.enc_table,
-            &mut h.enc_lens,
-        ] {
-            v.clear();
-        }
-        for w in 0..m {
-            let first = w * pages;
-            for t in 0..sp {
-                h.enc_zeros.push(0);
-                h.enc_slots
-                    .push(((first + t / PAGE) * PAGE + t % PAGE) as u32);
-                h.enc_table.extend((first..first + pages).map(|p| p as u32));
-                h.enc_lens.push(sp as u32);
-            }
-        }
-        let rows = m * sp;
-        let shape = PagedAttention {
-            n_heads: c.encoder_heads,
-            n_kv_heads: c.encoder_heads,
-            head_dim: c.encoder_head_dim(),
-            page_size: PAGE,
-            max_pages: pages,
-            kernel: AttentionKernel::Tiled,
-            kv_dtype: Dtype::F32,
-        };
-        let attn = fit(shape, self.plan.prefill, rows, self.e.scores.len())?;
-        attention_tiles(
-            std::iter::repeat_n(sp, m),
-            attn.tile_rows(),
-            &mut h.enc_tiles,
-        );
+        // Each window attends within itself, on pages of its own.
+        let windows = vec![sp; m];
         let b = &self.backend;
         let e = &mut self.e;
-        let total_pages = (self.max_media * pages) as u32;
+        let (rows, attn) = e.layers.set_windows(b, &windows, self.plan.prefill)?;
         b.write(&h.mel, &mut e.mel)?;
-        b.write_indices(&h.enc_zeros, 1, &mut e.zeros)?;
-        b.write_indices(&h.enc_slots, total_pages * PAGE as u32, &mut e.slots)?;
-        b.write_indices(&h.enc_table, total_pages, &mut e.table)?;
-        b.write_indices(&h.enc_lens, (pages * PAGE) as u32 + 1, &mut e.lens)?;
-        b.write_indices(&h.enc_tiles, rows as u32 + 1, &mut e.tiles)?;
 
         // The stem: two convolutions with GELU, the second halving the
         // frames, then the stored positions.
@@ -1058,71 +871,13 @@ impl<B: Backend> Whisper<B> {
                 "{frames} frames do not halve to {sp} positions"
             )));
         }
+        let l = &mut e.layers;
         b.im2col(&e.conv, conv2, m, &mut e.cols)?;
-        b.matmul(&self.conv2.0, &e.cols, rows, conv2.width(), &mut e.h)?;
-        b.bias_add(&mut e.h, &self.conv2.1, rows)?;
-        b.gelu(&mut e.h, rows * d, false)?;
-        b.bias_add(&mut e.h, &self.encoder_positions, m)?;
-
-        let layout = QkvLayout {
-            n_heads: c.encoder_heads,
-            n_kv_heads: c.encoder_heads,
-            head_dim: c.encoder_head_dim(),
-        };
-        for w in &self.encoder {
-            b.layer_norm(&e.h, &w.ln1.0, &w.ln1.1, eps, rows, &mut e.xb)?;
-            b.matmul(&w.wqkv, &e.xb, rows, d, &mut e.qkv)?;
-            // Position 0 turns by nothing: the call adds the biases and
-            // writes the keys and values.
-            let prep = QkvPrep {
-                bias: Some(&w.bqkv),
-                q_norm: None,
-                k_norm: None,
-                norm_eps: 0.0,
-                rotary_dim: 0,
-            };
-            b.rope_write_kv(
-                &e.qkv,
-                layout,
-                prep,
-                &e.zeros,
-                10_000.0,
-                &e.slots,
-                &mut e.q,
-                &mut e.k_cache,
-                &mut e.v_cache,
-                Dtype::F32,
-            )?;
-            b.paged_attention(
-                &e.q,
-                &e.k_cache,
-                &e.v_cache,
-                &attn,
-                &e.table,
-                &e.lens,
-                &e.tiles,
-                &mut e.scores,
-                &mut e.att,
-            )?;
-            b.matmul(&w.wo, &e.att, rows, d, &mut e.proj)?;
-            b.bias_add(&mut e.proj, &w.bo, rows)?;
-            b.add_in_place(&mut e.h, &e.proj, rows * d)?;
-            b.layer_norm(&e.h, &w.ln2.0, &w.ln2.1, eps, rows, &mut e.xb)?;
-            b.matmul(&w.fc1, &e.xb, rows, d, &mut e.up)?;
-            b.bias_add(&mut e.up, &w.b1, rows)?;
-            b.gelu(&mut e.up, rows * ffn, false)?;
-            b.matmul(&w.fc2, &e.up, rows, ffn, &mut e.proj)?;
-            b.bias_add(&mut e.proj, &w.b2, rows)?;
-            b.add_in_place(&mut e.h, &e.proj, rows * d)?;
-        }
-        b.layer_norm(
-            &e.h,
-            &self.encoder_ln.0,
-            &self.encoder_ln.1,
-            eps,
-            rows,
-            &mut e.xb,
-        )?;
+        b.matmul(&self.conv2.0, &e.cols, rows, conv2.width(), &mut l.h)?;
+        b.bias_add(&mut l.h, &self.conv2.1, rows)?;
+        b.gelu(&mut l.h, rows * d, false)?;
+        b.bias_add(&mut l.h, &self.encoder_positions, m)?;
+        l.run(b, &self.encoder, &self.encoder_ln, rows, &attn, eps)?;
         Ok(rows)
     }
 
@@ -1154,13 +909,14 @@ impl<B: Backend> Whisper<B> {
             &mut e.cross_slots,
         )?;
         let kv_dtype = self.precision.kv_cache;
+        let x = &mut e.layers;
         for (l, w) in self.decoder.iter().enumerate() {
-            b.matmul(&w.wk_cross, &e.xb, rows, d, &mut e.q)?;
-            b.bias_add(&mut e.q, &w.bk_cross, rows)?;
-            b.matmul(&w.wv_cross, &e.xb, rows, d, &mut e.att)?;
-            b.bias_add(&mut e.att, &w.bv_cross, rows)?;
+            b.matmul(&w.wk_cross, &x.xb, rows, d, &mut x.q)?;
+            b.bias_add(&mut x.q, &w.bk_cross, rows)?;
+            b.matmul(&w.wv_cross, &x.xb, rows, d, &mut x.att)?;
+            b.bias_add(&mut x.att, &w.bv_cross, rows)?;
             let (k_cache, v_cache) = self.cross.layer_mut(l);
-            b.write_kv(&e.q, &e.att, d, &e.cross_slots, k_cache, v_cache, kv_dtype)?;
+            b.write_kv(&x.q, &x.att, d, &e.cross_slots, k_cache, v_cache, kv_dtype)?;
         }
         for &(_, slot) in &self.host.media {
             self.ready[slot] = true;
