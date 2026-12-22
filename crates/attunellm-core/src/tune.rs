@@ -429,6 +429,7 @@ mod tests {
                 (AttentionKernel::FlashDecode, true) if alone => 1,
                 (AttentionKernel::FlashDecode, _) => 7,
                 (AttentionKernel::BatchDecode, _) => 9,
+                (AttentionKernel::TensorDecode, _) => 10,
             };
             std::thread::sleep(Duration::from_millis(ms));
             kernel

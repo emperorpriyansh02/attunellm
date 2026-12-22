@@ -17,6 +17,11 @@
 //              softmax for the group; the last block of a row merges
 //   batch-decode  flash-decode's grid and merge, for many rows: a lane scores
 //              a whole key for the group, the softmax runs per tile of 32 keys
+//   tensor-decode  flash-decode's grid and merge with tensor cores: each warp
+//              takes 16 keys at a time, scores the whole query group with
+//              mma.m16n8k8 and sums values the same way (f16 caches only)
+
+#include <type_traits>
 
 #include "common.cuh"
 
@@ -382,6 +387,77 @@ __device__ inline int flash_used(int seq_len, int grid_splits) {
     return want < grid_splits ? want : grid_splits;
 }
 
+// Merges a block's warps and then, when the row is split, its splits. Each
+// warp has left its unnormalised output, maximum and total for every query
+// head of the group in `shared` ([warp][g][head_dim], then [warp][g] twice).
+// With one split the result goes straight to `out`. With several, each block
+// leaves its sum, maximum and total in `scratch` (row b, head h has
+// max_splits * (head_dim + 2) values there); the last block to finish, told
+// by an atomic ticket, merges them and puts the ticket back to 0.
+__device__ void flash_merge(float* shared, int head_dim, int group, int kvh, int b, int split,
+                            int used, int n_heads, int n_kv_heads, int max_splits,
+                            float* scratch, float* out, unsigned int* tickets) {
+    __shared__ bool last;
+    const int HD = head_dim;
+    float* sm_acc = shared;
+    float* sm_m = shared + FLASH_WARPS * group * HD;
+    float* sm_l = sm_m + FLASH_WARPS * group;
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < group * HD; idx += blockDim.x) {
+        int g = idx / HD;
+        int d = idx % HD;
+        float mx = -INFINITY;
+        for (int w = 0; w < FLASH_WARPS; ++w) mx = fmaxf(mx, sm_m[w * group + g]);
+        float sum = 0.0f;
+        float o = 0.0f;
+        for (int w = 0; w < FLASH_WARPS; ++w) {
+            float f = sm_m[w * group + g] == -INFINITY ? 0.0f : expf(sm_m[w * group + g] - mx);
+            sum += sm_l[w * group + g] * f;
+            o += sm_acc[(w * group + g) * HD + d] * f;
+        }
+        int h = kvh * group + g;
+        if (used == 1) {
+            out[(static_cast<size_t>(b) * n_heads + h) * HD + d] = sum > 0.0f ? o / sum : 0.0f;
+        } else {
+            float* part = scratch + (static_cast<size_t>(b) * n_heads + h) * max_splits * (HD + 2);
+            part[split * HD + d] = o;
+            if (d == 0) {
+                part[max_splits * HD + split] = mx;
+                part[max_splits * HD + max_splits + split] = sum;
+            }
+        }
+    }
+    if (used == 1) return;
+    // Publish this split, then take a ticket; the last one merges.
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned int ticket = atomicAdd(tickets + static_cast<size_t>(b) * n_kv_heads + kvh, 1u);
+        last = ticket == static_cast<unsigned int>(used - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int idx = threadIdx.x; idx < group * HD; idx += blockDim.x) {
+        int g = idx / HD;
+        int d = idx % HD;
+        int h = kvh * group + g;
+        const float* part = scratch + (static_cast<size_t>(b) * n_heads + h) * max_splits * (HD + 2);
+        float mx = -INFINITY;
+        for (int sp = 0; sp < used; ++sp) mx = fmaxf(mx, load_l2(part + max_splits * HD + sp));
+        float sum = 0.0f;
+        float o = 0.0f;
+        for (int sp = 0; sp < used; ++sp) {
+            float ms = load_l2(part + max_splits * HD + sp);
+            float f = ms == -INFINITY ? 0.0f : expf(ms - mx);
+            sum += load_l2(part + max_splits * HD + max_splits + sp) * f;
+            o += load_l2(part + sp * HD + d) * f;
+        }
+        out[(static_cast<size_t>(b) * n_heads + h) * HD + d] = sum > 0.0f ? o / sum : 0.0f;
+    }
+    if (threadIdx.x == 0) tickets[static_cast<size_t>(b) * n_kv_heads + kvh] = 0;
+}
+
 // The softmax-weighted values of positions [start, end) of row b, for every
 // query head of KV head kvh. Lane l holds head values [l * DPL, l * DPL + DPL).
 // With one split the result goes straight to `out`. With several, each block
@@ -399,7 +475,6 @@ __global__ void flash_decode_kernel(const float* q, const KV* k_cache, const KV*
     // group's queries (group * HD) and each warp's tile of weights
     // (FLASH_WARPS * group * WARP).
     extern __shared__ float shared[];
-    __shared__ bool last;
     int kvh = blockIdx.x;
     int b = blockIdx.y;
     int split = blockIdx.z;
@@ -531,60 +606,8 @@ __global__ void flash_decode_kernel(const float* q, const KV* k_cache, const KV*
             sm_l[warp * group + g] = l[g];
         }
     }
-    __syncthreads();
-    for (int idx = threadIdx.x; idx < group * HD; idx += blockDim.x) {
-        int g = idx / HD;
-        int d = idx % HD;
-        float mx = -INFINITY;
-        for (int w = 0; w < FLASH_WARPS; ++w) mx = fmaxf(mx, sm_m[w * group + g]);
-        float sum = 0.0f;
-        float o = 0.0f;
-        for (int w = 0; w < FLASH_WARPS; ++w) {
-            float f = sm_m[w * group + g] == -INFINITY ? 0.0f : expf(sm_m[w * group + g] - mx);
-            sum += sm_l[w * group + g] * f;
-            o += sm_acc[(w * group + g) * HD + d] * f;
-        }
-        int h = kvh * group + g;
-        if (used == 1) {
-            out[(static_cast<size_t>(b) * n_heads + h) * HD + d] = sum > 0.0f ? o / sum : 0.0f;
-        } else {
-            float* part = scratch + (static_cast<size_t>(b) * n_heads + h) * max_splits * (HD + 2);
-            part[split * HD + d] = o;
-            if (d == 0) {
-                part[max_splits * HD + split] = mx;
-                part[max_splits * HD + max_splits + split] = sum;
-            }
-        }
-    }
-    if (used == 1) return;
-    // Publish this split, then take a ticket; the last one merges.
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        unsigned int ticket = atomicAdd(tickets + static_cast<size_t>(b) * n_kv_heads + kvh, 1u);
-        last = ticket == static_cast<unsigned int>(used - 1);
-    }
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    for (int idx = threadIdx.x; idx < group * HD; idx += blockDim.x) {
-        int g = idx / HD;
-        int d = idx % HD;
-        int h = kvh * group + g;
-        const float* part = scratch + (static_cast<size_t>(b) * n_heads + h) * max_splits * (HD + 2);
-        float mx = -INFINITY;
-        for (int sp = 0; sp < used; ++sp) mx = fmaxf(mx, load_l2(part + max_splits * HD + sp));
-        float sum = 0.0f;
-        float o = 0.0f;
-        for (int sp = 0; sp < used; ++sp) {
-            float ms = load_l2(part + max_splits * HD + sp);
-            float f = ms == -INFINITY ? 0.0f : expf(ms - mx);
-            sum += load_l2(part + max_splits * HD + max_splits + sp) * f;
-            o += load_l2(part + sp * HD + d) * f;
-        }
-        out[(static_cast<size_t>(b) * n_heads + h) * HD + d] = sum > 0.0f ? o / sum : 0.0f;
-    }
-    if (threadIdx.x == 0) tickets[static_cast<size_t>(b) * n_kv_heads + kvh] = 0;
+    flash_merge(shared, HD, group, kvh, b, split, used, n_heads, n_kv_heads, max_splits, scratch,
+                out, tickets);
 }
 
 template <typename KV, int DPL, bool BATCH>
@@ -639,6 +662,263 @@ static int flash_decode(const float* q, const KV* k_cache, const KV* v_cache,
             return static_cast<int>(cudaErrorInvalidValue);
     }
     return launch_status();
+}
+
+// ---------------------------------------------------------------- tensor-decode
+
+// Each warp takes TD_STEP keys at a time: two n-tiles of 8 keys for mma.m16n8k8.
+constexpr int TD_STEP = 16;
+// The fewest keys one tensor-decode split takes: a step for every warp.
+constexpr int TD_KEYS = FLASH_WARPS * TD_STEP;
+
+// D = A (16x8, f16, row) x B (8x8, f16, col) + C (f32). Rows 8-15 of A are
+// always zero here (at most 8 query heads), so their outputs are dropped.
+__device__ inline void mma_16x8x8(float& d0, float& d1, unsigned int a, unsigned int b, float c0,
+                                  float c1) {
+    float d2, d3;
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+        "{%7,%8,%9,%10};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a), "r"(0u), "r"(b), "f"(c0), "f"(c1), "f"(0.0f), "f"(0.0f));
+    (void)d2;
+    (void)d3;
+}
+
+__device__ inline unsigned int pack_half2(float lo, float hi) {
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<unsigned int*>(&h);
+}
+
+// x as two halves, hi + lo, so a product with an f16 value keeps about 22
+// bits of x instead of 11.
+__device__ inline void split_half2(float x0, float x1, unsigned int& hi, unsigned int& lo) {
+    __half2 h = __floats2half2_rn(x0, x1);
+    float2 back = __half22float2(h);
+    hi = *reinterpret_cast<unsigned int*>(&h);
+    lo = pack_half2(x0 - back.x, x1 - back.y);
+}
+
+__device__ inline uint4 ld16(const __half* p) { return *reinterpret_cast<const uint4*>(p); }
+
+__device__ inline unsigned int word(const uint4& v, int i) {
+    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+
+// How many splits row b uses: enough for TD_KEYS keys each, at most the grid's.
+__device__ inline int tensor_used(int seq_len, int grid_splits) {
+    int want = (seq_len + TD_KEYS - 1) / TD_KEYS;
+    want = want < 1 ? 1 : want;
+    return want < grid_splits ? want : grid_splits;
+}
+
+// Flash-decode's grid, split and merge, with the arithmetic on tensor cores.
+// In mma terms the query heads of the group are the M rows (8 at most, padded
+// to 16), 8 keys are the N columns and the head is the K reduction:
+//   scores (heads x keys) = Q (heads x head) . K^T,   O += P (heads x keys) . V.
+// Lane l (group g = l / 4, thread t = l % 4) loads 16 bytes of key g's row
+// at head values 32 * blk + 8 * t, which hold its B fragments for the 4 mma
+// chunks of that block; the query is laid out the same way, so the
+// reduction runs over the same permutation of the head. A score lands on
+// the lane that holds the matching weight's A fragment (the flash-attention 2
+// layout), so the softmax needs only shuffles within groups of 4 lanes. Value
+// fragments pair keys 2t and 2t + 1: lane l loads 16 bytes of each at head
+// values 64 * vblk + 8 * g, so output chunk (vblk, j) column n is head value
+// 64 * vblk + 8 * n + j. Query and weights go in as hi + lo halves, so the
+// result is as close to f32 as flash-decode's.
+template <int HD>
+__global__ void __launch_bounds__(FLASH_WARPS * WARP)
+    tensor_decode_kernel(const float* q, const __half* k_cache, const __half* v_cache,
+                         const unsigned int* page_table, const unsigned int* seq_lens,
+                         float* scratch, float* out, unsigned int* tickets, int n_heads,
+                         int n_kv_heads, int page_size, int max_pages, int max_splits) {
+    constexpr int KB = HD / 32;  // 16-byte key loads per lane per n-tile
+    constexpr int VB = HD / 64;  // 16-byte value loads per lane per key
+    extern __shared__ float shared[];
+    int kvh = blockIdx.x;
+    int b = blockIdx.y;
+    int split = blockIdx.z;
+    int lane = threadIdx.x % WARP;
+    int warp = threadIdx.x / WARP;
+    int gid = lane >> 2;
+    int tig = lane & 3;
+    int seq_len = static_cast<int>(seq_lens[b]);
+    int used = tensor_used(seq_len, static_cast<int>(gridDim.z));
+    if (split >= used) return;
+    int per = (seq_len + used - 1) / used;
+    int start = split * per;
+    int end = start + per < seq_len ? start + per : seq_len;
+    int group = n_heads / n_kv_heads;
+    int kv_dim = n_kv_heads * HD;
+    const unsigned int* pages = page_table + static_cast<size_t>(b) * max_pages;
+    float scale = 1.0f / sqrtf(static_cast<float>(HD));
+
+    // A fragments of the (scaled) query: row gid, head values 32 * blk + 8 * tig + 2j, +1.
+    unsigned int qhi[KB * 4];
+    unsigned int qlo[KB * 4];
+#pragma unroll
+    for (int blk = 0; blk < KB; ++blk) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float x0 = 0.0f;
+            float x1 = 0.0f;
+            if (gid < group) {
+                const float* qr = q + (static_cast<size_t>(b) * n_heads + kvh * group + gid) * HD +
+                                  blk * 32 + tig * 8 + 2 * j;
+                x0 = qr[0] * scale;
+                x1 = qr[1] * scale;
+            }
+            split_half2(x0, x1, qhi[blk * 4 + j], qlo[blk * 4 + j]);
+        }
+    }
+
+    float o[HD / 8][2];
+#pragma unroll
+    for (int c = 0; c < HD / 8; ++c) o[c][0] = o[c][1] = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int t0 = start + warp * TD_STEP; t0 < end; t0 += FLASH_WARPS * TD_STEP) {
+        // Loads first, all of them, so they are in flight together.
+        uint4 kr[2][KB];
+        uint4 vr[2][2][VB];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            int key = t0 + nt * 8 + gid;
+            const __half* kp =
+                key < end ? k_cache + slot_of(pages, key, page_size) * kv_dim + kvh * HD + tig * 8
+                          : nullptr;
+#pragma unroll
+            for (int blk = 0; blk < KB; ++blk) kr[nt][blk] = kp ? ld16(kp + blk * 32) : zero;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                int vkey = t0 + nt * 8 + tig * 2 + i;
+                const __half* vp = vkey < end ? v_cache + slot_of(pages, vkey, page_size) * kv_dim +
+                                                    kvh * HD + gid * 8
+                                              : nullptr;
+#pragma unroll
+                for (int vb = 0; vb < VB; ++vb) vr[nt][i][vb] = vp ? ld16(vp + vb * 64) : zero;
+            }
+        }
+        // Scores: s[nt][i] is query gid against key t0 + 8 nt + 2 tig + i.
+        float s[2][2];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            float c0 = 0.0f;
+            float c1 = 0.0f;
+#pragma unroll
+            for (int blk = 0; blk < KB; ++blk) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    unsigned int kb = word(kr[nt][blk], j);
+                    mma_16x8x8(c0, c1, qhi[blk * 4 + j], kb, c0, c1);
+                    mma_16x8x8(c0, c1, qlo[blk * 4 + j], kb, c0, c1);
+                }
+            }
+            int key = t0 + nt * 8 + tig * 2;
+            s[nt][0] = key < end ? c0 : -INFINITY;
+            s[nt][1] = key + 1 < end ? c1 : -INFINITY;
+        }
+        // Online softmax over these 16 keys: the 4 lanes of a group hold them.
+        float mx = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+        float m_new = fmaxf(m, mx);  // finite: key t0 is always inside
+        float keep = expf(m - m_new);  // 0 on the first step
+        float p[2][2];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            p[nt][0] = expf(s[nt][0] - m_new);
+            p[nt][1] = expf(s[nt][1] - m_new);
+        }
+        l = l * keep + (p[0][0] + p[0][1] + p[1][0] + p[1][1]);
+        m = m_new;
+#pragma unroll
+        for (int c = 0; c < HD / 8; ++c) {
+            o[c][0] *= keep;
+            o[c][1] *= keep;
+        }
+        // Values: A is the weights (the score layout), B pairs keys 2 tig, 2 tig + 1.
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            unsigned int phi;
+            unsigned int plo;
+            split_half2(p[nt][0], p[nt][1], phi, plo);
+#pragma unroll
+            for (int vb = 0; vb < VB; ++vb) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    unsigned int w0 = word(vr[nt][0][vb], j >> 1);
+                    unsigned int w1 = word(vr[nt][1][vb], j >> 1);
+                    unsigned int vbf = __byte_perm(w0, w1, (j & 1) ? 0x7632 : 0x5410);
+                    int c = vb * 8 + j;
+                    mma_16x8x8(o[c][0], o[c][1], phi, vbf, o[c][0], o[c][1]);
+                    mma_16x8x8(o[c][0], o[c][1], plo, vbf, o[c][0], o[c][1]);
+                }
+            }
+        }
+    }
+    // The group's total over its 4 lanes; then each lane's outputs by head value.
+    l += __shfl_xor_sync(0xffffffffu, l, 1);
+    l += __shfl_xor_sync(0xffffffffu, l, 2);
+    float* sm_acc = shared;                                    // [warp][g][HD]
+    float* sm_m = shared + FLASH_WARPS * group * HD;           // [warp][g]
+    float* sm_l = sm_m + FLASH_WARPS * group;                  // [warp][g]
+    if (gid < group) {
+        float* row = sm_acc + (warp * group + gid) * HD;
+#pragma unroll
+        for (int vb = 0; vb < VB; ++vb) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                row[vb * 64 + (tig * 2) * 8 + j] = o[vb * 8 + j][0];
+                row[vb * 64 + (tig * 2 + 1) * 8 + j] = o[vb * 8 + j][1];
+            }
+        }
+        if (tig == 0) {
+            sm_m[warp * group + gid] = m;
+            sm_l[warp * group + gid] = l;
+        }
+    }
+    flash_merge(shared, HD, group, kvh, b, split, used, n_heads, n_kv_heads, max_splits, scratch,
+                out, tickets);
+}
+
+// Splits so that the grid has about four blocks per SM, at most max_splits.
+template <typename KV>
+static int tensor_decode(const float* q, const KV* k_cache, const KV* v_cache,
+                         const unsigned int* page_table, const unsigned int* seq_lens,
+                         float* scratch, float* out, int n_heads, int n_kv_heads, int head_dim,
+                         int page_size, int max_pages, int batch, int max_splits) {
+    if constexpr (!std::is_same<KV, __half>::value) {
+        return static_cast<int>(cudaErrorInvalidValue);  // f16 caches only
+    } else {
+        if (n_heads / n_kv_heads > FLASH_MAX_GROUP)
+            return static_cast<int>(cudaErrorInvalidValue);
+        if (static_cast<size_t>(batch) * n_kv_heads > FLASH_TICKETS)
+            return static_cast<int>(cudaErrorInvalidValue);
+        int blocks = n_kv_heads * batch;
+        int splits = (4 * g_sms + blocks - 1) / blocks;
+        splits = splits < 1 ? 1 : (splits > max_splits ? max_splits : splits);
+        dim3 grid(n_kv_heads, batch, splits);
+        int group = n_heads / n_kv_heads;
+        size_t shared = static_cast<size_t>(FLASH_WARPS) * group * (head_dim + 2) * sizeof(float);
+        switch (head_dim) {
+            case 64:
+                tensor_decode_kernel<64><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
+                    q, k_cache, v_cache, page_table, seq_lens, scratch, out, g_flash_tickets,
+                    n_heads, n_kv_heads, page_size, max_pages, max_splits);
+                break;
+            case 128:
+                tensor_decode_kernel<128><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
+                    q, k_cache, v_cache, page_table, seq_lens, scratch, out, g_flash_tickets,
+                    n_heads, n_kv_heads, page_size, max_pages, max_splits);
+                break;
+            default:
+                return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return launch_status();
+    }
 }
 
 // ---------------------------------------------------------------- launcher
@@ -697,6 +977,9 @@ static int paged_attention(const float* q, const KV* k_cache, const KV* v_cache,
             return flash_decode(q, k_cache, v_cache, page_table, seq_lens, scores, out, n_heads,
                                 n_kv_heads, head_dim, page_size, max_pages, batch, splits,
                                 kernel == 5);
+        case 6:
+            return tensor_decode(q, k_cache, v_cache, page_table, seq_lens, scores, out, n_heads,
+                                 n_kv_heads, head_dim, page_size, max_pages, batch, splits);
         default:
             return static_cast<int>(cudaErrorInvalidValue);
     }

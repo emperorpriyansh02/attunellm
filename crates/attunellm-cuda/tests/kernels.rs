@@ -513,27 +513,58 @@ fn flash_decode_merges_its_splits_launch_after_launch() {
     };
     let (gt, ct) = indices(&g, &table, pages as u32);
     let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
-    let mut expected = vec![0.0; q_len];
-    let mut scratch = vec![0.0; p.scratch(rows).unwrap()];
     let none = c.alloc_indices(0).unwrap();
-    c.paged_attention(&q, &k, &v, &p, &ct, &cl, &none, &mut scratch, &mut expected)
-        .unwrap();
-    let (gq, gk, gv) = (up(&g, &q), up(&g, &k), up(&g, &v));
     let gnone = g.alloc_indices(0).unwrap();
-    for kernel in [AttentionKernel::FlashDecode, AttentionKernel::BatchDecode] {
-        p.kernel = kernel;
-        assert!(p.supported());
-        let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
-        for launch in 0..4 {
-            let mut out = g.alloc(q_len).unwrap();
-            g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gnone, &mut scores, &mut out)
-                .unwrap();
-            assert_close(
-                &format!("{kernel:?}, launch {launch}"),
-                &down(&g, &out, q_len),
-                &expected,
-                TOL,
-            );
+    for dtype in Dtype::ALL {
+        let stored = |x: &[f32]| -> Vec<f32> {
+            match dtype {
+                Dtype::F32 => x.to_vec(),
+                Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
+            }
+        };
+        let (ks, vs) = (stored(&k), stored(&v));
+        p.kv_dtype = dtype;
+        p.kernel = AttentionKernel::Reference;
+        let mut expected = vec![0.0; q_len];
+        let mut scratch = vec![0.0; p.scratch(rows).unwrap()];
+        c.paged_attention(
+            &q,
+            &ks,
+            &vs,
+            &p,
+            &ct,
+            &cl,
+            &none,
+            &mut scratch,
+            &mut expected,
+        )
+        .unwrap();
+        let (gq, gk, gv) = (
+            up(&g, &q),
+            g.upload_as(&ks, dtype).unwrap(),
+            g.upload_as(&vs, dtype).unwrap(),
+        );
+        for kernel in [
+            AttentionKernel::FlashDecode,
+            AttentionKernel::BatchDecode,
+            AttentionKernel::TensorDecode,
+        ] {
+            p.kernel = kernel;
+            if !p.supported() {
+                continue; // tensor-decode: f16 caches only
+            }
+            let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
+            for launch in 0..4 {
+                let mut out = g.alloc(q_len).unwrap();
+                g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gnone, &mut scores, &mut out)
+                    .unwrap();
+                assert_close(
+                    &format!("{kernel:?}, {} cache, launch {launch}", dtype.name()),
+                    &down(&g, &out, q_len),
+                    &expected,
+                    TOL,
+                );
+            }
         }
     }
 }
@@ -781,8 +812,15 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
                 g.upload_as(&vs, dtype).unwrap(),
                 up(&g, &q),
             );
-            for kernel in [AttentionKernel::FlashDecode, AttentionKernel::BatchDecode] {
+            for kernel in [
+                AttentionKernel::FlashDecode,
+                AttentionKernel::BatchDecode,
+                AttentionKernel::TensorDecode,
+            ] {
                 p.kernel = kernel;
+                if !p.supported() {
+                    continue; // tensor-decode: f16 caches only
+                }
                 let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
                 let mut out = g.alloc(q_len).unwrap();
                 g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gnone, &mut scores, &mut out)

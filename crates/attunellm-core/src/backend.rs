@@ -139,16 +139,22 @@ pub enum AttentionKernel {
     /// per tile of 32 keys, and the values are summed with lanes across the
     /// head.
     BatchDecode,
+    /// Flash-decode's splits and merge on tensor cores: a warp scores 16 keys
+    /// against the whole query group with mma and sums values the same way,
+    /// the softmax in registers (flash-attention 2's layout). f16 caches,
+    /// head sizes 64 and 128.
+    TensorDecode,
 }
 
 impl AttentionKernel {
-    pub const ALL: [AttentionKernel; 6] = [
+    pub const ALL: [AttentionKernel; 7] = [
         AttentionKernel::Reference,
         AttentionKernel::Grouped,
         AttentionKernel::SplitKv,
         AttentionKernel::Tiled,
         AttentionKernel::FlashDecode,
         AttentionKernel::BatchDecode,
+        AttentionKernel::TensorDecode,
     ];
 
     pub fn name(self) -> &'static str {
@@ -159,6 +165,7 @@ impl AttentionKernel {
             AttentionKernel::Tiled => "tiled",
             AttentionKernel::FlashDecode => "flash-decode",
             AttentionKernel::BatchDecode => "batch-decode",
+            AttentionKernel::TensorDecode => "tensor-decode",
         }
     }
 
@@ -187,6 +194,9 @@ pub const FLASH_MAX_GROUP: usize = 8;
 
 /// The largest head size the flash-decode kernel holds: 8 values a lane.
 pub const FLASH_MAX_HEAD_DIM: usize = 256;
+
+/// The head sizes the tensor-decode kernel is built for.
+pub const TENSOR_HEAD_DIMS: [usize; 2] = [64, 128];
 
 /// The most query values (rows × query heads × head_dim) one block of the
 /// grouped, split-KV and tiled kernels holds in shared memory: 16 KB.
@@ -271,6 +281,11 @@ impl PagedAttention {
                     && (32..=FLASH_MAX_HEAD_DIM).contains(&self.head_dim)
                     && self.group() <= FLASH_MAX_GROUP
             }
+            AttentionKernel::TensorDecode => {
+                self.kv_dtype == Dtype::F16
+                    && TENSOR_HEAD_DIMS.contains(&self.head_dim)
+                    && self.group() <= FLASH_MAX_GROUP
+            }
         }
     }
 
@@ -288,7 +303,9 @@ impl PagedAttention {
                 .checked_mul(self.splits())?
                 .checked_mul(self.head_dim + 2)?,
             AttentionKernel::Tiled => 0,
-            AttentionKernel::FlashDecode | AttentionKernel::BatchDecode => {
+            AttentionKernel::FlashDecode
+            | AttentionKernel::BatchDecode
+            | AttentionKernel::TensorDecode => {
                 // One partial result per (row, head, split), for at most
                 // rows + FLASH_SPLIT_ROWS split-rows: few rows may split far,
                 // many rows need no splits to fill the GPU.
@@ -1034,6 +1051,42 @@ mod tests {
         assert!(check_swiglu(24, 4, 3, 12).is_ok());
         assert!(check_swiglu(23, 4, 3, 12).is_err());
         assert!(check_swiglu(24, 4, 3, 11).is_err());
+    }
+
+    #[test]
+    fn tensor_decode_needs_an_f16_cache_and_a_head_of_64_or_128() {
+        let p = PagedAttention {
+            n_heads: 12,
+            n_kv_heads: 2,
+            head_dim: 128,
+            page_size: 16,
+            max_pages: 64,
+            kernel: AttentionKernel::TensorDecode,
+            kv_dtype: Dtype::F16,
+        };
+        assert!(p.supported());
+        assert!(PagedAttention { head_dim: 64, ..p }.supported());
+        assert!(
+            !PagedAttention {
+                kv_dtype: Dtype::F32,
+                ..p
+            }
+            .supported()
+        );
+        assert!(!PagedAttention { head_dim: 96, ..p }.supported());
+        assert!(!PagedAttention { head_dim: 256, ..p }.supported());
+        assert!(!PagedAttention { n_heads: 18, ..p }.supported()); // a group of 9
+        // The same scratch as flash-decode.
+        let flash = PagedAttention {
+            kernel: AttentionKernel::FlashDecode,
+            ..p
+        };
+        assert_eq!(p.scratch(7), flash.scratch(7));
+        assert_eq!(p.scratch(1000), flash.scratch(1000));
+        assert_eq!(
+            AttentionKernel::from_name("tensor-decode"),
+            Some(AttentionKernel::TensorDecode)
+        );
     }
 
     #[test]

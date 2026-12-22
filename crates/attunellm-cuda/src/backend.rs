@@ -687,11 +687,14 @@ impl Backend for CudaBackend {
             AttentionKernel::Tiled => 3,
             AttentionKernel::FlashDecode => 4,
             AttentionKernel::BatchDecode => 5,
+            AttentionKernel::TensorDecode => 6,
         };
         let splits = match p.kernel {
             // As many splits per row as the scratch holds for these rows (at
             // least one: check_paged_attention proved scratch(rows) fits).
-            AttentionKernel::FlashDecode | AttentionKernel::BatchDecode => {
+            AttentionKernel::FlashDecode
+            | AttentionKernel::BatchDecode
+            | AttentionKernel::TensorDecode => {
                 let per_split = (batch * p.n_heads * (p.head_dim + 2)).max(1);
                 p.flash_splits().min(scores.len() / per_split).max(1)
             }
