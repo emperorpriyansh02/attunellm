@@ -524,3 +524,67 @@ fn wav2vec2_matches_transformers_on_the_gpu() {
         }
     }
 }
+
+/// Where a real wav2vec2 model's time goes on the GPU: set
+/// ATTUNELLM_PROFILE_WAV2VEC2 to a model folder (Wav2Vec2ForCTC). Runs 8
+/// clips of 10 s of noise in f16 twice and prints the second run's time per
+/// op, largest first.
+#[test]
+#[ignore = "needs a CUDA GPU and a model folder"]
+fn profile_wav2vec2() {
+    use attunellm_core::WeightSource;
+    use attunellm_model::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, normalize_samples};
+    let Ok(dir) = std::env::var("ATTUNELLM_PROFILE_WAV2VEC2") else {
+        println!("ATTUNELLM_PROFILE_WAV2VEC2 is not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let c = Wav2Vec2Config::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+        .unwrap();
+    let file = attunellm_loader::open_model_weights(&dir).unwrap();
+    let w = Wav2Vec2Weights::load(
+        file.as_ref() as &dyn WeightSource,
+        &DequantRegistry::with_defaults(),
+        &c,
+        None,
+    )
+    .unwrap();
+    let max_samples = 40 * 16_000;
+    let max_rows = 4 * c.rows(max_samples);
+    let mut m = Wav2Vec2::new(
+        gpu(),
+        c,
+        &w,
+        Precision::all(Dtype::F16),
+        max_samples,
+        max_rows,
+    )
+    .unwrap();
+    let clips: Vec<Vec<f32>> = (0..8)
+        .map(|k| normalize_samples(&data(160_000, 50 + k)))
+        .collect();
+    let refs: Vec<&[f32]> = clips.iter().map(Vec::as_slice).collect();
+    m.transcribe(&refs).unwrap();
+    m.backend().profile_start().unwrap();
+    let t = std::time::Instant::now();
+    m.transcribe(&refs).unwrap();
+    let wall = t.elapsed().as_secs_f64();
+    let ops = m.backend().profile_take().unwrap();
+    m.backend().profile_stop().unwrap();
+    let mut by: std::collections::BTreeMap<&str, (f64, usize)> = Default::default();
+    for o in &ops {
+        let e = by.entry(o.op).or_default();
+        e.0 += f64::from(o.ms);
+        e.1 += 1;
+    }
+    let total: f64 = by.values().map(|v| v.0).sum();
+    let mut rows: Vec<_> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    println!("wav2vec2 profile: 80 s of audio, wall {wall:.3} s, ops {total:.1} ms");
+    for (op, (ms, n)) in rows {
+        println!(
+            "  {op:<24} {ms:>9.2} ms  {:>5.1}%  {n} calls",
+            100.0 * ms / total
+        );
+    }
+}
