@@ -20,12 +20,13 @@ use attunellm_model::{
     AudioTowerConfig, AudioTowerWeights, FastConformer, FastConformerConfig, FastConformerWeights,
     HimaConfig, HimaWeights, KvLayout, LlamaWeights, ModelError, ProjectorWeights, Qwen3Asr,
     Qwen3AsrConfig, Task, Transducer, TransducerConfig, TransducerWeights, Voxtral, VoxtralConfig,
-    VoxtralWeights, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout, WhisperWeights,
+    VoxtralWeights, Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, Whisper, WhisperConfig,
+    WhisperGeneration, WhisperLayout, WhisperWeights, normalize_samples,
 };
 
 use crate::server::chat::ChatTemplate;
 use attunellm_quant::DequantRegistry;
-use attunellm_tokenizer::HfTokenizer;
+use attunellm_tokenizer::{CtcVocab, HfTokenizer};
 
 use crate::{Device, EngineError, PrecisionChoice, read};
 
@@ -39,12 +40,17 @@ pub fn is_speech_model(dir: &Path) -> bool {
             || VoxtralConfig::is_voxtral(&t)
             || FastConformerConfig::is_fastconformer(&t)
             || FastConformerConfig::is_transducer(&t)
+            || Wav2Vec2Config::is_wav2vec2(&t)
     })
 }
 
 /// Seconds of audio in one CTC request: longer audio is cut into pieces of
 /// this length, each its own request, and their texts joined.
 pub const CTC_SECONDS: usize = 120;
+
+/// Seconds of audio in one wav2vec2 request: its convolutions run on the
+/// samples themselves, so its pieces are shorter.
+pub const WAV2VEC2_SECONDS: usize = 40;
 
 /// Pieces of `CTC_SECONDS` a CTC model holds at once.
 const CTC_PIECES: usize = 4;
@@ -369,10 +375,14 @@ fn audio_error(e: impl std::fmt::Display) -> EngineError {
 
 /// What differs between the families on the front end.
 enum Family {
-    /// FastConformer (Parakeet) with a CTC head or a transducer: NeMo's
-    /// features, no prompt.
+    /// A model that gives a clip's pieces in one pass: FastConformer
+    /// (Parakeet: CTC or a transducer) on NeMo's features, or wav2vec2 on
+    /// the samples; no prompt.
     Clip {
-        features: Box<NemoMel>,
+        input: ClipInput,
+        /// wav2vec2's characters (its `vocab.json`), when it has no
+        /// tokenizer.json.
+        chars: Option<CtcVocab>,
     },
     Whisper {
         generation: WhisperGeneration,
@@ -394,6 +404,15 @@ enum Family {
     },
 }
 
+/// What a clip model reads.
+enum ClipInput {
+    Nemo(Box<NemoMel>),
+    /// The samples, zero mean and unit variance if `normalize`.
+    Samples {
+        normalize: bool,
+    },
+}
+
 /// Everything of a speech model but its weights: what turns audio into
 /// requests and tokens into text. The HTTP handlers share one.
 pub struct SpeechFront {
@@ -401,12 +420,47 @@ pub struct SpeechFront {
     /// Whisper's log-mel windows (a CTC model's features are its own; this
     /// then only gives the rate).
     pub mel: LogMel,
-    tokenizer: HfTokenizer,
+    /// The tokenizer (none for wav2vec2, whose characters are its own).
+    tokenizer: Option<HfTokenizer>,
 }
 
 impl SpeechFront {
     pub fn open(dir: &Path) -> Result<Self, EngineError> {
+        Self::open_with_language(dir, None)
+    }
+
+    fn tok(&self) -> Result<&HfTokenizer, EngineError> {
+        self.tokenizer
+            .as_ref()
+            .ok_or_else(|| audio_error("this model has no tokenizer.json"))
+    }
+
+    /// `language` picks MMS's vocabulary (its default is English).
+    pub fn open_with_language(dir: &Path, language: Option<&str>) -> Result<Self, EngineError> {
         let text = read(&dir.join("config.json"))?;
+        if Wav2Vec2Config::is_wav2vec2(&text) {
+            let fe: serde_json::Value =
+                serde_json::from_str(&feature_config(dir)?).map_err(audio_error)?;
+            let rate = fe["sampling_rate"].as_u64().unwrap_or(16_000) as u32;
+            let chars = CtcVocab::from_json(
+                &read(&dir.join("vocab.json"))?,
+                std::fs::read_to_string(dir.join("tokenizer_config.json"))
+                    .ok()
+                    .as_deref(),
+                language.map(mms_language),
+            )
+            .map_err(|e| audio_error(e.0))?;
+            return Ok(Self {
+                mel: LogMel::new(80, 400, 160, rate, 30 * rate as usize, 8000.0),
+                family: Family::Clip {
+                    input: ClipInput::Samples {
+                        normalize: fe["do_normalize"].as_bool().unwrap_or(true),
+                    },
+                    chars: Some(chars),
+                },
+                tokenizer: None,
+            });
+        }
         if FastConformerConfig::is_fastconformer(&text) || FastConformerConfig::is_transducer(&text)
         {
             let config = FastConformerConfig::from_json(&text)?;
@@ -428,9 +482,10 @@ impl SpeechFront {
                     8000.0,
                 ),
                 family: Family::Clip {
-                    features: Box::new(features),
+                    input: ClipInput::Nemo(Box::new(features)),
+                    chars: None,
                 },
-                tokenizer: HfTokenizer::from_file(dir.join("tokenizer.json"))?,
+                tokenizer: Some(HfTokenizer::from_file(dir.join("tokenizer.json"))?),
             });
         }
         if VoxtralConfig::is_voxtral(&text) {
@@ -442,7 +497,7 @@ impl SpeechFront {
                     tokens: VoxtralTokens::find(&tokenizer, &config)?,
                     config: Box::new(config),
                 },
-                tokenizer,
+                tokenizer: Some(tokenizer),
             });
         }
         if HimaConfig::is_hima(&text) {
@@ -458,7 +513,7 @@ impl SpeechFront {
                 family: Family::Hima {
                     config: Box::new(config),
                 },
-                tokenizer: HfTokenizer::from_file(dir.join("tokenizer.json"))?,
+                tokenizer: Some(HfTokenizer::from_file(dir.join("tokenizer.json"))?),
             });
         }
         if Qwen3AsrConfig::is_qwen3_asr(&text) {
@@ -477,7 +532,7 @@ impl SpeechFront {
                     tower: config.tower.clone(),
                 },
                 mel: LogMel::whisper(config.tower.n_mels, WINDOW_SECONDS),
-                tokenizer: HfTokenizer::from_file(dir.join("tokenizer.json"))?,
+                tokenizer: Some(HfTokenizer::from_file(dir.join("tokenizer.json"))?),
             });
         }
         let config = WhisperConfig::from_json(&text)?;
@@ -501,7 +556,7 @@ impl SpeechFront {
                 max_context: config.target_positions,
             },
             mel,
-            tokenizer: HfTokenizer::from_file(dir.join("tokenizer.json"))?,
+            tokenizer: Some(HfTokenizer::from_file(dir.join("tokenizer.json"))?),
         })
     }
 
@@ -547,12 +602,50 @@ impl SpeechFront {
         sampling: SamplingParams,
         mut next_id: impl FnMut() -> usize,
     ) -> Result<Vec<Request>, EngineError> {
-        if let Family::Clip { features } = &self.family {
+        if let Family::Clip { input, .. } = &self.family {
             if task == Task::Translate {
                 return Err(audio_error(
                     "a CTC model transcribes; it does not translate",
                 ));
             }
+            let features = match input {
+                ClipInput::Nemo(f) => f,
+                ClipInput::Samples { normalize } => {
+                    // wav2vec2: the samples, in pieces; at least 400 make a row.
+                    let piece = WAV2VEC2_SECONDS * self.mel.rate as usize;
+                    let pieces: Vec<&[f32]> = if samples.is_empty() {
+                        vec![samples]
+                    } else {
+                        samples.chunks(piece).collect()
+                    };
+                    return Ok(pieces
+                        .into_iter()
+                        .map(|x| {
+                            let mut f = if *normalize {
+                                normalize_samples(x)
+                            } else {
+                                x.to_vec()
+                            };
+                            if f.len() < 400 {
+                                f.resize(400, 0.0);
+                            }
+                            let frames = f.len();
+                            Request {
+                                id: next_id(),
+                                prompt: Vec::new(),
+                                max_new: 0,
+                                stop: Vec::new(),
+                                sampling,
+                                media: Some(Arc::new(Media {
+                                    features: f,
+                                    frames,
+                                    bins: 1,
+                                })),
+                            }
+                        })
+                        .collect());
+                }
+            };
             let piece = CTC_SECONDS * features.rate as usize;
             let pieces: Vec<&[f32]> = if samples.is_empty() {
                 vec![samples]
@@ -594,7 +687,7 @@ impl SpeechFront {
                     ));
                 }
                 let lang = match language {
-                    Some(l) => self.tokenizer.encode_plain(&format!("lang:{l}"))?,
+                    Some(l) => self.tok()?.encode_plain(&format!("lang:{l}"))?,
                     None => Vec::new(),
                 };
                 let window = self.mel.window_samples;
@@ -668,7 +761,7 @@ impl SpeechFront {
                                 attunellm_model::HIMA_LANGUAGES.map(|(c, _)| c).join(", ")
                             ))
                         })?;
-                        self.tokenizer.encode_plain(&text)?
+                        self.tok()?.encode_plain(&text)?
                     }
                     _ => Vec::new(),
                 };
@@ -715,7 +808,7 @@ impl SpeechFront {
                             self.mel.features_whole(w, QWEN3_ASR_MIN_SAMPLES, 1);
                         let prompt = qwen3_asr_prompt(
                             template,
-                            &self.tokenizer,
+                            self.tok()?,
                             *audio_token,
                             language,
                             tower.rows(frames),
@@ -744,10 +837,13 @@ impl SpeechFront {
     /// unless the length stopped it) in its form of text.
     pub fn text(&self, tokens: &[u32], max_new: usize) -> Result<String, EngineError> {
         match &self.family {
-            Family::Clip { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
-            Family::Whisper { .. } => Ok(self.tokenizer.decode_text(tokens)?),
-            Family::Voxtral { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
-            Family::Qwen3Asr { .. } => Ok(qwen3_asr_text(&self.tokenizer.decode(tokens)?)),
+            Family::Clip {
+                chars: Some(chars), ..
+            } => Ok(chars.decode(tokens)),
+            Family::Clip { .. } => Ok(self.tok()?.decode_text(tokens)?.trim().to_string()),
+            Family::Whisper { .. } => Ok(self.tok()?.decode_text(tokens)?),
+            Family::Voxtral { .. } => Ok(self.tok()?.decode_text(tokens)?.trim().to_string()),
+            Family::Qwen3Asr { .. } => Ok(qwen3_asr_text(&self.tok()?.decode(tokens)?)),
             Family::Hima { config } => {
                 let end = config.row_of(config.eos);
                 let rows = match tokens.split_last() {
@@ -756,7 +852,7 @@ impl SpeechFront {
                     _ => tokens,
                 };
                 let pieces: Vec<u32> = rows.iter().map(|&r| config.id_of(r)).collect();
-                Ok(hima_clean_text(&self.tokenizer.decode_text(&pieces)?))
+                Ok(hima_clean_text(&self.tok()?.decode_text(&pieces)?))
             }
         }
     }
@@ -808,6 +904,40 @@ pub fn open_model(
     precision: PrecisionChoice,
     layout: WhisperLayout,
 ) -> Result<(SpeechModel, String), EngineError> {
+    open_model_with_language(dir, device, precision, layout, None)
+}
+
+/// MMS's language codes are ISO 639-3 ("eng", "hin"); the common two-letter
+/// ones map to them.
+fn mms_language(code: &str) -> &str {
+    match code {
+        "en" => "eng",
+        "hi" => "hin",
+        "bn" => "ben",
+        "ta" => "tam",
+        "te" => "tel",
+        "mr" => "mar",
+        "gu" => "guj",
+        "kn" => "kan",
+        "ml" => "mal",
+        "pa" => "pan",
+        "or" => "ory",
+        "ur" => "urd",
+        "fr" => "fra",
+        "de" => "deu",
+        "es" => "spa",
+        other => other,
+    }
+}
+
+/// As `open_model`; `language` picks MMS's adapter (English if none).
+pub fn open_model_with_language(
+    dir: &Path,
+    device: Device,
+    precision: PrecisionChoice,
+    layout: WhisperLayout,
+    language: Option<&str>,
+) -> Result<(SpeechModel, String), EngineError> {
     let text = read(&dir.join("config.json"))?;
     let precision = match (precision, device) {
         (PrecisionChoice::Fixed(p), _) => p,
@@ -817,8 +947,11 @@ pub fn open_model(
     if device == Device::Cuda && !cfg!(feature = "cuda") {
         return Err(EngineError::NoCuda);
     }
-    if FastConformerConfig::is_fastconformer(&text) || FastConformerConfig::is_transducer(&text) {
-        let (model, description) = open_clip_model(dir, &text, device, precision)?;
+    if FastConformerConfig::is_fastconformer(&text)
+        || FastConformerConfig::is_transducer(&text)
+        || Wav2Vec2Config::is_wav2vec2(&text)
+    {
+        let (model, description) = open_clip_model(dir, &text, device, precision, language)?;
         return Ok((SpeechModel::Clip(model), description));
     }
     let (model, description) = open_generative(dir, &text, device, precision, layout)?;
@@ -828,6 +961,7 @@ pub fn open_model(
 /// A FastConformer's parts: with a CTC head, or a transducer's networks.
 enum ClipParts {
     Ctc(FastConformerConfig, Box<FastConformerWeights>),
+    Wav2Vec2(Wav2Vec2Config, Box<Wav2Vec2Weights>),
     Transducer(TransducerConfig, Box<TransducerWeights>),
 }
 
@@ -844,6 +978,9 @@ fn build_clip<B: Backend + 'static>(
     let name = backend.name();
     let model: Box<dyn ClipModel> = match parts {
         ClipParts::Ctc(c, w) => Box::new(FastConformer::new(
+            backend, c, &w, precision, max_frames, max_rows,
+        )?),
+        ClipParts::Wav2Vec2(c, w) => Box::new(Wav2Vec2::new(
             backend, c, &w, precision, max_frames, max_rows,
         )?),
         ClipParts::Transducer(c, w) => Box::new(Transducer::new(
@@ -887,7 +1024,11 @@ fn open_clip_model(
     text: &str,
     device: Device,
     precision: Precision,
+    language: Option<&str>,
 ) -> Result<(Box<dyn ClipModel>, String), EngineError> {
+    if Wav2Vec2Config::is_wav2vec2(text) {
+        return open_wav2vec2(dir, text, device, precision, language);
+    }
     let features = NemoMel::from_preprocessor_json(&feature_config(dir)?).map_err(audio_error)?;
     let file = open_model_weights(dir)?;
     let registry = DequantRegistry::with_defaults();
@@ -922,6 +1063,73 @@ fn open_clip_model(
     };
     let description = format!(
         "{shape} on {on}, {} weights, up to {max_rows} encoder rows at once ({CTC_SECONDS} s pieces)",
+        precision.weights.name(),
+    );
+    Ok((model, description))
+}
+
+/// A wav2vec2 CTC model, with room for `CTC_PIECES` pieces of
+/// `WAV2VEC2_SECONDS`; MMS's adapter for `language` (English if none) from
+/// `adapter.<lang>.safetensors` beside the model.
+fn open_wav2vec2(
+    dir: &Path,
+    text: &str,
+    device: Device,
+    precision: Precision,
+    language: Option<&str>,
+) -> Result<(Box<dyn ClipModel>, String), EngineError> {
+    let config = Wav2Vec2Config::from_json(text)?;
+    let fe: serde_json::Value = serde_json::from_str(&feature_config(dir)?).map_err(audio_error)?;
+    let rate = fe["sampling_rate"].as_u64().unwrap_or(16_000) as usize;
+    let file = open_model_weights(dir)?;
+    let registry = DequantRegistry::with_defaults();
+    let (adapter, lang) = match config.adapter {
+        Some(_) => {
+            // English's adapter is in the model's own weights (mms-1b-all);
+            // the others in adapter.<lang>.safetensors beside them.
+            let lang = mms_language(language.unwrap_or("eng")).to_string();
+            let path = dir.join(format!("adapter.{lang}.safetensors"));
+            let a = if path.exists() {
+                Some(attunellm_loader::WeightFile::open(&path).map_err(|e| {
+                    audio_error(format!("the adapter for {lang} ({}): {e}", path.display()))
+                })?)
+            } else if lang == "eng" {
+                None
+            } else {
+                return Err(audio_error(format!(
+                    "no adapter for {lang}: {} is missing",
+                    path.display()
+                )));
+            };
+            (a, Some(lang))
+        }
+        None => (None, None),
+    };
+    let weights = Wav2Vec2Weights::load(
+        file.as_ref(),
+        &registry,
+        &config,
+        adapter
+            .as_ref()
+            .map(|a| a as &dyn attunellm_core::WeightSource),
+    )?;
+    let max_samples = WAV2VEC2_SECONDS * rate;
+    let max_rows = CTC_PIECES * config.rows(max_samples);
+    let shape = format!(
+        "wav2vec2 CTC ({} layers, hidden {}, {} characters{}{})",
+        config.layers,
+        config.hidden,
+        config.vocab,
+        if config.stable { ", pre-norm" } else { "" },
+        lang.map(|l| format!(", adapter {l}")).unwrap_or_default()
+    );
+    let parts = ClipParts::Wav2Vec2(config, Box::new(weights));
+    let (model, on) = match device {
+        Device::Cpu => build_clip(CpuBackend, parts, precision, max_samples, max_rows)?,
+        Device::Cuda => build_clip_cuda(parts, precision, max_samples, max_rows)?,
+    };
+    let description = format!(
+        "{shape} on {on}, {} weights, up to {max_rows} encoder rows at once ({WAV2VEC2_SECONDS} s pieces)",
         precision.weights.name(),
     );
     Ok((model, description))

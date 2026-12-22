@@ -8,11 +8,12 @@ use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
-    check_argmax, check_bias_add, check_bounds, check_conv1d, check_copy, check_delta_rule,
-    check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm, check_gather,
-    check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_lstm_cell, check_matmul,
-    check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
-    check_scatter, check_sigmoid_mul, check_swiglu, check_write_kv,
+    check_argmax, check_bias_add, check_bounds, check_channel_norm, check_conv1d, check_copy,
+    check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm,
+    check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d, check_indices,
+    check_layer_norm, check_lstm_cell, check_matmul, check_paged_attention,
+    check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
+    check_sigmoid_mul, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
@@ -894,6 +895,87 @@ impl Backend for CudaBackend {
                 })
             },
         )
+    }
+
+    fn channel_norm(
+        &self,
+        x: &CudaBuffer,
+        rows: usize,
+        channels: usize,
+        weight: &CudaBuffer,
+        bias: &CudaBuffer,
+        eps: f32,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "channel_norm";
+        check_channel_norm(x.len(), rows, channels, weight.len(), bias.len(), out.len())?;
+        f32s(op, &[x, weight, bias, out])?;
+        let (r, c) = (int(op, rows)?, int(op, channels)?);
+        // SAFETY: x and out hold `rows` rows of `channels`, weight and bias
+        // `channels` values (checked above).
+        self.timed(op, [rows, channels, 0], rows * channels * 12, || {
+            check(unsafe {
+                ffi::atl_channel_norm(
+                    x.as_ptr(),
+                    r,
+                    c,
+                    weight.as_ptr(),
+                    bias.as_ptr(),
+                    eps,
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn grouped_conv1d(
+        &self,
+        x: &CudaBuffer,
+        w: &CudaBuffer,
+        bias: &CudaBuffer,
+        rows: usize,
+        channels: usize,
+        groups: usize,
+        kernel: usize,
+        bounds: &CudaIndices,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "grouped_conv1d";
+        check_grouped_conv1d(
+            x.len(),
+            w.len(),
+            bias.len(),
+            rows,
+            channels,
+            groups,
+            kernel,
+            out.len(),
+        )?;
+        check_bounds(op, bounds.count(), bounds.limit(), rows)?;
+        f32s(op, &[x, w, bias, out])?;
+        let (r, c, g, k) = (
+            int(op, rows)?,
+            int(op, channels)?,
+            int(op, groups)?,
+            int(op, kernel)?,
+        );
+        // SAFETY: the buffers hold `rows` rows of `channels` and the weights
+        // (checked above); every bound is below rows + 1.
+        self.timed(op, [rows, channels, kernel], rows * channels * 8, || {
+            check(unsafe {
+                ffi::atl_grouped_conv1d(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    bias.as_ptr(),
+                    bounds.as_ptr(),
+                    r,
+                    c,
+                    g,
+                    k,
+                    out.as_mut_ptr(),
+                )
+            })
+        })
     }
 
     fn lstm_cell(

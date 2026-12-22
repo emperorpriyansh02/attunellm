@@ -18,6 +18,7 @@ pub mod llama;
 pub mod qwen3_asr;
 pub mod transducer;
 pub mod voxtral;
+pub mod wav2vec2;
 pub mod weights;
 pub mod whisper;
 
@@ -33,6 +34,7 @@ pub use qwen3_asr::{
 };
 pub use transducer::{Transducer, TransducerConfig, TransducerWeights};
 pub use voxtral::{Voxtral, VoxtralConfig, VoxtralWeights};
+pub use wav2vec2::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, normalize_samples};
 pub use weights::{AttentionWeights, LayerWeights, LinearWeights, LlamaWeights, Mixer, TensorKind};
 pub use whisper::{
     EncoderShape, Task, Whisper, WhisperConfig, WhisperEncoderWeights, WhisperGeneration,

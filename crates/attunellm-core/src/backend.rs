@@ -957,6 +957,50 @@ pub trait Backend {
         })
     }
 
+    /// GroupNorm with a group per channel (wav2vec2's first convolution):
+    /// each of `channels` columns of the first `rows` rows of `x` (channels
+    /// last) normalized over those rows, then `weight[c]` and `bias[c]`.
+    #[allow(clippy::too_many_arguments)]
+    fn channel_norm(
+        &self,
+        _x: &Self::Buffer,
+        _rows: usize,
+        _channels: usize,
+        _weight: &Self::Buffer,
+        _bias: &Self::Buffer,
+        _eps: f32,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "channel_norm",
+            detail: "this backend has no channel norm".to_string(),
+        })
+    }
+
+    /// A grouped convolution over rows, `same` length (wav2vec2's
+    /// positional convolution; an even kernel drops its last output):
+    /// `out[t][c] = bias[c] + Σ_j Σ_i w[c][i][j] · x[t + j − ⌊kernel/2⌋][g·n + i]`
+    /// for the `n = channels / groups` inputs `i` of `c`'s group `g`, zero
+    /// outside each row's window (`bounds`).
+    #[allow(clippy::too_many_arguments)]
+    fn grouped_conv1d(
+        &self,
+        _x: &Self::Buffer,
+        _w: &Self::Buffer,
+        _bias: &Self::Buffer,
+        _rows: usize,
+        _channels: usize,
+        _groups: usize,
+        _kernel: usize,
+        _bounds: &Self::Indices,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "grouped_conv1d",
+            detail: "this backend has no grouped convolution".to_string(),
+        })
+    }
+
     /// One step of an LSTM's cell for the first `rows` rows: `gates` holds
     /// each row's input, forget, cell and output pre-activations, `hidden`
     /// each, PyTorch's order (the two matmuls and biases already summed);
@@ -1443,6 +1487,51 @@ pub fn check_bounds(
         ));
     }
     Ok(())
+}
+
+pub fn check_channel_norm(
+    x: usize,
+    rows: usize,
+    channels: usize,
+    weight: usize,
+    bias: usize,
+    out: usize,
+) -> Result<(), BackendError> {
+    let op = "channel_norm";
+    if weight != channels || bias != channels {
+        return Err(shape(
+            op,
+            format!("{weight} weights and {bias} biases for {channels} channels"),
+        ));
+    }
+    check_rows(op, channels, rows, &[x, out])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_grouped_conv1d(
+    x: usize,
+    w: usize,
+    bias: usize,
+    rows: usize,
+    channels: usize,
+    groups: usize,
+    kernel: usize,
+    out: usize,
+) -> Result<(), BackendError> {
+    let op = "grouped_conv1d";
+    if groups == 0 || kernel == 0 || !channels.is_multiple_of(groups) {
+        return Err(shape(
+            op,
+            format!("{channels} channels in {groups} groups, kernel {kernel}"),
+        ));
+    }
+    if w != channels * (channels / groups) * kernel || bias != channels {
+        return Err(shape(
+            op,
+            format!("{w} weights and {bias} biases for {channels} channels in {groups} groups"),
+        ));
+    }
+    check_rows(op, channels, rows, &[x, out])
 }
 
 pub fn check_lstm_cell(
@@ -2066,6 +2155,11 @@ mod tests {
         assert!(check_lstm_cell(8, 2, 2, 1, 2).is_ok());
         assert!(check_lstm_cell(7, 2, 2, 1, 2).is_err());
         assert!(check_lstm_cell(16, 4, 3, 2, 2).is_err());
+        assert!(check_channel_norm(6, 3, 2, 2, 2, 6).is_ok());
+        assert!(check_channel_norm(6, 3, 2, 3, 2, 6).is_err());
+        assert!(check_grouped_conv1d(8, 6, 2, 4, 2, 2, 3, 8).is_ok());
+        assert!(check_grouped_conv1d(8, 6, 2, 4, 2, 3, 3, 8).is_err());
+        assert!(check_grouped_conv1d(8, 5, 2, 4, 2, 2, 3, 8).is_err());
     }
 
     #[test]

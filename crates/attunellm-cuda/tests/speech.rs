@@ -480,3 +480,47 @@ fn transducers_match_transformers_on_the_gpu() {
         }
     }
 }
+
+/// The tiny wav2vec2 models (make_wav2vec2_fixtures.py) on the GPU against
+/// transformers: f32 logits within the CPU's tolerance, both clips together.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn wav2vec2_matches_transformers_on_the_gpu() {
+    use attunellm_model::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights};
+    let reference = WeightFile::open(fixture("tiny_wav2vec2_ref.safetensors")).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("tiny_wav2vec2_ref.json")).unwrap())
+            .unwrap();
+    let samples: Vec<Vec<f32>> = ["a", "b"]
+        .iter()
+        .map(|k| tensor(&reference, &format!("samples_{k}")))
+        .collect();
+    let clips: Vec<&[f32]> = samples.iter().map(Vec::as_slice).collect();
+    for name in ["tiny_wav2vec2", "tiny_wav2vec2_stable"] {
+        let dir = fixture(name);
+        let c =
+            Wav2Vec2Config::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+        let w = Wav2Vec2Weights::load(&file, &DequantRegistry::with_defaults(), &c, None).unwrap();
+        let want: Vec<f32> = ["a", "b"]
+            .iter()
+            .flat_map(|k| tensor(&reference, &format!("logits_{name}_{k}")))
+            .collect();
+        let ids: Vec<Vec<u32>> = ["a", "b"]
+            .iter()
+            .map(|k| serde_json::from_value(json[name][*k]["ids"].clone()).unwrap())
+            .collect();
+        for dtype in [Dtype::F32, Dtype::F16] {
+            let mut m =
+                Wav2Vec2::new(gpu(), c.clone(), &w, Precision::all(dtype), 50_000, 4_000).unwrap();
+            let got = m.logits(&clips).unwrap();
+            let diff = largest_difference(&got, &want);
+            println!("{name} {}: logits within {diff:.2e}", dtype.name());
+            if dtype == Dtype::F32 {
+                assert!(diff < 1e-3, "{diff}");
+                assert_eq!(m.transcribe(&clips).unwrap(), ids);
+            }
+        }
+    }
+}

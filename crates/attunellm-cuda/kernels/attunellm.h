@@ -125,6 +125,12 @@ int atl_depthwise_conv2d(const float* x, const float* w, const float* bias, int 
                          int out_cols, float* out);
 // One LSTM cell step per row: gates [rows][4 hidden] (i, f, g, o); c and h in place.
 int atl_lstm_cell(const float* gates, int rows, int hidden, float* c, float* h);
+// GroupNorm with a group per channel: each column of x [rows][channels] over its rows.
+int atl_channel_norm(const float* x, int rows, int channels, const float* weight, const float* bias,
+                     float eps, float* out);
+// A grouped convolution over rows with `same` length, within each row's window.
+int atl_grouped_conv1d(const float* x, const float* w, const float* bias, const unsigned int* bounds,
+                       int rows, int channels, int groups, int kernel, float* out);
 int atl_rel_pos_attention(const float* qkv, const float* p, const float* u, const float* v,
                           const unsigned int* bounds, int rows, int heads, int head_dim,
                           int centre, int max_window, float* out);

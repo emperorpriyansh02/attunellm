@@ -969,6 +969,55 @@ fn the_conformer_ops_match_the_cpu() {
         g.activate(&mut gx, n, act).unwrap();
         assert_close(&format!("{act:?}"), &down(&g, &gx, n), &cx, TOL);
     }
+    // GroupNorm with a group per channel: 300 rows of 24.
+    let (rows, ch) = (300, 24);
+    let (x, wt, bs) = (data(rows * ch, 38), data(ch, 39), data(ch, 40));
+    let mut want = vec![0.0; rows * ch];
+    c.channel_norm(&x, rows, ch, &wt, &bs, 1e-5, &mut want)
+        .unwrap();
+    let mut got = g.alloc(rows * ch).unwrap();
+    g.channel_norm(
+        &up(&g, &x),
+        rows,
+        ch,
+        &up(&g, &wt),
+        &up(&g, &bs),
+        1e-5,
+        &mut got,
+    )
+    .unwrap();
+    assert_close("channel_norm", &down(&g, &got, rows * ch), &want, TOL);
+    // A grouped convolution, even kernel, windows of 9 and 14 rows.
+    let (rows, ch, groups, k) = (23, 32, 4, 8);
+    let mut bounds = vec![];
+    for (first, end) in [(0u32, 9u32), (9, 23)] {
+        for _ in first..end {
+            bounds.extend([first, end]);
+        }
+    }
+    let (gb, cb) = indices(&g, &bounds, rows as u32 + 1);
+    let (x, wt, bs) = (
+        data(rows * ch, 41),
+        data(ch * (ch / groups) * k, 42),
+        data(ch, 43),
+    );
+    let mut want = vec![0.0; rows * ch];
+    c.grouped_conv1d(&x, &wt, &bs, rows, ch, groups, k, &cb, &mut want)
+        .unwrap();
+    let mut got = g.alloc(rows * ch).unwrap();
+    g.grouped_conv1d(
+        &up(&g, &x),
+        &up(&g, &wt),
+        &up(&g, &bs),
+        rows,
+        ch,
+        groups,
+        k,
+        &gb,
+        &mut got,
+    )
+    .unwrap();
+    assert_close("grouped_conv1d", &down(&g, &got, rows * ch), &want, TOL);
     // An LSTM cell step: 5 rows of 48 units.
     let (rows, hidden) = (5, 48);
     let (gates, c0, h0) = (

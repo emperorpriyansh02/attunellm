@@ -2,7 +2,11 @@
 //! (the `tokenizers` crate, the same code behind `transformers`' fast
 //! tokenizers) and serves it through the core's `TextTokenizer` port.
 
+mod ctc;
+
 use std::path::Path;
+
+pub use ctc::CtcVocab;
 
 use attunellm_core::{TextTokenizer, TokenizerError};
 use serde_json::{Value, json};
