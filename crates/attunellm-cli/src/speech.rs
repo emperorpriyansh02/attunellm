@@ -18,8 +18,8 @@ use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
 use attunellm_model::{
     AudioTowerConfig, AudioTowerWeights, HimaConfig, HimaWeights, KvLayout, LlamaWeights,
-    ModelError, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig, Task, Whisper, WhisperConfig,
-    WhisperGeneration, WhisperLayout, WhisperWeights,
+    ModelError, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig, Task, Voxtral, VoxtralConfig,
+    VoxtralWeights, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout, WhisperWeights,
 };
 
 use crate::server::chat::ChatTemplate;
@@ -28,12 +28,64 @@ use attunellm_tokenizer::HfTokenizer;
 
 use crate::{Device, EngineError, PrecisionChoice, read};
 
-/// Whether `dir` holds a speech model (Whisper, Qwen3-ASR, or a Hima folder
-/// from tools/convert_hima.py).
+/// Whether `dir` holds a speech model (Whisper, Qwen3-ASR, Voxtral, or a
+/// Hima folder from tools/convert_hima.py).
 pub fn is_speech_model(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("config.json")).is_ok_and(|t| {
-        WhisperConfig::is_whisper(&t) || Qwen3AsrConfig::is_qwen3_asr(&t) || HimaConfig::is_hima(&t)
+        WhisperConfig::is_whisper(&t)
+            || Qwen3AsrConfig::is_qwen3_asr(&t)
+            || HimaConfig::is_hima(&t)
+            || VoxtralConfig::is_voxtral(&t)
     })
+}
+
+/// Windows of 30 s in one Voxtral prompt: longer audio is cut into pieces
+/// of this many windows, each its own request.
+pub const VOXTRAL_WINDOWS: usize = 2;
+
+/// Voxtral's context here: two windows of audio (750 tokens) and the text.
+const VOXTRAL_CONTEXT: usize = 2048;
+
+/// The special tokens of a Voxtral transcription prompt, as `mistral_common`
+/// writes it: `<s>[INST][BEGIN_AUDIO]`, the audio tokens, `[/INST]`, then
+/// `lang:xx` if the language is given, and `[TRANSCRIBE]`.
+#[derive(Clone, Copy, Debug)]
+struct VoxtralTokens {
+    bos: u32,
+    inst: u32,
+    end_inst: u32,
+    begin_audio: u32,
+    audio: u32,
+    transcribe: u32,
+    eos: u32,
+}
+
+impl VoxtralTokens {
+    fn find(tokenizer: &HfTokenizer, config: &VoxtralConfig) -> Result<Self, EngineError> {
+        let id = |name: &str| {
+            tokenizer.token_id(name).ok_or_else(|| {
+                audio_error(format!(
+                    "the tokenizer has no `{name}`: write tokenizer.json from tekken.json with tools/convert_tekken.py"
+                ))
+            })
+        };
+        let t = Self {
+            bos: id("<s>")?,
+            inst: id("[INST]")?,
+            end_inst: id("[/INST]")?,
+            begin_audio: id("[BEGIN_AUDIO]")?,
+            audio: id("[AUDIO]")?,
+            transcribe: id("[TRANSCRIBE]")?,
+            eos: id("</s>")?,
+        };
+        if t.audio != config.audio_token {
+            return Err(audio_error(format!(
+                "the tokenizer's [AUDIO] is {}, the model's audio_token_id {}",
+                t.audio, config.audio_token
+            )));
+        }
+        Ok(t)
+    }
 }
 
 /// Hima's one form of text (its `clean_text`): NFC; tags such as `<noise>`
@@ -232,6 +284,10 @@ enum Family {
     Hima {
         config: Box<HimaConfig>,
     },
+    Voxtral {
+        config: Box<VoxtralConfig>,
+        tokens: VoxtralTokens,
+    },
     Qwen3Asr {
         template: Box<ChatTemplate>,
         tower: AudioTowerConfig,
@@ -252,6 +308,18 @@ pub struct SpeechFront {
 impl SpeechFront {
     pub fn open(dir: &Path) -> Result<Self, EngineError> {
         let text = read(&dir.join("config.json"))?;
+        if VoxtralConfig::is_voxtral(&text) {
+            let config = VoxtralConfig::from_json(&text)?;
+            let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+            return Ok(Self {
+                mel: LogMel::whisper(config.encoder.n_mels, WINDOW_SECONDS),
+                family: Family::Voxtral {
+                    tokens: VoxtralTokens::find(&tokenizer, &config)?,
+                    config: Box::new(config),
+                },
+                tokenizer,
+            });
+        }
         if HimaConfig::is_hima(&text) {
             let config = HimaConfig::from_json(&text)?;
             return Ok(Self {
@@ -310,14 +378,14 @@ impl SpeechFront {
     pub fn translates(&self) -> bool {
         match &self.family {
             Family::Whisper { generation, .. } => generation.tasks.contains_key("translate"),
-            Family::Qwen3Asr { .. } | Family::Hima { .. } => false,
+            Family::Qwen3Asr { .. } | Family::Hima { .. } | Family::Voxtral { .. } => false,
         }
     }
 
     /// Whether windows' texts are joined with a space (Hima's text has none
     /// at its start; Whisper's and Qwen3-ASR's tokens carry their own).
     pub fn spaces_windows(&self) -> bool {
-        matches!(self.family, Family::Hima { .. })
+        matches!(self.family, Family::Hima { .. } | Family::Voxtral { .. })
     }
 
     /// A file's audio (WAV, FLAC, MP3, Ogg) as mono samples at the model's
@@ -348,6 +416,51 @@ impl SpeechFront {
             self.mel.windows(samples).collect()
         };
         match &self.family {
+            Family::Voxtral { config, tokens } => {
+                if task == Task::Translate {
+                    return Err(audio_error(
+                        "Voxtral transcribes; it does not translate here",
+                    ));
+                }
+                let lang = match language {
+                    Some(l) => self.tokenizer.encode_plain(&format!("lang:{l}"))?,
+                    None => Vec::new(),
+                };
+                let window = self.mel.window_samples;
+                let piece = VOXTRAL_WINDOWS * window;
+                let pieces: Vec<&[f32]> = if samples.is_empty() {
+                    vec![samples]
+                } else {
+                    samples.chunks(piece).collect()
+                };
+                let mut out = Vec::with_capacity(pieces.len());
+                for p in pieces {
+                    // Zeros up to whole windows, then the spectrogram of all
+                    // of it at once, as Voxtral's processor makes it.
+                    let mut x = p.to_vec();
+                    x.resize(p.len().div_ceil(window).max(1) * window, 0.0);
+                    let (features, frames) = self.mel.features_whole(&x, 0, 1);
+                    let n = frames / self.mel.frames() * config.tokens_per_window();
+                    let mut prompt = vec![tokens.bos, tokens.inst, tokens.begin_audio];
+                    prompt.extend(std::iter::repeat_n(tokens.audio, n));
+                    prompt.push(tokens.end_inst);
+                    prompt.extend_from_slice(&lang);
+                    prompt.push(tokens.transcribe);
+                    out.push(Request {
+                        id: next_id(),
+                        max_new: VOXTRAL_CONTEXT.saturating_sub(prompt.len()).max(1),
+                        prompt,
+                        stop: vec![tokens.eos],
+                        sampling,
+                        media: Some(Arc::new(Media {
+                            features,
+                            frames,
+                            bins: self.mel.n_mels,
+                        })),
+                    });
+                }
+                Ok(out)
+            }
             Family::Whisper {
                 generation,
                 max_context,
@@ -448,6 +561,7 @@ impl SpeechFront {
     pub fn text(&self, tokens: &[u32], max_new: usize) -> Result<String, EngineError> {
         match &self.family {
             Family::Whisper { .. } => Ok(self.tokenizer.decode_text(tokens)?),
+            Family::Voxtral { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
             Family::Qwen3Asr { .. } => Ok(qwen3_asr_text(&self.tokenizer.decode(tokens)?)),
             Family::Hima { config } => {
                 let pieces = match tokens.split_last() {
@@ -518,6 +632,9 @@ pub fn open_model(
     }
     if Qwen3AsrConfig::is_qwen3_asr(&text) || HimaConfig::is_hima(&text) {
         return open_qwen3_asr(dir, &text, device, precision, layout);
+    }
+    if VoxtralConfig::is_voxtral(&text) {
+        return open_voxtral(dir, &text, device, precision, layout);
     }
     let config = WhisperConfig::from_json(&text)?;
     let generation = WhisperGeneration::from_json(&read(&dir.join("generation_config.json"))?)?;
@@ -672,6 +789,88 @@ fn open_qwen3_asr(
         precision.kv_cache.name(),
         model.max_batch(),
         model.max_media(),
+    );
+    Ok((model, description))
+}
+
+/// Voxtral's parts, read from a folder.
+struct VoxtralParts {
+    config: VoxtralConfig,
+    weights: VoxtralWeights,
+}
+
+fn build_voxtral<B: Backend + 'static>(
+    backend: B,
+    p: VoxtralParts,
+    layout: WhisperLayout,
+    precision: Precision,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    let name = backend.name();
+    let kv = KvLayout {
+        max_tokens: layout.max_tokens.max(VOXTRAL_CONTEXT),
+        ..KvLayout::for_batch(layout.max_batch, VOXTRAL_CONTEXT, layout.page_size)
+    };
+    let model = Voxtral::new(
+        backend,
+        p.config,
+        &p.weights,
+        kv,
+        precision,
+        layout.max_media,
+        VOXTRAL_WINDOWS,
+    )?;
+    Ok((Box::new(model), name))
+}
+
+#[cfg(feature = "cuda")]
+fn build_voxtral_cuda(
+    p: VoxtralParts,
+    layout: WhisperLayout,
+    precision: Precision,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    build_voxtral(attunellm_cuda::CudaBackend::new()?, p, layout, precision)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn build_voxtral_cuda(
+    _: VoxtralParts,
+    _: WhisperLayout,
+    _: Precision,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    Err(EngineError::NoCuda)
+}
+
+fn open_voxtral(
+    dir: &Path,
+    text: &str,
+    device: Device,
+    precision: Precision,
+    layout: WhisperLayout,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    let config = VoxtralConfig::from_json(text)?;
+    let file = open_model_weights(dir)?;
+    let weights = VoxtralWeights::load(file.as_ref(), &DequantRegistry::with_defaults(), &config)?;
+    let shape = format!(
+        "Voxtral (encoder {} layers, d_model {}, {} mel bins; {} decoder {} layers, hidden {})",
+        config.encoder.layers,
+        config.encoder.d_model,
+        config.encoder.n_mels,
+        config.text.architecture.name(),
+        config.text.n_layers,
+        config.text.hidden_size
+    );
+    let parts = VoxtralParts { config, weights };
+    let (model, on) = match device {
+        Device::Cpu => build_voxtral(CpuBackend, parts, layout, precision)?,
+        Device::Cuda => build_voxtral_cuda(parts, layout, precision)?,
+    };
+    let description = format!(
+        "{shape} on {on}, {} weights, {} KV cache, up to {} sequences, {} clips of up to {} s a step",
+        precision.weights.name(),
+        precision.kv_cache.name(),
+        model.max_batch(),
+        model.max_media(),
+        VOXTRAL_WINDOWS * WINDOW_SECONDS,
     );
     Ok((model, description))
 }

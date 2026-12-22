@@ -30,6 +30,24 @@ impl HfTokenizer {
         Ok(Self { inner })
     }
 
+    /// `text`'s ids with no special tokens added (a piece of a prompt that
+    /// is put together by hand, such as Voxtral's `lang:en`).
+    pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        let options = EncodeOptions::default()
+            .without_padding()
+            .without_truncation()
+            .with_add_special_tokens(false);
+        let encodings = self
+            .inner
+            .encode(text, &options)
+            .wait()
+            .map_err(|e| TokenizerError(e.to_string()))?;
+        Ok(encodings
+            .first()
+            .map(|e| e.ids().to_vec())
+            .unwrap_or_default())
+    }
+
     /// The id of a token written exactly as in the vocabulary, such as `<|endoftext|>`.
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.inner.token_to_id(token)

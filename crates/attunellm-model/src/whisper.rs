@@ -288,7 +288,7 @@ pub struct DecoderLayer<T> {
 /// Every weight of a Whisper model, in f32 on the host.
 #[derive(Clone, Debug)]
 pub struct WhisperWeights {
-    pub encoder: EncoderWeights,
+    pub encoder: WhisperEncoderWeights,
     /// The token table, also the output layer: [vocab][d].
     pub embed: Vec<f32>,
     /// [target positions][d].
@@ -320,7 +320,7 @@ impl EncoderShape {
 /// Whisper's encoder: the convolution stem, the stored positions, the
 /// layers and the final norm.
 #[derive(Clone, Debug)]
-pub struct EncoderWeights {
+pub struct WhisperEncoderWeights {
     /// The stem's convolutions, laid out [out][kernel][in] for im2col.
     pub conv1: (Vec<f32>, Vec<f32>),
     pub conv2: (Vec<f32>, Vec<f32>),
@@ -330,7 +330,7 @@ pub struct EncoderWeights {
     pub ln: (Vec<f32>, Vec<f32>),
 }
 
-impl EncoderWeights {
+impl WhisperEncoderWeights {
     /// The encoder under `prefix` (Voxtral's is `audio_tower.`).
     pub fn load(
         source: &dyn WeightSource,
@@ -477,7 +477,7 @@ impl WhisperWeights {
             prefix,
         };
         let d = c.d_model;
-        let encoder = EncoderWeights::read(&r, "encoder.", &c.encoder_shape())?;
+        let encoder = WhisperEncoderWeights::read(&r, "encoder.", &c.encoder_shape())?;
         let mut decoder = Vec::with_capacity(c.decoder_layers);
         for i in 0..c.decoder_layers {
             let p = format!("decoder.layers.{i}");
@@ -544,7 +544,7 @@ impl<B: Backend> WhisperEncoder<B> {
     /// the buffers for `max_media` windows.
     pub(crate) fn new(
         b: &B,
-        w: &EncoderWeights,
+        w: &WhisperEncoderWeights,
         shape: EncoderShape,
         max_media: usize,
         precision: Precision,
@@ -586,17 +586,18 @@ impl<B: Backend> WhisperEncoder<B> {
         })
     }
 
-    /// The encoder over `media` (whole windows), its output left in
-    /// `buffers.xb`, with `kernel` for attention if it fits. Returns its rows.
+    /// The encoder over `windows` (each `frames()` mel frames of `n_mels`
+    /// bins, frame by frame), its output left in `buffers.xb`, with `kernel`
+    /// for attention if it fits. Returns its rows.
     pub(crate) fn run(
         &mut self,
         b: &B,
-        media: &[&Media],
+        windows: &[&[f32]],
         kernel: AttentionKernel,
     ) -> Result<usize, ModelError> {
         let c = self.shape;
         let (frames, sp, d) = (c.frames(), c.source_positions, c.d_model);
-        let m = media.len();
+        let m = windows.len();
         if m == 0 || m > self.max_media {
             return Err(ModelError::Batch(format!(
                 "{m} windows for the encoder, between 1 and {} allowed",
@@ -604,21 +605,18 @@ impl<B: Backend> WhisperEncoder<B> {
             )));
         }
         self.host.clear();
-        for w in media {
-            if w.frames != frames || w.bins != c.n_mels || w.features.len() != frames * c.n_mels {
+        for w in windows {
+            if w.len() != frames * c.n_mels {
                 return Err(ModelError::Batch(format!(
-                    "a window of {} frames of {} bins ({} values); the model reads {frames} of {}",
-                    w.frames,
-                    w.bins,
-                    w.features.len(),
+                    "a window of {} values; the encoder reads {frames} frames of {} bins",
+                    w.len(),
                     c.n_mels
                 )));
             }
-            self.host.extend_from_slice(&w.features);
+            self.host.extend_from_slice(w);
         }
         // Each window attends within itself, on pages of its own.
-        let windows = vec![sp; m];
-        let (rows, attn) = self.buffers.set_windows(b, &windows, kernel)?;
+        let (rows, attn) = self.buffers.set_windows(b, &vec![sp; m], kernel)?;
         b.write(&self.host, &mut self.mel)?;
 
         // The stem: two convolutions with GELU, the second halving the
@@ -998,7 +996,21 @@ impl<B: Backend> Whisper<B> {
     /// The encoder over `media`, its output (after the final norm) left in
     /// `encoder.buffers.xb`. Returns its rows.
     fn run_encoder(&mut self, media: &[&Media]) -> Result<usize, ModelError> {
-        self.encoder.run(&self.backend, media, self.plan.prefill)
+        let c = &self.config;
+        let mut windows = Vec::with_capacity(media.len());
+        for w in media {
+            if w.frames != c.frames() || w.bins != c.n_mels {
+                return Err(ModelError::Batch(format!(
+                    "a window of {} frames of {} bins; the model reads {} of {}",
+                    w.frames,
+                    w.bins,
+                    c.frames(),
+                    c.n_mels
+                )));
+            }
+            windows.push(w.features.as_slice());
+        }
+        self.encoder.run(&self.backend, &windows, self.plan.prefill)
     }
 
     /// Runs the encoder on this step's windows and stores every decoder
