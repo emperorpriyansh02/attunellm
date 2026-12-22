@@ -375,7 +375,10 @@ def convert(src, out):
         if tdt:
             config["durations"] = list(durations)
             config["max_symbols_per_frame"] = True
-        json.dump({"decoder_start_token_id": vocab - 1, "pad_token_id": vocab - 1},
+        # The duration columns are never pieces (transformers' generate takes
+        # its argmax over every column unless they are suppressed).
+        json.dump({"decoder_start_token_id": vocab - 1, "pad_token_id": vocab - 1,
+                   "suppress_tokens": list(range(vocab, outputs))},
                   open(os.path.join(out, "generation_config.json"), "w"), indent=2)
     json.dump(config, open(os.path.join(out, "config.json"), "w"), indent=2)
     json.dump(feat, open(os.path.join(out, "preprocessor_config.json"), "w"), indent=2)
