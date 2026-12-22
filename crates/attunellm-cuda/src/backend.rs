@@ -8,14 +8,15 @@ use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
-    check_argmax, check_bias_add, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm,
-    check_gather, check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_matmul,
-    check_paged_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
-    check_sigmoid_mul, check_swiglu, check_write_kv,
+    check_argmax, check_bias_add, check_bounds, check_conv1d, check_copy, check_delta_rule,
+    check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm, check_gather,
+    check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_matmul,
+    check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
+    check_scatter, check_sigmoid_mul, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer, DeviceIndices,
-    Dtype, PagedAttention, QkvLayout, QkvPrep, SPAN, f32_to_f16,
+    Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
+    DeviceIndices, Dtype, PagedAttention, QkvLayout, QkvPrep, RelPosAttention, SPAN, f32_to_f16,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
@@ -781,6 +782,160 @@ impl Backend for CudaBackend {
         // SAFETY: `x` holds at least `n` floats (checked above).
         self.timed(op, [n, 0, 0], n * 8, || {
             check(unsafe { ffi::atl_gelu(x.as_mut_ptr(), n32, i32::from(tanh)) })
+        })
+    }
+
+    fn activate(&self, x: &mut CudaBuffer, n: usize, act: Activation) -> Result<(), BackendError> {
+        let op = "activate";
+        check_rows(op, 1, n, &[x.len()])?;
+        f32s(op, &[x])?;
+        let n32 = int(op, n)?;
+        let kind = match act {
+            Activation::Relu => 0,
+            Activation::Silu => 1,
+        };
+        // SAFETY: `x` holds at least `n` floats (checked above).
+        self.timed(op, [n, 0, 0], n * 8, || {
+            check(unsafe { ffi::atl_activate(x.as_mut_ptr(), n32, kind) })
+        })
+    }
+
+    fn depthwise_conv1d(
+        &self,
+        x: &CudaBuffer,
+        w: &CudaBuffer,
+        bias: &CudaBuffer,
+        rows: usize,
+        channels: usize,
+        kernel: usize,
+        bounds: &CudaIndices,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "depthwise_conv1d";
+        check_depthwise_conv1d(
+            x.len(),
+            w.len(),
+            bias.len(),
+            rows,
+            channels,
+            kernel,
+            out.len(),
+        )?;
+        check_bounds(op, bounds.count(), bounds.limit(), rows)?;
+        f32s(op, &[x, w, bias, out])?;
+        let (r, c, k) = (int(op, rows)?, int(op, channels)?, int(op, kernel)?);
+        // SAFETY: the buffers hold `rows` rows of `channels` (checked above),
+        // and every bound is below rows + 1, so every row read is in `x`.
+        self.timed(op, [rows, channels, kernel], rows * channels * 8, || {
+            check(unsafe {
+                ffi::atl_depthwise_conv1d(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    bias.as_ptr(),
+                    bounds.as_ptr(),
+                    r,
+                    c,
+                    k,
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn depthwise_conv2d(
+        &self,
+        x: &CudaBuffer,
+        w: &CudaBuffer,
+        bias: &CudaBuffer,
+        conv: Conv2d,
+        batch: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "depthwise_conv2d";
+        let (rows, cols) =
+            check_depthwise_conv2d(x.len(), w.len(), bias.len(), conv, batch, out.len())?;
+        f32s(op, &[x, w, bias, out])?;
+        let args = [
+            batch,
+            conv.rows,
+            conv.cols,
+            conv.channels,
+            conv.kernel,
+            conv.stride,
+            conv.pad,
+            rows,
+            cols,
+        ]
+        .map(|v| int(op, v));
+        let [b, r, c, ch, k, st, pd, orr, oc] = args;
+        let (b, r, c, ch, k, st, pd, orr, oc) = (b?, r?, c?, ch?, k?, st?, pd?, orr?, oc?);
+        // SAFETY: the shapes were checked against every buffer above.
+        self.timed(
+            op,
+            [batch * rows * cols, conv.channels, conv.kernel],
+            out.len() * 8,
+            || {
+                check(unsafe {
+                    ffi::atl_depthwise_conv2d(
+                        x.as_ptr(),
+                        w.as_ptr(),
+                        bias.as_ptr(),
+                        b,
+                        r,
+                        c,
+                        ch,
+                        k,
+                        st,
+                        pd,
+                        orr,
+                        oc,
+                        out.as_mut_ptr(),
+                    )
+                })
+            },
+        )
+    }
+
+    fn rel_pos_attention(
+        &self,
+        qkv: &CudaBuffer,
+        p: &CudaBuffer,
+        u: &CudaBuffer,
+        v: &CudaBuffer,
+        a: RelPosAttention,
+        bounds: &CudaIndices,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "rel_pos_attention";
+        check_rel_pos_attention(qkv.len(), p.len(), u.len(), v.len(), a, out.len())?;
+        check_bounds(op, bounds.count(), bounds.limit(), a.rows)?;
+        f32s(op, &[qkv, p, u, v, out])?;
+        // A window holds at most centre + 1 rows (its distances must be in
+        // the table): that many scores go to shared memory.
+        let max_window = a.centre() + 1;
+        let args = [a.rows, a.heads, a.head_dim, a.centre(), max_window].map(|x| int(op, x));
+        let [rows, heads, dim, centre, window] = args;
+        let (rows, heads, dim, centre, window) = (rows?, heads?, dim?, centre?, window?);
+        // SAFETY: the buffers hold their rows (checked above); every bound is
+        // a row below rows + 1, and windows of at most centre + 1 rows keep
+        // every position row inside the table. The kernel refuses windows
+        // past its shared memory and heads past its registers.
+        self.timed(op, [a.rows, a.heads, max_window], qkv.len() * 4, || {
+            check(unsafe {
+                ffi::atl_rel_pos_attention(
+                    qkv.as_ptr(),
+                    p.as_ptr(),
+                    u.as_ptr(),
+                    v.as_ptr(),
+                    bounds.as_ptr(),
+                    rows,
+                    heads,
+                    dim,
+                    centre,
+                    window,
+                    out.as_mut_ptr(),
+                )
+            })
         })
     }
 
