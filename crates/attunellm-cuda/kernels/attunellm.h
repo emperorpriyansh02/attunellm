@@ -64,7 +64,9 @@ int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols
 // int8, 1 uint4 (two a byte), 2 uint8, 3 fp8 e4m3; value (o, c) is
 // (code - zero) * scale with one scale (f16, or f32 for fp8) and zero (a byte,
 // for uint4 and uint8; `zeros` null otherwise) per block of block_rows rows ×
-// `group` columns, numbered along the flat array when block_rows is 1. A
+// `group` columns, numbered along the flat array when block_rows is 1. Codes
+// 100 + a ggml type (Q4_0 102 ... Q6_K 114) are GGUF's blocks as the file
+// stores them, row after row (scales, zeros, group, block_rows unused). A
 // code this build does not read gives cudaErrorNotSupported.
 int atl_matmul_q(int code, const void* codes, const void* scales, const void* zeros, int group,
                  int block_rows, const float* x, float* out, int rows, int cols, int outs);

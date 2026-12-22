@@ -32,6 +32,8 @@ pub struct WeightFile {
     storage: Storage,
     index: TensorIndex,
     container: Container,
+    /// A GGUF file's metadata, as a JSON object.
+    metadata: Option<serde_json::Value>,
 }
 
 impl WeightFile {
@@ -47,19 +49,28 @@ impl WeightFile {
 
     fn from_storage(storage: Storage) -> Result<Self, WeightError> {
         let container = Container::detect(&storage);
-        let index = match container {
-            Container::Gguf => gguf::parse(&storage)?,
-            Container::Safetensors => safetensors::parse(&storage)?,
+        let (index, metadata) = match container {
+            Container::Gguf => {
+                let (index, metadata) = gguf::parse_with_metadata(&storage)?;
+                (index, Some(metadata))
+            }
+            Container::Safetensors => (safetensors::parse(&storage)?, None),
         };
         Ok(Self {
             storage,
             index,
             container,
+            metadata,
         })
     }
 
     pub fn container(&self) -> Container {
         self.container
+    }
+
+    /// A GGUF file's metadata (`None` for safetensors), as a JSON object.
+    pub fn gguf_metadata(&self) -> Option<&serde_json::Value> {
+        self.metadata.as_ref()
     }
 
     /// The tensors of types not decoded as weights (see `raw_tensor`).

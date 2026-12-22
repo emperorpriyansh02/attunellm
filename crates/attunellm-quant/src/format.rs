@@ -1,7 +1,9 @@
 //! What each number format is: block size and bytes per block.
 //! This module only describes formats; it does not decode anything.
 
-/// Every number format the engine can read.
+/// Every number format the engine can read (block formats by llama.cpp's
+/// names).
+#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NumberFormat {
     F32,
@@ -11,6 +13,14 @@ pub enum NumberFormat {
     Q4_0,
     Mxfp4,
     Nvfp4,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Q2_K,
+    Q3_K,
+    Q4_K,
+    Q5_K,
+    Q6_K,
 }
 
 /// The fixed shape of one block of a format.
@@ -24,7 +34,7 @@ pub struct FormatInfo {
 
 impl NumberFormat {
     /// Every variant, so tests and the registry can loop over all of them.
-    pub const ALL: [NumberFormat; 7] = [
+    pub const ALL: [NumberFormat; 15] = [
         NumberFormat::F32,
         NumberFormat::F16,
         NumberFormat::Bf16,
@@ -32,6 +42,14 @@ impl NumberFormat {
         NumberFormat::Q4_0,
         NumberFormat::Mxfp4,
         NumberFormat::Nvfp4,
+        NumberFormat::Q4_1,
+        NumberFormat::Q5_0,
+        NumberFormat::Q5_1,
+        NumberFormat::Q2_K,
+        NumberFormat::Q3_K,
+        NumberFormat::Q4_K,
+        NumberFormat::Q5_K,
+        NumberFormat::Q6_K,
     ];
 
     pub const fn info(self) -> FormatInfo {
@@ -43,6 +61,14 @@ impl NumberFormat {
             NumberFormat::Q4_0 => (32, 18),
             NumberFormat::Mxfp4 => (32, 17),
             NumberFormat::Nvfp4 => (64, 36),
+            NumberFormat::Q4_1 => (32, 20),
+            NumberFormat::Q5_0 => (32, 22),
+            NumberFormat::Q5_1 => (32, 24),
+            NumberFormat::Q2_K => (256, 84),
+            NumberFormat::Q3_K => (256, 110),
+            NumberFormat::Q4_K => (256, 144),
+            NumberFormat::Q5_K => (256, 176),
+            NumberFormat::Q6_K => (256, 210),
         };
         FormatInfo {
             block_values,

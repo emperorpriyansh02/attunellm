@@ -23,6 +23,7 @@ pub mod tokenizer;
 pub mod tune;
 pub mod weights;
 
+pub use attunellm_quant::NumberFormat;
 pub use backend::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
     DeviceIndices, HostIndices, PagedAttention, QkvLayout, QkvPrep, RelPosAttention, SPAN,

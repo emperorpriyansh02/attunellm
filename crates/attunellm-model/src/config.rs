@@ -158,6 +158,9 @@ struct RawConfig {
     sliding_window: Option<usize>,
     query_pre_attn_scalar: Option<f32>,
     final_logit_softcapping: Option<f32>,
+    /// A GGUF model's norms, stored with the 1 a zero-centred norm adds.
+    #[serde(default)]
+    gguf_norms_offset: bool,
     attn_logit_softcapping: Option<f32>,
     linear_conv_kernel_dim: Option<usize>,
     linear_key_head_dim: Option<usize>,
@@ -402,7 +405,7 @@ impl LlamaConfig {
             rotary_dim,
             attn_output_gate: hybrid,
             delta_net,
-            zero_centered_norms: hybrid || gemma,
+            zero_centered_norms: (hybrid || gemma) && !raw.gguf_norms_offset,
             mlp_activation,
             sliding_window,
             sliding_layers,

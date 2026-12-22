@@ -62,6 +62,9 @@ pub enum CheckpointQuant {
     /// FP8 E4M3 weights with a scale per `block` (rows × columns), or one
     /// per tensor.
     Fp8 { block: Option<[usize; 2]> },
+    /// A GGUF file (llama.cpp): each matrix in its own block format, read
+    /// from the file's tensor types (`file_type`: llama.cpp's mostly-type).
+    Gguf { file_type: u64 },
 }
 
 impl CheckpointQuant {
@@ -101,6 +104,12 @@ impl CheckpointQuant {
                     .and_then(serde_json::Value::as_str)
                     == Some("gptq_v2"),
             },
+            "gguf" => Self::Gguf {
+                file_type: q
+                    .get("file_type")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            },
             "fp8" => Self::Fp8 {
                 block: q
                     .get("weight_block_size")
@@ -113,7 +122,7 @@ impl CheckpointQuant {
             other => {
                 return Err(ModelError::Unsupported(format!(
                     "quantization method `{other}` (AttuneLLM reads AWQ and GPTQ \
-                     checkpoints)"
+                     checkpoints, and GGUF files)"
                 )));
             }
         };
@@ -145,6 +154,7 @@ impl CheckpointQuant {
                 block: Some([r, c]),
             } => format!("FP8, {r}x{c} blocks"),
             Self::Fp8 { block: None } => "FP8, per tensor".to_string(),
+            Self::Gguf { file_type } => format!("GGUF ({})", gguf_file_type(*file_type)),
         }
     }
 
@@ -153,8 +163,33 @@ impl CheckpointQuant {
     }
 }
 
+/// llama.cpp's name for a GGUF file's `general.file_type`.
+fn gguf_file_type(t: u64) -> String {
+    let name = match t {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        32 => "BF16",
+        _ => return format!("file type {t}"),
+    };
+    name.to_string()
+}
+
 /// The weight matrix `{name}.weight` (`[out, in]`), as `quant` says the
-/// checkpoint stores it.
+/// checkpoint stores it (a block format's tensor whatever it says).
 pub fn load_matrix(
     source: &dyn WeightSource,
     registry: &DequantRegistry,
@@ -170,10 +205,28 @@ pub fn load_matrix(
             &shape,
         )?))
     };
+    // A tensor stored in a block format (GGUF's) stays in its blocks.
+    let weight = format!("{name}.weight");
+    if let Ok(info) = source.tensor_info(&weight)
+        && info.format.info().block_values > 1
+    {
+        if info.shape != shape {
+            return Err(shape_error(&weight, shape.to_vec(), &info.shape));
+        }
+        let m = QuantMatrix::block_format(
+            info.format,
+            shape[0],
+            shape[1],
+            source.tensor_bytes(&weight)?.to_vec(),
+        );
+        m.validate()
+            .map_err(|e| ModelError::Config(format!("`{name}`: {e}")))?;
+        return Ok(Matrix::Quantized(m));
+    }
     // A quantized checkpoint keeps some matrices as values (its output
     // layer, often): those read as values.
     let m = match *quant {
-        CheckpointQuant::None => return dense(),
+        CheckpointQuant::None | CheckpointQuant::Gguf { .. } => return dense(),
         CheckpointQuant::Awq { bits, group } => match raw(source, &format!("{name}.qweight")) {
             Some(_) => awq(source, registry, name, shape, bits, group)?,
             None => return dense(),

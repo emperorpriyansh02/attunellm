@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use crate::dequant::{
-    Bf16Dequant, Dequantize, F16Dequant, F32Dequant, Mxfp4Dequant, Nvfp4Dequant, Q4_0Dequant,
-    Q8_0Dequant,
+    Bf16Dequant, Dequantize, F16Dequant, F32Dequant, GgmlDequant, Mxfp4Dequant, Nvfp4Dequant,
+    Q4_0Dequant, Q8_0Dequant,
 };
 use crate::error::QuantError;
 use crate::format::NumberFormat;
@@ -32,6 +32,9 @@ impl DequantRegistry {
         registry.register(Box::new(Q4_0Dequant));
         registry.register(Box::new(Mxfp4Dequant));
         registry.register(Box::new(Nvfp4Dequant));
+        for format in GgmlDequant::FORMATS {
+            registry.register(Box::new(GgmlDequant(format)));
+        }
         registry
     }
 

@@ -454,6 +454,104 @@ fn stop_tokens(config: &serde_json::Value) -> Vec<u32> {
     }
 }
 
+/// A GGUF model as a model folder: given a `.gguf` file (or a folder that
+/// holds one and no `config.json`), a folder under the system's temporary
+/// one with `config.json`, `tokenizer.json`, `tokenizer_config.json` and
+/// `generation_config.json` built from the file's metadata and `model.gguf`
+/// linking to it; any other path as it is. A `tokenizer.json` (and
+/// `tokenizer_config.json`) beside the `.gguf` is used in place of the one
+/// built from its metadata: needed when that one cannot be built (a
+/// SentencePiece tokenizer).
+pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
+    let file = if path.is_file() && path.extension().is_some_and(|e| e == "gguf") {
+        path.to_path_buf()
+    } else if path.is_dir() && !path.join("config.json").exists() {
+        let ggufs: Vec<_> = std::fs::read_dir(path)
+            .map_err(|source| EngineError::Read {
+                path: path.display().to_string(),
+                source,
+            })?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+            .collect();
+        match ggufs.as_slice() {
+            [one] => one.clone(),
+            _ => return Ok(path.to_path_buf()),
+        }
+    } else {
+        return Ok(path.to_path_buf());
+    };
+    let file = file.canonicalize().map_err(|source| EngineError::Read {
+        path: file.display().to_string(),
+        source,
+    })?;
+    let weights = attunellm_loader::GgufWeights::open(&file)?;
+    let files = attunellm_loader::hf_files(&weights)?;
+    let stem = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("attunellm-gguf-{stem}-{size}"));
+    let io = |path: &Path| {
+        let path = path.display().to_string();
+        move |source| EngineError::Read { path, source }
+    };
+    // Each file is written under a name of this call's, then renamed: two
+    // engines preparing one GGUF at once never read a file half written.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = |name: &str| dir.join(format!(".{name}.{}.{call}", std::process::id()));
+    let write = |name: &str, value: &serde_json::Value| -> Result<(), EngineError> {
+        std::fs::write(temporary(name), value.to_string()).map_err(io(&temporary(name)))?;
+        std::fs::rename(temporary(name), dir.join(name)).map_err(io(&dir.join(name)))
+    };
+    std::fs::create_dir_all(&dir).map_err(|source| EngineError::Read {
+        path: dir.display().to_string(),
+        source,
+    })?;
+    write("config.json", &files.config)?;
+    write("generation_config.json", &files.generation_config)?;
+    let beside = file.parent().unwrap_or(Path::new("."));
+    match (beside.join("tokenizer.json").exists(), &files.tokenizer) {
+        (true, _) => {
+            for name in ["tokenizer.json", "tokenizer_config.json"] {
+                if beside.join(name).exists() {
+                    std::fs::copy(beside.join(name), temporary(name))
+                        .map_err(io(&beside.join(name)))?;
+                    std::fs::rename(temporary(name), dir.join(name))
+                        .map_err(io(&dir.join(name)))?;
+                }
+            }
+            if !beside.join("tokenizer_config.json").exists() {
+                write("tokenizer_config.json", &files.tokenizer_config)?;
+            }
+        }
+        (false, Some(tokenizer)) => {
+            write("tokenizer.json", tokenizer)?;
+            write("tokenizer_config.json", &files.tokenizer_config)?;
+        }
+        (false, None) => {
+            return Err(EngineError::Model(ModelError::Unsupported(format!(
+                "the tokenizer of {} (`{}`, pre-tokenizer `{}`): put the model's \
+                 tokenizer.json beside the .gguf",
+                file.display(),
+                weights.metadata()["tokenizer.ggml.model"]
+                    .as_str()
+                    .unwrap_or("?"),
+                weights.metadata()["tokenizer.ggml.pre"]
+                    .as_str()
+                    .unwrap_or("?"),
+            ))));
+        }
+    }
+    let link = temporary("model.gguf");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&file, &link).map_err(io(&link))?;
+    std::fs::rename(&link, dir.join("model.gguf")).map_err(io(&dir.join("model.gguf")))?;
+    Ok(dir)
+}
+
 pub(crate) fn read(path: &Path) -> Result<String, EngineError> {
     std::fs::read_to_string(path).map_err(|source| EngineError::Read {
         path: path.display().to_string(),
@@ -470,7 +568,7 @@ impl Engine {
         limits: Limits,
         device: Device,
     ) -> Result<Self, EngineError> {
-        let dir = dir.as_ref();
+        let dir = &gguf_folder(dir.as_ref())?;
         let config_text = read(&dir.join("config.json"))?;
         let config = LlamaConfig::from_json(&config_text)?;
         let raw: serde_json::Value =

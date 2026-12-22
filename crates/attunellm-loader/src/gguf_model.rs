@@ -1,0 +1,488 @@
+//! A GGUF model (llama.cpp's) as a Hugging Face model: its tensors under
+//! Hugging Face's names, and the files a model folder holds (`config.json`,
+//! `tokenizer.json`, `tokenizer_config.json`, `generation_config.json`)
+//! built from its metadata. Weight matrices stay in their GGUF blocks; the
+//! engine's matmul reads them as they are.
+//!
+//! llama.cpp's converter reorders the rows of the query and key projections
+//! of `llama` models (and their kin) for its interleaved rotary embedding:
+//! that is undone here, whole rows at a time, so blocks are untouched.
+//! Gemma's norms are stored with their 1 added: `config.json` then says
+//! `gguf_norms_offset`, which the model reads as plain weights.
+
+use std::collections::HashMap;
+
+use attunellm_core::{RawTensor, TensorInfo, WeightError, WeightSource};
+use serde_json::{Value, json};
+
+use crate::file::WeightFile;
+
+/// Architectures (`general.architecture`) this adapter maps, with the
+/// `model_type` they become and whether q and k rows are permuted.
+const ARCHITECTURES: [(&str, &str, bool); 4] = [
+    ("llama", "llama", true),
+    ("qwen2", "qwen2", false),
+    ("qwen3", "qwen3", false),
+    ("gemma3", "gemma3_text", false),
+];
+
+fn malformed(what: impl Into<String>) -> WeightError {
+    WeightError::Malformed(what.into())
+}
+
+fn unsupported(tensor: &str, kind: impl Into<String>) -> WeightError {
+    WeightError::Unsupported {
+        tensor: tensor.to_string(),
+        kind: kind.into(),
+    }
+}
+
+/// The Hugging Face name of a GGUF tensor in an `arch` model.
+fn hf_name(arch: &str, name: &str) -> Option<String> {
+    let gemma = arch.starts_with("gemma");
+    let fixed = match name {
+        "token_embd.weight" => Some("model.embed_tokens.weight"),
+        "output_norm.weight" => Some("model.norm.weight"),
+        "output.weight" => Some("lm_head.weight"),
+        _ => None,
+    };
+    if let Some(f) = fixed {
+        return Some(f.to_string());
+    }
+    let rest = name.strip_prefix("blk.")?;
+    let (layer, tail) = rest.split_once('.')?;
+    let layer: usize = layer.parse().ok()?;
+    let (part, kind) = tail.rsplit_once('.')?;
+    let hf = match part {
+        "attn_norm" => "input_layernorm",
+        "attn_q" => "self_attn.q_proj",
+        "attn_k" => "self_attn.k_proj",
+        "attn_v" => "self_attn.v_proj",
+        "attn_output" => "self_attn.o_proj",
+        "attn_q_norm" => "self_attn.q_norm",
+        "attn_k_norm" => "self_attn.k_norm",
+        "ffn_gate" => "mlp.gate_proj",
+        "ffn_up" => "mlp.up_proj",
+        "ffn_down" => "mlp.down_proj",
+        "ffn_norm" if gemma => "pre_feedforward_layernorm",
+        "ffn_norm" => "post_attention_layernorm",
+        "post_attention_norm" if gemma => "post_attention_layernorm",
+        "post_ffw_norm" if gemma => "post_feedforward_layernorm",
+        _ => return None,
+    };
+    Some(format!("model.layers.{layer}.{hf}.{kind}"))
+}
+
+/// A GGUF file's tensors under Hugging Face's names.
+pub struct GgufWeights {
+    file: WeightFile,
+    infos: Vec<TensorInfo>,
+    /// Hugging Face name → GGUF name.
+    names: HashMap<String, String>,
+    /// q and k matrices with llama.cpp's row order undone.
+    reordered: HashMap<String, Vec<u8>>,
+}
+
+impl GgufWeights {
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, WeightError> {
+        Self::new(WeightFile::open(path)?)
+    }
+
+    pub fn new(file: WeightFile) -> Result<Self, WeightError> {
+        let meta = file
+            .gguf_metadata()
+            .ok_or_else(|| malformed("not a GGUF file"))?
+            .clone();
+        let arch = architecture(&meta)?;
+        let permuted = ARCHITECTURES
+            .iter()
+            .find(|(a, _, _)| *a == arch)
+            .is_some_and(|a| a.2);
+        let (mut infos, mut names, mut reordered) = (Vec::new(), HashMap::new(), HashMap::new());
+        for info in file.tensors() {
+            if info.name == "rope_freqs.weight" {
+                return Err(unsupported(
+                    &info.name,
+                    "rope frequency factors (Llama 3.1's RoPE scaling)",
+                ));
+            }
+            let hf = hf_name(&arch, &info.name).ok_or_else(|| {
+                unsupported(
+                    &info.name,
+                    format!("a tensor with no place in a {arch} model"),
+                )
+            })?;
+            let heads = if info.name.ends_with("attn_q.weight") {
+                Some(number(&meta, &format!("{arch}.attention.head_count"))?)
+            } else if info.name.ends_with("attn_k.weight") {
+                Some(kv_heads(&meta, &arch)?)
+            } else {
+                None
+            };
+            if let (true, Some(heads)) = (permuted, heads) {
+                let bytes = file.tensor_bytes(&info.name)?;
+                reordered.insert(hf.clone(), unpermute(bytes, &info.shape, heads)?);
+            }
+            names.insert(hf.clone(), info.name.clone());
+            infos.push(TensorInfo {
+                name: hf,
+                ..info.clone()
+            });
+        }
+        Ok(Self {
+            file,
+            infos,
+            names,
+            reordered,
+        })
+    }
+
+    pub fn metadata(&self) -> &Value {
+        self.file.gguf_metadata().expect("a GGUF file")
+    }
+}
+
+/// Undoes llama.cpp's `permute`: within each of `heads` heads, Hugging
+/// Face row `p·half + j` is GGUF row `2j + p`.
+fn unpermute(bytes: &[u8], shape: &[usize], heads: usize) -> Result<Vec<u8>, WeightError> {
+    let rows = shape.first().copied().unwrap_or(0);
+    if heads == 0
+        || rows == 0
+        || !rows.is_multiple_of(2 * heads)
+        || !bytes.len().is_multiple_of(rows)
+    {
+        return Err(malformed(format!(
+            "{rows} rows do not split into {heads} heads"
+        )));
+    }
+    let (row, dim) = (bytes.len() / rows, rows / heads);
+    let half = dim / 2;
+    let mut out = vec![0u8; bytes.len()];
+    for h in 0..heads {
+        for p in 0..2 {
+            for j in 0..half {
+                let (to, from) = (h * dim + p * half + j, h * dim + 2 * j + p);
+                out[to * row..(to + 1) * row].copy_from_slice(&bytes[from * row..(from + 1) * row]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl WeightSource for GgufWeights {
+    fn tensors(&self) -> &[TensorInfo] {
+        &self.infos
+    }
+
+    fn tensor_bytes(&self, name: &str) -> Result<&[u8], WeightError> {
+        if let Some(b) = self.reordered.get(name) {
+            return Ok(b);
+        }
+        let gguf = self
+            .names
+            .get(name)
+            .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
+        self.file.tensor_bytes(gguf)
+    }
+
+    fn tensor_info(&self, name: &str) -> Result<&TensorInfo, WeightError> {
+        self.infos
+            .iter()
+            .find(|i| i.name == name)
+            .ok_or_else(|| WeightError::NotFound(name.to_string()))
+    }
+
+    fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {
+        Err(WeightError::NotFound(name.to_string()))
+    }
+}
+
+fn architecture(meta: &Value) -> Result<String, WeightError> {
+    let arch = meta["general.architecture"]
+        .as_str()
+        .ok_or_else(|| malformed("no general.architecture"))?;
+    if !ARCHITECTURES.iter().any(|(a, _, _)| *a == arch) {
+        let known: Vec<&str> = ARCHITECTURES.iter().map(|a| a.0).collect();
+        return Err(unsupported(
+            "general.architecture",
+            format!("`{arch}` (GGUF models read: {})", known.join(", ")),
+        ));
+    }
+    Ok(arch.to_string())
+}
+
+fn number(meta: &Value, key: &str) -> Result<usize, WeightError> {
+    meta[key]
+        .as_u64()
+        .map(|v| v as usize)
+        .ok_or_else(|| malformed(format!("no {key}")))
+}
+
+/// `{arch}.attention.head_count_kv`: a number, or one per layer (all equal).
+fn kv_heads(meta: &Value, arch: &str) -> Result<usize, WeightError> {
+    let key = format!("{arch}.attention.head_count_kv");
+    match &meta[&key] {
+        Value::Array(per_layer) => {
+            let first = per_layer.first().and_then(Value::as_u64);
+            if per_layer.iter().any(|v| v.as_u64() != first) {
+                return Err(unsupported(
+                    &key,
+                    "a different number of KV heads per layer",
+                ));
+            }
+            first
+                .map(|v| v as usize)
+                .ok_or_else(|| malformed(format!("no {key}")))
+        }
+        Value::Null => number(meta, &format!("{arch}.attention.head_count")),
+        _ => number(meta, &key),
+    }
+}
+
+/// The files of a Hugging Face model folder, built from GGUF metadata.
+pub struct HfFiles {
+    pub config: Value,
+    /// `None` when the GGUF's tokenizer is not one this adapter builds
+    /// (SentencePiece models, unknown pre-tokenizers): then a
+    /// `tokenizer.json` must come from elsewhere.
+    pub tokenizer: Option<Value>,
+    pub tokenizer_config: Value,
+    pub generation_config: Value,
+}
+
+/// `config.json` and the tokenizer's files for the GGUF model `weights`.
+pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
+    let meta = weights.metadata();
+    let arch = architecture(meta)?;
+    let model_type = ARCHITECTURES
+        .iter()
+        .find(|(a, _, _)| *a == arch)
+        .map(|a| a.1)
+        .unwrap_or_default();
+    let key = |k: &str| format!("{arch}.{k}");
+    let tokens = meta["tokenizer.ggml.tokens"].as_array();
+    let vocab = match tokens {
+        Some(t) => t.len(),
+        None => number(meta, &key("vocab_size"))?,
+    };
+    let has_output = weights.tensor_info("lm_head.weight").is_ok();
+    let heads = number(meta, &key("attention.head_count"))?;
+    let mut config = json!({
+        "model_type": model_type,
+        "vocab_size": vocab,
+        "hidden_size": number(meta, &key("embedding_length"))?,
+        "intermediate_size": number(meta, &key("feed_forward_length"))?,
+        "num_hidden_layers": number(meta, &key("block_count"))?,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads(meta, &arch)?,
+        "rms_norm_eps": meta[&key("attention.layer_norm_rms_epsilon")].as_f64().unwrap_or(1e-6),
+        "max_position_embeddings": number(meta, &key("context_length"))?,
+        "rope_theta": meta[&key("rope.freq_base")].as_f64().unwrap_or(10000.0),
+        "tie_word_embeddings": !has_output,
+        "hidden_act": "silu",
+        "quantization_config": {
+            "quant_method": "gguf",
+            "file_type": meta["general.file_type"].as_u64().unwrap_or(0),
+        },
+    });
+    if let Some(head_dim) = meta[&key("attention.key_length")].as_u64() {
+        config["head_dim"] = head_dim.into();
+    }
+    if let Some(kind) = meta[&key("rope.scaling.type")].as_str()
+        && kind != "none"
+    {
+        config["rope_scaling"] = json!({
+            "rope_type": kind,
+            "factor": meta[&key("rope.scaling.factor")].as_f64().unwrap_or(1.0),
+        });
+    }
+    if arch == "gemma3" {
+        let head_dim = config["head_dim"].clone();
+        config["hidden_activation"] = "gelu_pytorch_tanh".into();
+        config["query_pre_attn_scalar"] = head_dim;
+        config["rope_local_base_freq"] = 10000.0.into();
+        config["sliding_window_pattern"] = 6.into();
+        config["sliding_window"] = meta[&key("attention.sliding_window")].clone();
+        // The converter stored each norm with its 1 added.
+        config["gguf_norms_offset"] = true.into();
+    }
+    let id = |k: &str| meta[format!("tokenizer.ggml.{k}")].as_u64();
+    let token = |i: Option<u64>| -> Value {
+        match (i, tokens) {
+            (Some(i), Some(t)) => t.get(i as usize).cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    };
+    let mut eos: Vec<u64> = [id("eos_token_id"), id("eot_token_id")]
+        .into_iter()
+        .flatten()
+        .collect();
+    eos.dedup();
+    let mut tokenizer_config = json!({
+        "eos_token": token(id("eos_token_id")),
+        "bos_token": token(id("bos_token_id")),
+    });
+    if let Some(t) = meta["tokenizer.chat_template"].as_str() {
+        tokenizer_config["chat_template"] = t.into();
+    }
+    Ok(HfFiles {
+        tokenizer: tokenizer(meta)?,
+        config,
+        tokenizer_config,
+        generation_config: json!({ "eos_token_id": eos, "bos_token_id": id("bos_token_id") }),
+    })
+}
+
+/// The split before byte-level BPE, by `tokenizer.ggml.pre` (llama.cpp's
+/// names for the tokenizers' regexes), and whether to normalize to NFC.
+fn pre_tokenizer(pre: &str) -> Option<(&'static str, bool)> {
+    Some(match pre {
+        "qwen2" => (
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            true,
+        ),
+        "llama-bpe" | "llama3" => (
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            false,
+        ),
+        "tekken" => (
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            false,
+        ),
+        "default" | "gpt-2" | "gpt2" => (
+            r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
+            false,
+        ),
+        _ => return None,
+    })
+}
+
+/// A `tokenizer.json` for a byte-level BPE GGUF tokenizer (`gpt2`), or
+/// `None` for one this adapter does not build.
+fn tokenizer(meta: &Value) -> Result<Option<Value>, WeightError> {
+    if meta["tokenizer.ggml.model"].as_str() != Some("gpt2") {
+        return Ok(None);
+    }
+    let Some((regex, nfc)) =
+        pre_tokenizer(meta["tokenizer.ggml.pre"].as_str().unwrap_or("default"))
+    else {
+        return Ok(None);
+    };
+    let tokens = meta["tokenizer.ggml.tokens"]
+        .as_array()
+        .ok_or_else(|| malformed("no tokenizer.ggml.tokens"))?;
+    let types = meta["tokenizer.ggml.token_type"].as_array();
+    let merges = meta["tokenizer.ggml.merges"]
+        .as_array()
+        .ok_or_else(|| malformed("no tokenizer.ggml.merges"))?;
+    let mut vocab = serde_json::Map::new();
+    let mut added = Vec::new();
+    for (id, t) in tokens.iter().enumerate() {
+        let t = t
+            .as_str()
+            .ok_or_else(|| malformed("a token that is not text"))?;
+        vocab.insert(t.to_string(), id.into());
+        // 3: control (special), 4: user-defined (added, not special).
+        let kind = types
+            .and_then(|k| k.get(id))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        if kind == 3 || kind == 4 {
+            added.push(json!({
+                "id": id, "content": t, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": kind == 3,
+            }));
+        }
+    }
+    let byte_level = json!({
+        "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false,
+    });
+    let bos = meta["tokenizer.ggml.add_bos_token"]
+        .as_bool()
+        .unwrap_or(false)
+        .then(|| {
+            meta["tokenizer.ggml.bos_token_id"]
+                .as_u64()
+                .and_then(|i| tokens.get(i as usize)?.as_str().map(|t| (i, t.to_string())))
+        })
+        .flatten();
+    let post = match bos {
+        Some((id, t)) => json!({
+            "type": "TemplateProcessing",
+            "single": [{"SpecialToken": {"id": t, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [{"SpecialToken": {"id": t, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}},
+                     {"SpecialToken": {"id": t, "type_id": 1}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "special_tokens": {t.clone(): {"id": t, "ids": [id], "tokens": [t]}},
+        }),
+        None => byte_level.clone(),
+    };
+    Ok(Some(json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": if nfc { json!({"type": "NFC"}) } else { Value::Null },
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": regex}, "behavior": "Isolated", "invert": false},
+            byte_level.clone(),
+        ]},
+        "post_processor": post,
+        "decoder": byte_level,
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+            "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
+            "ignore_merges": matches!(meta["tokenizer.ggml.pre"].as_str(), Some("llama-bpe" | "llama3")),
+            "vocab": vocab,
+            "merges": merges,
+        },
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_map_by_architecture() {
+        assert_eq!(
+            hf_name("qwen3", "blk.3.attn_k_norm.weight").unwrap(),
+            "model.layers.3.self_attn.k_norm.weight"
+        );
+        assert_eq!(
+            hf_name("llama", "blk.0.ffn_norm.weight").unwrap(),
+            "model.layers.0.post_attention_layernorm.weight"
+        );
+        assert_eq!(
+            hf_name("gemma3", "blk.0.ffn_norm.weight").unwrap(),
+            "model.layers.0.pre_feedforward_layernorm.weight"
+        );
+        assert_eq!(
+            hf_name("gemma3", "blk.1.post_attention_norm.weight").unwrap(),
+            "model.layers.1.post_attention_layernorm.weight"
+        );
+        assert_eq!(
+            hf_name("qwen2", "blk.0.attn_q.bias").unwrap(),
+            "model.layers.0.self_attn.q_proj.bias"
+        );
+        assert!(hf_name("llama", "blk.0.post_ffw_norm.weight").is_none());
+        assert!(hf_name("llama", "something.else").is_none());
+    }
+
+    #[test]
+    fn unpermute_puts_each_heads_halves_back_together() {
+        // 2 heads of 4 rows, one byte a row: GGUF order (h, j, p).
+        let gguf: Vec<u8> = vec![0, 2, 1, 3, 4, 6, 5, 7];
+        assert_eq!(
+            unpermute(&gguf, &[8, 1], 2).unwrap(),
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert!(unpermute(&gguf, &[8, 1], 3).is_err());
+    }
+
+    #[test]
+    fn a_known_pre_tokenizer_has_its_regex() {
+        assert!(pre_tokenizer("qwen2").unwrap().1);
+        assert!(pre_tokenizer("llama-bpe").is_some());
+        assert!(pre_tokenizer("made-up").is_none());
+    }
+}
