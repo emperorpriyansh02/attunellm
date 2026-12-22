@@ -70,6 +70,11 @@ impl TensorIndex {
         self.unreadable.insert(name, (kind, range, shape));
     }
 
+    /// The names of the skipped tensors.
+    pub fn skipped_names(&self) -> impl Iterator<Item = &str> {
+        self.unreadable.keys().map(String::as_str)
+    }
+
     /// A skipped tensor's type, byte range and shape.
     pub fn skipped(&self, name: &str) -> Option<(&str, Range<usize>, &[usize])> {
         self.unreadable

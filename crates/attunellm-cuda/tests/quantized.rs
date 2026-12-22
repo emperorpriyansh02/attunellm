@@ -212,3 +212,71 @@ fn whisper_with_quantized_weights_matches_the_cpu() {
         assert!(enc < 2e-2 && worst < 2e-2, "{enc} {worst}");
     }
 }
+
+/// The checkpoint fixtures' formats made of every family, and those made
+/// of tiny_qwen3 alone.
+const FORMATS: &[&str] = &["awq"];
+const QWEN3_ONLY: &[&str] = &[];
+
+/// (family, format) of every quantized checkpoint fixture (attunellm-model's
+/// tiny_quant/, made by make_quant_fixtures.py).
+fn checkpoints() -> Vec<(&'static str, &'static str)> {
+    let mut all = Vec::new();
+    for family in ["llama", "qwen3", "gemma3"] {
+        all.extend(FORMATS.iter().map(|&format| (family, format)));
+    }
+    all.extend(QWEN3_ONLY.iter().map(|&format| ("qwen3", format)));
+    all
+}
+
+fn checkpoint<B: Backend>(backend: B, family: &str, format: &str) -> Llama<B> {
+    let dir = fixture(&format!("tiny_quant/{family}_{format}"));
+    let config =
+        LlamaConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+    let registry = DequantRegistry::with_defaults();
+    let weights = LazyLlamaWeights::new(&file, &registry, &config);
+    // As the CLI runs a quantized checkpoint: its matrices as stored, the
+    // rest f16.
+    Llama::with_precision(
+        backend,
+        config,
+        &weights,
+        KvLayout::for_batch(2, 64, 4),
+        Precision::all(attunellm_core::Dtype::F16),
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn every_family_runs_every_checkpoint_format_as_on_the_cpu() {
+    let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 90).collect();
+    let pages: Vec<u32> = (16..26).collect();
+    for (family, format) in checkpoints() {
+        let (mut g, mut c) = (
+            checkpoint(gpu(), family, format),
+            checkpoint(CpuBackend, family, format),
+        );
+        let mut worst = 0.0f32;
+        for (pos, &t) in prompt[..8].iter().enumerate() {
+            let want = c.forward(t, pos).unwrap().to_vec();
+            worst = worst.max(relative(g.forward(t, pos).unwrap(), &want));
+        }
+        let chunk = [SeqChunk {
+            tokens: &prompt,
+            pos: 0,
+            pages: &pages,
+            slot: 1,
+            media: None,
+            prompt_len: prompt.len(),
+        }];
+        let want = c.step_logits(&chunk).unwrap().to_vec();
+        let long = relative(g.step_logits(&chunk).unwrap(), &want);
+        println!(
+            "{family} {format}: one token a step within {worst:.2e}, a 40-token prompt within {long:.2e}"
+        );
+        assert!(worst < 2e-3, "{family} {format}: {worst}");
+        assert!(long < 2e-2, "{family} {format}: {long}");
+    }
+}

@@ -13,7 +13,7 @@ use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
 use attunellm_model::{
     Encoder, EncoderConfig, EncoderWeights, KvLayout, LazyLlamaWeights, Llama, LlamaConfig,
-    LlamaWeights, Whisper, WhisperConfig, WhisperLayout, WhisperWeights,
+    LlamaWeights, Matrix, Whisper, WhisperConfig, WhisperLayout, WhisperWeights, load_matrix,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -173,4 +173,110 @@ fn whisper_transcribes_with_int8_weights_close_to_f32() {
         worst * 100.0
     );
     assert!(enc < 0.1 && worst < 0.1, "{enc} {worst}");
+}
+
+// ---------- Checkpoints stored quantized (AWQ) ----------
+// tiny_quant/ is made by make_quant_fixtures.py from the families' own
+// fixtures.
+
+/// The checkpoint fixtures' formats made of every family, and those made
+/// of tiny_qwen3 alone.
+const FORMATS: &[&str] = &["awq"];
+const QWEN3_ONLY: &[&str] = &[];
+
+/// (family, format) of every quantized checkpoint fixture.
+fn checkpoints() -> Vec<(&'static str, &'static str)> {
+    let mut all = Vec::new();
+    for family in ["llama", "qwen3", "gemma3"] {
+        all.extend(FORMATS.iter().map(|&format| (family, format)));
+    }
+    all.extend(QWEN3_ONLY.iter().map(|&format| ("qwen3", format)));
+    all
+}
+
+fn checkpoint_config(family: &str, format: &str) -> LlamaConfig {
+    let dir = fixture(&format!("tiny_quant/{family}_{format}"));
+    LlamaConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap()
+}
+
+/// Each format's matrices, read by AttuneLLM, are what the format's own
+/// reference arithmetic (in Python) makes of them.
+#[test]
+fn each_format_reads_as_its_reference_dequantizes_it() {
+    for &format in FORMATS.iter().chain(QWEN3_ONLY) {
+        let config = checkpoint_config("qwen3", format);
+        assert!(config.quant.is_quantized(), "{format}");
+        let file = WeightFile::open(fixture(&format!(
+            "tiny_quant/qwen3_{format}/model.safetensors"
+        )))
+        .unwrap();
+        let reference = WeightFile::open(fixture(&format!(
+            "tiny_quant/qwen3_{format}_ref.safetensors"
+        )))
+        .unwrap();
+        let registry = DequantRegistry::with_defaults();
+        let (d, kv, q, ff) = (
+            config.hidden_size,
+            config.kv_dim(),
+            config.q_dim(),
+            config.intermediate_size,
+        );
+        for (name, shape) in [
+            ("self_attn.k_proj", [kv, d]),
+            ("self_attn.o_proj", [d, q]),
+            ("mlp.down_proj", [d, ff]),
+        ] {
+            let full = format!("model.layers.0.{name}");
+            let m = load_matrix(&file, &registry, &config.quant, &full, shape).unwrap();
+            let Matrix::Quantized(m) = m else {
+                panic!("{format} {name}: read as values")
+            };
+            let want = load_f32(&reference, &registry, &format!("{full}.weight")).unwrap();
+            let diff = relative(&m.dequantize(), &want);
+            println!("{format} {name}: {} within {diff:.1e}", m.code.name());
+            assert!(diff < 1e-6, "{format} {name}: {diff}");
+        }
+    }
+}
+
+/// Every family's checkpoint, each format: read a layer at a time with its
+/// matrices kept quantized, it runs as the same checkpoint read whole and
+/// dequantized to values: as a generator and as an embedder.
+#[test]
+fn every_family_runs_every_checkpoint_format() {
+    let tokens = [1u32, 5, 9, 13, 17, 21];
+    // f32 for the rest, so the two differ only in how the matrices travel.
+    let full = Precision::default();
+    for (family, format) in checkpoints() {
+        let config = checkpoint_config(family, format);
+        let file = WeightFile::open(fixture(&format!(
+            "tiny_quant/{family}_{format}/model.safetensors"
+        )))
+        .unwrap();
+        let registry = DequantRegistry::with_defaults();
+        let layout = KvLayout::for_batch(2, 64, 4);
+        let lazy = LazyLlamaWeights::new(&file, &registry, &config);
+        let whole = LlamaWeights::load(&file, &registry, &config).unwrap();
+        let mut quantized =
+            Llama::with_precision(CpuBackend, config.clone(), &lazy, layout, full).unwrap();
+        let mut values =
+            Llama::with_precision(CpuBackend, config.clone(), &whole, layout, full).unwrap();
+        let mut worst = 0.0f32;
+        for (pos, &t) in tokens.iter().enumerate() {
+            let want = values.forward(t, pos).unwrap().to_vec();
+            worst = worst.max(relative(quantized.forward(t, pos).unwrap(), &want));
+        }
+        let spec = EmbedSpec {
+            pooling: Pooling::LastToken,
+            normalize: true,
+        };
+        let embed = |m: &mut Llama<CpuBackend>| {
+            m.set_embed_spec(spec);
+            embed_all(m, &[tokens.to_vec()]).unwrap()
+        };
+        let cos = cosine(&embed(&mut quantized)[0], &embed(&mut values)[0]);
+        println!("{family} {format}: logits within {worst:.1e}, embeddings cosine {cos:.6}");
+        assert!(worst < 1e-5, "{family} {format}: {worst}");
+        assert!(cos > 0.9999, "{family} {format}: {cos}");
+    }
 }

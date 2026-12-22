@@ -47,4 +47,4 @@ pub use serve::{
 };
 pub use tokenizer::{TextTokenizer, TokenizerError};
 pub use tune::{AttentionPlan, KernelResult, SMALL_DECODE, TuneReport, TuneSpec, tune_attention};
-pub use weights::{TensorInfo, WeightError, WeightSource, load_f32};
+pub use weights::{RawTensor, TensorInfo, WeightError, WeightSource, load_f32};

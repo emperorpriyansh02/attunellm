@@ -475,8 +475,13 @@ fn random_quant(
 #[ignore = "needs a CUDA GPU"]
 fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
     let (g, c) = (gpu(), CpuBackend);
-    let codes = g.quant_codes();
-    println!("codes read on the GPU: {codes:?}");
+    // The codes with scales of their own (block formats: the next test).
+    let codes: Vec<QuantCode> = g
+        .quant_codes()
+        .into_iter()
+        .filter(|c| c.has_scales())
+        .collect();
+    println!("codes read on the GPU: {:?}", g.quant_codes());
     // (outs, cols, group, block rows): groups along the flat array, groups
     // across rows, tiled blocks (fp8's 128 × 128, partial at the edges), a
     // whole-matrix block, and shapes the 16-byte loads do not fit.
@@ -517,20 +522,29 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
     }
 }
 
-/// Not a check: how long a step's matmul takes with f16 and int8 weights,
-/// for the row counts a server sees (decoding 1 to 256 sequences), at an
-/// 8B model's two widths. Printed for the build log.
+/// Not a check: how long a step's matmul takes with f16, int8 and 4-bit
+/// weights, for the row counts a server sees (decoding 1 to 256
+/// sequences, a prompt of 512), at an 8B model's widths. Printed for the
+/// build log.
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn int8_and_f16_matmul_times() {
+fn quantized_and_f16_matmul_times() {
     let g = gpu();
     for (outs, cols) in [(4096, 4096), (24576, 4096), (4096, 12288)] {
         let w = data(outs * cols, 12);
-        let (w16, w8) = (
-            g.upload_as(&w, Dtype::F16).unwrap(),
-            g.upload_as(&w, Dtype::I8).unwrap(),
-        );
-        for rows in [1, 2, 4, 8, 16, 32, 64, 256] {
+        let mut u4 = random_quant(QuantCode::U4, (outs, cols), (128, 1), 3);
+        u4.scales
+            .iter_mut()
+            .for_each(|s| *s = round_to_f16(*s / 4.0));
+        let weights = [
+            ("f16", g.upload_as(&w, Dtype::F16).unwrap()),
+            ("int8", g.upload_as(&w, Dtype::I8).unwrap()),
+            (
+                "uint4 (AWQ, GPTQ)",
+                g.upload_quant(&u4, Dtype::F16).unwrap(),
+            ),
+        ];
+        for rows in [1, 2, 4, 8, 16, 32, 64, 256, 512] {
             let x = up(&g, &data(rows * cols, 13));
             let mut out = g.alloc(rows * outs).unwrap();
             let mut probe = vec![0.0; 1];
@@ -547,11 +561,11 @@ fn int8_and_f16_matmul_times() {
                 g.download(&out, &mut probe).unwrap();
                 start.elapsed().as_secs_f64() * 1e6 / n as f64
             };
-            let (t16, t8) = (time(&w16), time(&w8));
-            println!(
-                "matmul {outs}x{cols}, {rows} rows: f16 {t16:.0} us, int8 {t8:.0} us ({:.2}x)",
-                t16 / t8
-            );
+            let times: Vec<String> = weights
+                .iter()
+                .map(|(name, w)| format!("{name} {:.0} us", time(w)))
+                .collect();
+            println!("matmul {outs}x{cols}, {rows} rows: {}", times.join(", "));
         }
     }
 }

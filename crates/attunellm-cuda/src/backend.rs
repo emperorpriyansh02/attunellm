@@ -225,7 +225,8 @@ impl Backend for CudaBackend {
     }
 
     fn quant_codes(&self) -> Vec<QuantCode> {
-        vec![QuantCode::I8]
+        // int8, AWQ (U4).
+        vec![QuantCode::I8, QuantCode::U4]
     }
 
     fn upload_quant(&self, m: &QuantMatrix, fallback: Dtype) -> Result<CudaBuffer, BackendError> {
