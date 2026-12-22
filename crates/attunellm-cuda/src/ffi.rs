@@ -35,6 +35,20 @@ unsafe extern "C" {
         cols: i32,
         outs: i32,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_matmul_q(
+        code: i32,
+        codes: *const c_void,
+        scales: *const c_void,
+        zeros: *const c_void,
+        group: i32,
+        block_rows: i32,
+        x: *const f32,
+        out: *mut f32,
+        rows: i32,
+        cols: i32,
+        outs: i32,
+    ) -> i32;
     pub fn atl_add_rms_norm(
         x: *mut f32,
         y: *const f32,
@@ -47,6 +61,13 @@ unsafe extern "C" {
 
     pub fn atl_gather_rows(
         table: *const f32,
+        row_len: i32,
+        ids: *const u32,
+        rows: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub fn atl_gather_rows_h(
+        table: *const c_void,
         row_len: i32,
         ids: *const u32,
         rows: i32,

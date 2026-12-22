@@ -36,7 +36,8 @@ use attunellm_quant::DequantRegistry;
 use crate::cache::{KvLayout, PagedKvCache};
 use crate::config::{LlamaConfig, MlpActivation};
 use crate::error::ModelError;
-use crate::weights::{LlamaWeights, Mixer};
+use crate::matrix::{table_dtype, upload_matrix};
+use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer};
 
 /// One layer on the device, with the matrices one step reads together
 /// stacked: gate and up in one.
@@ -241,21 +242,28 @@ impl<B: Backend> Llama<B> {
     pub fn new(
         backend: B,
         config: LlamaConfig,
-        weights: &LlamaWeights,
+        weights: &dyn LlamaWeightSet,
         layout: KvLayout,
     ) -> Result<Self, ModelError> {
         Self::with_precision(backend, config, weights, layout, Precision::default())
     }
 
     /// `new`, storing the weight matrices and the KV cache as `precision`
-    /// says. The backend must support both storage types.
+    /// says. The backend must support both storage types. Weights are read
+    /// from `weights` a layer at a time (from the file itself with
+    /// `LazyLlamaWeights`), uploaded, then dropped.
     pub fn with_precision(
         backend: B,
         config: LlamaConfig,
-        weights: &LlamaWeights,
+        weights: &dyn LlamaWeightSet,
         layout: KvLayout,
         precision: Precision,
     ) -> Result<Self, ModelError> {
+        if precision.kv_cache == Dtype::I8 {
+            return Err(ModelError::Unsupported(
+                "an int8 KV cache: int8 is for weights only".to_string(),
+            ));
+        }
         let supported = backend.dtypes();
         for dtype in [precision.weights, precision.kv_cache] {
             if !supported.contains(&dtype) {
@@ -285,16 +293,17 @@ impl<B: Backend> Llama<B> {
         let b = &backend;
         let (n, rows) = (layout.max_batch, layout.max_tokens);
         let wd = precision.weights;
-        let mut layers = Vec::with_capacity(weights.layers.len());
+        let mut layers = Vec::with_capacity(weights.layer_count());
         let (mut n_attention, mut n_linear) = (0, 0);
-        for l in &weights.layers {
+        for i in 0..weights.layer_count() {
+            let l = weights.layer(i)?;
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
                     n_attention += 1;
                     DeviceMixer::Attention {
                         cache_layer: n_attention - 1,
-                        wqkv: b.upload_as(&stack(&[&a.wq, &a.wk, &a.wv]), wd)?,
-                        wo: b.upload_as(&a.wo, wd)?,
+                        wqkv: upload_matrix(b, &[&a.wq, &a.wk, &a.wv], wd)?,
+                        wo: upload_matrix(b, &[&a.wo], wd)?,
                         bqkv: match (&a.bq, &a.bk, &a.bv) {
                             (Some(q), Some(k), Some(v)) => Some(b.upload(&stack(&[q, k, v]))?),
                             _ => None,
@@ -304,7 +313,7 @@ impl<B: Backend> Llama<B> {
                         w_out_gate: a
                             .w_out_gate
                             .as_ref()
-                            .map(|w| b.upload_as(w, wd))
+                            .map(|w| upload_matrix(b, &[w], wd))
                             .transpose()?,
                     }
                 }
@@ -312,12 +321,12 @@ impl<B: Backend> Llama<B> {
                     n_linear += 1;
                     DeviceMixer::Linear {
                         state: n_linear - 1,
-                        w_in: b.upload_as(&stack(&[&w.w_qkv, &w.w_z, &w.w_b, &w.w_a]), wd)?,
+                        w_in: upload_matrix(b, &[&w.w_qkv, &w.w_z, &w.w_b, &w.w_a], wd)?,
                         conv: b.upload(&w.conv)?,
                         a_log: b.upload(&w.a_log)?,
                         dt_bias: b.upload(&w.dt_bias)?,
                         norm: b.upload(&w.norm)?,
-                        w_out: b.upload_as(&w.w_out, wd)?,
+                        w_out: upload_matrix(b, &[&w.w_out], wd)?,
                     }
                 }
             };
@@ -326,8 +335,8 @@ impl<B: Backend> Llama<B> {
                 mixer,
                 post_attn_norm: l.post_attn_norm.as_ref().map(|w| b.upload(w)).transpose()?,
                 mlp_norm: b.upload(&l.mlp_norm)?,
-                w_gate_up: b.upload_as(&stack(&[&l.w_gate, &l.w_up]), wd)?,
-                w_down: b.upload_as(&l.w_down, wd)?,
+                w_gate_up: upload_matrix(b, &[&l.w_gate, &l.w_up], wd)?,
+                w_down: upload_matrix(b, &[&l.w_down], wd)?,
                 post_mlp_norm: l.post_mlp_norm.as_ref().map(|w| b.upload(w)).transpose()?,
             });
         }
@@ -341,26 +350,29 @@ impl<B: Backend> Llama<B> {
             }
         };
         // A tied output layer reads the whole table every step, so with f16
-        // weights it gets an f16 copy; the table itself stays f32.
+        // or int8 weights it gets a copy stored so. The table, read a row per
+        // token, is stored f16 then (an 8B model's is 2.5 GB in f32).
         // Gemma scales the table when it looks tokens up, not when the tied
         // output layer reads it: the two then differ.
-        let scaled = c.embed_scale.map(|scale| {
-            weights
-                .embed
-                .iter()
-                .map(|v| v * scale)
-                .collect::<Vec<f32>>()
-        });
-        let output = match (&weights.lm_head, wd) {
-            (Some(head), _) => Some(b.upload_as(head, wd)?),
-            (None, Dtype::F16) => Some(b.upload_as(&weights.embed, wd)?),
-            (None, _) if scaled.is_some() => Some(b.upload(&weights.embed)?),
-            (None, _) => None,
+        let output = match weights.lm_head()? {
+            Some(head) => Some(b.upload_as(&head, wd)?),
+            None if wd != Dtype::F32 || c.embed_scale.is_some() => {
+                Some(b.upload_as(&weights.embed()?, wd)?)
+            }
+            None => None,
+        };
+        let embed = {
+            let table = weights.embed()?;
+            let scaled = c
+                .embed_scale
+                .map(|scale| table.iter().map(|v| v * scale).collect::<Vec<f32>>());
+            let table: &[f32] = scaled.as_deref().unwrap_or(&table);
+            b.upload_as(table, table_dtype(wd))?
         };
         let weights = DeviceWeights {
-            embed: b.upload(scaled.as_ref().unwrap_or(&weights.embed))?,
+            embed,
             layers,
-            final_norm: b.upload(&weights.final_norm)?,
+            final_norm: b.upload(&weights.final_norm()?)?,
             output,
         };
         let x = b.alloc(rows * c.hidden_size)?;

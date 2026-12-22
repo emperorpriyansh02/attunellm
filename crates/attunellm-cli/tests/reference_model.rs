@@ -7,7 +7,8 @@
 //! - `ATTUNELLM_MODEL_DIR` – the model folder;
 //! - `ATTUNELLM_REF` – the reference file;
 //! - `ATTUNELLM_DEVICE` – `cpu` or `cuda` (default `cuda`);
-//! - `ATTUNELLM_PRECISION` – `f32` (default), `f16` or `auto`.
+//! - `ATTUNELLM_PRECISION` – `f32` (default), `f16`, `int8` (int8 weights,
+//!   f16 cache) or `auto`.
 //!
 //! With f32 every token must match transformers', all prompts served at
 //! once. With f16 the model reads transformers' own sequences one token at a
@@ -44,12 +45,10 @@ fn the_model_matches_its_reference() {
         .unwrap_or_else(|| "cuda".to_string())
         .parse()
         .unwrap();
-    let precision = match env("ATTUNELLM_PRECISION").as_deref().unwrap_or("f32") {
-        "f32" => PrecisionChoice::Fixed(Precision::all(Dtype::F32)),
-        "f16" => PrecisionChoice::Fixed(Precision::all(Dtype::F16)),
-        "auto" => PrecisionChoice::Auto,
-        other => panic!("ATTUNELLM_PRECISION {other}: use f32, f16 or auto"),
-    };
+    let precision: PrecisionChoice = env("ATTUNELLM_PRECISION")
+        .unwrap_or_else(|| "f32".to_string())
+        .parse()
+        .unwrap();
     let items = reference["items"].as_array().unwrap();
     let new = reference["max_new_tokens"].as_u64().unwrap() as usize;
     let limits = Limits {
@@ -59,7 +58,9 @@ fn the_model_matches_its_reference() {
         ..Limits::default()
     };
     let mut engine = Engine::open(&dir, limits, device).unwrap();
-    let exact = engine.precision() == Precision::all(Dtype::F32);
+    // Exact only against a float32 reference.
+    let exact = engine.precision() == Precision::all(Dtype::F32)
+        && reference["dtype"].as_str().unwrap_or("float32") == "float32";
     println!("{}: {}", reference["model"], engine.description());
 
     // The tokenizer first: the same prompt ids as transformers.

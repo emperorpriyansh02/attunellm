@@ -30,6 +30,7 @@ use attunellm_core::DeltaNet;
 use serde::Deserialize;
 
 use crate::error::ModelError;
+use crate::matrix::CheckpointQuant;
 
 /// Which variant of the Llama layout a model uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,8 @@ pub enum LayerKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LlamaConfig {
     pub architecture: Architecture,
+    /// How the checkpoint stores its weight matrices.
+    pub quant: CheckpointQuant,
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -175,6 +178,8 @@ impl LlamaConfig {
     pub fn from_json(text: &str) -> Result<Self, ModelError> {
         let config = |e: serde_json::Error| ModelError::Config(e.to_string());
         let mut json: serde_json::Value = serde_json::from_str(text).map_err(config)?;
+        // How the checkpoint stores its matrices sits at the top.
+        let quant = CheckpointQuant::from_config(&json)?;
         // A model with a vision tower keeps its text model's numbers apart.
         let tie_on_top = json["tie_word_embeddings"].as_bool();
         if let Some(text_config) = json.get_mut("text_config").map(serde_json::Value::take) {
@@ -387,6 +392,7 @@ impl LlamaConfig {
         };
         Ok(Self {
             architecture,
+            quant,
             attention_bias,
             qk_norm: matches!(
                 architecture,

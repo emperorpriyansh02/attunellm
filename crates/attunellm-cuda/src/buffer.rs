@@ -1,33 +1,128 @@
-//! Device memory: `CudaBuffer` for values stored as `f32` or `f16`, and
-//! `CudaIndices` for `u32` indices, each freed when dropped.
+//! Device memory: `CudaBuffer` for values stored as `f32` or `f16`, or a
+//! quantized matrix's codes, scales and zeros, and `CudaIndices` for `u32`
+//! indices, each freed when dropped.
 
 use std::ffi::c_void;
 
-use attunellm_core::{BackendError, DeviceBuffer, DeviceIndices, Dtype};
+use attunellm_core::{BackendError, DeviceBuffer, DeviceIndices, Dtype, QuantCode, QuantMatrix};
 
-use crate::ffi::{atl_alloc_bytes, atl_alloc_indices, atl_free, atl_free_indices, check};
+use crate::ffi::{
+    atl_alloc_bytes, atl_alloc_indices, atl_free, atl_free_indices, atl_upload_bytes, check,
+};
 
-/// Owns `len` values of device memory, stored as `dtype`. It is not `Send`:
-/// the engine uses the GPU from one thread.
+/// Where a quantized matrix's parts sit in its buffer: the codes first,
+/// then the scales (f16, or f32 for fp8) and the zeros, each from a 16-byte
+/// boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QuantLayout {
+    pub code: QuantCode,
+    pub group: usize,
+    pub block_rows: usize,
+    pub scales_at: usize,
+    pub zeros_at: Option<usize>,
+}
+
+/// Owns `len` values of device memory, stored as `dtype` (`I8`: a quantized
+/// matrix, as `quant` lays it out). It is not `Send`: the engine uses the
+/// GPU from one thread.
 pub struct CudaBuffer {
     ptr: *mut c_void,
     len: usize,
     dtype: Dtype,
+    bytes: usize,
+    quant: Option<QuantLayout>,
 }
 
 impl CudaBuffer {
-    /// `len` zeros on the GPU, stored as `dtype`.
+    /// `len` zeros on the GPU, stored as `dtype` (`f32` or `f16`: a
+    /// quantized buffer is made from its matrix, by `upload_quant`).
     pub(crate) fn alloc(len: usize, dtype: Dtype) -> Result<Self, BackendError> {
+        if dtype == Dtype::I8 {
+            return Err(BackendError::Shape {
+                op: "alloc",
+                detail: "an int8 buffer is made from values, not zeros".to_string(),
+            });
+        }
         let bytes = len
             .checked_mul(dtype.bytes())
             .ok_or_else(|| BackendError::Shape {
                 op: "alloc",
                 detail: format!("{len} values overflow"),
             })?;
+        Self::alloc_bytes(len, dtype, bytes, None)
+    }
+
+    fn alloc_bytes(
+        len: usize,
+        dtype: Dtype,
+        bytes: usize,
+        quant: Option<QuantLayout>,
+    ) -> Result<Self, BackendError> {
         let mut ptr = std::ptr::null_mut();
         // SAFETY: atl_alloc_bytes writes one device pointer through `&mut ptr`.
         check(unsafe { atl_alloc_bytes(&mut ptr, bytes) })?;
-        Ok(Self { ptr, len, dtype })
+        Ok(Self {
+            ptr,
+            len,
+            dtype,
+            bytes,
+            quant,
+        })
+    }
+
+    /// `m` on the GPU as it is: codes, scales and zeros.
+    pub(crate) fn upload_quant(m: &QuantMatrix) -> Result<Self, BackendError> {
+        let pad = |b: &mut Vec<u8>| b.resize(b.len().div_ceil(16) * 16, 0);
+        let mut bytes = Vec::with_capacity(m.codes.len() + 4 * m.scales.len() + m.zeros.len() + 48);
+        bytes.extend(&m.codes);
+        pad(&mut bytes);
+        let scales_at = bytes.len();
+        if m.code == QuantCode::F8E4M3 {
+            bytes.extend(m.scales.iter().flat_map(|s| s.to_le_bytes()));
+        } else {
+            bytes.extend(
+                m.scales
+                    .iter()
+                    .flat_map(|&s| attunellm_core::f32_to_f16(s).to_le_bytes()),
+            );
+        }
+        let zeros_at = if m.code.has_zeros() {
+            pad(&mut bytes);
+            let at = bytes.len();
+            bytes.extend(&m.zeros);
+            Some(at)
+        } else {
+            None
+        };
+        pad(&mut bytes);
+        let layout = QuantLayout {
+            code: m.code,
+            group: m.group,
+            block_rows: m.block_rows,
+            scales_at,
+            zeros_at,
+        };
+        let buf = Self::alloc_bytes(m.len(), Dtype::I8, bytes.len(), Some(layout))?;
+        // SAFETY: `buf` holds bytes.len() bytes.
+        check(unsafe { atl_upload_bytes(buf.ptr, bytes.as_ptr().cast(), bytes.len()) })?;
+        Ok(buf)
+    }
+
+    /// How a quantized buffer is laid out (`None` for `f32` and `f16`).
+    pub(crate) fn quant(&self) -> Option<QuantLayout> {
+        self.quant
+    }
+
+    /// Bytes of device memory the buffer holds.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The device address `offset` bytes in.
+    pub(crate) fn raw_at(&self, offset: usize) -> *const c_void {
+        debug_assert!(offset <= self.bytes);
+        // SAFETY: within the allocation (offsets come from its layout).
+        unsafe { self.ptr.cast::<u8>().add(offset).cast() }
     }
 
     /// The device address of an `f32` buffer, for kernels that read floats.

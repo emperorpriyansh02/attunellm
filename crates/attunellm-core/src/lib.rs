@@ -15,6 +15,7 @@ pub mod kv;
 pub mod live;
 pub mod precision;
 pub mod prefix;
+pub mod quant;
 pub mod sampling;
 pub mod scheduler;
 pub mod serve;
@@ -37,6 +38,7 @@ pub use kv::{PagePool, PageSource, SeqPages};
 pub use live::{Command, LiveIo, serve_live};
 pub use precision::{MIN_AGREEMENT, PrecisionCheck, compare_logits, logits_along};
 pub use prefix::{CacheStats, PrefixCache};
+pub use quant::{I8_GROUP, QuantCode, QuantMatrix, f8e4m3_to_f32, round_to_i8};
 pub use sampling::{Rng, Sampler, SamplingParams, cut_loop, loop_length};
 pub use scheduler::{Event, LPM_WINDOW, Policy, Request, Scheduler, SchedulerConfig};
 pub use serve::{

@@ -11,16 +11,22 @@ pub enum Dtype {
     /// 16-bit IEEE half float: half the memory and the bandwidth, about 3
     /// significant decimal digits.
     F16,
+    /// Quantized weight matrices (`QuantMatrix`): for `Precision`, int8 made
+    /// at load (an f16 scale for every 128 values, a quarter of f32's memory
+    /// and bandwidth); a buffer of a checkpoint's AWQ, GPTQ or FP8 matrix
+    /// reports it too. Matrices only, never the KV cache.
+    I8,
 }
 
 impl Dtype {
-    pub const ALL: [Dtype; 2] = [Dtype::F32, Dtype::F16];
+    pub const ALL: [Dtype; 3] = [Dtype::F32, Dtype::F16, Dtype::I8];
 
-    /// Bytes per value.
+    /// Bytes per value (for `I8`, its codes' at most, without scales).
     pub fn bytes(self) -> usize {
         match self {
             Dtype::F32 => 4,
             Dtype::F16 => 2,
+            Dtype::I8 => 1,
         }
     }
 
@@ -28,6 +34,7 @@ impl Dtype {
         match self {
             Dtype::F32 => "f32",
             Dtype::F16 => "f16",
+            Dtype::I8 => "int8",
         }
     }
 
@@ -37,8 +44,8 @@ impl Dtype {
 }
 
 /// How a model stores its numbers on the device. Everything is computed in
-/// `f32`; only storage changes. Norm weights and the embedding table stay
-/// `f32` whatever this says: they are small and read a row at a time.
+/// `f32`; only storage changes. Norm weights stay `f32` whatever this says:
+/// they are small. `I8` is for weights only; its cache is `f16`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Precision {
     /// The weight matrices (projections, feed-forward, output layer).
@@ -56,9 +63,21 @@ impl Precision {
         }
     }
 
-    /// `f32`, or `f16` when weights and cache are both half, or e.g.
-    /// `w:f16 kv:f32` when they differ.
+    /// int8 weights and an f16 KV cache.
+    pub fn int8() -> Self {
+        Self {
+            weights: Dtype::I8,
+            kv_cache: Dtype::F16,
+        }
+    }
+
+    /// `f32`, or `f16` when weights and cache are both half, `int8` for
+    /// int8 weights with an f16 cache, or e.g. `w:f16 kv:f32` when they
+    /// differ otherwise.
     pub fn name(self) -> String {
+        if self == Self::int8() {
+            return "int8".to_string();
+        }
         if self.weights == self.kv_cache {
             self.weights.name().to_string()
         } else {
@@ -201,6 +220,8 @@ mod tests {
     fn dtypes_have_sizes_and_names() {
         assert_eq!((Dtype::F32.bytes(), Dtype::F16.bytes()), (4, 2));
         assert_eq!(Dtype::from_name("f16"), Some(Dtype::F16));
+        assert_eq!(Dtype::from_name("int8"), Some(Dtype::I8));
         assert_eq!(Dtype::from_name("bf16"), None);
+        assert_eq!(Precision::int8().name(), "int8");
     }
 }

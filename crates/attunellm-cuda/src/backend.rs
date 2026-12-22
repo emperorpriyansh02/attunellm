@@ -17,7 +17,8 @@ use attunellm_core::backend::{
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, PagedAttention, QkvLayout, QkvPrep, RelPosAttention, SPAN, f32_to_f16,
+    DeviceIndices, Dtype, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix,
+    RelPosAttention, SPAN, f32_to_f16,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
@@ -186,6 +187,12 @@ fn caches_are(
             ),
         });
     }
+    if dtype == Dtype::I8 {
+        return Err(BackendError::Shape {
+            op,
+            detail: "an int8 KV cache: int8 is for weights only".to_string(),
+        });
+    }
     Ok((dtype == Dtype::F16) as i32)
 }
 
@@ -214,7 +221,23 @@ impl Backend for CudaBackend {
     }
 
     fn dtypes(&self) -> Vec<Dtype> {
-        vec![Dtype::F32, Dtype::F16]
+        vec![Dtype::F32, Dtype::F16, Dtype::I8]
+    }
+
+    fn quant_codes(&self) -> Vec<QuantCode> {
+        vec![QuantCode::I8]
+    }
+
+    fn upload_quant(&self, m: &QuantMatrix, fallback: Dtype) -> Result<CudaBuffer, BackendError> {
+        m.validate().map_err(|detail| BackendError::Shape {
+            op: "upload_quant",
+            detail,
+        })?;
+        if self.quant_codes().contains(&m.code) {
+            CudaBuffer::upload_quant(m)
+        } else {
+            self.upload_as(&m.dequantize(), fallback)
+        }
     }
 
     fn alloc_as(&self, len: usize, dtype: Dtype) -> Result<CudaBuffer, BackendError> {
@@ -224,6 +247,10 @@ impl Backend for CudaBackend {
     fn upload_as(&self, data: &[f32], dtype: Dtype) -> Result<CudaBuffer, BackendError> {
         if dtype == Dtype::F32 {
             return self.upload(data);
+        }
+        if dtype == Dtype::I8 {
+            // Groups along the flat array: the matrix's shape is not needed.
+            return CudaBuffer::upload_quant(&QuantMatrix::int8(data, 1, data.len()));
         }
         let halves: Vec<u16> = data.iter().map(|&x| f32_to_f16(x)).collect();
         let mut buf = CudaBuffer::alloc(data.len(), Dtype::F16)?;
@@ -338,19 +365,40 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
         check_gather(table.len(), row_len, ids.count(), ids.limit(), out.len())?;
-        f32s("gather_rows", &[table, out])?;
+        f32s("gather_rows", &[out])?;
         let op = "gather_rows";
         let (len, rows) = (int(op, row_len)?, int(op, ids.count())?);
         int(op, ids.count() * row_len)?; // the kernel's value count fits an int
+        let half = match table.dtype() {
+            Dtype::F32 => false,
+            Dtype::F16 => true,
+            Dtype::I8 => f32s(op, &[table]).map(|_| false)?,
+        };
         // SAFETY: every id is below the table's row count and `out` holds one
-        // row per id (checked above).
+        // row per id (checked above); the kernel reads the table's dtype.
         self.timed(
             "gather rows",
             [ids.count(), row_len, 0],
             ids.count() * row_len * 8,
             || {
                 check(unsafe {
-                    ffi::atl_gather_rows(table.as_ptr(), len, ids.as_ptr(), rows, out.as_mut_ptr())
+                    if half {
+                        ffi::atl_gather_rows_h(
+                            table.raw(),
+                            len,
+                            ids.as_ptr(),
+                            rows,
+                            out.as_mut_ptr(),
+                        )
+                    } else {
+                        ffi::atl_gather_rows(
+                            table.as_ptr(),
+                            len,
+                            ids.as_ptr(),
+                            rows,
+                            out.as_mut_ptr(),
+                        )
+                    }
                 })
             },
         )
@@ -424,7 +472,7 @@ impl Backend for CudaBackend {
         f32s(op, &[x, out])?;
         let (r, c, o) = (int(op, rows)?, int(op, cols)?, int(op, outs)?);
         // Weights once, activations in and out: what the profile divides by.
-        let bytes = outs * cols * w.dtype().bytes() + rows * (cols + outs) * 4;
+        let bytes = w.bytes() + rows * (cols + outs) * 4;
         let shape = [rows, outs, cols];
         match w.dtype() {
             // SAFETY: `w` holds outs × cols floats, `x` rows × cols and `out`
@@ -438,6 +486,46 @@ impl Backend for CudaBackend {
                 self.timed("matmul f16", shape, bytes, || {
                     check(unsafe {
                         ffi::atl_matmul_w16(w.raw(), x.as_ptr(), out.as_mut_ptr(), r, c, o)
+                    })
+                })
+            }
+            Dtype::I8 => {
+                int(op, rows * cols)?; // the activations it rounds to half
+                let q = w.quant().ok_or_else(|| BackendError::Shape {
+                    op,
+                    detail: "an int8 buffer without its layout".to_string(),
+                })?;
+                let (group, block_rows) = (int(op, q.group)?, int(op, q.block_rows)?);
+                let zeros = q.zeros_at.map_or(std::ptr::null(), |at| w.raw_at(at));
+                let (code, label) = match q.code {
+                    QuantCode::I8 => (0, "matmul int8"),
+                    QuantCode::U4 => (1, "matmul uint4"),
+                    QuantCode::U8 => (2, "matmul uint8"),
+                    QuantCode::F8E4M3 => (3, "matmul fp8"),
+                    QuantCode::Blocks(_) => {
+                        return Err(BackendError::Shape {
+                            op,
+                            detail: format!("{} blocks are not read here", q.code.name()),
+                        });
+                    }
+                };
+                // SAFETY: as above, with `w` holding the outs × cols codes,
+                // then their scales and zeros where its layout says.
+                self.timed(label, shape, bytes, || {
+                    check(unsafe {
+                        ffi::atl_matmul_q(
+                            code,
+                            w.raw(),
+                            w.raw_at(q.scales_at),
+                            zeros,
+                            group,
+                            block_rows,
+                            x.as_ptr(),
+                            out.as_mut_ptr(),
+                            r,
+                            c,
+                            o,
+                        )
                     })
                 })
             }
