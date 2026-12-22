@@ -625,7 +625,7 @@ impl Backend for CudaBackend {
         let op = "rope_write_kv";
         let half = caches_are(op, cache_dtype, k_cache, v_cache)?;
         f32s(op, &[qkv, q])?;
-        let extras: Vec<&CudaBuffer> = [prep.bias, prep.q_norm, prep.k_norm]
+        let extras: Vec<&CudaBuffer> = [prep.bias, prep.q_norm, prep.k_norm, prep.inv_freq]
             .into_iter()
             .flatten()
             .collect();
@@ -634,6 +634,7 @@ impl Backend for CudaBackend {
             prep.bias.map(|b| b.len()),
             prep.q_norm.map(|b| b.len()),
             prep.k_norm.map(|b| b.len()),
+            prep.inv_freq.map(|b| b.len()),
         );
         let len_prep = QkvPrep {
             bias: lens.0.as_ref(),
@@ -641,6 +642,9 @@ impl Backend for CudaBackend {
             k_norm: lens.2.as_ref(),
             norm_eps: prep.norm_eps,
             rotary_dim: prep.rotary_dim,
+            inv_freq: lens.3.as_ref(),
+            rope_scale: prep.rope_scale,
+            query_scale: prep.query_scale,
         };
         let rows = slots.count();
         check_rope_write_kv(
@@ -673,6 +677,9 @@ impl Backend for CudaBackend {
         }
         let ptr = |b: Option<&CudaBuffer>| b.map_or(std::ptr::null(), |b| b.as_ptr());
         let (bias, q_norm, k_norm) = (ptr(prep.bias), ptr(prep.q_norm), ptr(prep.k_norm));
+        let inv_freq = ptr(prep.inv_freq);
+        // No query scale is beta 0 (the kernel's 1).
+        let (q_beta, q_original) = prep.query_scale.unwrap_or((0.0, 1.0));
         let r = int(op, rows)?;
         let rotary = int(op, prep.rotary(layout.head_dim))?;
         let bytes = rows
@@ -692,6 +699,10 @@ impl Backend for CudaBackend {
                     dim,
                     positions.as_ptr(),
                     theta,
+                    inv_freq,
+                    prep.rope_scale,
+                    q_beta,
+                    q_original,
                     rotary,
                     slots.as_ptr(),
                     r,

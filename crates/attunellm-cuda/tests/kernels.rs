@@ -1035,13 +1035,18 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
     // Qwen2 shapes (bias, head of 64) and Qwen3 shapes (QK-norm, heads of 128
     // and of 64), each with and without the norm where the head allows; and
     // Qwen3.5's, rotary over a quarter of the head (0: the whole head).
-    for (heads, kv_heads, head_dim, bias, norm, rotary) in [
-        (14, 2, 64, true, false, 0),
-        (16, 8, 128, false, true, 0),
-        (4, 2, 64, true, true, 0),
-        (3, 1, 32, false, true, 0),
-        (8, 2, 256, false, true, 64),
-        (4, 2, 32, false, true, 8),
+    // Then Ministral 3's: YaRN's table of frequencies, its scale on cos and
+    // sin, and Llama 4's query scale (an original length of 16, so that the
+    // positions 31 and 1000 are scaled), without and with QK-norm.
+    for (heads, kv_heads, head_dim, bias, norm, rotary, yarn) in [
+        (14, 2, 64, true, false, 0, false),
+        (16, 8, 128, false, true, 0, false),
+        (4, 2, 64, true, true, 0, false),
+        (3, 1, 32, false, true, 0, false),
+        (8, 2, 256, false, true, 64, false),
+        (4, 2, 32, false, true, 8, false),
+        (32, 8, 128, false, false, 0, true),
+        (4, 2, 64, false, true, 0, true),
     ] {
         let l = QkvLayout {
             n_heads: heads,
@@ -1057,12 +1062,24 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
         let (gs, cs) = indices(&g, &slots, 8);
         let cache = 8 * l.kv_dim();
         let (gb, gqn, gkn) = (up(&g, &b), up(&g, &qn), up(&g, &kn));
+        let freqs: Vec<f32> = (0..head_dim / 2)
+            .map(|i| 1.0 / (1.0 + i as f32 * 37.0))
+            .collect();
+        let gfreqs = up(&g, &freqs);
+        let (scale, query_scale) = if yarn {
+            (1.25, Some((0.1, 16.0)))
+        } else {
+            (1.0, None)
+        };
         let gprep = QkvPrep {
             bias: bias.then_some(&gb),
             q_norm: norm.then_some(&gqn),
             k_norm: norm.then_some(&gkn),
             norm_eps: 1e-6,
             rotary_dim: rotary,
+            inv_freq: yarn.then_some(&gfreqs),
+            rope_scale: scale,
+            query_scale,
         };
         let cprep = QkvPrep {
             bias: bias.then_some(&b),
@@ -1070,6 +1087,9 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
             k_norm: norm.then_some(&kn),
             norm_eps: 1e-6,
             rotary_dim: rotary,
+            inv_freq: yarn.then_some(&freqs),
+            rope_scale: scale,
+            query_scale,
         };
         let mut gq = g.alloc(rows * l.q_dim()).unwrap();
         let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
@@ -1102,7 +1122,7 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
         )
         .unwrap();
         let what = format!(
-            "{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}, rotary {rotary}"
+            "{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}, rotary {rotary}, yarn {yarn}"
         );
         assert_close(
             &format!("{what}: q"),

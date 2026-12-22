@@ -742,6 +742,7 @@ impl<B: Backend> Encoder<B> {
                 k_norm: None,
                 norm_eps: 0.0,
                 rotary_dim,
+                ..QkvPrep::none()
             };
             b.rope_write_kv(
                 &self.qkv,

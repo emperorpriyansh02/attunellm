@@ -2,6 +2,7 @@
 //! template Hugging Face ships in `chat_template.jinja` or in
 //! `tokenizer_config.json`, rendered as transformers renders it (messages,
 //! `add_generation_prompt`, `bos_token`, `eos_token`, `raise_exception`,
+//! `strftime_now` (today's date, UTC, as Ministral 3's template asks),
 //! Python string methods such as `.strip()`, `{% break %}` and
 //! `{% continue %}`, and its whitespace rules: trim_blocks and
 //! lstrip_blocks). A model without a template
@@ -16,6 +17,83 @@ use std::path::Path;
 
 use minijinja::{Environment, Error, ErrorKind, context};
 use serde::Serialize;
+
+/// `format` for the UTC time `secs` after the epoch, as Python's strftime
+/// writes it for the codes chat templates use: %Y %y %m %d %e %H %M %S %b
+/// %B %a %A %j %%.
+fn strftime(format: &str, secs: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let before = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][(month - 1) as usize];
+    let yday = before + day + i64::from(leap && month > 2);
+    // 1970-01-01 was a Thursday.
+    let weekday = (days + 3).rem_euclid(7) as usize;
+    let (h, m, s) = (rem / 3600, rem % 3600 / 60, rem % 60);
+    let mut out = String::new();
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&year.to_string()),
+            Some('y') => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            Some('m') => out.push_str(&format!("{month:02}")),
+            Some('d') => out.push_str(&format!("{day:02}")),
+            Some('e') => out.push_str(&format!("{day:>2}")),
+            Some('H') => out.push_str(&format!("{h:02}")),
+            Some('M') => out.push_str(&format!("{m:02}")),
+            Some('S') => out.push_str(&format!("{s:02}")),
+            Some('b') => out.push_str(&MONTHS[(month - 1) as usize][..3]),
+            Some('B') => out.push_str(MONTHS[(month - 1) as usize]),
+            Some('a') => out.push_str(&DAYS[weekday][..3]),
+            Some('A') => out.push_str(DAYS[weekday]),
+            Some('j') => out.push_str(&format!("{yday:03}")),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
 
 /// The template a model gets when it ships none: ChatML.
 pub const CHATML: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n\
@@ -52,6 +130,12 @@ impl ChatTemplate {
                 Err(Error::new(ErrorKind::InvalidOperation, message))
             },
         );
+        env.add_function("strftime_now", |format: String| -> String {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            strftime(&format, secs)
+        });
         env.add_template_owned("chat", plain_generation_tags(template))
             .map_err(|e| format!("the chat template does not parse: {e}"))?;
         Ok(Self {
@@ -160,6 +244,23 @@ fn plain_generation_tags(template: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strftime_writes_dates_as_python_does() {
+        // 2026-12-23 14:05:09 UTC, a Wednesday; 2024-03-01, after a leap day
+        // (the values Python gives).
+        let t = 1_798_034_709;
+        assert_eq!(strftime("%Y-%m-%d %H:%M:%S", t), "2026-12-23 14:05:09");
+        assert_eq!(
+            strftime("%d %b %Y, %A %j %%", t),
+            "23 Dec 2026, Wednesday 357 %"
+        );
+        assert_eq!(
+            strftime("%Y-%m-%d %a %j", 1_709_251_200),
+            "2024-03-01 Fri 061"
+        );
+        assert_eq!(strftime("%B %e", 0), "January  1");
+    }
 
     /// The template's output as transformers renders it (its
     /// render_jinja_template, with its generation tags).

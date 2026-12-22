@@ -10,4 +10,12 @@ pub struct TokenizerError(pub String);
 pub trait TextTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError>;
     fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError>;
+
+    /// The ids of a prompt a chat template wrote, which holds its own
+    /// special tokens (Mistral's `<s>`): none added, as transformers'
+    /// `apply_chat_template` and vLLM's chat completions tokenize. The same
+    /// as `encode` for a tokenizer that adds none.
+    fn encode_rendered(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        self.encode(text)
+    }
 }

@@ -1275,6 +1275,7 @@ impl<B: Backend> Whisper<B> {
                 k_norm: None,
                 norm_eps: 0.0,
                 rotary_dim: 0,
+                ..QkvPrep::none()
             };
             let (k_cache, v_cache) = self.cache.layer_mut(l);
             b.rope_write_kv(

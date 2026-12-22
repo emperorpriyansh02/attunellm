@@ -10,6 +10,9 @@
 //! | `qwen2` | Qwen1.5, Qwen2, Qwen2.5 (and Coder, Math) | biases on q, k and v |
 //! | `qwen3` | Qwen3 (and 2507) | RMSNorm on each query and key head (QK-norm); `head_dim` set apart from `hidden_size / heads` |
 //! | `qwen3_5` | Qwen3.5 (its text model) | three of every four layers are Gated DeltaNet (linear attention with a recurrent state); the others are QK-normed attention with an output gate and rotary over a quarter of each head; every RMSNorm but the DeltaNet's scales by `1 + w` |
+//! | `mistral` | Mistral 7B v0.1 to v0.3, Ministral 8B 2410 | `sliding_window`, when set, on every layer (as transformers' Mistral) |
+//! | `ministral` | Ministral (transformers' own class) | sliding window on the layers `layer_types` names |
+//! | `ministral3` | Ministral 3 (the text model of `mistral3`) | YaRN RoPE (inverse frequencies blended between theta's and theta's interpolated by `factor`); queries scaled by `1 + β·ln(1 + ⌊pos / original⌋)` (Llama 4's attention temperature) |
 //! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer) | embeddings scaled by √hidden; QK-norm; a norm after attention and after the feed-forward as well as before each; GELU (tanh) gates the feed-forward; five of every six layers attend within a sliding window with their own RoPE theta; every RMSNorm scales by `1 + w` |
 //!
 //! Sliding-window attention is not in the kernels yet, so a model with
@@ -40,6 +43,8 @@ pub enum Architecture {
     Qwen3,
     Qwen35,
     Gemma3,
+    Mistral,
+    Ministral3,
 }
 
 impl Architecture {
@@ -50,6 +55,8 @@ impl Architecture {
             Architecture::Qwen3 => "qwen3",
             Architecture::Qwen35 => "qwen3_5",
             Architecture::Gemma3 => "gemma3",
+            Architecture::Mistral => "mistral",
+            Architecture::Ministral3 => "ministral3",
         }
     }
 }
@@ -61,6 +68,64 @@ pub enum MlpActivation {
     Silu,
     /// GeGLU: `gelu_tanh(gate) · up` (Gemma).
     GeluTanh,
+}
+
+/// YaRN's RoPE (Ministral 3): each pair's inverse frequency blends theta's
+/// (extrapolation) with theta's divided by `factor` (interpolation) along a
+/// ramp between the dimensions that turn `beta_fast` and `beta_slow` times
+/// in `original_max` positions; cos and sin are multiplied by
+/// `attention_factor`. As transformers' `_compute_yarn_parameters`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Yarn {
+    pub factor: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub original_max: usize,
+    pub attention_factor: f32,
+    pub truncate: bool,
+}
+
+impl Yarn {
+    /// The inverse frequencies of the `rotary / 2` pairs.
+    pub fn inv_freq(&self, theta: f32, rotary: usize) -> Vec<f32> {
+        let dim = rotary;
+        let correction = |rotations: f64| {
+            (dim as f64
+                * (self.original_max as f64 / (rotations * 2.0 * std::f64::consts::PI)).ln())
+                / (2.0 * f64::from(theta).ln())
+        };
+        let (mut low, mut high) = (
+            correction(f64::from(self.beta_fast)),
+            correction(f64::from(self.beta_slow)),
+        );
+        if self.truncate {
+            low = low.floor();
+            high = high.ceil();
+        }
+        let (low, mut high) = (low.max(0.0) as f32, high.min(dim as f64 - 1.0) as f32);
+        if low == high {
+            high += 0.001;
+        }
+        (0..dim / 2)
+            .map(|i| {
+                let pos_freq = theta.powf((2 * i) as f32 / dim as f32);
+                let extrapolation = 1.0 / pos_freq;
+                let interpolation = 1.0 / (self.factor * pos_freq);
+                let ramp = ((i as f32 - low) / (high - low)).clamp(0.0, 1.0);
+                let keep = 1.0 - ramp;
+                interpolation * (1.0 - keep) + extrapolation * keep
+            })
+            .collect()
+    }
+}
+
+/// YaRN's `mscale`: `0.1 · m · ln(scale) + 1`, 1 for a scale up to 1.
+fn yarn_mscale(scale: f32, m: f32) -> f32 {
+    if scale <= 1.0 {
+        1.0
+    } else {
+        0.1 * m * scale.ln() + 1.0
+    }
 }
 
 /// What mixes tokens in a layer.
@@ -121,6 +186,11 @@ pub struct LlamaConfig {
     /// each joins the residual (Gemma's post-attention and post-feedforward
     /// norms), beside the usual ones before them.
     pub sandwich_norms: bool,
+    /// YaRN's RoPE, when the model uses it (Ministral 3).
+    pub yarn: Option<Yarn>,
+    /// Queries scaled by `1 + beta · ln(1 + ⌊pos / original⌋)` (Ministral
+    /// 3): `(beta, original)`.
+    pub query_scale: Option<(f32, f32)>,
 }
 
 /// The JSON file as written, before checks. Unknown keys are ignored.
@@ -171,9 +241,55 @@ struct RawConfig {
 
 #[derive(Deserialize)]
 struct RopeParameters {
-    rope_theta: f32,
+    rope_theta: Option<f32>,
     rope_type: Option<String>,
+    /// transformers 4's name for rope_type.
+    #[serde(rename = "type")]
+    kind: Option<String>,
     partial_rotary_factor: Option<f32>,
+    factor: Option<f32>,
+    beta_fast: Option<f32>,
+    beta_slow: Option<f32>,
+    original_max_position_embeddings: Option<usize>,
+    attention_factor: Option<f32>,
+    mscale: Option<f32>,
+    mscale_all_dim: Option<f32>,
+    truncate: Option<bool>,
+    llama_4_scaling_beta: Option<f32>,
+}
+
+impl RopeParameters {
+    fn rope_type(&self) -> &str {
+        self.rope_type
+            .as_deref()
+            .or(self.kind.as_deref())
+            .unwrap_or("default")
+    }
+
+    /// YaRN's settings, as transformers fills them in.
+    fn yarn(&self, max_position_embeddings: usize) -> Result<Yarn, ModelError> {
+        let original = self.original_max_position_embeddings.ok_or_else(|| {
+            ModelError::Config("YaRN without original_max_position_embeddings".to_string())
+        })?;
+        let factor = self
+            .factor
+            .unwrap_or(max_position_embeddings as f32 / original as f32);
+        let attention_factor = match (self.attention_factor, self.mscale, self.mscale_all_dim) {
+            (Some(a), _, _) => a,
+            (None, Some(m), Some(all)) if m != 0.0 && all != 0.0 => {
+                yarn_mscale(factor, m) / yarn_mscale(factor, all)
+            }
+            _ => yarn_mscale(factor, 1.0),
+        };
+        Ok(Yarn {
+            factor,
+            beta_fast: self.beta_fast.filter(|&b| b != 0.0).unwrap_or(32.0),
+            beta_slow: self.beta_slow.filter(|&b| b != 0.0).unwrap_or(1.0),
+            original_max: original,
+            attention_factor,
+            truncate: self.truncate.unwrap_or(true),
+        })
+    }
 }
 
 impl LlamaConfig {
@@ -198,6 +314,8 @@ impl LlamaConfig {
             "qwen3" => Architecture::Qwen3,
             "qwen3_5" | "qwen3_5_text" => Architecture::Qwen35,
             "gemma3_text" => Architecture::Gemma3,
+            "mistral" | "ministral" => Architecture::Mistral,
+            "ministral3" => Architecture::Ministral3,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
             }
@@ -234,7 +352,13 @@ impl LlamaConfig {
             return Err(ModelError::Unsupported("feed-forward biases".to_string()));
         }
         let hybrid = architecture == Architecture::Qwen35;
-        let mut sliding_layers = vec![false; raw.num_hidden_layers];
+        // transformers' Mistral and Ministral 3 put `sliding_window`, when
+        // set, on every layer whatever `layer_types` says (Ministral 8B
+        // 2410's config has both); its Ministral class follows the types.
+        let window_everywhere = (raw.model_type == "mistral" || raw.model_type == "ministral3")
+            && raw.sliding_window.is_some();
+        let per_type_windows = gemma || raw.model_type == "ministral";
+        let mut sliding_layers = vec![window_everywhere; raw.num_hidden_layers];
         // As transformers fills them in for a Gemma 3 config without them.
         let derived: Vec<String>;
         let layer_types = match (&raw.layer_types, gemma) {
@@ -257,6 +381,7 @@ impl LlamaConfig {
             }
             (types, _) => types.as_ref(),
         };
+        let layer_types = if window_everywhere { None } else { layer_types };
         let layer_kinds = match layer_types {
             None => vec![LayerKind::Attention; raw.num_hidden_layers],
             Some(types) => types
@@ -265,7 +390,7 @@ impl LlamaConfig {
                 .map(|(i, t)| match t.as_str() {
                     "full_attention" => Ok(LayerKind::Attention),
                     "linear_attention" if hybrid => Ok(LayerKind::Linear),
-                    "sliding_attention" if gemma => {
+                    "sliding_attention" if per_type_windows => {
                         if let Some(s) = sliding_layers.get_mut(i) {
                             *s = true;
                         }
@@ -297,30 +422,51 @@ impl LlamaConfig {
                 "sliding-window attention".to_string(),
             ));
         }
-        if raw.rope_scaling.as_ref().is_some_and(|v| !v.is_null()) {
-            return Err(ModelError::Unsupported("RoPE scaling".to_string()));
+        // transformers 4 keeps scaling apart (`rope_scaling`) from theta at
+        // the top; transformers 5 nests both in `rope_parameters`.
+        let mut rope_parameters = raw.rope_parameters.clone();
+        if let Some(scaling) = raw.rope_scaling.as_ref().filter(|v| !v.is_null()) {
+            if rope_parameters.is_some() {
+                return Err(ModelError::Config(
+                    "both rope_scaling and rope_parameters".to_string(),
+                ));
+            }
+            let mut merged = scaling.clone();
+            if let Some(theta) = raw.rope_theta {
+                merged["rope_theta"] = theta.into();
+            }
+            rope_parameters = Some(merged);
         }
         let rope = |v: &serde_json::Value| -> Result<RopeParameters, ModelError> {
             let p: RopeParameters = serde_json::from_value(v.clone()).map_err(config)?;
-            if p.rope_type.as_deref().is_some_and(|t| t != "default") {
-                return Err(ModelError::Unsupported(format!(
-                    "RoPE type `{:?}`",
-                    p.rope_type
-                )));
+            match p.rope_type() {
+                "default" | "yarn" => Ok(p),
+                other => Err(ModelError::Unsupported(format!("RoPE type `{other}`"))),
             }
-            Ok(p)
         };
+        let theta_of = |p: &RopeParameters| {
+            p.rope_theta
+                .or(raw.rope_theta)
+                .ok_or_else(|| ModelError::Config("rope_parameters without rope_theta".to_string()))
+        };
+        let mut yarn = None;
+        let mut query_scale = None;
         // transformers 5 nests RoPE per layer type when the types differ
         // (Gemma 3); the sliding layers' theta is its own.
-        let (rope_theta, rotary_factor, rope_theta_local) = match &raw.rope_parameters {
+        let (rope_theta, rotary_factor, rope_theta_local) = match &rope_parameters {
             Some(v) if v.get("full_attention").is_some() => {
                 let full = rope(&v["full_attention"])?;
                 let local = match v.get("sliding_attention") {
-                    Some(l) => Some(rope(l)?.rope_theta),
+                    Some(l) => Some(theta_of(&rope(l)?)?),
                     None => None,
                 };
+                if full.rope_type() != "default" {
+                    return Err(ModelError::Unsupported(
+                        "RoPE scaling per layer type".to_string(),
+                    ));
+                }
                 (
-                    full.rope_theta,
+                    theta_of(&full)?,
                     full.partial_rotary_factor.unwrap_or(1.0),
                     local,
                 )
@@ -329,7 +475,21 @@ impl LlamaConfig {
             // the same position on every axis, which is plain rotary.
             Some(v) => {
                 let p = rope(v)?;
-                (p.rope_theta, p.partial_rotary_factor.unwrap_or(1.0), None)
+                if p.rope_type() == "yarn" {
+                    yarn = Some(p.yarn(raw.max_position_embeddings)?);
+                }
+                if architecture == Architecture::Ministral3 {
+                    let beta = p.llama_4_scaling_beta.ok_or_else(|| {
+                        ModelError::Config("ministral3 without llama_4_scaling_beta".to_string())
+                    })?;
+                    let original = p.original_max_position_embeddings.ok_or_else(|| {
+                        ModelError::Config(
+                            "ministral3 without original_max_position_embeddings".to_string(),
+                        )
+                    })?;
+                    query_scale = Some((beta, original as f32));
+                }
+                (theta_of(&p)?, p.partial_rotary_factor.unwrap_or(1.0), None)
             }
             // Unset, Gemma 3's bases are transformers' defaults: 1e6 for the
             // global layers, 1e4 for the sliding ones.
@@ -412,6 +572,8 @@ impl LlamaConfig {
             rope_theta_local: if gemma { rope_theta_local } else { None },
             embed_scale: gemma.then(|| (raw.hidden_size as f32).sqrt()),
             sandwich_norms: gemma,
+            yarn,
+            query_scale,
             vocab_size: raw.vocab_size,
             hidden_size: raw.hidden_size,
             intermediate_size: raw.intermediate_size,
@@ -471,6 +633,120 @@ impl LlamaConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Mistral-shaped text config with `extra` fields added or replaced.
+    fn mistral(model_type: &str, extra: serde_json::Value) -> Result<LlamaConfig, ModelError> {
+        let mut v = serde_json::json!({
+            "model_type": model_type, "vocab_size": 32768, "hidden_size": 4096,
+            "intermediate_size": 14336, "num_hidden_layers": 4, "num_attention_heads": 32,
+            "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-5,
+            "rope_theta": 1e6, "max_position_embeddings": 32768, "tie_word_embeddings": false,
+            "hidden_act": "silu", "sliding_window": null
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        LlamaConfig::from_json(&v.to_string())
+    }
+
+    #[test]
+    fn mistral_puts_its_window_on_every_layer_whatever_the_layer_types() {
+        // Mistral 7B v0.1.
+        let c = mistral("mistral", serde_json::json!({"sliding_window": 4096})).unwrap();
+        assert_eq!(c.architecture, Architecture::Mistral);
+        assert_eq!(c.sliding_layers, [true; 4]);
+        // v0.2 and v0.3: none.
+        let c = mistral("mistral", serde_json::json!({})).unwrap();
+        assert_eq!(c.sliding_layers, [false; 4]);
+        assert_eq!(c.sliding_window, None);
+        // Ministral 8B 2410: model_type mistral with alternating layer types,
+        // which transformers' Mistral ignores.
+        let types = [
+            "full_attention",
+            "sliding_attention",
+            "full_attention",
+            "sliding_attention",
+        ];
+        let c = mistral(
+            "mistral",
+            serde_json::json!({"sliding_window": 32768, "layer_types": types}),
+        )
+        .unwrap();
+        assert_eq!(c.sliding_layers, [true; 4]);
+        // transformers' Ministral class follows the types.
+        let c = mistral(
+            "ministral",
+            serde_json::json!({"sliding_window": 32768, "layer_types": types}),
+        )
+        .unwrap();
+        assert_eq!(c.sliding_layers, [false, true, false, true]);
+    }
+
+    #[test]
+    fn ministral3_s_yarn_matches_transformers() {
+        let rope = serde_json::json!({
+            "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1,
+            "mscale": 1.0, "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384,
+            "rope_theta": 1e6, "rope_type": "yarn", "type": "yarn"
+        });
+        let text = serde_json::json!({"rope_parameters": rope, "max_position_embeddings": 262144});
+        let c = mistral("ministral3", text).unwrap();
+        assert_eq!(c.architecture, Architecture::Ministral3);
+        assert_eq!(c.query_scale, Some((0.1, 16384.0)));
+        let y = c.yarn.clone().unwrap();
+        assert_eq!(y.attention_factor, 1.0);
+        // transformers 5.27.1's inverse frequencies for Ministral 3 3B.
+        let f = y.inv_freq(c.rope_theta, c.rotary_dim);
+        assert_eq!(f.len(), 64);
+        for (i, want) in [
+            (0, 1.0),
+            (10, 0.115_478_2),
+            (20, 0.013_335_215),
+            (30, 6.907_023e-4),
+            (40, 1.111_424_6e-5),
+            (63, 7.755_861e-8),
+        ] {
+            assert!((f[i] - want).abs() <= want * 1e-5, "{i}: {} {want}", f[i]);
+        }
+        // The same in transformers 4's form: rope_scaling beside rope_theta.
+        let mut legacy = rope.clone();
+        legacy.as_object_mut().unwrap().remove("rope_theta");
+        let old = mistral(
+            "ministral3",
+            serde_json::json!({"rope_scaling": legacy, "max_position_embeddings": 262144}),
+        )
+        .unwrap();
+        assert_eq!((old.yarn, old.query_scale), (c.yarn, c.query_scale));
+    }
+
+    #[test]
+    fn yarn_s_attention_factor_follows_mscale() {
+        let rope = |extra: serde_json::Value| {
+            let mut r = serde_json::json!({"rope_type": "yarn", "factor": 4.0, "rope_theta": 1e4,
+                                           "original_max_position_embeddings": 4096});
+            for (k, x) in extra.as_object().unwrap() {
+                r[k] = x.clone();
+            }
+            mistral("mistral", serde_json::json!({"rope_parameters": r}))
+                .unwrap()
+                .yarn
+                .unwrap()
+                .attention_factor
+        };
+        assert!((rope(serde_json::json!({})) - (0.1 * 4f32.ln() + 1.0)).abs() < 1e-6);
+        assert_eq!(rope(serde_json::json!({"attention_factor": 0.5})), 0.5);
+        let both = rope(serde_json::json!({"mscale": 2.0, "mscale_all_dim": 1.0}));
+        assert!((both - (0.2 * 4f32.ln() + 1.0) / (0.1 * 4f32.ln() + 1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn other_rope_scalings_are_refused() {
+        let linear = serde_json::json!({"rope_scaling": {"type": "linear", "factor": 2.0}});
+        assert!(matches!(
+            mistral("mistral", linear),
+            Err(ModelError::Unsupported(_))
+        ));
+    }
 
     /// SmolLM2-135M's config.json, as on the Hugging Face Hub (transformers 4.x layout).
     const SMOLLM2: &str = r#"{"architectures": ["LlamaForCausalLM"], "attention_bias": false,

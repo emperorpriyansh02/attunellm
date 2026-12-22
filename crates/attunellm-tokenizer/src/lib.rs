@@ -110,6 +110,10 @@ fn as_transformers_builds(text: &str, config: &Value) -> Result<String, Tokenize
 }
 
 impl TextTokenizer for HfTokenizer {
+    fn encode_rendered(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        self.encode_plain(text)
+    }
+
     /// Encodes like `transformers`: special tokens are added only if the
     /// tokenizer's own template adds them, and padding or truncation saved
     /// in the file is not applied (transformers applies it only when a call

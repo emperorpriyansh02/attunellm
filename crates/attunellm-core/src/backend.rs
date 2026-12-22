@@ -401,6 +401,16 @@ pub struct QkvPrep<'a, B> {
     /// How many leading values of each query and key head rotary turns
     /// (Qwen3.5 turns a quarter); 0 means the whole head.
     pub rotary_dim: usize,
+    /// RoPE's inverse frequencies, one per rotated pair (`rotary / 2`), when
+    /// they are not `theta^(-2i / rotary)` (YaRN); theta is then unused.
+    pub inv_freq: Option<&'a B>,
+    /// The rotated values multiplied by this (YaRN's attention factor, which
+    /// transformers puts on cos and sin); 1 for none.
+    pub rope_scale: f32,
+    /// Queries multiplied by `1 + beta · ln(1 + ⌊position / original⌋)`
+    /// after rotary (Llama 4's attention temperature, which Ministral 3
+    /// has): `(beta, original)`.
+    pub query_scale: Option<(f32, f32)>,
 }
 
 impl<B> QkvPrep<'_, B> {
@@ -412,6 +422,9 @@ impl<B> QkvPrep<'_, B> {
             k_norm: None,
             norm_eps: 0.0,
             rotary_dim: 0,
+            inv_freq: None,
+            rope_scale: 1.0,
+            query_scale: None,
         }
     }
 
@@ -1386,6 +1399,25 @@ pub fn check_rope_write_kv(
     }
     check_rows(op, slots, layout.width(), &[qkv])?;
     check_rows(op, slots, layout.q_dim(), &[q])?;
+    if let Some(&freqs) = prep.inv_freq
+        && freqs != rotary / 2
+    {
+        return Err(shape(
+            op,
+            format!(
+                "{freqs} inverse frequencies for {} rotated pairs",
+                rotary / 2
+            ),
+        ));
+    }
+    if let Some((_, original)) = prep.query_scale
+        && original <= 0.0
+    {
+        return Err(shape(
+            op,
+            format!("a query scale over {original} positions"),
+        ));
+    }
     if let Some(&bias) = prep.bias {
         check_rows(op, 1, layout.width(), &[bias])?;
     }
@@ -1939,7 +1971,7 @@ mod tests {
             q_norm: qn,
             k_norm: kn,
             norm_eps: 1e-6,
-            rotary_dim: 0,
+            ..QkvPrep::none()
         };
         assert!(
             check_rope_write_kv(128, l, with(&64, Some(&8), Some(&8)), 2, 2, 6, 64, 96, 96).is_ok()
@@ -1952,6 +1984,18 @@ mod tests {
         assert!(
             check_rope_write_kv(128, l, with(&64, Some(&8), None), 2, 2, 6, 64, 96, 96).is_err()
         );
+        // YaRN's table: one frequency per rotated pair.
+        let freqs = |n| QkvPrep {
+            inv_freq: Some(n),
+            ..QkvPrep::none()
+        };
+        assert!(check_rope_write_kv(128, l, freqs(&4), 2, 2, 6, 64, 96, 96).is_ok());
+        assert!(check_rope_write_kv(128, l, freqs(&3), 2, 2, 6, 64, 96, 96).is_err());
+        let scaled = QkvPrep {
+            query_scale: Some((0.1, 0.0)),
+            ..QkvPrep::none()
+        };
+        assert!(check_rope_write_kv(128, l, scaled, 2, 2, 6, 64, 96, 96).is_err());
         assert!(check_swiglu(24, 4, 3, 12).is_ok());
         assert!(check_swiglu(23, 4, 3, 12).is_err());
         assert!(check_swiglu(24, 4, 3, 11).is_err());
