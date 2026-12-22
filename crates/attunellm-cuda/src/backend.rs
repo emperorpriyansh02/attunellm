@@ -8,9 +8,9 @@ use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
-    check_argmax, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm, check_gather,
-    check_indices, check_matmul, check_paged_attention, check_rope, check_rope_write_kv,
-    check_rows, check_sigmoid_mul, check_swiglu, check_write_kv,
+    check_argmax, check_bias_add, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm,
+    check_gather, check_indices, check_layer_norm, check_matmul, check_paged_attention, check_rope,
+    check_rope_write_kv, check_rows, check_sigmoid_mul, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeltaNet, DeviceBuffer, DeviceIndices, Dtype,
@@ -567,6 +567,102 @@ impl Backend for CudaBackend {
                     half,
                 )
             })
+        })
+    }
+
+    fn layer_norm(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        bias: &CudaBuffer,
+        eps: f32,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "layer_norm";
+        check_layer_norm(op, x.len(), weight.len(), bias.len(), rows, out.len())?;
+        f32s(op, &[x, weight, bias, out])?;
+        int(op, rows * weight.len())?;
+        let (r, n) = (int(op, rows)?, int(op, weight.len())?);
+        // SAFETY: `x` and `out` hold `rows` rows of n, weight and bias n each.
+        self.timed(op, [rows, weight.len(), 0], rows * weight.len() * 8, || {
+            check(unsafe {
+                ffi::atl_layer_norm(
+                    x.as_ptr(),
+                    std::ptr::null(),
+                    weight.as_ptr(),
+                    bias.as_ptr(),
+                    eps,
+                    r,
+                    n,
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn add_layer_norm(
+        &self,
+        x: &mut CudaBuffer,
+        y: &CudaBuffer,
+        weight: &CudaBuffer,
+        bias: &CudaBuffer,
+        eps: f32,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let op = "add_layer_norm";
+        check_layer_norm(op, x.len(), weight.len(), bias.len(), rows, y.len())?;
+        f32s(op, &[x, y, weight, bias])?;
+        int(op, rows * weight.len())?;
+        let (r, n) = (int(op, rows)?, int(op, weight.len())?);
+        let xp = x.as_mut_ptr();
+        // SAFETY: `x` and `y` hold `rows` rows of n (checked above); the
+        // kernel reads each row whole before writing it back in place.
+        self.timed(
+            op,
+            [rows, weight.len(), 0],
+            rows * weight.len() * 12,
+            || {
+                check(unsafe {
+                    ffi::atl_layer_norm(
+                        xp,
+                        y.as_ptr(),
+                        weight.as_ptr(),
+                        bias.as_ptr(),
+                        eps,
+                        r,
+                        n,
+                        xp,
+                    )
+                })
+            },
+        )
+    }
+
+    fn bias_add(
+        &self,
+        x: &mut CudaBuffer,
+        bias: &CudaBuffer,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let op = "bias_add";
+        check_bias_add(x.len(), bias.len(), rows)?;
+        f32s(op, &[x, bias])?;
+        let (r, c) = (int(op, rows)?, int(op, bias.len())?);
+        // SAFETY: `x` holds `rows` rows of the bias's length (checked above).
+        self.timed(op, [rows, bias.len(), 0], rows * bias.len() * 8, || {
+            check(unsafe { ffi::atl_bias_add(x.as_mut_ptr(), bias.as_ptr(), r, c) })
+        })
+    }
+
+    fn gelu(&self, x: &mut CudaBuffer, n: usize, tanh: bool) -> Result<(), BackendError> {
+        let op = "gelu";
+        check_rows(op, 1, n, &[x.len()])?;
+        f32s(op, &[x])?;
+        let n32 = int(op, n)?;
+        // SAFETY: `x` holds at least `n` floats (checked above).
+        self.timed(op, [n, 0, 0], n * 8, || {
+            check(unsafe { ffi::atl_gelu(x.as_mut_ptr(), n32, i32::from(tanh)) })
         })
     }
 

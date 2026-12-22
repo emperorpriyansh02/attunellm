@@ -90,6 +90,14 @@ int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
 // Qwen3.5's Gated DeltaNet (deltanet.cu). `spans` holds n_spans chunks of 4
 // values: first row, rows, state slot, 1 if the chunk starts its sequence.
 // Rows of `input` are in_width long: q|k|v (conv_dim), z (value_dim), b, a.
+// Encoders (encoder.cu). LayerNorm of `rows` rows of n: out = LN(x + add)
+// (add may be null; out may be x).
+int atl_layer_norm(const float* x, const float* add, const float* weight, const float* bias,
+                   float eps, int rows, int n, float* out);
+// x[r][c] += bias[c] for rows of cols values.
+int atl_bias_add(float* x, const float* bias, int rows, int cols);
+// GELU of the first n values in place: erf, or the tanh form when tanh_form.
+int atl_gelu(float* x, int n, int tanh_form);
 // x[i] *= sigmoid(gate[i]) for the first n values.
 int atl_sigmoid_mul(float* x, const float* gate, int n);
 // Causal depthwise convolution (kernel taps per channel) and SiLU over the

@@ -7,13 +7,14 @@
 //! (default `native`, the GPU in this machine; `sm_75` for a T4, `sm_100`
 //! for a B200).
 
-const KERNELS: [&str; 6] = [
+const KERNELS: [&str; 7] = [
     "memory",
     "elementwise",
     "rows",
     "matmul",
     "attention",
     "deltanet",
+    "encoder",
 ];
 
 fn main() {

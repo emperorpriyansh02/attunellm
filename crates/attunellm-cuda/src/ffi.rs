@@ -131,6 +131,19 @@ unsafe extern "C" {
         v_cache: *mut c_void,
         kv_half: i32,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_layer_norm(
+        x: *const f32,
+        add: *const f32,
+        weight: *const f32,
+        bias: *const f32,
+        eps: f32,
+        rows: i32,
+        n: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub fn atl_bias_add(x: *mut f32, bias: *const f32, rows: i32, cols: i32) -> i32;
+    pub fn atl_gelu(x: *mut f32, n: i32, tanh_form: i32) -> i32;
     pub fn atl_sigmoid_mul(x: *mut f32, gate: *const f32, n: i32) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_conv1d_silu(
