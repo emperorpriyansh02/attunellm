@@ -19,6 +19,9 @@ pub struct SamplingParams {
     pub repetition_penalty: f32,
     /// The seed of this request's random numbers.
     pub seed: u64,
+    /// End the request when its new tokens end in a loop (`loop_length`):
+    /// a speech model's guard against writing the same piece for ever.
+    pub stop_loops: bool,
 }
 
 impl Default for SamplingParams {
@@ -29,8 +32,40 @@ impl Default for SamplingParams {
             top_p: 1.0,
             repetition_penalty: 1.0,
             seed: 0,
+            stop_loops: false,
         }
     }
+}
+
+/// How many tokens the loop at the end of `tokens` has, or 0 if they do not
+/// end in one: the same 1 to 8 tokens again and again, one token 6 times or
+/// a longer run 4 times (Hima's rule).
+pub fn loop_length(tokens: &[u32]) -> usize {
+    (1..=8)
+        .find(|&size| {
+            let times = if size == 1 { 6 } else { 4 };
+            tokens.len() >= size * times && {
+                let unit = &tokens[tokens.len() - size..];
+                tokens[tokens.len() - size * times..]
+                    .chunks_exact(size)
+                    .all(|c| c == unit)
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// `tokens` without the loop at their end but one copy of what repeats.
+pub fn cut_loop(tokens: &[u32]) -> &[u32] {
+    let size = loop_length(tokens);
+    if size == 0 {
+        return tokens;
+    }
+    let mut end = tokens.len();
+    let unit = &tokens[end - size..end];
+    while end >= 2 * size && &tokens[end - 2 * size..end - size] == unit {
+        end -= size;
+    }
+    &tokens[..end]
 }
 
 impl SamplingParams {
@@ -207,6 +242,17 @@ fn most_likely_first(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loops_are_found_and_cut_as_hima_does() {
+        assert_eq!(loop_length(&[1, 2, 7, 7, 7, 7, 7, 7]), 1);
+        assert_eq!(loop_length(&[7, 7, 7, 7, 7]), 0); // 5 times is not yet a loop
+        assert_eq!(loop_length(&[9, 3, 4, 3, 4, 3, 4, 3, 4]), 2);
+        assert_eq!(loop_length(&[1, 2, 3, 1, 2, 3]), 0);
+        assert_eq!(cut_loop(&[1, 2, 7, 7, 7, 7, 7, 7]), &[1, 2, 7]);
+        assert_eq!(cut_loop(&[9, 3, 4, 3, 4, 3, 4, 3, 4]), &[9, 3, 4]);
+        assert_eq!(cut_loop(&[1, 2, 3]), &[1, 2, 3]);
+    }
 
     fn sampled(temperature: f32) -> SamplingParams {
         SamplingParams {

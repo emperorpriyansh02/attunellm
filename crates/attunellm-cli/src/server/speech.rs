@@ -170,13 +170,14 @@ async fn answer(st: Arc<SpeechState>, form: Multipart, task: Task) -> Result<Res
     let mut windows = Vec::with_capacity(requests.len());
     for r in requests {
         let (tx, rx) = unbounded_channel();
+        let max_new = r.max_new;
         st.engine
             .send(ToEngine::Submit(r, tx))
             .map_err(|_| ApiError::internal("the engine has stopped"))?;
-        windows.push(rx);
+        windows.push((rx, max_new));
     }
     let mut text = String::new();
-    for mut rx in windows {
+    for (mut rx, max_new) in windows {
         let mut tokens = Vec::new();
         loop {
             match rx.recv().await {
@@ -188,8 +189,11 @@ async fn answer(st: Arc<SpeechState>, form: Multipart, task: Task) -> Result<Res
         }
         let piece = st
             .front
-            .text(&tokens)
+            .text(&tokens, max_new)
             .map_err(|e| ApiError::internal(e.to_string()))?;
+        if st.front.spaces_windows() && !text.is_empty() {
+            text.push(' ');
+        }
         text.push_str(&piece);
     }
     let text = text.trim().to_string();

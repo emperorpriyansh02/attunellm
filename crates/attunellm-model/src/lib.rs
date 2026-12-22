@@ -12,6 +12,7 @@ pub mod cache;
 pub mod config;
 pub mod encoder;
 pub mod error;
+pub mod hima;
 pub mod llama;
 pub mod qwen3_asr;
 pub mod weights;
@@ -21,6 +22,7 @@ pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
 pub use config::{Architecture, LayerKind, LlamaConfig, MlpActivation};
 pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeights};
 pub use error::ModelError;
+pub use hima::{HimaConfig, HimaWeights};
 pub use llama::{Injection, Llama, SCRATCH_ROWS};
 pub use qwen3_asr::{
     AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,

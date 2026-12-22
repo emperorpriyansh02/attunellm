@@ -1,5 +1,5 @@
-//! Speech recognition: a Whisper or Qwen3-ASR model folder on the CPU or a
-//! GPU, with its front end (audio file to log-mel windows, each a request
+//! Speech recognition: a Whisper, Qwen3-ASR or Hima model folder on the CPU
+//! or a GPU, with its front end (audio file to log-mel windows, each a request
 //! with its prompt) and its text end (tokens to a transcript).
 //!
 //! Audio longer than one window (30 s) is cut into windows that are
@@ -17,9 +17,9 @@ use attunellm_core::{
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
 use attunellm_model::{
-    AudioTowerConfig, AudioTowerWeights, KvLayout, LlamaWeights, ModelError, ProjectorWeights,
-    Qwen3Asr, Qwen3AsrConfig, Task, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout,
-    WhisperWeights,
+    AudioTowerConfig, AudioTowerWeights, HimaConfig, HimaWeights, KvLayout, LlamaWeights,
+    ModelError, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig, Task, Whisper, WhisperConfig,
+    WhisperGeneration, WhisperLayout, WhisperWeights,
 };
 
 use crate::server::chat::ChatTemplate;
@@ -28,10 +28,88 @@ use attunellm_tokenizer::HfTokenizer;
 
 use crate::{Device, EngineError, PrecisionChoice, read};
 
-/// Whether `dir` holds a speech model (Whisper or Qwen3-ASR).
+/// Whether `dir` holds a speech model (Whisper, Qwen3-ASR, or a Hima folder
+/// from tools/convert_hima.py).
 pub fn is_speech_model(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("config.json"))
-        .is_ok_and(|t| WhisperConfig::is_whisper(&t) || Qwen3AsrConfig::is_qwen3_asr(&t))
+    std::fs::read_to_string(dir.join("config.json")).is_ok_and(|t| {
+        WhisperConfig::is_whisper(&t) || Qwen3AsrConfig::is_qwen3_asr(&t) || HimaConfig::is_hima(&t)
+    })
+}
+
+/// Hima's one form of text (its `clean_text`): NFC; tags such as `<noise>`
+/// or `[laugh]` out; letters, marks, digits and the two joiners of Indian
+/// scripts kept, and an apostrophe between letters; everything else a
+/// space; lower case; single spaces.
+pub fn hima_clean_text(text: &str) -> String {
+    use unicode_general_category::{GeneralCategory as G, get_general_category};
+    use unicode_normalization::UnicodeNormalization;
+    let text: Vec<char> = text.nfc().collect();
+    // Tags: `<` to the next `>`, `[` to the next `]`.
+    let mut untagged = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let close = match text[i] {
+            '<' => Some('>'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = close
+            && let Some(len) = text[i + 1..].iter().position(|&c| c == close)
+        {
+            untagged.push(' ');
+            i += len + 2;
+            continue;
+        }
+        untagged.push(text[i]);
+        i += 1;
+    }
+    let letter = |c: char| {
+        matches!(
+            get_general_category(c),
+            G::UppercaseLetter
+                | G::LowercaseLetter
+                | G::TitlecaseLetter
+                | G::ModifierLetter
+                | G::OtherLetter
+        )
+    };
+    let kept = |c: char| {
+        letter(c)
+            || matches!(
+                get_general_category(c),
+                G::NonspacingMark
+                    | G::SpacingMark
+                    | G::EnclosingMark
+                    | G::DecimalNumber
+                    | G::LetterNumber
+                    | G::OtherNumber
+            )
+    };
+    let n = untagged.len();
+    let out: String = untagged
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            if c == '\u{200c}' || c == '\u{200d}' {
+                c
+            } else if (c == '\'' || c == '\u{2019}')
+                && i > 0
+                && i + 1 < n
+                && letter(untagged[i - 1])
+                && letter(untagged[i + 1])
+            {
+                '\''
+            } else if kept(c) {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    out.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Seconds in a window: longer audio is cut into windows this long.
@@ -151,6 +229,9 @@ enum Family {
         generation: WhisperGeneration,
         max_context: usize,
     },
+    Hima {
+        config: Box<HimaConfig>,
+    },
     Qwen3Asr {
         template: Box<ChatTemplate>,
         tower: AudioTowerConfig,
@@ -171,6 +252,16 @@ pub struct SpeechFront {
 impl SpeechFront {
     pub fn open(dir: &Path) -> Result<Self, EngineError> {
         let text = read(&dir.join("config.json"))?;
+        if HimaConfig::is_hima(&text) {
+            let config = HimaConfig::from_json(&text)?;
+            return Ok(Self {
+                mel: LogMel::whisper(config.tower.n_mels, WINDOW_SECONDS),
+                family: Family::Hima {
+                    config: Box::new(config),
+                },
+                tokenizer: HfTokenizer::from_file(dir.join("tokenizer.json"))?,
+            });
+        }
         if Qwen3AsrConfig::is_qwen3_asr(&text) {
             let config = Qwen3AsrConfig::from_json(&text)?;
             let generation: serde_json::Value =
@@ -219,8 +310,14 @@ impl SpeechFront {
     pub fn translates(&self) -> bool {
         match &self.family {
             Family::Whisper { generation, .. } => generation.tasks.contains_key("translate"),
-            Family::Qwen3Asr { .. } => false,
+            Family::Qwen3Asr { .. } | Family::Hima { .. } => false,
         }
+    }
+
+    /// Whether windows' texts are joined with a space (Hima's text has none
+    /// at its start; Whisper's and Qwen3-ASR's tokens carry their own).
+    pub fn spaces_windows(&self) -> bool {
+        matches!(self.family, Family::Hima { .. })
     }
 
     /// A file's audio (WAV, FLAC, MP3, Ogg) as mono samples at the model's
@@ -273,6 +370,37 @@ impl SpeechFront {
                     })
                     .collect())
             }
+            Family::Hima { config } => {
+                if task == Task::Translate {
+                    return Err(audio_error("Hima does not translate"));
+                }
+                let context = config.text.context_limit();
+                Ok(windows
+                    .into_iter()
+                    .map(|w| {
+                        let (features, frames) =
+                            self.mel.features_whole(w, QWEN3_ASR_MIN_SAMPLES, 1);
+                        let rows = config.tower.rows(frames);
+                        let prompt = config.prompt(rows);
+                        let room = context.saturating_sub(prompt.len()).max(1);
+                        Request {
+                            id: next_id(),
+                            max_new: config.limit(rows).min(room),
+                            prompt,
+                            stop: vec![config.eos],
+                            sampling: SamplingParams {
+                                stop_loops: true,
+                                ..sampling
+                            },
+                            media: Some(Arc::new(Media {
+                                features,
+                                frames,
+                                bins: self.mel.n_mels,
+                            })),
+                        }
+                    })
+                    .collect())
+            }
             Family::Qwen3Asr {
                 template,
                 tower,
@@ -313,12 +441,22 @@ impl SpeechFront {
         }
     }
 
-    /// A window's text: its tokens without the special ones (and, for
-    /// Qwen3-ASR, without the language it names first).
-    pub fn text(&self, tokens: &[u32]) -> Result<String, EngineError> {
-        match self.family {
+    /// A window's text from the tokens its request (of `max_new`) wrote:
+    /// without the special ones; for Qwen3-ASR without the language it names
+    /// first; for Hima as its `write` keeps them (a loop cut to one copy
+    /// unless the length stopped it) in its form of text.
+    pub fn text(&self, tokens: &[u32], max_new: usize) -> Result<String, EngineError> {
+        match &self.family {
             Family::Whisper { .. } => Ok(self.tokenizer.decode_text(tokens)?),
             Family::Qwen3Asr { .. } => Ok(qwen3_asr_text(&self.tokenizer.decode(tokens)?)),
+            Family::Hima { config } => {
+                let pieces = match tokens.split_last() {
+                    Some((&last, rest)) if last == config.eos => rest,
+                    _ if tokens.len() < max_new => attunellm_core::cut_loop(tokens),
+                    _ => tokens,
+                };
+                Ok(hima_clean_text(&self.tokenizer.decode_text(pieces)?))
+            }
         }
     }
 }
@@ -378,7 +516,7 @@ pub fn open_model(
     if device == Device::Cuda && !cfg!(feature = "cuda") {
         return Err(EngineError::NoCuda);
     }
-    if Qwen3AsrConfig::is_qwen3_asr(&text) {
+    if Qwen3AsrConfig::is_qwen3_asr(&text) || HimaConfig::is_hima(&text) {
         return open_qwen3_asr(dir, &text, device, precision, layout);
     }
     let config = WhisperConfig::from_json(&text)?;
@@ -415,12 +553,14 @@ pub fn open_model(
 /// rows, the prompt around them, and the transcript.
 const QWEN3_ASR_CONTEXT: usize = 2048;
 
-/// Qwen3-ASR's parts, read from a folder.
+/// Qwen3-ASR's parts, read from a folder (or Hima's: its bridge as the
+/// projector, and its "now write" row after the audio).
 struct Qwen3AsrParts {
     config: Qwen3AsrConfig,
     tower: AudioTowerWeights,
     projector: ProjectorWeights,
     decoder: LlamaWeights,
+    trailing: Option<Vec<f32>>,
 }
 
 fn build_qwen3_asr<B: Backend + 'static>(
@@ -430,11 +570,12 @@ fn build_qwen3_asr<B: Backend + 'static>(
     precision: Precision,
 ) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
     let name = backend.name();
+    let context = QWEN3_ASR_CONTEXT.min(p.config.text.context_limit());
     let kv = KvLayout {
-        max_tokens: layout.max_tokens.max(QWEN3_ASR_CONTEXT),
-        ..KvLayout::for_batch(layout.max_batch, QWEN3_ASR_CONTEXT, layout.page_size)
+        max_tokens: layout.max_tokens.max(context),
+        ..KvLayout::for_batch(layout.max_batch, context, layout.page_size)
     };
-    let model = Qwen3Asr::new(
+    let mut model = Qwen3Asr::new(
         backend,
         p.config,
         &p.tower,
@@ -445,6 +586,9 @@ fn build_qwen3_asr<B: Backend + 'static>(
         layout.max_media,
         WINDOW_SECONDS,
     )?;
+    if let Some(row) = &p.trailing {
+        model.set_trailing_row(row)?;
+    }
     Ok((Box::new(model), name))
 }
 
@@ -473,32 +617,51 @@ fn open_qwen3_asr(
     precision: Precision,
     layout: WhisperLayout,
 ) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
-    let config = Qwen3AsrConfig::from_json(text)?;
     let file = open_model_weights(dir)?;
     let registry = DequantRegistry::with_defaults();
-    let tower = AudioTowerWeights::load(
-        file.as_ref(),
-        &registry,
-        &config.tower,
-        "model.audio_tower.",
-    )?;
-    let projector = ProjectorWeights::load(
-        file.as_ref(),
-        &registry,
-        &config.tower,
-        "model.multi_modal_projector.",
-    )?;
-    let decoder = LlamaWeights::load(file.as_ref(), &registry, &config.text)?;
-    let shape = format!(
-        "Qwen3-ASR (audio tower {} layers, d_model {}; decoder {} layers, hidden {})",
-        config.tower.layers, config.tower.d_model, config.text.n_layers, config.text.hidden_size
-    );
-    let parts = Qwen3AsrParts {
-        config,
-        tower,
-        projector,
-        decoder,
+    let (parts, family) = if HimaConfig::is_hima(text) {
+        let hima = HimaConfig::from_json(text)?;
+        let w = HimaWeights::load(file.as_ref(), &registry, &hima)?;
+        let parts = Qwen3AsrParts {
+            config: hima.as_qwen3_asr(),
+            tower: w.tower,
+            projector: w.bridge,
+            decoder: w.decoder,
+            trailing: Some(w.now_write),
+        };
+        (parts, "Hima")
+    } else {
+        let config = Qwen3AsrConfig::from_json(text)?;
+        let tower = AudioTowerWeights::load(
+            file.as_ref(),
+            &registry,
+            &config.tower,
+            "model.audio_tower.",
+        )?;
+        let projector = ProjectorWeights::load(
+            file.as_ref(),
+            &registry,
+            &config.tower,
+            "model.multi_modal_projector.",
+        )?;
+        let decoder = LlamaWeights::load(file.as_ref(), &registry, &config.text)?;
+        let parts = Qwen3AsrParts {
+            config,
+            tower,
+            projector,
+            decoder,
+            trailing: None,
+        };
+        (parts, "Qwen3-ASR")
     };
+    let shape = format!(
+        "{family} (audio tower {} layers, d_model {}; {} decoder {} layers, hidden {})",
+        parts.config.tower.layers,
+        parts.config.tower.d_model,
+        parts.config.text.architecture.name(),
+        parts.config.text.n_layers,
+        parts.config.text.hidden_size
+    );
     let (model, on) = match device {
         Device::Cpu => build_qwen3_asr(CpuBackend, parts, layout, precision)?,
         Device::Cuda => build_qwen3_asr_cuda(parts, layout, precision)?,
@@ -525,6 +688,7 @@ pub fn transcribe(
 ) -> Result<Vec<String>, EngineError> {
     let mut scheduler = Scheduler::new(SchedulerConfig::for_model(model));
     let mut owner = Vec::new();
+    let mut limits = Vec::new();
     for (k, samples) in audios.iter().enumerate() {
         let mut next = owner.len();
         let requests = front.requests(samples, language, task, sampling, || {
@@ -533,6 +697,7 @@ pub fn transcribe(
         })?;
         for r in requests {
             owner.push(k);
+            limits.push(r.max_new);
             scheduler.submit(r)?;
         }
     }
@@ -546,7 +711,11 @@ pub fn transcribe(
     }
     let mut texts = vec![String::new(); audios.len()];
     for (id, t) in tokens.iter().enumerate() {
-        texts[owner[id]].push_str(&front.text(t)?);
+        let piece = front.text(t, limits[id])?;
+        if front.spaces_windows() && !texts[owner[id]].is_empty() {
+            texts[owner[id]].push(' ');
+        }
+        texts[owner[id]].push_str(&piece);
     }
     Ok(texts.into_iter().map(|t| t.trim().to_string()).collect())
 }
@@ -567,6 +736,22 @@ mod tests {
         ]
         .iter()
         .collect()
+    }
+
+    /// As Hima's clean_text: tags out, marks and joiners kept, apostrophes
+    /// only inside words, lower case, single spaces.
+    #[test]
+    fn hima_s_form_of_text() {
+        assert_eq!(hima_clean_text("Namaste, ji! [laugh]"), "namaste ji");
+        assert_eq!(
+            hima_clean_text("<noise> Don't STOP 'now' 42"),
+            "don't stop now 42"
+        );
+        // Devanagari's vowel signs and virama (marks) stay, as does a joiner.
+        assert_eq!(hima_clean_text("नमस्ते।  दुनिया"), "नमस्ते दुनिया");
+        assert_eq!(hima_clean_text("क\u{200d}ष"), "क\u{200d}ष");
+        // A tag that never closes is not a tag.
+        assert_eq!(hima_clean_text("a < b"), "a b");
     }
 
     #[test]
