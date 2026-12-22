@@ -84,7 +84,8 @@ options:
   --audio FILE           transcribe: an audio file (repeatable)
   --language L           speech: the language spoken, as a code such as en or hi (default en)
   --task T               speech: transcribe (the default) or translate (into English)
-  --max-media N          speech: audio windows the encoder reads in one step (default 4)";
+  --max-media N          speech: audio windows the encoder reads in one step (default 4)
+  --print-prompt         transcribe: print each window's prompt ids and stop";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
@@ -140,6 +141,7 @@ struct Args {
     language: Option<String>,
     task: Task,
     max_media: usize,
+    print_prompt: bool,
 }
 
 /// Sequences in one step for serve and bench when `--max-batch` is not given:
@@ -195,6 +197,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         language: None,
         task: Task::Transcribe,
         max_media: 4,
+        print_prompt: false,
     };
     let mut first = true;
     while let Some(arg) = args.next() {
@@ -217,6 +220,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--max-media" => a.max_media = number(&arg, args.next())?,
+            "--print-prompt" => a.print_prompt = true,
             "--host" => a.host = args.next().ok_or("--host needs an address")?,
             "--port" => {
                 a.port = args
@@ -757,6 +761,20 @@ fn transcribe(a: &Args) -> Result<(), EngineError> {
     use attunellm_cli::speech::{SpeechFront, open_model, transcribe};
     let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
     let front = SpeechFront::open(&dir)?;
+    if a.print_prompt {
+        for path in &a.audio {
+            let bytes = std::fs::read(path).map_err(|source| EngineError::Read {
+                path: path.clone(),
+                source,
+            })?;
+            let samples = front.load_audio(&bytes)?;
+            let language = a.language.as_deref();
+            for r in front.requests(&samples, language, a.task, a.sampling, || 0)? {
+                println!("{}", serde_json::to_string(&r.prompt).unwrap_or_default());
+            }
+        }
+        return Ok(());
+    }
     let (mut model, description) = open_model(&dir, a.device, a.precision, speech_layout(a))?;
     eprintln!("speech model: {description}");
     let mut audios = Vec::new();
