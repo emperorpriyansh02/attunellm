@@ -10,6 +10,7 @@
 //! default it checks the `f16` model's logits against the `f32` model's on a
 //! few probe texts first, and keeps `f32` if they disagree.
 
+pub mod embed;
 #[cfg(feature = "cuda")]
 pub mod profile;
 pub mod server;

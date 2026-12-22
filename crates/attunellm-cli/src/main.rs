@@ -27,6 +27,12 @@ usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
        attunellm tune --model-dir DIR [options]
        attunellm serve --model-dir DIR [--host H] [--port P] [options]
        attunellm profile --model-dir DIR --device cuda [--max-batch B] [--context C] [--steps N]
+       attunellm embed --model-dir DIR --prompt TEXT [--prompt TEXT ...] [--requests N] [--json]
+
+An embedding model (BERT, XLM-RoBERTa such as bge-m3, NomicBERT, or any folder
+with sentence-transformers' modules.json such as Qwen3-Embedding) is served
+on /v1/embeddings by `serve`; `embed` prints its vectors' cosine similarities,
+and with --requests N times N inputs (the prompts, cycled).
 
 options:
   --device cpu|cuda      where the model runs (default cpu)
@@ -73,6 +79,7 @@ enum Command {
     Tune,
     Serve,
     Profile,
+    Embed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +112,8 @@ struct Args {
     ignore_eos: bool,
     json: bool,
     requests: usize,
+    /// Whether `--requests` was on the command line.
+    requests_given: bool,
     rate: f64,
     context: usize,
     steps: usize,
@@ -155,6 +164,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         ignore_eos: false,
         json: false,
         requests: 64,
+        requests_given: false,
         rate: 0.0,
         context: 128,
         steps: 16,
@@ -171,6 +181,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "tune" if first => a.command = Command::Tune,
             "serve" if first => a.command = Command::Serve,
             "profile" if first => a.command = Command::Profile,
+            "embed" if first => a.command = Command::Embed,
             "--host" => a.host = args.next().ok_or("--host needs an address")?,
             "--port" => {
                 a.port = args
@@ -231,7 +242,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--top-p" => s.top_p = real(&arg, args.next())? as f32,
             "--repetition-penalty" => s.repetition_penalty = real(&arg, args.next())? as f32,
             "--seed" => s.seed = real(&arg, args.next())? as u64,
-            "--requests" => a.requests = number(&arg, args.next())?,
+            "--requests" => {
+                a.requests = number(&arg, args.next())?;
+                a.requests_given = true;
+            }
             "--rate" => a.rate = real(&arg, args.next())?,
             "--context" => a.context = number(&arg, args.next())?,
             "--steps" => a.steps = number(&arg, args.next())?,
@@ -244,7 +258,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     if a.dir.is_none() {
         return Err("--model-dir is required".to_string());
     }
-    let needs_prompts = matches!(a.command, Command::Generate | Command::Bench);
+    let needs_prompts = matches!(
+        a.command,
+        Command::Generate | Command::Bench | Command::Embed
+    );
     // serve and profile need none: prompts come over HTTP, or are made up.
     if needs_prompts && a.prompts.is_empty() {
         return Err("give at least one --prompt".to_string());
@@ -597,9 +614,95 @@ fn profile(_: &Args) -> Result<(), EngineError> {
 
 /// Serves the OpenAI API until Ctrl-C: the engine on its own thread, HTTP on
 /// tokio.
+/// Opens the embedding model of `a` with its batch and step limits.
+fn open_embedder(a: &Args) -> Result<attunellm_cli::embed::Embedder, EngineError> {
+    let batch = match a.max_batch {
+        Some(BatchChoice::Fixed(n)) => n,
+        _ => DEFAULT_BATCH,
+    };
+    let dir = a.dir.as_deref().unwrap_or_default();
+    attunellm_cli::embed::Embedder::open(dir, a.device, a.precision, batch, a.max_tokens)
+}
+
+/// Embeds the prompts and prints their cosine similarities; with
+/// `--requests N`, times N inputs.
+fn embed(a: &Args) -> Result<(), EngineError> {
+    let mut embedder = open_embedder(a)?;
+    eprintln!("embedder: {}", embedder.description);
+    let texts = prompts(a);
+    let vectors = embedder.embed_texts(&texts)?;
+    if a.json {
+        for (t, v) in texts.iter().zip(&vectors) {
+            println!("{}", serde_json::json!({"input": t, "embedding": v}));
+        }
+    } else {
+        for (i, (t, v)) in texts.iter().zip(&vectors).enumerate() {
+            let head: Vec<String> = v.iter().take(4).map(|x| format!("{x:.4}")).collect();
+            println!("[{i}] {} values [{}, ...]  {t:?}", v.len(), head.join(", "));
+        }
+        for i in 0..vectors.len() {
+            let row: Vec<String> = (0..vectors.len())
+                .map(|j| format!("{:.4}", attunellm_core::cosine(&vectors[i], &vectors[j])))
+                .collect();
+            println!("cosine [{i}]: {}", row.join("  "));
+        }
+    }
+    if a.requests_given {
+        let ids: Vec<Vec<u32>> = texts
+            .iter()
+            .map(|t| embedder.encode(t))
+            .collect::<Result<_, _>>()?;
+        let inputs: Vec<Vec<u32>> = ids.iter().cycle().take(a.requests).cloned().collect();
+        let tokens: usize = inputs.iter().map(Vec::len).sum();
+        embedder.embed_ids(&inputs[..inputs.len().min(8)])?; // warm up
+        let start = std::time::Instant::now();
+        embedder.embed_ids(&inputs)?;
+        let s = start.elapsed().as_secs_f64();
+        println!(
+            "{} inputs, {tokens} tokens in {s:.3} s: {:.1} inputs/s, {:.0} tokens/s",
+            inputs.len(),
+            inputs.len() as f64 / s,
+            tokens as f64 / s
+        );
+    }
+    Ok(())
+}
+
+/// Serves `/v1/embeddings` for an embedding model until Ctrl-C.
+fn serve_embeddings(a: &Args) -> Result<(), EngineError> {
+    use attunellm_cli::server::{self, embeddings::EmbedThread};
+    let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
+    let fail = |e: String| EngineError::Server(e);
+    let args = a.clone();
+    let thread = EmbedThread::start(move || open_embedder(&args).map_err(|e| e.to_string()))
+        .map_err(fail)?;
+    let tokenizer = attunellm_tokenizer::HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+    let name = a.served_name.clone().unwrap_or_else(|| {
+        dir.file_name()
+            .map_or("model".to_string(), |n| n.to_string_lossy().into_owned())
+    });
+    eprintln!("embedder: {}", thread.description);
+    eprintln!("serving `{name}` on /v1/embeddings");
+    let router = server::embeddings::router(name, std::sync::Arc::new(tokenizer), &thread);
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(e.to_string()))?;
+    let result = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((a.host.as_str(), a.port)).await?;
+        eprintln!("listening on http://{}", listener.local_addr()?);
+        server::run(listener, router, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+    });
+    thread.stop();
+    result.map_err(|e| fail(e.to_string()))
+}
+
 fn serve(a: &Args) -> Result<(), EngineError> {
     use attunellm_cli::server::{self, EngineThread, LiveEngine, Served};
     let dir = std::path::PathBuf::from(a.dir.as_deref().unwrap_or_default());
+    if attunellm_cli::embed::is_embedding_model(&dir) {
+        return serve_embeddings(a);
+    }
     let fail = |e: String| EngineError::Server(e);
     let args = a.clone();
     let engine = EngineThread::start(move || {
@@ -664,6 +767,7 @@ fn main() -> ExitCode {
         Command::Tune => tune(&a),
         Command::Serve => serve(&a),
         Command::Profile => profile(&a),
+        Command::Embed => embed(&a),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

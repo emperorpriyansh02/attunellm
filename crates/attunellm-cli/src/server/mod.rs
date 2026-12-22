@@ -10,6 +10,7 @@
 //! next token and aborts it, freeing its pages.
 
 pub mod chat;
+pub mod embeddings;
 pub mod openai;
 pub mod text;
 
