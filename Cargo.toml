@@ -10,7 +10,7 @@ edition = "2024"
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"
 thiserror = "2"
-tokenizers = "1"
+tokenizers = { version = "1", features = ["regex"] }
 attunellm-core = { path = "crates/attunellm-core" }
 attunellm-cpu = { path = "crates/attunellm-cpu" }
 attunellm-cuda = { path = "crates/attunellm-cuda" }

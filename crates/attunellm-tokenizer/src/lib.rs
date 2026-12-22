@@ -115,4 +115,21 @@ mod tests {
     fn a_missing_file_is_an_error() {
         assert!(HfTokenizer::from_file("no/such/tokenizer.json").is_err());
     }
+
+    /// Qwen's pre-tokenizer splits with a regular expression and
+    /// XLM-RoBERTa's normalizer replaces with one: both need the crate's
+    /// regex backend (make_regex_tokenizer.py made the reference).
+    #[test]
+    fn encodes_with_regular_expressions_like_the_python_library() {
+        let tok = HfTokenizer::from_file(fixture("regex_tokenizer.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(fixture("regex_tokenizer_ref.json")).unwrap(),
+        )
+        .unwrap();
+        for sample in json["samples"].as_array().unwrap() {
+            let ids: Vec<u32> = serde_json::from_value(sample["ids"].clone()).unwrap();
+            let text = sample["text"].as_str().unwrap();
+            assert_eq!(tok.encode(text).unwrap(), ids, "{text:?}");
+        }
+    }
 }

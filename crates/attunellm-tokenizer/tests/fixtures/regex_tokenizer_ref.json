@@ -1,0 +1,43 @@
+{
+ "tokenizers": "0.23.3",
+ "samples": [
+  {
+   "text": "Hello world's 123!",
+   "ids": [
+    1,
+    2,
+    3,
+    7,
+    4,
+    5,
+    6,
+    8
+   ]
+  },
+  {
+   "text": "dog\n big cats",
+   "ids": [
+    12,
+    9,
+    10,
+    11
+   ]
+  },
+  {
+   "text": "Hello     world",
+   "ids": [
+    1,
+    7,
+    2
+   ]
+  },
+  {
+   "text": "unknown words!",
+   "ids": [
+    0,
+    0,
+    8
+   ]
+  }
+ ]
+}
