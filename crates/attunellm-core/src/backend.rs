@@ -241,6 +241,9 @@ pub struct PagedAttention {
     pub kernel: AttentionKernel,
     /// How the KV cache stores its values.
     pub kv_dtype: Dtype,
+    /// A row of length `len` attends to its last `window` positions only,
+    /// `len - window .. len` (Mistral's sliding window); 0 for all of them.
+    pub window: usize,
 }
 
 impl PagedAttention {
@@ -1894,6 +1897,7 @@ mod tests {
             max_pages: 3,
             kernel: AttentionKernel::Reference,
             kv_dtype: Dtype::F32,
+            window: 0,
         }
     }
 
@@ -2011,6 +2015,7 @@ mod tests {
             max_pages: 64,
             kernel: AttentionKernel::TensorDecode,
             kv_dtype: Dtype::F16,
+            window: 0,
         };
         assert!(p.supported());
         assert!(PagedAttention { head_dim: 64, ..p }.supported());
@@ -2229,6 +2234,7 @@ mod tests {
             max_pages: 94,
             kernel: AttentionKernel::TensorPrefill,
             kv_dtype,
+            window: 0,
         };
         assert!(p(64, Dtype::F16).supported() && p(128, Dtype::F16).supported());
         assert!(!p(64, Dtype::F32).supported()); // tensor cores read halves
@@ -2257,6 +2263,7 @@ mod tests {
             max_pages: 128,
             kernel: AttentionKernel::Tiled,
             kv_dtype: Dtype::F32,
+            window: 0,
         };
         assert_eq!((smol.group(), smol.tile_rows(), smol.splits()), (3, 16, 8));
         assert!(smol.supported());

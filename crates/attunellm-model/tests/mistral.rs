@@ -1,6 +1,6 @@
 //! Mistral against Hugging Face transformers: the tiny random models of
-//! make_mistral_fixtures.py on the CPU in f32 — Mistral (a sliding window on
-//! every layer, every sequence inside it) and Ministral 3 (YaRN RoPE and
+//! make_mistral_fixtures.py on the CPU in f32 — Mistral (a sliding window of
+//! 16 on every layer, sequences up to 52 long) and Ministral 3 (YaRN RoPE and
 //! Llama 4's query scale, both acting within the prompts) under its
 //! Mistral 3 (image and text) layout.
 
@@ -87,8 +87,9 @@ fn logits_match(folder: &str, name: &str) {
 fn reads_mistral_s_config() {
     let c = config("tiny_mistral");
     assert_eq!(c.architecture, Architecture::Mistral);
-    assert_eq!(c.sliding_window, Some(64));
+    assert_eq!(c.sliding_window, Some(16));
     assert_eq!(c.sliding_layers, [true, true, true]);
+    assert_eq!((c.window(0), c.context_limit()), (16, 256));
     assert!(c.yarn.is_none() && c.query_scale.is_none());
 }
 

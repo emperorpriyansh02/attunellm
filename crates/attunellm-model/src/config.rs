@@ -15,9 +15,8 @@
 //! | `ministral3` | Ministral 3 (the text model of `mistral3`) | YaRN RoPE (inverse frequencies blended between theta's and theta's interpolated by `factor`); queries scaled by `1 + β·ln(1 + ⌊pos / original⌋)` (Llama 4's attention temperature) |
 //! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer) | embeddings scaled by √hidden; QK-norm; a norm after attention and after the feed-forward as well as before each; GELU (tanh) gates the feed-forward; five of every six layers attend within a sliding window with their own RoPE theta; every RMSNorm scales by `1 + w` |
 //!
-//! Sliding-window attention is not in the kernels yet, so a model with
-//! sliding layers runs sequences of up to its window, where windowed and
-//! full attention agree (`context_limit`).
+//! A sliding layer's query attends to the last `sliding_window` positions
+//! up to its own (`window`), as transformers' sliding-window mask does.
 //!
 //! Qwen3.5's `config.json` nests the text model's numbers in `text_config`
 //! (beside a vision tower this engine does not run); `tie_word_embeddings`
@@ -26,8 +25,8 @@
 //! Two layouts exist: files written by transformers 4.x put RoPE's theta at
 //! the top (`"rope_theta"`); transformers 5.x nests it (`"rope_parameters"`).
 //! Both are accepted. Anything that would change the arithmetic and is not
-//! implemented (RoPE scaling, sliding-window attention, biases elsewhere,
-//! another activation) is refused.
+//! implemented (RoPE scalings other than YaRN, Qwen2's `use_sliding_window`,
+//! biases elsewhere, another activation) is refused.
 
 use attunellm_core::DeltaNet;
 use serde::Deserialize;
@@ -173,7 +172,7 @@ pub struct LlamaConfig {
     /// Gemma); the loader adds the 1.
     pub zero_centered_norms: bool,
     pub mlp_activation: MlpActivation,
-    /// The window of the sliding-window layers (Gemma 3).
+    /// The window of the sliding-window layers (Mistral, Gemma 3).
     pub sliding_window: Option<usize>,
     /// Which layers attend within the window, `n_layers` of them.
     pub sliding_layers: Vec<bool>,
@@ -588,14 +587,19 @@ impl LlamaConfig {
         })
     }
 
-    /// The longest sequence this engine runs exactly: the sliding window
-    /// when there are sliding layers (until the kernels have windows), else
-    /// the model's positions.
+    /// The longest sequence this engine runs: the model's positions.
     pub fn context_limit(&self) -> usize {
-        self.sliding_window
-            .map_or(self.max_position_embeddings, |w| {
-                w.min(self.max_position_embeddings)
-            })
+        self.max_position_embeddings
+    }
+
+    /// How many positions a query of layer `l` attends to, its own and the
+    /// ones before it: the sliding window in a sliding layer, 0 (all of
+    /// them) elsewhere.
+    pub fn window(&self, l: usize) -> usize {
+        match (self.sliding_layers.get(l), self.sliding_window) {
+            (Some(true), Some(w)) => w,
+            _ => 0,
+        }
     }
 
     /// RoPE's theta in layer `l`.

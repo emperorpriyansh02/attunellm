@@ -248,6 +248,8 @@ fn every_attention_kernel_matches_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
     // (heads, KV heads, head_dim, page_size, chunks as (first position, tokens)).
     // Each chunk is its own sequence: a decode row is a chunk of 1 token.
+    // Every shape runs with no window and with sliding windows of 7 and 100
+    // positions (Mistral's), which cut most of these rows.
     type Shape = (usize, usize, usize, usize, Vec<(usize, usize)>);
     let shapes: Vec<Shape> = vec![
         (1, 1, 2, 1, vec![(0, 1)]),
@@ -284,13 +286,18 @@ fn every_attention_kernel_matches_the_cpu() {
             max_pages,
             kernel: AttentionKernel::Reference,
             kv_dtype: Dtype::F32,
+            window: 0,
         };
         let q_len = rows * n_heads * head_dim;
         let cache = pages * page_size * n_kv_heads * head_dim;
         let (q, k, v) = (data(q_len, 9), data(cache, 10), data(cache, 11));
         let (gt, ct) = indices(&g, &table, pages as u32);
         let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
-        for dtype in [Dtype::F32, Dtype::F16] {
+        for (dtype, window) in [Dtype::F32, Dtype::F16]
+            .into_iter()
+            .flat_map(|d| [0, 7, 100].map(|w| (d, w)))
+        {
+            p.window = window;
             // A half cache holds the values rounded to f16: the CPU reads those.
             let stored = |x: &[f32]| -> Vec<f32> {
                 match dtype {
@@ -338,7 +345,7 @@ fn every_attention_kernel_matches_the_cpu() {
                 g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gtiles, &mut scores, &mut out)
                     .unwrap();
                 let what = format!(
-                    "{kernel:?} {} cache, {n_heads}/{n_kv_heads} heads of {head_dim}, pages of {page_size}, chunks {chunks:?}",
+                    "{kernel:?} {} cache, window {window}, {n_heads}/{n_kv_heads} heads of {head_dim}, pages of {page_size}, chunks {chunks:?}",
                     dtype.name()
                 );
                 assert_close(&what, &down(&g, &out, q_len), &expected, TOL);
@@ -860,6 +867,7 @@ fn flash_decode_merges_its_splits_launch_after_launch() {
         max_pages,
         kernel: AttentionKernel::Reference,
         kv_dtype: Dtype::F32,
+        window: 0,
     };
     let (gt, ct) = indices(&g, &table, pages as u32);
     let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
@@ -1171,6 +1179,7 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
                 max_pages,
                 kernel: AttentionKernel::Reference,
                 kv_dtype: dtype,
+                window: 0,
             };
             let mut expected = vec![0.0; q_len];
             let mut scratch = vec![0.0; p.scratch(rows).unwrap()];
@@ -1253,6 +1262,7 @@ fn tensor_prefill_matches_the_cpu_on_encoder_windows() {
             max_pages,
             kernel: AttentionKernel::Reference,
             kv_dtype: Dtype::F16,
+            window: 0,
         };
         let q_len = rows * n_heads * head_dim;
         let cache = pages * page_size * n_kv_heads * head_dim;

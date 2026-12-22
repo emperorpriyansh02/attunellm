@@ -2,7 +2,7 @@
 transformers (CPU, float32).
 
   tiny_mistral/      MistralForCausalLM: 3 layers, 4 query heads and 2
-                     key/value heads of 16, a sliding window of 64 on every
+                     key/value heads of 16, a sliding window of 16 on every
                      layer (Mistral 7B v0.1's layout)
   tiny_ministral3/   Mistral 3 (image and text): a tiny Pixtral tower
                      beside a ministral3 text model with YaRN RoPE (factor 4,
@@ -12,8 +12,8 @@ transformers (CPU, float32).
   tiny_mistral_ref.safetensors   every position's logits for each prompt
   tiny_mistral_ref.json          the prompts, greedy tokens
 
-The Mistral prompts stay within the window. Run with any Python that has
-torch, transformers 5 and safetensors.
+The third Mistral prompt (40 tokens, then 12 more) runs well past the
+window. Run with any Python that has torch, transformers 5 and safetensors.
 """
 
 import json
@@ -55,7 +55,7 @@ def save(model, name):
 
 mistral = init(MistralForCausalLM(MistralConfig(
     vocab_size=VOCAB, hidden_size=64, intermediate_size=128, num_hidden_layers=3, num_attention_heads=4,
-    num_key_value_heads=2, head_dim=16, sliding_window=64, max_position_embeddings=256, rms_norm_eps=1e-5,
+    num_key_value_heads=2, head_dim=16, sliding_window=16, max_position_embeddings=256, rms_norm_eps=1e-5,
     rope_theta=10000.0, bos_token_id=1, eos_token_id=2, tie_word_embeddings=False)), 1)
 save(mistral, "tiny_mistral")
 

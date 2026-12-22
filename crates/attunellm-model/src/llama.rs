@@ -825,11 +825,15 @@ impl<B: Backend> Llama<B> {
                         kv_dtype,
                     )?;
                     let (k_cache, v_cache) = self.cache.layer(*cache_layer);
+                    let attn = PagedAttention {
+                        window: c.window(l),
+                        ..*attn
+                    };
                     b.paged_attention(
                         &self.q,
                         k_cache,
                         v_cache,
-                        attn,
+                        &attn,
                         &self.table,
                         &self.lens,
                         &self.tiles,
@@ -967,6 +971,7 @@ impl<B: Backend> Llama<B> {
             max_pages: self.max_pages,
             kernel,
             kv_dtype: self.precision.kv_cache,
+            window: 0,
         }
     }
 
@@ -1122,6 +1127,7 @@ fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: 
                 max_pages,
                 kernel,
                 kv_dtype: Dtype::F32,
+                window: 0,
             };
             match kernel {
                 AttentionKernel::Reference

@@ -213,6 +213,7 @@ impl<B: Backend> Voxtral<B> {
                 max_pages: layout.max_context.div_ceil(layout.page_size),
                 kernel: AttentionKernel::Reference,
                 kv_dtype: precision.kv_cache,
+                window: 0,
             },
         ));
         let e = &config.encoder;
@@ -226,6 +227,7 @@ impl<B: Backend> Voxtral<B> {
                 max_pages: e.source_positions.div_ceil(crate::audio_encoder::PAGE),
                 kernel: AttentionKernel::Reference,
                 kv_dtype: precision.kv_cache,
+                window: 0,
             },
         )
         .prefill;

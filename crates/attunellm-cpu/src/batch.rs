@@ -60,7 +60,8 @@ pub fn write_kv(
 }
 
 /// Attention for every row, over its own pages: row `b` attends to positions
-/// `0..seq_lens[b]`; position `t` lives in cache slot
+/// `0..seq_lens[b]` (with a window `w`, the last `w` of them); position `t`
+/// lives in cache slot
 /// `page_table[b * max_pages + t / page_size] * page_size + t % page_size`.
 /// The reference for every attention kernel; `scores` holds one score per
 /// position (`p.scratch` for the reference kernel).
@@ -81,6 +82,7 @@ pub fn paged_attention(
         head_dim,
         page_size,
         max_pages,
+        window,
         ..
     } = *p;
     let kv_dim = n_kv_heads * head_dim;
@@ -90,12 +92,16 @@ pub fn paged_attention(
     let scale = 1.0 / (head_dim as f32).sqrt();
     for (b, &len) in seq_lens.iter().enumerate() {
         let len = len as usize;
+        let lo = window_start(len, window);
         let pages = &page_table[b * max_pages..(b + 1) * max_pages];
-        let slot = |t: usize| pages[t / page_size] as usize * page_size + t % page_size;
+        let slot = |t: usize| {
+            let t = lo + t;
+            pages[t / page_size] as usize * page_size + t % page_size
+        };
         for h in 0..n_heads {
             let kv_offset = (h / group) * head_dim;
             let q_head = &q[b * q_dim + h * head_dim..][..head_dim];
-            let s = &mut scores[(b * n_heads + h) * max_len..][..len];
+            let s = &mut scores[(b * n_heads + h) * max_len..][..len - lo];
             for (t, st) in s.iter_mut().enumerate() {
                 let k = &k_cache[slot(t) * kv_dim + kv_offset..][..head_dim];
                 *st = q_head.iter().zip(k).map(|(a, c)| a * c).sum::<f32>() * scale;
@@ -110,6 +116,16 @@ pub fn paged_attention(
                 }
             }
         }
+    }
+}
+
+/// The first position a row of `len` attends to with a sliding `window`
+/// (0: none): the last `window` positions.
+pub fn window_start(len: usize, window: usize) -> usize {
+    if window > 0 {
+        len.saturating_sub(window)
+    } else {
+        0
     }
 }
 
@@ -192,6 +208,7 @@ mod tests {
             max_pages: 3,
             kernel: Default::default(),
             kv_dtype: Default::default(),
+            window: 0,
         };
         let mut out = vec![0.0; 8];
         let mut scores = vec![0.0; 2 * 6];
@@ -208,6 +225,62 @@ mod tests {
         for (a, b) in out.iter().zip(&expected) {
             assert!((a - b).abs() < 1e-6, "{out:?} vs {expected:?}");
         }
+
+        // A window of 3: the last 3 positions alone.
+        let mut last3 = vec![0.0; 8];
+        attention(
+            &q,
+            &k[2 * 4..],
+            &v[2 * 4..],
+            n_heads,
+            n_kv,
+            hd,
+            3,
+            &mut [0.0; 3],
+            &mut last3,
+        );
+        let windowed = PagedAttention { window: 3, ..p };
+        paged_attention(
+            &q,
+            &kc,
+            &vc,
+            &windowed,
+            &pages,
+            &[len as u32],
+            &mut scores,
+            &mut out,
+        );
+        for (a, b) in out.iter().zip(&last3) {
+            assert!((a - b).abs() < 1e-6, "{out:?} vs {last3:?}");
+        }
+        // A window as long as the sequence, or longer, is no window.
+        for window in [5, 9] {
+            let p = PagedAttention { window, ..p };
+            paged_attention(
+                &q,
+                &kc,
+                &vc,
+                &p,
+                &pages,
+                &[len as u32],
+                &mut scores,
+                &mut out,
+            );
+            for (a, b) in out.iter().zip(&expected) {
+                assert!(
+                    (a - b).abs() < 1e-6,
+                    "window {window}: {out:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_starts_at_the_last_window_positions() {
+        assert_eq!(window_start(10, 0), 0);
+        assert_eq!(window_start(10, 4), 6);
+        assert_eq!(window_start(3, 4), 0);
+        assert_eq!(window_start(4, 4), 0);
     }
 
     #[test]
