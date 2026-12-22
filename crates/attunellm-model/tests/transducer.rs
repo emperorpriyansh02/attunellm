@@ -62,6 +62,43 @@ fn check(kind: &str) {
     assert_eq!(both, want, "{kind} together");
 }
 
+/// NeMo's greedy TDT (SraVaani's modeling code): at most `max_symbols`
+/// steps at one frame. The reference ran it with 1, so that the rule
+/// changes what is written.
+#[test]
+fn tdt_writes_what_nemo_writes_with_its_per_frame_limit() {
+    let dir = fixture("tiny_parakeet_tdt");
+    let mut c = TransducerConfig::from_json(
+        &std::fs::read_to_string(dir.join("config.json")).unwrap(),
+        None,
+    )
+    .unwrap();
+    c.per_frame = true;
+    c.max_symbols = 1;
+    let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+    let w = TransducerWeights::load(&file, &DequantRegistry::with_defaults(), &c).unwrap();
+    let mut m = Transducer::new(CpuBackend, c, &w, Precision::all(Dtype::F32), 300, 64, 4).unwrap();
+    let reference = WeightFile::open(fixture("tiny_transducer_ref.safetensors")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("tiny_transducer_ref.json")).unwrap(),
+    )
+    .unwrap();
+    let registry = DequantRegistry::with_defaults();
+    let mut clips = Vec::new();
+    let mut want = Vec::new();
+    for k in ["a", "b"] {
+        clips.push((
+            load_f32(&reference, &registry, &format!("features_{k}")).unwrap(),
+            json[k]["real"].as_u64().unwrap() as usize,
+        ));
+        want.push(
+            serde_json::from_value::<Vec<u32>>(json["tdt"][k]["pieces_nemo"].clone()).unwrap(),
+        );
+    }
+    let batch: Vec<(&[f32], usize)> = clips.iter().map(|(f, n)| (f.as_slice(), *n)).collect();
+    assert_eq!(m.transcribe(&batch).unwrap(), want);
+}
+
 #[test]
 fn tdt_writes_what_transformers_writes() {
     check("tdt");

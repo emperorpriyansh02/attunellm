@@ -13,8 +13,11 @@
 //!   one when the piece is the blank;
 //! - RNN-T: the blank moves to the next frame; `max_symbols` pieces at one
 //!   frame move on too;
-//! - a clip ends past its last frame, or after `max_symbols × frames − 1`
-//!   steps.
+//! - TDT with `max_symbols_per_frame` (NeMo's greedy, as a converted NeMo
+//!   model's config asks): `max_symbols` steps at one frame move on by one
+//!   more frame, after the last step's duration;
+//! - a clip ends past its last frame, or (transformers' rule) after
+//!   `max_symbols × frames − 1` steps.
 //!
 //! The encoder and the networks run on the backend; each step brings the
 //! joint's logits (pieces and durations of the clips still writing) to the
@@ -38,6 +41,10 @@ pub struct TransducerConfig {
     /// TDT's durations, in frames (empty for RNN-T).
     pub durations: Vec<usize>,
     pub max_symbols: usize,
+    /// TDT as NeMo decodes it: at most `max_symbols` steps at one frame, and
+    /// no limit on the steps in all (`max_symbols_per_frame` in the config,
+    /// which tools/convert_nemo.py writes; transformers' configs have none).
+    pub per_frame: bool,
     /// The piece the prediction network starts from.
     pub start: u32,
 }
@@ -87,6 +94,7 @@ impl TransducerConfig {
             lstm_layers: v["num_decoder_layers"].as_u64().unwrap_or(2) as usize,
             durations,
             max_symbols: v["max_symbols_per_step"].as_u64().unwrap_or(10).max(1) as usize,
+            per_frame: v["max_symbols_per_frame"].as_bool().unwrap_or(false),
             start,
             encoder,
         })
@@ -386,11 +394,16 @@ impl<B: Backend> Transducer<B> {
         let (vocab, blank) = (self.config.encoder.vocab, self.config.encoder.blank);
         let (out, max_symbols) = (self.config.outputs(), self.config.max_symbols);
         let durations = self.config.durations.clone();
+        let per_frame = self.config.per_frame;
         loop {
             let active: Vec<u32> = (0..search.len() as u32)
                 .filter(|&i| {
                     let s = &search[i as usize];
-                    s.writing(max_symbols * s.rows - 1)
+                    s.writing(if per_frame {
+                        usize::MAX
+                    } else {
+                        max_symbols * s.rows - 1
+                    })
                 })
                 .collect();
             if active.is_empty() {
@@ -421,11 +434,23 @@ impl<B: Backend> Transducer<B> {
                         }
                     }
                 } else {
-                    let mut step = durations[argmax(&row[vocab..])];
+                    let step = durations[argmax(&row[vocab..])];
                     if piece == blank && step == 0 {
-                        step = 1;
+                        // The same blank again at this frame until it moves on.
+                        s.frame += 1;
+                        s.at_frame = 0;
+                    } else if per_frame {
+                        s.frame += step;
+                        s.at_frame += 1;
+                        if step > 0 || s.at_frame == max_symbols {
+                            if s.at_frame == max_symbols {
+                                s.frame += 1;
+                            }
+                            s.at_frame = 0;
+                        }
+                    } else {
+                        s.frame += step;
                     }
-                    s.frame += step;
                 }
                 if piece != blank {
                     s.pieces.push(piece);

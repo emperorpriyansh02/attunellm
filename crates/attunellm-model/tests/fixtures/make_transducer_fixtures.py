@@ -98,7 +98,39 @@ def build(kind, seed, decoder_std):
         seq = g.sequences[0].tolist()
         out[key] = {"sequence": seq, "durations": g.durations[0].tolist(),
                     "pieces": [x for x in seq[1:] if x != V - 1]}
+        if kind == "tdt":
+            out[key]["pieces_nemo"] = nemo_greedy(model, f, 1)
     return out
+
+
+def nemo_greedy(model, f, max_symbols):
+    """NeMo's greedy TDT, as SraVaani's modeling_sravaani.py _greedy_one has it:
+    at most max_symbols steps at one frame, then one more frame (here 1, below
+    the model's 3, so that the rule changes what is written)."""
+    cfg = model.config
+    enc = model.get_audio_features(input_features=f["input_features"],
+                                   attention_mask=f["attention_mask"]).pooler_output[0]
+    dec, emb, blank, durs = model.decoder, model.decoder.embedding.weight, cfg.blank_token_id, cfg.durations
+    def step(tok, state):
+        o, state = dec.lstm(emb[tok][None, None], state)
+        return dec.decoder_projector(o[0, 0]), state
+    g, state = step(blank, None)
+    toks, t, T = [], 0, enc.shape[0]
+    while t < T:
+        added, need = 0, True
+        while need and added < max_symbols:
+            logits = model.joint.head(torch.relu(enc[t] + g))
+            k = int(logits[:V].argmax())
+            skip = durs[int(logits[V:].argmax())]
+            if k != blank:
+                toks.append(k)
+                g, state = step(k, state)
+            added += 1
+            t += skip
+            need = skip == 0
+        if added == max_symbols:
+            t += 1
+    return toks
 
 
 meta["tdt"] = build("tdt", 11, 0.3)
@@ -108,4 +140,5 @@ for kind in ("tdt", "rnnt"):
     for k in "ab":
         r = meta[kind][k]
         print(kind, k, "steps", len(r["sequence"]) - 1, "pieces", len(r["pieces"]), r["pieces"][:10],
-              "durations", sorted(set(r["durations"])))
+              "durations", sorted(set(r["durations"])), "nemo", r.get("pieces_nemo", [])[:10],
+              len(r.get("pieces_nemo", [])))
