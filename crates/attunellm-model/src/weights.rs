@@ -173,6 +173,7 @@ impl LlamaWeights {
             "model.",
             "model.language_model.",
             "language_model.model.",
+            "text_decoder.model.",
             "language_model.",
             "",
         ]

@@ -53,12 +53,17 @@ pub fn parse(bytes: &[u8]) -> Result<TensorIndex, WeightError> {
     for (name, entry) in entries {
         // A tensor of another type (an I64 buffer of position ids, say) is
         // skipped: reading it is an error, reading the others is not.
-        let Some(format) = format_of(&entry.dtype) else {
-            index.skip(name, entry.dtype);
-            continue;
-        };
         let [begin, end] = entry.data_offsets;
         let range = data_start.saturating_add(begin)..data_start.saturating_add(end);
+        let Some(format) = format_of(&entry.dtype) else {
+            if range.start > range.end || range.end > bytes.len() {
+                return Err(WeightError::Malformed(format!(
+                    "tensor `{name}` lies outside the file"
+                )));
+            }
+            index.skip(name, entry.dtype, range, entry.shape);
+            continue;
+        };
         let info = TensorInfo {
             name,
             format,

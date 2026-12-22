@@ -23,7 +23,7 @@ pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
 pub use config::{Architecture, LayerKind, LlamaConfig, MlpActivation};
 pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeights};
 pub use error::ModelError;
-pub use hima::{HimaConfig, HimaWeights};
+pub use hima::{HIMA_LANGUAGES, HimaConfig, HimaWeights};
 pub use llama::{Injection, Llama, SCRATCH_ROWS};
 pub use qwen3_asr::{
     AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,

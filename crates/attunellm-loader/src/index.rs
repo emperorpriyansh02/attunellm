@@ -11,9 +11,10 @@ pub struct TensorIndex {
     infos: Vec<TensorInfo>,
     ranges: Vec<Range<usize>>,
     by_name: HashMap<String, usize>,
-    /// Tensors stored in a type AttuneLLM cannot read (such as an `I64`
-    /// buffer of position ids): skipped, and an error only if asked for.
-    unreadable: HashMap<String, String>,
+    /// Tensors stored in a type AttuneLLM cannot read as weights (such as an
+    /// `I64` buffer of position ids): skipped, and an error only if asked
+    /// for. Their type, byte range and shape, for `int_tensor`.
+    unreadable: HashMap<String, (String, Range<usize>, Vec<usize>)>,
 }
 
 impl TensorIndex {
@@ -63,14 +64,22 @@ impl TensorIndex {
         &self.infos
     }
 
-    /// Notes a tensor stored as `kind`, which AttuneLLM cannot read.
-    pub fn skip(&mut self, name: String, kind: String) {
-        self.unreadable.insert(name, kind);
+    /// Notes a tensor stored as `kind`, which AttuneLLM cannot read as
+    /// weights, at `range` with `shape`.
+    pub fn skip(&mut self, name: String, kind: String, range: Range<usize>, shape: Vec<usize>) {
+        self.unreadable.insert(name, (kind, range, shape));
+    }
+
+    /// A skipped tensor's type, byte range and shape.
+    pub fn skipped(&self, name: &str) -> Option<(&str, Range<usize>, &[usize])> {
+        self.unreadable
+            .get(name)
+            .map(|(kind, range, shape)| (kind.as_str(), range.clone(), shape.as_slice()))
     }
 
     /// The info and byte range of one tensor.
     pub fn get(&self, name: &str) -> Result<(&TensorInfo, Range<usize>), WeightError> {
-        if let Some(kind) = self.unreadable.get(name) {
+        if let Some((kind, _, _)) = self.unreadable.get(name) {
             return Err(WeightError::Unsupported {
                 tensor: name.to_string(),
                 kind: kind.clone(),

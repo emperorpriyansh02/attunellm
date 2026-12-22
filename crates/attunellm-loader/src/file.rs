@@ -76,6 +76,37 @@ impl WeightSource for WeightFile {
     fn tensor_info(&self, name: &str) -> Result<&TensorInfo, WeightError> {
         Ok(self.index.get(name)?.0)
     }
+
+    fn int_tensor(&self, name: &str) -> Result<Vec<i64>, WeightError> {
+        let Some((kind, range, shape)) = self.index.skipped(name) else {
+            return match self.index.get(name) {
+                Ok(_) => Err(WeightError::Unsupported {
+                    tensor: name.to_string(),
+                    kind: "a float tensor".to_string(),
+                }),
+                Err(e) => Err(e),
+            };
+        };
+        let bytes = &self.storage[range];
+        let n: usize = shape.iter().product();
+        let values: Vec<i64> = match kind {
+            "I64" if bytes.len() == 8 * n => bytes
+                .chunks_exact(8)
+                .map(|b| i64::from_le_bytes(b.try_into().expect("8 bytes")))
+                .collect(),
+            "I32" if bytes.len() == 4 * n => bytes
+                .chunks_exact(4)
+                .map(|b| i64::from(i32::from_le_bytes(b.try_into().expect("4 bytes"))))
+                .collect(),
+            _ => {
+                return Err(WeightError::Unsupported {
+                    tensor: name.to_string(),
+                    kind: kind.to_string(),
+                });
+            }
+        };
+        Ok(values)
+    }
 }
 
 #[cfg(test)]
@@ -87,6 +118,29 @@ mod tests {
         assert_eq!(Container::detect(b"GGUF\x03\x00\x00\x00"), Container::Gguf);
         assert_eq!(Container::detect(&[16, 0, 0, 0]), Container::Safetensors);
         assert_eq!(Container::detect(&[]), Container::Safetensors);
+    }
+
+    /// Integer tensors are not weights, but can be read as integers.
+    #[test]
+    fn reads_an_integer_tensor() {
+        let header = r#"{"ids":{"dtype":"I64","shape":[3],"data_offsets":[0,24]},
+            "small":{"dtype":"I32","shape":[2],"data_offsets":[24,32]},
+            "w":{"dtype":"F32","shape":[1],"data_offsets":[32,36]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        for v in [7i64, 262_143, -1] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [5i32, -2] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        let file = WeightFile::from_bytes(bytes).unwrap();
+        assert_eq!(file.int_tensor("ids").unwrap(), [7, 262_143, -1]);
+        assert_eq!(file.int_tensor("small").unwrap(), [5, -2]);
+        assert!(file.int_tensor("w").is_err()); // a float tensor
+        assert!(file.int_tensor("none").is_err());
+        assert!(file.tensor_bytes("ids").is_err()); // not as weights
     }
 
     #[test]
