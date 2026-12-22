@@ -119,6 +119,8 @@ struct Sequence {
     /// Prompt tokens found in the cache when the request first joined.
     cached_tokens: Option<usize>,
     preemptions: usize,
+    /// The model's state slot while the sequence runs.
+    slot: Option<usize>,
 }
 
 impl Sequence {
@@ -149,9 +151,11 @@ impl Sequence {
     }
 
     /// Gives every page back (a cached page only loses this sequence's
-    /// reference) and forgets what was computed, to start again later.
-    fn release(&mut self, cache: &mut PrefixCache) {
+    /// reference) and its state slot, and forgets what was computed, to
+    /// start again later.
+    fn release(&mut self, cache: &mut PrefixCache, slots: &mut Vec<usize>) {
         self.pages.release(cache);
+        slots.extend(self.slot.take());
         self.computed = 0;
         self.cached = 0;
     }
@@ -166,6 +170,8 @@ pub struct Scheduler {
     running: Vec<Sequence>,
     /// This step's plan: (index into `running`, tokens to feed).
     plan: Vec<(usize, usize)>,
+    /// State slots no running sequence holds, the lowest last.
+    free_slots: Vec<usize>,
     next: Vec<u32>,
     sampler: Sampler,
     events: Vec<Event>,
@@ -178,6 +184,7 @@ impl Scheduler {
             waiting: VecDeque::new(),
             running: Vec::with_capacity(config.max_batch),
             plan: Vec::with_capacity(config.max_batch),
+            free_slots: (0..config.max_batch).rev().collect(),
             next: Vec::with_capacity(config.max_batch),
             sampler: Sampler::new(),
             events: Vec::new(),
@@ -245,6 +252,7 @@ impl Scheduler {
             cached: 0,
             cached_tokens: None,
             preemptions: 0,
+            slot: None,
         });
         Ok(())
     }
@@ -255,12 +263,12 @@ impl Scheduler {
     pub fn abort(&mut self, id: usize) -> bool {
         if let Some(k) = self.waiting.iter().position(|s| s.id == id) {
             let mut s = self.waiting.remove(k).expect("a found index");
-            s.release(&mut self.cache);
+            s.release(&mut self.cache, &mut self.free_slots);
             return true;
         }
         if let Some(i) = self.running.iter().position(|s| s.id == id) {
             let mut s = self.running.remove(i);
-            s.release(&mut self.cache);
+            s.release(&mut self.cache, &mut self.free_slots);
             return true;
         }
         false
@@ -330,11 +338,13 @@ impl Scheduler {
             self.attach_prefix(&mut s);
             let n = s.remaining().min(budget);
             if !s.reserve(n, c.page_size, &mut self.cache) {
-                s.release(&mut self.cache);
+                s.release(&mut self.cache, &mut self.free_slots);
                 self.waiting.insert(k, s);
                 break;
             }
             budget -= n;
+            // Fewer than max_batch run, so a slot is free.
+            s.slot = self.free_slots.pop();
             self.plan.push((self.running.len(), n));
             self.running.push(s);
         }
@@ -394,7 +404,7 @@ impl Scheduler {
     /// computed again only from where they end.
     fn preempt_last(&mut self) {
         if let Some(mut s) = self.running.pop() {
-            s.release(&mut self.cache);
+            s.release(&mut self.cache, &mut self.free_slots);
             s.preemptions += 1;
             self.waiting.push_front(s);
         }
@@ -414,6 +424,7 @@ impl Scheduler {
                     tokens: &s.tokens[s.computed..s.computed + n],
                     pos: s.computed,
                     pages: s.pages.pages(),
+                    slot: s.slot.expect("a running sequence holds a slot"),
                 }
             })
             .collect();
@@ -459,7 +470,7 @@ impl Scheduler {
         while i < self.running.len() {
             if self.running[i].is_finished() {
                 let mut s = self.running.remove(i);
-                s.release(&mut self.cache);
+                s.release(&mut self.cache, &mut self.free_slots);
                 self.events.push(Event::Finished {
                     id: s.id,
                     tokens: s.generated().to_vec(),
@@ -525,6 +536,25 @@ mod tests {
             policy,
             ..SchedulerConfig::for_model(m)
         }
+    }
+
+    #[test]
+    fn each_running_sequence_keeps_its_own_slot_through_preemptions() {
+        // Few pages: sequences are preempted and computed again from position
+        // 0, and finished ones hand their slots to new requests.
+        let mut m = Counter::new(3, 6);
+        m.recurrent = true;
+        let mut s = Scheduler::new(config(&m, false, Policy::Fcfs));
+        for id in 0..7 {
+            s.submit(request(id, vec![id as u32 + 1; 3 + id % 4], 6))
+                .unwrap();
+        }
+        let out = run_all(&mut s, &mut m, 7);
+        for (id, (tokens, _)) in out.iter().enumerate() {
+            let first = id as u32 + 2;
+            assert_eq!(tokens, &(first..first + 6).collect::<Vec<_>>());
+        }
+        assert!(out.iter().any(|(_, preemptions)| *preemptions > 0));
     }
 
     #[test]

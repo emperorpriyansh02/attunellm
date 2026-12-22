@@ -9,6 +9,11 @@
 //! | `llama` | Llama 2 and 3, SmolLM2 | none |
 //! | `qwen2` | Qwen1.5, Qwen2, Qwen2.5 (and Coder, Math) | biases on q, k and v |
 //! | `qwen3` | Qwen3 (and 2507) | RMSNorm on each query and key head (QK-norm); `head_dim` set apart from `hidden_size / heads` |
+//! | `qwen3_5` | Qwen3.5 (its text model) | three of every four layers are Gated DeltaNet (linear attention with a recurrent state); the others are QK-normed attention with an output gate and rotary over a quarter of each head; every RMSNorm but the DeltaNet's scales by `1 + w` |
+//!
+//! Qwen3.5's `config.json` nests the text model's numbers in `text_config`
+//! (beside a vision tower this engine does not run); `tie_word_embeddings`
+//! is read from the top.
 //!
 //! Two layouts exist: files written by transformers 4.x put RoPE's theta at
 //! the top (`"rope_theta"`); transformers 5.x nests it (`"rope_parameters"`).
@@ -16,6 +21,7 @@
 //! implemented (RoPE scaling, sliding-window attention, biases elsewhere,
 //! another activation) is refused.
 
+use attunellm_core::DeltaNet;
 use serde::Deserialize;
 
 use crate::error::ModelError;
@@ -26,6 +32,7 @@ pub enum Architecture {
     Llama,
     Qwen2,
     Qwen3,
+    Qwen35,
 }
 
 impl Architecture {
@@ -34,8 +41,18 @@ impl Architecture {
             Architecture::Llama => "llama",
             Architecture::Qwen2 => "qwen2",
             Architecture::Qwen3 => "qwen3",
+            Architecture::Qwen35 => "qwen3_5",
         }
     }
+}
+
+/// What mixes tokens in a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerKind {
+    /// Softmax attention over the paged KV cache.
+    Attention,
+    /// A Gated DeltaNet: a recurrent state per sequence, no KV cache.
+    Linear,
 }
 
 /// The numbers that fix a model's shape (Llama and the variants in the
@@ -58,6 +75,19 @@ pub struct LlamaConfig {
     pub attention_bias: bool,
     /// RMSNorm over each query and key head before rotary (Qwen3).
     pub qk_norm: bool,
+    /// Each layer's token mixer, `n_layers` of them.
+    pub layer_kinds: Vec<LayerKind>,
+    /// The leading values of each head that rotary turns (`head_dim` but for
+    /// Qwen3.5).
+    pub rotary_dim: usize,
+    /// The attention output multiplied by `sigmoid(gate)`, the gate a second
+    /// half of each query head's projection (Qwen3.5).
+    pub attn_output_gate: bool,
+    /// The Gated DeltaNet layers' shape, when there are any.
+    pub delta_net: Option<DeltaNet>,
+    /// RMSNorm weights stored as offsets from 1 (`x̂ · (1 + w)`, Qwen3.5);
+    /// the loader adds the 1.
+    pub zero_centered_norms: bool,
 }
 
 /// The JSON file as written, before checks. Unknown keys are ignored.
@@ -85,23 +115,39 @@ struct RawConfig {
     rope_theta: Option<f32>,
     rope_scaling: Option<serde_json::Value>,
     rope_parameters: Option<RopeParameters>,
+    linear_conv_kernel_dim: Option<usize>,
+    linear_key_head_dim: Option<usize>,
+    linear_value_head_dim: Option<usize>,
+    linear_num_key_heads: Option<usize>,
+    linear_num_value_heads: Option<usize>,
 }
 
 #[derive(Deserialize)]
 struct RopeParameters {
     rope_theta: f32,
     rope_type: Option<String>,
+    partial_rotary_factor: Option<f32>,
 }
 
 impl LlamaConfig {
     /// Parses and checks a `config.json`.
     pub fn from_json(text: &str) -> Result<Self, ModelError> {
-        let raw: RawConfig =
-            serde_json::from_str(text).map_err(|e| ModelError::Config(e.to_string()))?;
+        let config = |e: serde_json::Error| ModelError::Config(e.to_string());
+        let mut json: serde_json::Value = serde_json::from_str(text).map_err(config)?;
+        // A model with a vision tower keeps its text model's numbers apart.
+        let tie_on_top = json["tie_word_embeddings"].as_bool();
+        if let Some(text_config) = json.get_mut("text_config").map(serde_json::Value::take) {
+            json = text_config;
+        }
+        let mut raw: RawConfig = serde_json::from_value(json).map_err(config)?;
+        if let Some(tie) = tie_on_top {
+            raw.tie_word_embeddings = tie;
+        }
         let architecture = match raw.model_type.as_str() {
             "llama" => Architecture::Llama,
             "qwen2" => Architecture::Qwen2,
             "qwen3" => Architecture::Qwen3,
+            "qwen3_5" | "qwen3_5_text" => Architecture::Qwen35,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
             }
@@ -127,11 +173,29 @@ impl LlamaConfig {
         if raw.mlp_bias {
             return Err(ModelError::Unsupported("feed-forward biases".to_string()));
         }
-        let sliding = raw
-            .layer_types
-            .as_ref()
-            .is_some_and(|t| t.iter().any(|l| l != "full_attention"));
-        if raw.use_sliding_window || sliding {
+        let hybrid = architecture == Architecture::Qwen35;
+        let layer_kinds = match &raw.layer_types {
+            None => vec![LayerKind::Attention; raw.num_hidden_layers],
+            Some(types) => types
+                .iter()
+                .map(|t| match t.as_str() {
+                    "full_attention" => Ok(LayerKind::Attention),
+                    "linear_attention" if hybrid => Ok(LayerKind::Linear),
+                    "sliding_attention" => Err(ModelError::Unsupported(
+                        "sliding-window attention".to_string(),
+                    )),
+                    other => Err(ModelError::Unsupported(format!("layer type `{other}`"))),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        if layer_kinds.len() != raw.num_hidden_layers {
+            return Err(ModelError::Config(format!(
+                "{} layer types for {} layers",
+                layer_kinds.len(),
+                raw.num_hidden_layers
+            )));
+        }
+        if raw.use_sliding_window {
             return Err(ModelError::Unsupported(
                 "sliding-window attention".to_string(),
             ));
@@ -139,7 +203,7 @@ impl LlamaConfig {
         if raw.rope_scaling.as_ref().is_some_and(|v| !v.is_null()) {
             return Err(ModelError::Unsupported("RoPE scaling".to_string()));
         }
-        let rope_theta = match raw.rope_parameters {
+        let (rope_theta, rotary_factor) = match &raw.rope_parameters {
             Some(p) => {
                 if p.rope_type.as_deref().is_some_and(|t| t != "default") {
                     return Err(ModelError::Unsupported(format!(
@@ -147,9 +211,11 @@ impl LlamaConfig {
                         p.rope_type
                     )));
                 }
-                p.rope_theta
+                // Qwen3.5's mrope sections matter for images only: text has
+                // the same position on every axis, which is plain rotary.
+                (p.rope_theta, p.partial_rotary_factor.unwrap_or(1.0))
             }
-            None => raw.rope_theta.unwrap_or(10_000.0),
+            None => (raw.rope_theta.unwrap_or(10_000.0), 1.0),
         };
         let n_heads = raw.num_attention_heads;
         let n_kv_heads = raw.num_key_value_heads.unwrap_or(n_heads);
@@ -164,10 +230,41 @@ impl LlamaConfig {
                 "head_dim {head_dim} must be even"
             )));
         }
+        let rotary_dim = (head_dim as f32 * rotary_factor) as usize;
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
+            return Err(ModelError::Config(format!(
+                "rotary over {rotary_dim} of a head of {head_dim}"
+            )));
+        }
+        let delta_net = if layer_kinds.contains(&LayerKind::Linear) {
+            let need = |v: Option<usize>, name: &str| {
+                v.ok_or_else(|| ModelError::Config(format!("`{name}` is missing")))
+            };
+            let net = DeltaNet {
+                n_k_heads: need(raw.linear_num_key_heads, "linear_num_key_heads")?,
+                n_v_heads: need(raw.linear_num_value_heads, "linear_num_value_heads")?,
+                k_dim: need(raw.linear_key_head_dim, "linear_key_head_dim")?,
+                v_dim: need(raw.linear_value_head_dim, "linear_value_head_dim")?,
+                conv_kernel: need(raw.linear_conv_kernel_dim, "linear_conv_kernel_dim")?,
+            };
+            if !net.valid() {
+                return Err(ModelError::Unsupported(format!(
+                    "Gated DeltaNet shape {net:?}"
+                )));
+            }
+            Some(net)
+        } else {
+            None
+        };
         Ok(Self {
             architecture,
             attention_bias,
-            qk_norm: architecture == Architecture::Qwen3,
+            qk_norm: matches!(architecture, Architecture::Qwen3 | Architecture::Qwen35),
+            layer_kinds,
+            rotary_dim,
+            attn_output_gate: hybrid,
+            delta_net,
+            zero_centered_norms: hybrid,
             vocab_size: raw.vocab_size,
             hidden_size: raw.hidden_size,
             intermediate_size: raw.intermediate_size,
@@ -190,6 +287,19 @@ impl LlamaConfig {
     /// Values per token in the queries (and the attention output).
     pub fn q_dim(&self) -> usize {
         self.n_heads * self.head_dim
+    }
+
+    /// Layers with softmax attention: the ones with a KV cache.
+    pub fn attention_layers(&self) -> usize {
+        self.layer_kinds
+            .iter()
+            .filter(|&&k| k == LayerKind::Attention)
+            .count()
+    }
+
+    /// Whether any layer keeps a recurrent state per sequence.
+    pub fn recurrent(&self) -> bool {
+        self.delta_net.is_some()
     }
 }
 
@@ -302,6 +412,37 @@ mod tests {
             LlamaConfig::from_json(&llama_bias),
             Err(ModelError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn reads_qwen35_from_its_text_config() {
+        let c = LlamaConfig::from_json(include_str!("../tests/fixtures/tiny_qwen35/config.json"))
+            .unwrap();
+        assert_eq!(c.architecture, Architecture::Qwen35);
+        assert_eq!(
+            c.layer_kinds,
+            [
+                LayerKind::Linear,
+                LayerKind::Linear,
+                LayerKind::Linear,
+                LayerKind::Attention
+            ]
+        );
+        assert_eq!(c.attention_layers(), 1);
+        assert!(c.recurrent() && c.attn_output_gate && c.zero_centered_norms && c.qk_norm);
+        assert_eq!((c.head_dim, c.rotary_dim), (32, 8)); // a quarter
+        assert!(c.tie_word_embeddings); // from the top, not text_config
+        let net = c.delta_net.unwrap();
+        assert_eq!(
+            (net.n_k_heads, net.n_v_heads, net.k_dim, net.v_dim),
+            (2, 4, 16, 16)
+        );
+        assert_eq!((net.conv_dim(), net.in_width()), (128, 128 + 64 + 8));
+        // Plain models: every layer attends, over the whole head.
+        let q = LlamaConfig::from_json(QWEN3).unwrap();
+        assert_eq!(q.attention_layers(), q.n_layers);
+        assert_eq!(q.rotary_dim, q.head_dim);
+        assert!(!q.recurrent() && !q.attn_output_gate);
     }
 
     #[test]

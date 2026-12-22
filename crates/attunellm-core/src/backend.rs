@@ -379,19 +379,107 @@ pub struct QkvPrep<'a, B> {
     pub q_norm: Option<&'a B>,
     pub k_norm: Option<&'a B>,
     pub norm_eps: f32,
+    /// How many leading values of each query and key head rotary turns
+    /// (Qwen3.5 turns a quarter); 0 means the whole head.
+    pub rotary_dim: usize,
 }
 
 impl<B> QkvPrep<'_, B> {
-    /// Nothing before rotary.
+    /// Nothing before rotary, and rotary over the whole head.
     pub fn none() -> Self {
         Self {
             bias: None,
             q_norm: None,
             k_norm: None,
             norm_eps: 0.0,
+            rotary_dim: 0,
+        }
+    }
+
+    /// The values of a head of `head_dim` that rotary turns.
+    pub fn rotary(&self, head_dim: usize) -> usize {
+        if self.rotary_dim == 0 {
+            head_dim
+        } else {
+            self.rotary_dim
         }
     }
 }
+
+/// The shape of a Gated DeltaNet layer: Qwen3.5's linear attention.
+///
+/// A step's input for these layers is one matmul with four projections
+/// stacked, so each row holds, in order: the queries, keys and values the
+/// convolution reads (`conv_dim`), the output gate `z` (`value_dim`), then
+/// `b` and `a` (one value per value head each). The query and key heads are
+/// shared by `n_v_heads / n_k_heads` value heads each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaNet {
+    pub n_k_heads: usize,
+    pub n_v_heads: usize,
+    /// Values per query and key head.
+    pub k_dim: usize,
+    /// Values per value head.
+    pub v_dim: usize,
+    /// The causal convolution's width.
+    pub conv_kernel: usize,
+}
+
+impl DeltaNet {
+    pub fn key_dim(&self) -> usize {
+        self.n_k_heads * self.k_dim
+    }
+
+    pub fn value_dim(&self) -> usize {
+        self.n_v_heads * self.v_dim
+    }
+
+    /// Channels of the convolution: queries, keys and values.
+    pub fn conv_dim(&self) -> usize {
+        2 * self.key_dim() + self.value_dim()
+    }
+
+    /// Values in one row of the stacked input projections.
+    pub fn in_width(&self) -> usize {
+        self.conv_dim() + self.value_dim() + 2 * self.n_v_heads
+    }
+
+    /// Where `z` starts in an input row.
+    pub fn z_at(&self) -> usize {
+        self.conv_dim()
+    }
+
+    /// Where `b` starts in an input row; `a` follows it.
+    pub fn b_at(&self) -> usize {
+        self.conv_dim() + self.value_dim()
+    }
+
+    /// Values one sequence's convolution state holds: the last
+    /// `conv_kernel - 1` inputs of every channel.
+    pub fn conv_state(&self) -> usize {
+        self.conv_dim() * (self.conv_kernel - 1)
+    }
+
+    /// Values one sequence's recurrent state holds: a `k_dim × v_dim` matrix
+    /// per value head.
+    pub fn recurrent_state(&self) -> usize {
+        self.n_v_heads * self.k_dim * self.v_dim
+    }
+
+    /// Whether the shape is one the kernels can run: heads that share evenly,
+    /// a convolution of 2 to 8 taps, and heads of at most 256 values.
+    pub fn valid(&self) -> bool {
+        self.n_k_heads > 0
+            && self.n_v_heads.is_multiple_of(self.n_k_heads)
+            && (2..=8).contains(&self.conv_kernel)
+            && (1..=256).contains(&self.k_dim)
+            && (1..=256).contains(&self.v_dim)
+    }
+}
+
+/// Values per chunk in a step's spans: its first row, its rows, its state
+/// slot, and 1 if it starts its sequence (position 0) or else 0.
+pub const SPAN: usize = 4;
 
 /// The port. One implementation per device.
 pub trait Backend {
@@ -620,6 +708,90 @@ pub trait Backend {
         })
     }
 
+    /// `x[i] *= sigmoid(gate[i])` for the first `n` values: the output gate
+    /// of Qwen3.5's attention.
+    fn sigmoid_mul(
+        &self,
+        _x: &mut Self::Buffer,
+        _gate: &Self::Buffer,
+        _n: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "sigmoid_mul",
+            detail: "this backend has no sigmoid gate".to_string(),
+        })
+    }
+
+    /// The causal depthwise convolution of a Gated DeltaNet layer, then
+    /// SiLU. For each chunk in `spans` (`SPAN` values each), over its rows of
+    /// `input` (`net.in_width()` long, the first `net.conv_dim()` read):
+    /// `out[t][c] = silu(Σ_j weight[c][j] · x[t - K + 1 + j][c])`, where
+    /// inputs before the chunk come from the slot's `state` (zeros when the
+    /// chunk starts its sequence). The state then keeps the chunk's last
+    /// `K - 1` inputs. `weight` is `conv_dim × K`; `state` holds
+    /// `net.conv_state()` values per slot.
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d_silu(
+        &self,
+        _input: &Self::Buffer,
+        _net: DeltaNet,
+        _weight: &Self::Buffer,
+        _spans: &Self::Indices,
+        _state: &mut Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "conv1d_silu",
+            detail: "this backend has no Gated DeltaNet".to_string(),
+        })
+    }
+
+    /// The gated delta rule, token by token within each chunk of `spans`.
+    /// For row `t` and value head `h` (key head `h / (n_v / n_k)`), with `q`,
+    /// `k`, `v` from `conv` (rows of `net.conv_dim()`), L2-normed `q` and `k`
+    /// (`q` also scaled by `1/√k_dim`), and from `input`'s `b` and `a`:
+    /// `β = sigmoid(b)`, `g = -exp(a_log[h]) · softplus(a + dt_bias[h])`,
+    /// the slot's state `S` (`k_dim × v_dim`) becomes
+    /// `S·e^g + k ⊗ β(v - Sᵀk)` (with `Sᵀk` taken after the decay), and
+    /// `out[t][h] = Sᵀq`. A chunk that starts its sequence starts from zero.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_delta_rule(
+        &self,
+        _conv: &Self::Buffer,
+        _input: &Self::Buffer,
+        _net: DeltaNet,
+        _a_log: &Self::Buffer,
+        _dt_bias: &Self::Buffer,
+        _spans: &Self::Indices,
+        _state: &mut Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "gated_delta_rule",
+            detail: "this backend has no Gated DeltaNet".to_string(),
+        })
+    }
+
+    /// For the first `rows` rows of `x` (`net.value_dim()` long) and each
+    /// value head: RMSNorm of the head with `weight` (`v_dim`), times
+    /// `silu(z)`, where `z` is that head's gate in the row of `input`.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_rms_norm(
+        &self,
+        _x: &Self::Buffer,
+        _input: &Self::Buffer,
+        _net: DeltaNet,
+        _weight: &Self::Buffer,
+        _eps: f32,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "gated_rms_norm",
+            detail: "this backend has no Gated DeltaNet".to_string(),
+        })
+    }
+
     /// The attention kernels this backend has. Every backend accepts every
     /// kernel; one with a single implementation lists only `Reference`.
     fn attention_kernels(&self) -> Vec<AttentionKernel> {
@@ -805,6 +977,13 @@ pub fn check_rope_write_kv(
             format!("{positions} positions for {slots} slots"),
         ));
     }
+    let rotary = prep.rotary(layout.head_dim);
+    if !rotary.is_multiple_of(2) || rotary > layout.head_dim {
+        return Err(shape(
+            op,
+            format!("rotary over {rotary} of a head of {}", layout.head_dim),
+        ));
+    }
     check_rows(op, slots, layout.width(), &[qkv])?;
     check_rows(op, slots, layout.q_dim(), &[q])?;
     if let Some(&bias) = prep.bias {
@@ -837,6 +1016,101 @@ pub fn check_swiglu(
 ) -> Result<(), BackendError> {
     check_rows("swiglu", rows, product("swiglu", 2, ff)?, &[gate_up])?;
     check_rows("swiglu", rows, ff, &[out])
+}
+
+/// `x` and `gate` hold `n` values each.
+pub fn check_sigmoid_mul(x: usize, gate: usize, n: usize) -> Result<(), BackendError> {
+    check_rows("sigmoid_mul", 1, n, &[x, gate])
+}
+
+/// A step's chunk spans (`SPAN` values each, as written by the model) are
+/// whole, in order, inside `rows` rows, and name slots below `slots`.
+/// Returns the rows they cover.
+pub fn check_spans(
+    op: &'static str,
+    spans: &[u32],
+    slots: usize,
+    rows: usize,
+) -> Result<usize, BackendError> {
+    if !spans.len().is_multiple_of(SPAN) {
+        return Err(shape(
+            op,
+            format!("{} span values, not whole spans", spans.len()),
+        ));
+    }
+    let mut next = 0usize;
+    for s in spans.chunks_exact(SPAN) {
+        let (first, n, slot, fresh) = (s[0] as usize, s[1] as usize, s[2] as usize, s[3]);
+        if first != next || n == 0 || slot >= slots || fresh > 1 {
+            return Err(shape(
+                op,
+                format!("span {s:?} after row {next}, {slots} slots"),
+            ));
+        }
+        next = first + n;
+    }
+    if next > rows {
+        return Err(shape(op, format!("spans reach row {next} of {rows}")));
+    }
+    Ok(next)
+}
+
+/// Sizes for `conv1d_silu`: `rows` input rows of `in_width`, the weights,
+/// `slots` states, and `rows` output rows of `conv_dim`.
+pub fn check_conv1d(
+    net: DeltaNet,
+    input: usize,
+    weight: usize,
+    state: usize,
+    rows: usize,
+    out: usize,
+) -> Result<usize, BackendError> {
+    let op = "conv1d_silu";
+    if !net.valid() {
+        return Err(shape(op, format!("{net:?} is not a shape the kernels run")));
+    }
+    check_rows(op, rows, net.in_width(), &[input])?;
+    check_rows(op, net.conv_dim(), net.conv_kernel, &[weight])?;
+    check_rows(op, rows, net.conv_dim(), &[out])?;
+    Ok(state / net.conv_state().max(1))
+}
+
+/// Sizes for `gated_delta_rule`; returns the slots `state` holds.
+#[allow(clippy::too_many_arguments)]
+pub fn check_delta_rule(
+    net: DeltaNet,
+    conv: usize,
+    input: usize,
+    a_log: usize,
+    dt_bias: usize,
+    state: usize,
+    rows: usize,
+    out: usize,
+) -> Result<usize, BackendError> {
+    let op = "gated_delta_rule";
+    if !net.valid() {
+        return Err(shape(op, format!("{net:?} is not a shape the kernels run")));
+    }
+    check_rows(op, rows, net.conv_dim(), &[conv])?;
+    check_rows(op, rows, net.in_width(), &[input])?;
+    check_rows(op, 1, net.n_v_heads, &[a_log, dt_bias])?;
+    check_rows(op, rows, net.value_dim(), &[out])?;
+    Ok(state / net.recurrent_state().max(1))
+}
+
+/// Sizes for `gated_rms_norm`.
+pub fn check_gated_rms_norm(
+    net: DeltaNet,
+    x: usize,
+    input: usize,
+    weight: usize,
+    rows: usize,
+    out: usize,
+) -> Result<(), BackendError> {
+    let op = "gated_rms_norm";
+    check_rows(op, rows, net.value_dim(), &[x, out])?;
+    check_rows(op, rows, net.in_width(), &[input])?;
+    check_rows(op, 1, net.v_dim, &[weight])
 }
 
 /// `logits` holds `rows` rows of `vocab`, and `out` has room for one index
@@ -1036,6 +1310,7 @@ mod tests {
             q_norm: qn,
             k_norm: kn,
             norm_eps: 1e-6,
+            rotary_dim: 0,
         };
         assert!(
             check_rope_write_kv(128, l, with(&64, Some(&8), Some(&8)), 2, 2, 6, 64, 96, 96).is_ok()

@@ -165,13 +165,14 @@ fn decode(
         }
     }
     let prompt: Vec<u32> = (0..context as u32).map(|i| (i * 7 + 3) % vocab).collect();
-    for s in &seqs {
+    for (slot, s) in seqs.iter().enumerate() {
         for start in (0..context).step_by(chunk) {
             let end = (start + chunk).min(context);
             model.step(&[SeqChunk {
                 tokens: &prompt[start..end],
                 pos: start,
                 pages: s.pages(),
+                slot,
             }])?;
         }
     }
@@ -186,10 +187,12 @@ fn decode(
         let chunks: Vec<SeqChunk<'_>> = seqs
             .iter()
             .zip(&tokens)
-            .map(|(s, t)| SeqChunk {
+            .enumerate()
+            .map(|(slot, (s, t))| SeqChunk {
                 tokens: t,
                 pos,
                 pages: s.pages(),
+                slot,
             })
             .collect();
         let start = Instant::now();

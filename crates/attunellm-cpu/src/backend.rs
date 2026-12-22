@@ -5,17 +5,19 @@
 //! size is an error here, never a panic.
 
 use attunellm_core::backend::{
-    check_argmax, check_copy, check_gather, check_indices, check_matmul, check_paged_attention,
-    check_rope, check_rope_write_kv, check_rows, check_swiglu, check_write_kv,
+    check_argmax, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm, check_gather,
+    check_indices, check_matmul, check_paged_attention, check_rope, check_rope_write_kv,
+    check_rows, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, DeviceIndices, Dtype, HostIndices, PagedAttention,
-    QkvLayout, QkvPrep, round_to_f16,
+    AttentionKernel, Backend, BackendError, DeltaNet, DeviceIndices, Dtype, HostIndices,
+    PagedAttention, QkvLayout, QkvPrep, round_to_f16,
 };
 
 use crate::batch;
+use crate::deltanet;
 use crate::norm::rms_norm;
-use crate::rope::rope;
+use crate::rope::rope_partial;
 use crate::{add_in_place, silu_mul};
 
 /// The CPU, running the reference kernels on host memory.
@@ -183,6 +185,7 @@ impl Backend for CpuBackend {
             q_norm: lens.1.as_ref(),
             k_norm: lens.2.as_ref(),
             norm_eps: prep.norm_eps,
+            rotary_dim: prep.rotary_dim,
         };
         check_rope_write_kv(
             qkv.len(),
@@ -196,6 +199,7 @@ impl Backend for CpuBackend {
             v_cache.len(),
         )?;
         let (qd, kvd, hd) = (layout.q_dim(), layout.kv_dim(), layout.head_dim);
+        let rotary = prep.rotary(hd);
         let mut biased = vec![0.0; layout.width()];
         let mut normed = vec![0.0; hd];
         // RMSNorm of every head of `x` with weights `w`, in place.
@@ -224,12 +228,12 @@ impl Backend for CpuBackend {
             let qr = &mut q[r * qd..(r + 1) * qd];
             qr.copy_from_slice(&row[..qd]);
             norm_heads(qr, prep.q_norm);
-            rope(qr, layout.n_heads, hd, pos as usize, theta);
+            rope_partial(qr, layout.n_heads, hd, rotary, pos as usize, theta);
             let at = slot as usize * kvd..(slot as usize + 1) * kvd;
             let k = &mut k_cache[at.clone()];
             k.copy_from_slice(&row[qd..qd + kvd]);
             norm_heads(k, prep.k_norm);
-            rope(k, layout.n_kv_heads, hd, pos as usize, theta);
+            rope_partial(k, layout.n_kv_heads, hd, rotary, pos as usize, theta);
             let v = &mut v_cache[at];
             v.copy_from_slice(&row[qd + kvd..qd + 2 * kvd]);
             if cache_dtype == Dtype::F16 {
@@ -256,6 +260,72 @@ impl Backend for CpuBackend {
         {
             silu_mul(&gu[..ff], &gu[ff..], o);
         }
+        Ok(())
+    }
+
+    fn sigmoid_mul(&self, x: &mut Vec<f32>, gate: &Vec<f32>, n: usize) -> Result<(), BackendError> {
+        check_sigmoid_mul(x.len(), gate.len(), n)?;
+        deltanet::sigmoid_mul(&mut x[..n], &gate[..n]);
+        Ok(())
+    }
+
+    fn conv1d_silu(
+        &self,
+        input: &Vec<f32>,
+        net: DeltaNet,
+        weight: &Vec<f32>,
+        spans: &HostIndices,
+        state: &mut Vec<f32>,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let spans = spans.values();
+        let rows = check_spans("conv1d_silu", spans, usize::MAX, usize::MAX)?;
+        let slots = check_conv1d(net, input.len(), weight.len(), state.len(), rows, out.len())?;
+        check_spans("conv1d_silu", spans, slots, rows)?;
+        deltanet::conv1d_silu(input, net, weight, spans, state, out);
+        Ok(())
+    }
+
+    fn gated_delta_rule(
+        &self,
+        conv: &Vec<f32>,
+        input: &Vec<f32>,
+        net: DeltaNet,
+        a_log: &Vec<f32>,
+        dt_bias: &Vec<f32>,
+        spans: &HostIndices,
+        state: &mut Vec<f32>,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let spans = spans.values();
+        let rows = check_spans("gated_delta_rule", spans, usize::MAX, usize::MAX)?;
+        let slots = check_delta_rule(
+            net,
+            conv.len(),
+            input.len(),
+            a_log.len(),
+            dt_bias.len(),
+            state.len(),
+            rows,
+            out.len(),
+        )?;
+        check_spans("gated_delta_rule", spans, slots, rows)?;
+        deltanet::gated_delta_rule(conv, input, net, a_log, dt_bias, spans, state, out);
+        Ok(())
+    }
+
+    fn gated_rms_norm(
+        &self,
+        x: &Vec<f32>,
+        input: &Vec<f32>,
+        net: DeltaNet,
+        weight: &Vec<f32>,
+        eps: f32,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_gated_rms_norm(net, x.len(), input.len(), weight.len(), rows, out.len())?;
+        deltanet::gated_rms_norm(x, input, net, weight, eps, rows, out);
         Ok(())
     }
 
@@ -368,6 +438,7 @@ impl Backend for CpuBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rope::rope;
 
     #[test]
     fn upload_download_and_indices_round_trip() {
@@ -522,6 +593,7 @@ mod tests {
             q_norm: Some(&qn),
             k_norm: Some(&kn),
             norm_eps: 1e-6,
+            rotary_dim: 0,
         };
         b.rope_write_kv(
             &qkv,
@@ -556,6 +628,7 @@ mod tests {
             q_norm: Some(&qn),
             k_norm: None,
             norm_eps: 1e-6,
+            rotary_dim: 0,
         };
         assert!(
             b.rope_write_kv(

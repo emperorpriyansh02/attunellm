@@ -708,12 +708,14 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
             q_norm: norm.then_some(&gqn),
             k_norm: norm.then_some(&gkn),
             norm_eps: 1e-6,
+            rotary_dim: 0,
         };
         let cprep = QkvPrep {
             bias: bias.then_some(&b),
             q_norm: norm.then_some(&qn),
             k_norm: norm.then_some(&kn),
             norm_eps: 1e-6,
+            rotary_dim: 0,
         };
         let mut gq = g.alloc(rows * l.q_dim()).unwrap();
         let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());

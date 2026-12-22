@@ -4,16 +4,33 @@
 /// position. Within a head, value `i` is paired with value `i + head_dim / 2`
 /// and the pair is rotated by the angle `pos * theta^(-2i / head_dim)`.
 pub fn rope(x: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f32) {
+    rope_partial(x, n_heads, head_dim, head_dim, pos, theta);
+}
+
+/// `rope` over the first `rotary` values of each head only (Qwen3.5 turns a
+/// quarter): value `i < rotary / 2` pairs with `i + rotary / 2`, the angle
+/// is `pos * theta^(-2i / rotary)`, and the rest of the head is left alone.
+pub fn rope_partial(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rotary: usize,
+    pos: usize,
+    theta: f32,
+) {
     assert_eq!(
         x.len(),
         n_heads * head_dim,
         "rope: x is not n_heads * head_dim"
     );
-    assert!(head_dim.is_multiple_of(2), "rope: head_dim must be even");
-    let half = head_dim / 2;
+    assert!(
+        rotary.is_multiple_of(2) && rotary <= head_dim,
+        "rope: rotary must be even and fit the head"
+    );
+    let half = rotary / 2;
     for head in x.chunks_exact_mut(head_dim) {
         for i in 0..half {
-            let inv_freq = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
+            let inv_freq = 1.0 / theta.powf((2 * i) as f32 / rotary as f32);
             let (sin, cos) = (pos as f32 * inv_freq).sin_cos();
             let (a, b) = (head[i], head[i + half]);
             head[i] = a * cos - b * sin;
@@ -25,6 +42,21 @@ pub fn rope(x: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, theta: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_rotary_turns_the_leading_values_only() {
+        let mut x = [1.0, 0.0, 0.0, 0.0, 5.0, 6.0, 7.0, 8.0];
+        rope_partial(&mut x, 1, 8, 4, 1, 10000.0);
+        // Pair (0, 2) turns by 1 radian; values 4.. are untouched.
+        assert!((x[0] - 1f32.cos()).abs() < 1e-6);
+        assert!((x[2] - 1f32.sin()).abs() < 1e-6);
+        assert_eq!(&x[4..], &[5.0, 6.0, 7.0, 8.0]);
+        let mut whole = [0.3f32, -1.2, 0.7, 2.0];
+        let mut same = whole;
+        rope(&mut whole, 1, 4, 3, 100.0);
+        rope_partial(&mut same, 1, 4, 4, 3, 100.0);
+        assert_eq!(whole, same);
+    }
 
     #[test]
     fn position_zero_changes_nothing() {

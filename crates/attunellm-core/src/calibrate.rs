@@ -122,10 +122,12 @@ pub fn measure_steps(
             }
             let batch: Vec<SeqChunk<'_>> = seqs
                 .iter()
-                .map(|s| SeqChunk {
+                .enumerate()
+                .map(|(slot, s)| SeqChunk {
                     tokens: &[1],
                     pos,
                     pages: s.pages(),
+                    slot,
                 })
                 .collect();
             let start = Instant::now();

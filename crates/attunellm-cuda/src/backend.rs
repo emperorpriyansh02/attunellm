@@ -505,6 +505,7 @@ impl Backend for CudaBackend {
             q_norm: lens.1.as_ref(),
             k_norm: lens.2.as_ref(),
             norm_eps: prep.norm_eps,
+            rotary_dim: prep.rotary_dim,
         };
         let rows = slots.count();
         check_rope_write_kv(

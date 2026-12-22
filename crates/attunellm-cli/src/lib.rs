@@ -466,12 +466,14 @@ impl Engine {
         };
         drop(weights);
         model.set_graphs(limits.graphs);
+        // A recurrent model may hold state for fewer sequences than asked.
+        let batch = limits.max_batch.min(model.max_batch());
         Ok(Self {
             tokenizer,
             model,
             device,
             stop: stop_tokens(&raw),
-            batch: limits.max_batch,
+            batch,
             limits,
             tuned: None,
             precision_check,
@@ -669,7 +671,8 @@ impl Engine {
     fn scheduler_config(&self) -> SchedulerConfig {
         SchedulerConfig {
             max_batch: self.batch,
-            prefix_cache: self.limits.prefix_cache,
+            // A recurrent model's state cannot start after cached pages.
+            prefix_cache: self.limits.prefix_cache && !self.model.recurrent(),
             policy: self.limits.policy,
             ..SchedulerConfig::for_model(self.model.as_ref())
         }

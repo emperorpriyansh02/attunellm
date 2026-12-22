@@ -142,6 +142,7 @@ fn fill(
     model: &mut dyn BatchLanguageModel,
     tokens: &[u32],
     pages: &SeqPages,
+    slot: usize,
 ) -> Result<(), GenerateError> {
     let max = model.max_tokens();
     for (k, chunk) in tokens.chunks(max).enumerate() {
@@ -149,6 +150,7 @@ fn fill(
             tokens: chunk,
             pos: k * max,
             pages: pages.pages(),
+            slot,
         }])?;
     }
     Ok(())
@@ -177,22 +179,25 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
     let pages_b = pages_for(long + 1, ps, &mut pool)?;
     let pages_a = pages_for(chunk, ps, &mut pool)?;
     let pages_c = pages_for(1, ps, &mut pool)?;
-    fill(model, &b_tokens[..long], &pages_b)?;
+    fill(model, &b_tokens[..long], &pages_b, 0)?;
     let chunks = [
         SeqChunk {
             tokens: &b_tokens[long..],
             pos: long,
             pages: pages_b.pages(),
+            slot: 0,
         },
         SeqChunk {
             tokens: &a_tokens,
             pos: 0,
             pages: pages_a.pages(),
+            slot: 1,
         },
         SeqChunk {
             tokens: &c_token,
             pos: 0,
             pages: pages_c.pages(),
+            slot: 2,
         },
     ];
     let n = chunks.len().min(model.max_batch());
@@ -311,7 +316,7 @@ pub fn tune_attention(
     for s in 0..decode_batch {
         let pages = pages_for(context + steps + 1, ps, &mut pool)?;
         let tokens: Vec<u32> = (0..context).map(|i| token(10 + s, i, vocab)).collect();
-        fill(model, &tokens, &pages)?;
+        fill(model, &tokens, &pages, s)?;
         seqs.push(pages);
     }
     let one = [1u32];
@@ -324,10 +329,12 @@ pub fn tune_attention(
             let timed = time_steps(model, steps, |m, i| {
                 let batch: Vec<SeqChunk<'_>> = seqs[..n]
                     .iter()
-                    .map(|p| SeqChunk {
+                    .enumerate()
+                    .map(|(slot, p)| SeqChunk {
                         tokens: &one,
                         pos: context + i,
                         pages: p.pages(),
+                        slot,
                     })
                     .collect();
                 m.step(&batch).map(|_| ())
@@ -354,6 +361,7 @@ pub fn tune_attention(
                 tokens: &prompt,
                 pos: 0,
                 pages: pages.pages(),
+                slot: 0,
             }])
             .map(|_| ())
         });

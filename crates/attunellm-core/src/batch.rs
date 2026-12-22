@@ -21,6 +21,11 @@ pub struct SeqChunk<'a> {
     pub pos: usize,
     /// The sequence's KV pages; they must cover every position of the chunk.
     pub pages: &'a [u32],
+    /// The sequence's place for state of its own (a recurrent layer's), below
+    /// `max_batch`: the same for every chunk of the sequence while it runs,
+    /// and no other running sequence's. A chunk at position 0 starts the
+    /// state afresh.
+    pub slot: usize,
 }
 
 /// A model that runs many sequences per step over a paged KV cache.
@@ -49,6 +54,13 @@ pub trait BatchLanguageModel {
     /// Like `step`, but returns each chunk's logits for the position after
     /// its last token: one row of `vocab_size` per chunk.
     fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError>;
+
+    /// Whether the model keeps state per sequence besides its KV pages (a
+    /// recurrent layer's). Such a model cannot start a sequence after pages
+    /// cached for another, so prefix reuse is off for it.
+    fn recurrent(&self) -> bool {
+        false
+    }
 
     /// The attention kernels the model's device offers.
     fn attention_kernels(&self) -> Vec<AttentionKernel> {
@@ -126,6 +138,11 @@ pub(crate) mod tests {
         pub steps: usize,
         /// Tokens fed over every step.
         pub fed: usize,
+        /// Checks slots as a recurrent model needs them: every chunk not at
+        /// position 0 continues where its slot's last chunk ended.
+        pub recurrent: bool,
+        /// Where each slot's sequence has got to.
+        slot_ends: Vec<Option<usize>>,
         out: Vec<u32>,
         logits: Vec<f32>,
     }
@@ -141,6 +158,8 @@ pub(crate) mod tests {
                 biggest_step: 0,
                 steps: 0,
                 fed: 0,
+                recurrent: false,
+                slot_ends: vec![None; max_batch],
                 out: Vec::new(),
                 logits: Vec::new(),
             }
@@ -155,7 +174,25 @@ pub(crate) mod tests {
             self.steps += 1;
             self.fed += tokens;
             self.out.clear();
+            let mut seen = vec![false; self.max_batch];
             for c in chunks {
+                assert!(
+                    c.slot < self.max_batch,
+                    "slot {} of {}",
+                    c.slot,
+                    self.max_batch
+                );
+                assert!(!seen[c.slot], "slot {} twice in a step", c.slot);
+                seen[c.slot] = true;
+                if self.recurrent && c.pos > 0 {
+                    assert_eq!(
+                        self.slot_ends[c.slot],
+                        Some(c.pos),
+                        "slot {} jumped",
+                        c.slot
+                    );
+                }
+                self.slot_ends[c.slot] = Some(c.pos + c.tokens.len());
                 let last = c.pos + c.tokens.len() - 1;
                 assert!(c.pages.len() > last / 4, "pages do not cover {last}");
                 self.out

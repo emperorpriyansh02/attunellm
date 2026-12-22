@@ -27,8 +27,8 @@
 use std::collections::HashMap;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeviceBuffer, Dtype,
-    GenerateError, LanguageModel, PagedAttention, Precision, QkvLayout, QkvPrep, SeqChunk,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
+    GenerateError, LanguageModel, PagedAttention, Precision, QkvLayout, QkvPrep, SPAN, SeqChunk,
     WeightSource, attention_tiles,
 };
 use attunellm_quant::DequantRegistry;
@@ -36,22 +36,57 @@ use attunellm_quant::DequantRegistry;
 use crate::cache::{KvLayout, PagedKvCache};
 use crate::config::LlamaConfig;
 use crate::error::ModelError;
-use crate::weights::LlamaWeights;
+use crate::weights::{LlamaWeights, Mixer};
 
 /// One layer on the device, with the matrices one step reads together
-/// stacked: Q, K and V in one (`QkvLayout` rows), gate and up in another.
+/// stacked: gate and up in one.
 struct DeviceLayer<T> {
     attn_norm: T,
-    wqkv: T,
-    wo: T,
+    mixer: DeviceMixer<T>,
     mlp_norm: T,
     w_gate_up: T,
     w_down: T,
-    /// Qwen2's q, k and v biases, stacked like `wqkv`'s rows.
-    bqkv: Option<T>,
-    /// Qwen3's QK-norm weights.
-    q_norm: Option<T>,
-    k_norm: Option<T>,
+}
+
+/// A layer's token mixer on the device.
+enum DeviceMixer<T> {
+    /// Softmax attention: Q, K and V in one matrix (`QkvLayout` rows).
+    Attention {
+        /// The KV cache layer it writes and reads.
+        cache_layer: usize,
+        wqkv: T,
+        wo: T,
+        /// Qwen2's q, k and v biases, stacked like `wqkv`'s rows.
+        bqkv: Option<T>,
+        /// Qwen3's QK-norm weights.
+        q_norm: Option<T>,
+        k_norm: Option<T>,
+        /// Qwen3.5's output gate projection.
+        w_out_gate: Option<T>,
+    },
+    /// A Gated DeltaNet: its input projections stacked into one matrix
+    /// (`DeltaNet::in_width` rows: q, k and v, z, b, a).
+    Linear {
+        /// Its state buffers among the linear layers'.
+        state: usize,
+        w_in: T,
+        conv: T,
+        a_log: T,
+        dt_bias: T,
+        norm: T,
+        w_out: T,
+    },
+}
+
+/// Scratch for the Gated DeltaNet layers, one row per token.
+struct LinearScratch<T> {
+    /// The stacked input projections.
+    input: T,
+    /// The convolution's output: q, k and v.
+    conv: T,
+    /// The delta rule's output, then its gated norm.
+    core: T,
+    normed: T,
 }
 
 /// The weights as a step uses them.
@@ -103,6 +138,9 @@ struct HostSteps {
     lens: Vec<u32>,
     last_rows: Vec<u32>,
     tiles: Vec<u32>,
+    spans: Vec<u32>,
+    /// Which state slots this step's chunks use (recurrent models).
+    slot_used: Vec<bool>,
     next: Vec<u32>,
     logits: Vec<f32>,
 }
@@ -137,6 +175,13 @@ pub struct Llama<B: Backend> {
     ffn: B::Buffer,
     /// The attention and feed-forward outputs, before they join the residual.
     proj: B::Buffer,
+    /// The attention output gate, `q_dim` per row (Qwen3.5).
+    gate: Option<B::Buffer>,
+    /// Gated DeltaNet scratch (Qwen3.5).
+    linear: Option<LinearScratch<B::Buffer>>,
+    /// Per linear layer, every slot's convolution state and recurrent state.
+    conv_states: Vec<B::Buffer>,
+    rec_states: Vec<B::Buffer>,
     // ...and one row per chunk, for its last token.
     last: B::Buffer,
     last_normed: B::Buffer,
@@ -150,6 +195,9 @@ pub struct Llama<B: Backend> {
     last_rows: B::Indices,
     /// (first row, rows) pairs for the tiled attention kernel.
     tiles: B::Indices,
+    /// Each chunk's first row, rows, state slot and whether it starts its
+    /// sequence (`SPAN` values), for the linear layers.
+    spans: B::Indices,
     /// Which attention kernel runs decode steps and which runs prefill steps.
     plan: AttentionPlan,
     next: B::Indices,
@@ -212,22 +260,58 @@ impl<B: Backend> Llama<B> {
         let (n, rows) = (layout.max_batch, layout.max_tokens);
         let wd = precision.weights;
         let mut layers = Vec::with_capacity(weights.layers.len());
+        let (mut n_attention, mut n_linear) = (0, 0);
         for l in &weights.layers {
+            let mixer = match &l.mixer {
+                Mixer::Attention(a) => {
+                    n_attention += 1;
+                    DeviceMixer::Attention {
+                        cache_layer: n_attention - 1,
+                        wqkv: b.upload_as(&stack(&[&a.wq, &a.wk, &a.wv]), wd)?,
+                        wo: b.upload_as(&a.wo, wd)?,
+                        bqkv: match (&a.bq, &a.bk, &a.bv) {
+                            (Some(q), Some(k), Some(v)) => Some(b.upload(&stack(&[q, k, v]))?),
+                            _ => None,
+                        },
+                        q_norm: a.q_norm.as_ref().map(|w| b.upload(w)).transpose()?,
+                        k_norm: a.k_norm.as_ref().map(|w| b.upload(w)).transpose()?,
+                        w_out_gate: a
+                            .w_out_gate
+                            .as_ref()
+                            .map(|w| b.upload_as(w, wd))
+                            .transpose()?,
+                    }
+                }
+                Mixer::Linear(w) => {
+                    n_linear += 1;
+                    DeviceMixer::Linear {
+                        state: n_linear - 1,
+                        w_in: b.upload_as(&stack(&[&w.w_qkv, &w.w_z, &w.w_b, &w.w_a]), wd)?,
+                        conv: b.upload(&w.conv)?,
+                        a_log: b.upload(&w.a_log)?,
+                        dt_bias: b.upload(&w.dt_bias)?,
+                        norm: b.upload(&w.norm)?,
+                        w_out: b.upload_as(&w.w_out, wd)?,
+                    }
+                }
+            };
             layers.push(DeviceLayer {
                 attn_norm: b.upload(&l.attn_norm)?,
-                wqkv: b.upload_as(&stack(&[&l.wq, &l.wk, &l.wv]), wd)?,
-                wo: b.upload_as(&l.wo, wd)?,
+                mixer,
                 mlp_norm: b.upload(&l.mlp_norm)?,
                 w_gate_up: b.upload_as(&stack(&[&l.w_gate, &l.w_up]), wd)?,
                 w_down: b.upload_as(&l.w_down, wd)?,
-                bqkv: match (&l.bq, &l.bk, &l.bv) {
-                    (Some(q), Some(k), Some(v)) => Some(b.upload(&stack(&[q, k, v]))?),
-                    _ => None,
-                },
-                q_norm: l.q_norm.as_ref().map(|w| b.upload(w)).transpose()?,
-                k_norm: l.k_norm.as_ref().map(|w| b.upload(w)).transpose()?,
             });
         }
+        let net = match (c.delta_net, n_linear) {
+            (_, 0) => None,
+            (Some(net), _) => Some(net),
+            (None, _) => {
+                return Err(ModelError::Config(
+                    "linear layers without a Gated DeltaNet shape".to_string(),
+                ));
+            }
+        };
         // A tied output layer reads the whole table every step, so with f16
         // weights it gets an f16 copy; the table itself stays f32.
         let output = match (&weights.lm_head, wd) {
@@ -258,9 +342,44 @@ impl<B: Backend> Llama<B> {
         let last = b.alloc(n * c.hidden_size)?;
         let last_normed = b.alloc(n * c.hidden_size)?;
         let logits = b.alloc(n * c.vocab_size)?;
-        // The cache last, in what memory is left.
+        let gate = if c.attn_output_gate {
+            Some(b.alloc(rows * c.q_dim())?)
+        } else {
+            None
+        };
+        let linear = match net {
+            Some(net) => Some(LinearScratch {
+                input: b.alloc(rows * net.in_width())?,
+                conv: b.alloc(rows * net.conv_dim())?,
+                core: b.alloc(rows * net.value_dim())?,
+                normed: b.alloc(rows * net.value_dim())?,
+            }),
+            None => None,
+        };
+        // Recurrent state for as many sequences as fit in half of what is
+        // left; the KV cache takes the rest.
+        let (slots, conv_states, rec_states) = match net {
+            Some(net) => {
+                let slot_bytes = n_linear * (net.conv_state() + net.recurrent_state()) * 4;
+                let slots = slots_that_fit(n, slot_bytes, b.free_memory());
+                if slots == 0 {
+                    return Err(ModelError::Batch(format!(
+                        "no room on the device for one sequence's state of {slot_bytes} bytes"
+                    )));
+                }
+                let mut conv_states = Vec::with_capacity(n_linear);
+                let mut rec_states = Vec::with_capacity(n_linear);
+                for _ in 0..n_linear {
+                    conv_states.push(b.alloc(slots * net.conv_state())?);
+                    rec_states.push(b.alloc(slots * net.recurrent_state())?);
+                }
+                (slots, conv_states, rec_states)
+            }
+            None => (n, Vec::new(), Vec::new()),
+        };
+        // The cache last, in what memory is left: the attention layers only.
         let page_bytes =
-            2 * c.n_layers * layout.page_size * c.kv_dim() * precision.kv_cache.bytes();
+            2 * n_attention * layout.page_size * c.kv_dim() * precision.kv_cache.bytes();
         let pages = pages_that_fit(layout.pages, page_bytes, b.free_memory());
         if pages == 0 {
             return Err(ModelError::Batch(format!(
@@ -269,7 +388,7 @@ impl<B: Backend> Llama<B> {
         }
         let cache = PagedKvCache::new_as(
             b,
-            c.n_layers,
+            n_attention,
             c.kv_dim(),
             layout.page_size,
             pages,
@@ -290,6 +409,10 @@ impl<B: Backend> Llama<B> {
             gate_up,
             ffn,
             proj,
+            gate,
+            linear,
+            conv_states,
+            rec_states,
             last,
             last_normed,
             logits,
@@ -300,18 +423,20 @@ impl<B: Backend> Llama<B> {
             lens: b.alloc_indices(rows)?,
             last_rows: b.alloc_indices(n)?,
             tiles: b.alloc_indices(2 * rows)?,
+            spans: b.alloc_indices(SPAN * n)?,
             plan: AttentionPlan::default(),
             next: b.alloc_indices(n)?,
             host: HostSteps {
                 logits: vec![0.0; n * c.vocab_size],
                 next: vec![0; n],
+                slot_used: vec![false; slots],
                 ..HostSteps::default()
             },
             solo: Solo {
                 pages: (0..max_pages as u32).collect(),
                 len: 0,
             },
-            max_batch: n,
+            max_batch: slots,
             max_tokens: rows,
             max_context,
             max_pages,
@@ -389,6 +514,7 @@ impl<B: Backend> Llama<B> {
         let ps = self.cache.page_size();
         let vocab = self.config.vocab_size;
         let tile = self.attention(AttentionKernel::Tiled).tile_rows();
+        let recurrent = self.config.recurrent();
         let h = &mut self.host;
         h.ids.clear();
         h.positions.clear();
@@ -396,10 +522,27 @@ impl<B: Backend> Llama<B> {
         h.table.clear();
         h.lens.clear();
         h.last_rows.clear();
+        h.spans.clear();
+        h.slot_used.fill(false);
         for c in chunks {
             if c.tokens.is_empty() {
                 return Err(ModelError::Batch("an empty chunk".to_string()));
             }
+            if c.slot >= self.max_batch || (recurrent && h.slot_used[c.slot]) {
+                return Err(ModelError::Batch(format!(
+                    "state slot {} twice in a step, or not below {}",
+                    c.slot, self.max_batch
+                )));
+            }
+            if recurrent {
+                h.slot_used[c.slot] = true;
+            }
+            h.spans.extend([
+                h.ids.len() as u32,
+                c.tokens.len() as u32,
+                c.slot as u32,
+                u32::from(c.pos == 0),
+            ]);
             let end = c.pos + c.tokens.len();
             if end > self.max_context {
                 return Err(ModelError::ContextFull {
@@ -441,6 +584,8 @@ impl<B: Backend> Llama<B> {
         b.write_indices(&h.last_rows, rows as u32, &mut self.last_rows)?;
         attention_tiles(chunks.iter().map(|c| c.tokens.len()), tile, &mut h.tiles);
         b.write_indices(&h.tiles, rows as u32 + 1, &mut self.tiles)?;
+        let span_limit = self.max_tokens.max(self.max_batch) as u32 + 1;
+        b.write_indices(&h.spans, span_limit, &mut self.spans)?;
         Ok(rows)
     }
 
@@ -511,6 +656,9 @@ impl<B: Backend> Llama<B> {
             head_dim: hd,
         };
         let kv_dtype = self.precision.kv_cache;
+        let net: Option<DeltaNet> = c.delta_net;
+        // 0 asks rope_write_kv to turn the whole head.
+        let rotary_dim = if c.rotary_dim == hd { 0 } else { c.rotary_dim };
 
         let b = &self.backend;
         let layers = &self.weights.layers;
@@ -519,42 +667,98 @@ impl<B: Backend> Llama<B> {
             b.rms_norm(&self.x, &first.attn_norm, eps, n, &mut self.xb)?;
         }
         for (l, layer) in layers.iter().enumerate() {
-            // Attention block; `xb` holds the normed input.
-            // Q, K and V in one matmul; then rotary on Q and K and the cache
-            // write in one kernel.
-            b.matmul(&layer.wqkv, &self.xb, n, d, &mut self.qkv)?;
-            let (k_cache, v_cache) = self.cache.layer_mut(l);
-            let prep = QkvPrep {
-                bias: layer.bqkv.as_ref(),
-                q_norm: layer.q_norm.as_ref(),
-                k_norm: layer.k_norm.as_ref(),
-                norm_eps: eps,
-            };
-            b.rope_write_kv(
-                &self.qkv,
-                layout,
-                prep,
-                &self.positions,
-                theta,
-                &self.slots,
-                &mut self.q,
-                k_cache,
-                v_cache,
-                kv_dtype,
-            )?;
-            let (k_cache, v_cache) = self.cache.layer(l);
-            b.paged_attention(
-                &self.q,
-                k_cache,
-                v_cache,
-                attn,
-                &self.table,
-                &self.lens,
-                &self.tiles,
-                &mut self.scores,
-                &mut self.att,
-            )?;
-            b.matmul(&layer.wo, &self.att, n, q_dim, &mut self.proj)?;
+            // The token mixer; `xb` holds the normed input. Its output goes
+            // to `proj`.
+            match &layer.mixer {
+                DeviceMixer::Attention {
+                    cache_layer,
+                    wqkv,
+                    wo,
+                    bqkv,
+                    q_norm,
+                    k_norm,
+                    w_out_gate,
+                } => {
+                    // Q, K and V in one matmul; then rotary on Q and K and the
+                    // cache write in one kernel.
+                    b.matmul(wqkv, &self.xb, n, d, &mut self.qkv)?;
+                    if let (Some(w), Some(gate)) = (w_out_gate, &mut self.gate) {
+                        b.matmul(w, &self.xb, n, d, gate)?;
+                    }
+                    let (k_cache, v_cache) = self.cache.layer_mut(*cache_layer);
+                    let prep = QkvPrep {
+                        bias: bqkv.as_ref(),
+                        q_norm: q_norm.as_ref(),
+                        k_norm: k_norm.as_ref(),
+                        norm_eps: eps,
+                        rotary_dim,
+                    };
+                    b.rope_write_kv(
+                        &self.qkv,
+                        layout,
+                        prep,
+                        &self.positions,
+                        theta,
+                        &self.slots,
+                        &mut self.q,
+                        k_cache,
+                        v_cache,
+                        kv_dtype,
+                    )?;
+                    let (k_cache, v_cache) = self.cache.layer(*cache_layer);
+                    b.paged_attention(
+                        &self.q,
+                        k_cache,
+                        v_cache,
+                        attn,
+                        &self.table,
+                        &self.lens,
+                        &self.tiles,
+                        &mut self.scores,
+                        &mut self.att,
+                    )?;
+                    if let (Some(_), Some(gate)) = (w_out_gate, &self.gate) {
+                        b.sigmoid_mul(&mut self.att, gate, n * q_dim)?;
+                    }
+                    b.matmul(wo, &self.att, n, q_dim, &mut self.proj)?;
+                }
+                DeviceMixer::Linear {
+                    state,
+                    w_in,
+                    conv,
+                    a_log,
+                    dt_bias,
+                    norm,
+                    w_out,
+                } => {
+                    let (Some(net), Some(s)) = (net, &mut self.linear) else {
+                        return Err(ModelError::Config(
+                            "a linear layer without its scratch".to_string(),
+                        ));
+                    };
+                    b.matmul(w_in, &self.xb, n, d, &mut s.input)?;
+                    b.conv1d_silu(
+                        &s.input,
+                        net,
+                        conv,
+                        &self.spans,
+                        &mut self.conv_states[*state],
+                        &mut s.conv,
+                    )?;
+                    b.gated_delta_rule(
+                        &s.conv,
+                        &s.input,
+                        net,
+                        a_log,
+                        dt_bias,
+                        &self.spans,
+                        &mut self.rec_states[*state],
+                        &mut s.core,
+                    )?;
+                    b.gated_rms_norm(&s.core, &s.input, net, norm, eps, n, &mut s.normed)?;
+                    b.matmul(w_out, &s.normed, n, net.value_dim(), &mut self.proj)?;
+                }
+            }
             // x += attention; xb = norm(x), in one kernel.
             b.add_rms_norm(
                 &mut self.x,
@@ -686,6 +890,7 @@ impl<B: Backend> Llama<B> {
             tokens: &[token],
             pos,
             pages: &pages[..used],
+            slot: 0,
         }]);
         self.solo.pages = pages;
         let n = result?;
@@ -715,6 +920,16 @@ fn pages_that_fit(asked: usize, page_bytes: usize, free: Option<usize>) -> usize
     match free {
         None => asked,
         Some(free) => asked.min(free.saturating_sub(reserve(free)) / page_bytes.max(1)),
+    }
+}
+
+/// Sequences whose recurrent state (`slot_bytes` each) to keep: as many as
+/// asked, or as many as fit in half of what is free after the reserve (the
+/// KV cache takes the other half), if the backend knows.
+fn slots_that_fit(asked: usize, slot_bytes: usize, free: Option<usize>) -> usize {
+    match free {
+        None => asked,
+        Some(free) => asked.min(free.saturating_sub(reserve(free)) / 2 / slot_bytes.max(1)),
     }
 }
 
@@ -809,6 +1024,10 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
         Ok(Llama::step_logits(self, chunks)?)
     }
 
+    fn recurrent(&self) -> bool {
+        self.config.recurrent()
+    }
+
     fn attention_kernels(&self) -> Vec<AttentionKernel> {
         self.backend.attention_kernels()
     }
@@ -851,5 +1070,15 @@ mod tests {
         // 600 MiB free: 512 MiB kept.
         assert_eq!(pages_that_fit(1000, 1 << 20, Some(600 << 20)), 88);
         assert_eq!(pages_that_fit(1000, 1 << 20, Some(100 << 20)), 0);
+    }
+
+    #[test]
+    fn recurrent_state_takes_at_most_half_of_what_is_left() {
+        let gib = 1usize << 30;
+        assert_eq!(slots_that_fit(256, 48 << 20, None), 256);
+        // 10 GiB free: 1 GiB kept, 4.5 GiB for states of 48 MiB.
+        assert_eq!(slots_that_fit(256, 48 << 20, Some(10 * gib)), 96);
+        assert_eq!(slots_that_fit(8, 48 << 20, Some(10 * gib)), 8);
+        assert_eq!(slots_that_fit(8, 1 << 30, Some(gib)), 0);
     }
 }
