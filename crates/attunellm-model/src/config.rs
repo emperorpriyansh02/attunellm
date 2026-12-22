@@ -10,6 +10,11 @@
 //! | `qwen2` | Qwen1.5, Qwen2, Qwen2.5 (and Coder, Math) | biases on q, k and v |
 //! | `qwen3` | Qwen3 (and 2507) | RMSNorm on each query and key head (QK-norm); `head_dim` set apart from `hidden_size / heads` |
 //! | `qwen3_5` | Qwen3.5 (its text model) | three of every four layers are Gated DeltaNet (linear attention with a recurrent state); the others are QK-normed attention with an output gate and rotary over a quarter of each head; every RMSNorm but the DeltaNet's scales by `1 + w` |
+//! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer) | embeddings scaled by √hidden; QK-norm; a norm after attention and after the feed-forward as well as before each; GELU (tanh) gates the feed-forward; five of every six layers attend within a sliding window with their own RoPE theta; every RMSNorm scales by `1 + w` |
+//!
+//! Sliding-window attention is not in the kernels yet, so a model with
+//! sliding layers runs sequences of up to its window, where windowed and
+//! full attention agree (`context_limit`).
 //!
 //! Qwen3.5's `config.json` nests the text model's numbers in `text_config`
 //! (beside a vision tower this engine does not run); `tie_word_embeddings`
@@ -33,6 +38,7 @@ pub enum Architecture {
     Qwen2,
     Qwen3,
     Qwen35,
+    Gemma3,
 }
 
 impl Architecture {
@@ -42,8 +48,18 @@ impl Architecture {
             Architecture::Qwen2 => "qwen2",
             Architecture::Qwen3 => "qwen3",
             Architecture::Qwen35 => "qwen3_5",
+            Architecture::Gemma3 => "gemma3",
         }
     }
+}
+
+/// The activation that gates the feed-forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlpActivation {
+    /// SwiGLU: `silu(gate) · up`.
+    Silu,
+    /// GeGLU: `gelu_tanh(gate) · up` (Gemma).
+    GeluTanh,
 }
 
 /// What mixes tokens in a layer.
@@ -85,9 +101,23 @@ pub struct LlamaConfig {
     pub attn_output_gate: bool,
     /// The Gated DeltaNet layers' shape, when there are any.
     pub delta_net: Option<DeltaNet>,
-    /// RMSNorm weights stored as offsets from 1 (`x̂ · (1 + w)`, Qwen3.5);
-    /// the loader adds the 1.
+    /// RMSNorm weights stored as offsets from 1 (`x̂ · (1 + w)`, Qwen3.5,
+    /// Gemma); the loader adds the 1.
     pub zero_centered_norms: bool,
+    pub mlp_activation: MlpActivation,
+    /// The window of the sliding-window layers (Gemma 3).
+    pub sliding_window: Option<usize>,
+    /// Which layers attend within the window, `n_layers` of them.
+    pub sliding_layers: Vec<bool>,
+    /// RoPE's theta in the sliding-window layers, when it differs.
+    pub rope_theta_local: Option<f32>,
+    /// Token embeddings multiplied by this when looked up (√hidden in
+    /// Gemma); the tied output layer uses them as stored.
+    pub embed_scale: Option<f32>,
+    /// A norm on the attention output and on the feed-forward output before
+    /// each joins the residual (Gemma's post-attention and post-feedforward
+    /// norms), beside the usual ones before them.
+    pub sandwich_norms: bool,
 }
 
 /// The JSON file as written, before checks. Unknown keys are ignored.
@@ -103,7 +133,8 @@ struct RawConfig {
     head_dim: Option<usize>,
     rms_norm_eps: f32,
     max_position_embeddings: usize,
-    hidden_act: String,
+    hidden_act: Option<String>,
+    hidden_activation: Option<String>,
     #[serde(default)]
     tie_word_embeddings: bool,
     attention_bias: Option<bool>,
@@ -114,7 +145,12 @@ struct RawConfig {
     mlp_bias: bool,
     rope_theta: Option<f32>,
     rope_scaling: Option<serde_json::Value>,
-    rope_parameters: Option<RopeParameters>,
+    rope_parameters: Option<serde_json::Value>,
+    rope_local_base_freq: Option<f32>,
+    sliding_window: Option<usize>,
+    query_pre_attn_scalar: Option<f32>,
+    final_logit_softcapping: Option<f32>,
+    attn_logit_softcapping: Option<f32>,
     linear_conv_kernel_dim: Option<usize>,
     linear_key_head_dim: Option<usize>,
     linear_value_head_dim: Option<usize>,
@@ -148,15 +184,26 @@ impl LlamaConfig {
             "qwen2" => Architecture::Qwen2,
             "qwen3" => Architecture::Qwen3,
             "qwen3_5" | "qwen3_5_text" => Architecture::Qwen35,
+            "gemma3_text" => Architecture::Gemma3,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
             }
         };
-        if raw.hidden_act != "silu" {
-            return Err(ModelError::Unsupported(format!(
-                "activation `{}`",
-                raw.hidden_act
-            )));
+        let gemma = architecture == Architecture::Gemma3;
+        let activation = raw
+            .hidden_activation
+            .clone()
+            .or(raw.hidden_act.clone())
+            .unwrap_or_else(|| "silu".to_string());
+        let mlp_activation = match activation.as_str() {
+            "silu" => MlpActivation::Silu,
+            "gelu_pytorch_tanh" | "gelu_new" if gemma => MlpActivation::GeluTanh,
+            other => {
+                return Err(ModelError::Unsupported(format!("activation `{other}`")));
+            }
+        };
+        if raw.final_logit_softcapping.is_some() || raw.attn_logit_softcapping.is_some() {
+            return Err(ModelError::Unsupported("logit softcapping".to_string()));
         }
         // Qwen2's q, k and v always have biases (its config has no switch);
         // the others say so in `attention_bias`. o_proj never has one here:
@@ -174,19 +221,34 @@ impl LlamaConfig {
             return Err(ModelError::Unsupported("feed-forward biases".to_string()));
         }
         let hybrid = architecture == Architecture::Qwen35;
+        let mut sliding_layers = vec![false; raw.num_hidden_layers];
         let layer_kinds = match &raw.layer_types {
             None => vec![LayerKind::Attention; raw.num_hidden_layers],
             Some(types) => types
                 .iter()
-                .map(|t| match t.as_str() {
+                .enumerate()
+                .map(|(i, t)| match t.as_str() {
                     "full_attention" => Ok(LayerKind::Attention),
                     "linear_attention" if hybrid => Ok(LayerKind::Linear),
+                    "sliding_attention" if gemma => {
+                        if let Some(s) = sliding_layers.get_mut(i) {
+                            *s = true;
+                        }
+                        Ok(LayerKind::Attention)
+                    }
                     "sliding_attention" => Err(ModelError::Unsupported(
                         "sliding-window attention".to_string(),
                     )),
                     other => Err(ModelError::Unsupported(format!("layer type `{other}`"))),
                 })
                 .collect::<Result<Vec<_>, _>>()?,
+        };
+        let sliding_window = if sliding_layers.contains(&true) {
+            Some(raw.sliding_window.ok_or_else(|| {
+                ModelError::Config("sliding layers without `sliding_window`".to_string())
+            })?)
+        } else {
+            None
         };
         if layer_kinds.len() != raw.num_hidden_layers {
             return Err(ModelError::Config(format!(
@@ -203,19 +265,42 @@ impl LlamaConfig {
         if raw.rope_scaling.as_ref().is_some_and(|v| !v.is_null()) {
             return Err(ModelError::Unsupported("RoPE scaling".to_string()));
         }
-        let (rope_theta, rotary_factor) = match &raw.rope_parameters {
-            Some(p) => {
-                if p.rope_type.as_deref().is_some_and(|t| t != "default") {
-                    return Err(ModelError::Unsupported(format!(
-                        "RoPE type `{:?}`",
-                        p.rope_type
-                    )));
-                }
-                // Qwen3.5's mrope sections matter for images only: text has
-                // the same position on every axis, which is plain rotary.
-                (p.rope_theta, p.partial_rotary_factor.unwrap_or(1.0))
+        let rope = |v: &serde_json::Value| -> Result<RopeParameters, ModelError> {
+            let p: RopeParameters = serde_json::from_value(v.clone()).map_err(config)?;
+            if p.rope_type.as_deref().is_some_and(|t| t != "default") {
+                return Err(ModelError::Unsupported(format!(
+                    "RoPE type `{:?}`",
+                    p.rope_type
+                )));
             }
-            None => (raw.rope_theta.unwrap_or(10_000.0), 1.0),
+            Ok(p)
+        };
+        // transformers 5 nests RoPE per layer type when the types differ
+        // (Gemma 3); the sliding layers' theta is its own.
+        let (rope_theta, rotary_factor, rope_theta_local) = match &raw.rope_parameters {
+            Some(v) if v.get("full_attention").is_some() => {
+                let full = rope(&v["full_attention"])?;
+                let local = match v.get("sliding_attention") {
+                    Some(l) => Some(rope(l)?.rope_theta),
+                    None => None,
+                };
+                (
+                    full.rope_theta,
+                    full.partial_rotary_factor.unwrap_or(1.0),
+                    local,
+                )
+            }
+            // Qwen3.5's mrope sections matter for images only: text has
+            // the same position on every axis, which is plain rotary.
+            Some(v) => {
+                let p = rope(v)?;
+                (p.rope_theta, p.partial_rotary_factor.unwrap_or(1.0), None)
+            }
+            None => (
+                raw.rope_theta.unwrap_or(10_000.0),
+                1.0,
+                raw.rope_local_base_freq,
+            ),
         };
         let n_heads = raw.num_attention_heads;
         let n_kv_heads = raw.num_key_value_heads.unwrap_or(n_heads);
@@ -228,6 +313,16 @@ impl LlamaConfig {
         if head_dim == 0 || !head_dim.is_multiple_of(2) {
             return Err(ModelError::Config(format!(
                 "head_dim {head_dim} must be even"
+            )));
+        }
+        // Gemma scales queries by query_pre_attn_scalar^-1/2; the kernels
+        // use head_dim^-1/2, the same when the two are equal (Gemma 3 up
+        // to 12B).
+        if let Some(q) = raw.query_pre_attn_scalar
+            && q != head_dim as f32
+        {
+            return Err(ModelError::Unsupported(format!(
+                "query_pre_attn_scalar {q} with heads of {head_dim}"
             )));
         }
         let rotary_dim = (head_dim as f32 * rotary_factor) as usize;
@@ -259,12 +354,21 @@ impl LlamaConfig {
         Ok(Self {
             architecture,
             attention_bias,
-            qk_norm: matches!(architecture, Architecture::Qwen3 | Architecture::Qwen35),
+            qk_norm: matches!(
+                architecture,
+                Architecture::Qwen3 | Architecture::Qwen35 | Architecture::Gemma3
+            ),
             layer_kinds,
             rotary_dim,
             attn_output_gate: hybrid,
             delta_net,
-            zero_centered_norms: hybrid,
+            zero_centered_norms: hybrid || gemma,
+            mlp_activation,
+            sliding_window,
+            sliding_layers,
+            rope_theta_local: if gemma { rope_theta_local } else { None },
+            embed_scale: gemma.then(|| (raw.hidden_size as f32).sqrt()),
+            sandwich_norms: gemma,
             vocab_size: raw.vocab_size,
             hidden_size: raw.hidden_size,
             intermediate_size: raw.intermediate_size,
@@ -277,6 +381,24 @@ impl LlamaConfig {
             max_position_embeddings: raw.max_position_embeddings,
             tie_word_embeddings: raw.tie_word_embeddings,
         })
+    }
+
+    /// The longest sequence this engine runs exactly: the sliding window
+    /// when there are sliding layers (until the kernels have windows), else
+    /// the model's positions.
+    pub fn context_limit(&self) -> usize {
+        self.sliding_window
+            .map_or(self.max_position_embeddings, |w| {
+                w.min(self.max_position_embeddings)
+            })
+    }
+
+    /// RoPE's theta in layer `l`.
+    pub fn theta(&self, l: usize) -> f32 {
+        match (self.sliding_layers.get(l), self.rope_theta_local) {
+            (Some(true), Some(local)) => local,
+            _ => self.rope_theta,
+        }
     }
 
     /// Values per token in one layer's key (or value) cache.

@@ -782,6 +782,22 @@ pub trait Backend {
         })
     }
 
+    /// `out[r][i] = gelu_tanh(gate_up[r][i]) * gate_up[r][ff + i]` for the
+    /// first `rows` rows: `swiglu` with GELU (tanh form) for the gate, as
+    /// Gemma's feed-forward has it.
+    fn geglu(
+        &self,
+        _gate_up: &Self::Buffer,
+        _ff: usize,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "geglu",
+            detail: "this backend has no fused geglu".to_string(),
+        })
+    }
+
     /// LayerNorm (mean and variance, then `weight` and `bias`) of each of the
     /// first `rows` rows of `x`, each `weight.len()` long.
     #[allow(clippy::too_many_arguments)]

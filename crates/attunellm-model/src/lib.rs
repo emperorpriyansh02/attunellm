@@ -18,7 +18,7 @@ pub mod weights;
 pub mod whisper;
 
 pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
-pub use config::{Architecture, LayerKind, LlamaConfig};
+pub use config::{Architecture, LayerKind, LlamaConfig, MlpActivation};
 pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeights};
 pub use error::ModelError;
 pub use llama::{Injection, Llama, SCRATCH_ROWS};

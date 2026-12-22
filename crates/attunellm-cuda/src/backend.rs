@@ -969,6 +969,24 @@ impl Backend for CudaBackend {
         )
     }
 
+    fn geglu(
+        &self,
+        gate_up: &CudaBuffer,
+        ff: usize,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "geglu";
+        check_swiglu(gate_up.len(), ff, rows, out.len())?;
+        f32s(op, &[gate_up, out])?;
+        int(op, rows * ff * 2)?;
+        let (f, r) = (int(op, ff)?, int(op, rows)?);
+        // SAFETY: `gate_up` holds `rows` rows of 2 × ff and `out` rows of ff.
+        self.timed(op, [rows, ff, 0], rows * ff * 12, || {
+            check(unsafe { ffi::atl_geglu(gate_up.as_ptr(), f, r, out.as_mut_ptr()) })
+        })
+    }
+
     fn swiglu(
         &self,
         gate_up: &CudaBuffer,
