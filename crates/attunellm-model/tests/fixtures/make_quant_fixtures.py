@@ -175,6 +175,10 @@ FORMATS = {
               lambda w: gptq_pack(w, 4, True), lambda t: gptq_dequantize(t, 4)),
     "gptq8": ({"quant_method": "gptq", "bits": 8, "group_size": GROUP, "sym": False, "desc_act": False},
               lambda w: gptq_pack(w, 8, False), lambda t: gptq_dequantize(t, 8)),
+    "fp8": ({"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic", "weight_block_size": [BLOCK, BLOCK]},
+            lambda w: fp8_pack(w, (BLOCK, BLOCK)), lambda t: fp8_dequantize(t, (BLOCK, BLOCK))),
+    "fp8t": ({"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic"},
+             lambda w: fp8_pack(w, None), lambda t: fp8_dequantize(t, None)),
 }
 
 

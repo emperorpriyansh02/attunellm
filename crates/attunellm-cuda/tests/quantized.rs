@@ -215,8 +215,8 @@ fn whisper_with_quantized_weights_matches_the_cpu() {
 
 /// The checkpoint fixtures' formats made of every family, and those made
 /// of tiny_qwen3 alone.
-const FORMATS: &[&str] = &["awq", "gptq4"];
-const QWEN3_ONLY: &[&str] = &["gptq8"];
+const FORMATS: &[&str] = &["awq", "gptq4", "fp8"];
+const QWEN3_ONLY: &[&str] = &["gptq8", "fp8t"];
 
 /// (family, format) of every quantized checkpoint fixture (attunellm-model's
 /// tiny_quant/, made by make_quant_fixtures.py).

@@ -121,7 +121,7 @@ impl CheckpointQuant {
             },
             other => {
                 return Err(ModelError::Unsupported(format!(
-                    "quantization method `{other}` (AttuneLLM reads AWQ and GPTQ \
+                    "quantization method `{other}` (AttuneLLM reads AWQ, GPTQ and FP8 \
                      checkpoints, and GGUF files)"
                 )));
             }
@@ -134,13 +134,15 @@ impl CheckpointQuant {
     fn check(&self) -> Result<(), ModelError> {
         let refuse = |what: String| Err(ModelError::Unsupported(what));
         match *self {
-            Self::Fp8 { .. } => refuse("FP8 checkpoints: not read yet".to_string()),
             Self::Awq { bits, group } if bits != 4 || group == 0 => refuse(format!(
                 "AWQ with {bits} bits and groups of {group} (4-bit only)"
             )),
             Self::Gptq { bits, group, .. } if !matches!(bits, 4 | 8) || group == 0 => refuse(
                 format!("GPTQ with {bits} bits and groups of {group} (4 or 8 bits)"),
             ),
+            Self::Fp8 {
+                block: Some([r, c]),
+            } if r == 0 || c == 0 => refuse(format!("FP8 with {r}x{c} blocks")),
             _ => Ok(()),
         }
     }
@@ -237,11 +239,10 @@ pub fn load_matrix(
             Some(_) => gptq(source, registry, name, shape, bits, group, v2)?,
             None => return dense(),
         },
-        CheckpointQuant::Fp8 { .. } => {
-            return Err(ModelError::Unsupported(
-                "FP8 checkpoints: not read yet".to_string(),
-            ));
-        }
+        CheckpointQuant::Fp8 { block } => match raw(source, &format!("{name}.weight")) {
+            Some(w) => fp8(source, registry, name, shape, w, block)?,
+            None => return dense(),
+        },
     };
     m.validate()
         .map_err(|e| ModelError::Config(format!("`{name}`: {e}")))?;
@@ -405,6 +406,62 @@ fn gptq(
         }
     }
     Ok(m)
+}
+
+/// FP8 (`quant_method: fp8`): `weight` stored E4M3 `[out, in]`, with
+/// `weight_scale_inv` per `block` (`[out/rows, in/cols]`, rounded up) or one
+/// `weight_scale` for the whole tensor. Weight = fp8 · scale.
+fn fp8(
+    source: &dyn WeightSource,
+    registry: &DequantRegistry,
+    name: &str,
+    [outs, ins]: [usize; 2],
+    w: RawTensor<'_>,
+    block: Option<[usize; 2]>,
+) -> Result<QuantMatrix, ModelError> {
+    let weight = format!("{name}.weight");
+    if w.kind != "F8_E4M3" {
+        return Err(ModelError::Unsupported(format!(
+            "`{weight}` stored as {} (FP8 reads F8_E4M3)",
+            w.kind
+        )));
+    }
+    if w.shape != [outs, ins] {
+        return Err(shape_error(&weight, vec![outs, ins], w.shape));
+    }
+    let (block_rows, group, scales) = match block {
+        Some([r, c]) => {
+            let scales = tensor(
+                source,
+                registry,
+                &format!("{name}.weight_scale_inv"),
+                &[outs.div_ceil(r), ins.div_ceil(c)],
+            )?;
+            (r, c, scales)
+        }
+        None => {
+            let scale = format!("{name}.weight_scale");
+            let info = source.tensor_info(&scale)?;
+            if info.n_values() != 1 {
+                return Err(shape_error(&scale, vec![1], &info.shape));
+            }
+            (
+                outs,
+                ins,
+                attunellm_core::load_f32(source, registry, &scale)?,
+            )
+        }
+    };
+    Ok(QuantMatrix {
+        code: QuantCode::F8E4M3,
+        rows: outs,
+        cols: ins,
+        group,
+        block_rows,
+        codes: w.bytes.to_vec(),
+        scales,
+        zeros: Vec::new(),
+    })
 }
 
 /// The storage, under weight precision `wd`, of what is not a matrix a
