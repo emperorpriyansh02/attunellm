@@ -1078,7 +1078,7 @@ fn open_wav2vec2(
     precision: Precision,
     language: Option<&str>,
 ) -> Result<(Box<dyn ClipModel>, String), EngineError> {
-    let config = Wav2Vec2Config::from_json(text)?;
+    let mut config = Wav2Vec2Config::from_json(text)?;
     let fe: serde_json::Value = serde_json::from_str(&feature_config(dir)?).map_err(audio_error)?;
     let rate = fe["sampling_rate"].as_u64().unwrap_or(16_000) as usize;
     let file = open_model_weights(dir)?;
@@ -1105,6 +1105,15 @@ fn open_wav2vec2(
         }
         None => (None, None),
     };
+    // A language's adapter brings its own output layer, as wide as that
+    // language's characters (mms-1b-all's Hindi: 127; the config gives
+    // English's 154).
+    if let Some(a) = &adapter {
+        use attunellm_core::WeightSource;
+        if let Ok(info) = a.tensor_info("lm_head.weight") {
+            config.vocab = info.shape[0];
+        }
+    }
     let weights = Wav2Vec2Weights::load(
         file.as_ref(),
         &registry,

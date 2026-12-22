@@ -525,6 +525,10 @@ impl<B: Backend> Wav2Vec2<B> {
         })
     }
 
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// One clip's samples through the feature encoder and projection, into
     /// rows `at..` of the joined buffer; returns its rows.
     fn features(&mut self, samples: &[f32], at: usize) -> Result<usize, ModelError> {
