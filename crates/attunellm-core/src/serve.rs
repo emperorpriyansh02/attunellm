@@ -334,6 +334,7 @@ mod tests {
                 max_new,
                 stop: Vec::new(),
                 sampling: SamplingParams::default(),
+                media: None,
             },
         }
     }

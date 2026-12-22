@@ -1,0 +1,7 @@
+{
+ "versions": {
+  "torch": "2.16.0+cu132",
+  "transformers": "5.27.1"
+ },
+ "note": "WhisperFeatureExtractor of speech.wav as read back (int16 / 32768)"
+}

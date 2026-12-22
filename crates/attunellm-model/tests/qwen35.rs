@@ -115,6 +115,7 @@ fn a_prompt_read_in_one_chunk_or_several_gives_the_same_logits() {
             pos: 0,
             pages: &pages,
             slot: 1,
+            media: None,
         }])
         .unwrap()
         .to_vec();
@@ -127,6 +128,7 @@ fn a_prompt_read_in_one_chunk_or_several_gives_the_same_logits() {
                 pos: start,
                 pages: &pages,
                 slot: 0,
+                media: None,
             }])
             .unwrap()
             .to_vec();
@@ -172,6 +174,7 @@ fn a_slot_used_twice_in_one_step_is_refused() {
         pos: 0,
         pages,
         slot: 0,
+        media: None,
     };
     assert!(model.step(&[chunk(&[0]), chunk(&[1])]).is_err());
     let beyond = SeqChunk {

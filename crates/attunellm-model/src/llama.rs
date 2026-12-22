@@ -933,6 +933,7 @@ impl<B: Backend> Llama<B> {
             pos,
             pages: &pages[..used],
             slot: 0,
+            media: None,
         }]);
         self.solo.pages = pages;
         let n = result?;
@@ -1077,6 +1078,7 @@ impl<B: Backend> EmbeddingModel for Llama<B> {
                 pos: 0,
                 pages,
                 slot,
+                media: None,
             })
             .collect();
         self.hidden_rows(&chunks)?;

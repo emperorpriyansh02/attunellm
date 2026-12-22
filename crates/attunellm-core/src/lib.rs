@@ -25,7 +25,7 @@ pub use backend::{
     AttentionKernel, Backend, BackendError, DeltaNet, DeviceBuffer, DeviceIndices, HostIndices,
     PagedAttention, QkvLayout, QkvPrep, SPAN, attention_tiles,
 };
-pub use batch::{BatchLanguageModel, SeqChunk, generate_batch};
+pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use embed::{EmbedSpec, EmbeddingModel, Pooling, cosine, embed_all, normalize, pool};
 pub use generate::{GenerateError, LanguageModel, argmax, generate};

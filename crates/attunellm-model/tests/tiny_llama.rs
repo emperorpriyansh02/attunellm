@@ -192,6 +192,7 @@ fn a_batch_gives_each_sequence_its_own_logits() {
                 pos,
                 pages: pages[s],
                 slot: s,
+                media: None,
             })
             .collect();
         let logits = model.step_logits(&batch).unwrap();
@@ -217,6 +218,7 @@ fn a_greedy_step_returns_each_sequences_best_token() {
                 pos,
                 pages: p,
                 slot,
+                media: None,
             })
             .collect();
         next = model.step(&batch).unwrap().to_vec();
@@ -260,6 +262,7 @@ fn a_prompt_read_in_chunks_gives_the_logits_of_one_token_at_a_time() {
             pos: 0,
             pages,
             slot: 0,
+            media: None,
         }])
         .unwrap();
     assert!(max_difference(whole, expected(7)) < TOLERANCE);
@@ -272,6 +275,7 @@ fn a_prompt_read_in_chunks_gives_the_logits_of_one_token_at_a_time() {
                 pos: start,
                 pages,
                 slot: 0,
+                media: None,
             }])
             .unwrap();
         let diff = max_difference(logits, expected(end - 1));
@@ -294,6 +298,7 @@ fn a_prompt_chunk_and_a_generating_sequence_share_a_step() {
             pos: 0,
             pages: pages_a,
             slot: 0,
+            media: None,
         }])
         .unwrap();
     let logits = model
@@ -303,12 +308,14 @@ fn a_prompt_chunk_and_a_generating_sequence_share_a_step() {
                 pos: 5,
                 pages: pages_a,
                 slot: 0,
+                media: None,
             },
             SeqChunk {
                 tokens: b,
                 pos: 0,
                 pages: pages_b,
                 slot: 1,
+                media: None,
             },
         ])
         .unwrap();
@@ -330,6 +337,7 @@ fn a_step_checks_its_chunks() {
         pos,
         pages,
         slot: 0,
+        media: None,
     };
     assert!(matches!(model.step(&[]), Err(ModelError::Batch(_))));
     let three = [chunk(&[1], 0, &[0]); 3];
@@ -379,6 +387,7 @@ fn cached_prefix_pages_give_the_same_tokens_as_computing_them() {
             max_new: 10,
             stop: Vec::new(),
             sampling: SamplingParams::default(),
+            media: None,
         })
         .unwrap();
     }
@@ -491,6 +500,7 @@ fn a_step_too_big_for_the_planned_kernels_scratch_falls_back() {
             pos: 0,
             pages: pg,
             slot,
+            media: None,
         })
         .collect();
     let mut planned = tiny_with(layout);

@@ -128,6 +128,7 @@ pub fn measure_steps(
                     pos,
                     pages: s.pages(),
                     slot,
+                    media: None,
                 })
                 .collect();
             let start = Instant::now();
