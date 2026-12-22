@@ -34,7 +34,15 @@ fn relative(got: &[f32], want: &[f32]) -> f32 {
         / scale
 }
 
-const DECODERS: [&str; 5] = ["llama", "qwen2", "qwen3", "qwen35", "gemma3"];
+const DECODERS: [&str; 7] = [
+    "llama",
+    "qwen2",
+    "qwen3",
+    "qwen35",
+    "gemma3",
+    "mistral",
+    "ministral3",
+];
 
 fn decoder(name: &str, precision: Precision, lazy: bool) -> Llama<CpuBackend> {
     let dir = fixture(&format!("tiny_{name}"));
