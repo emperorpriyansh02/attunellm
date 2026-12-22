@@ -27,11 +27,16 @@ impl HfTokenizer {
 
 impl TextTokenizer for HfTokenizer {
     /// Encodes like `transformers`: special tokens are added only if the
-    /// tokenizer's own template adds them.
+    /// tokenizer's own template adds them, and padding or truncation saved
+    /// in the file is not applied (transformers applies it only when a call
+    /// asks; all-MiniLM-L6-v2's file pads every text to 128).
     fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        let options = EncodeOptions::default()
+            .without_padding()
+            .without_truncation();
         let encodings = self
             .inner
-            .encode(text, &EncodeOptions::default())
+            .encode(text, &options)
             .wait()
             .map_err(|e| TokenizerError(e.to_string()))?;
         let first = encodings
@@ -114,6 +119,17 @@ mod tests {
     #[test]
     fn a_missing_file_is_an_error() {
         assert!(HfTokenizer::from_file("no/such/tokenizer.json").is_err());
+    }
+
+    /// Padding and truncation saved in tokenizer.json are left out, as
+    /// transformers leaves them out unless a call asks for them.
+    #[test]
+    fn saved_padding_and_truncation_are_not_applied() {
+        let tok = HfTokenizer::from_file(fixture("padded_tokenizer.json")).unwrap();
+        assert_eq!(
+            tok.encode("Hello world's 123!").unwrap(),
+            [1, 2, 3, 7, 4, 5, 6, 8]
+        );
     }
 
     /// Qwen's pre-tokenizer splits with a regular expression and
