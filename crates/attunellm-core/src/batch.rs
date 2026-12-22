@@ -13,6 +13,15 @@ use crate::sampling::SamplingParams;
 use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
 use crate::tune::AttentionPlan;
 
+/// Input a model reads besides its tokens, such as an audio clip's
+/// features: `frames` rows of `bins` values, frame-major.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Media {
+    pub features: Vec<f32>,
+    pub frames: usize,
+    pub bins: usize,
+}
+
 /// One sequence's part in a step: `tokens` at positions `pos, pos + 1, …`.
 #[derive(Clone, Copy, Debug)]
 pub struct SeqChunk<'a> {
@@ -26,6 +35,9 @@ pub struct SeqChunk<'a> {
     /// and no other running sequence's. A chunk at position 0 starts the
     /// state afresh.
     pub slot: usize,
+    /// The sequence's media (an encoder-decoder model's input), given with
+    /// its chunk at position 0 only.
+    pub media: Option<&'a Media>,
 }
 
 /// A model that runs many sequences per step over a paged KV cache.
@@ -54,6 +66,12 @@ pub trait BatchLanguageModel {
     /// Like `step`, but returns each chunk's logits for the position after
     /// its last token: one row of `vocab_size` per chunk.
     fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError>;
+
+    /// The most chunks carrying media in one step (each runs the model's
+    /// encoder): unlimited for a model that takes none.
+    fn max_media(&self) -> usize {
+        usize::MAX
+    }
 
     /// Whether the model keeps state per sequence besides its KV pages (a
     /// recurrent layer's). Such a model cannot start a sequence after pages
@@ -110,6 +128,7 @@ pub fn generate_batch(
             max_new,
             stop: stop.to_vec(),
             sampling: SamplingParams::default(),
+            media: None,
         })?;
     }
     while !scheduler.is_idle() {

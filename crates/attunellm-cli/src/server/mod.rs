@@ -378,6 +378,7 @@ fn start(st: &AppState, prompt: &str, spec: Generation, kind: Kind) -> Result<Jo
         max_new: max_tokens,
         stop: stop_ids.clone(),
         sampling,
+        media: None,
     };
     let prompt_tokens = request.prompt.len();
     let (tx, rx) = unbounded_channel();

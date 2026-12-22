@@ -1,0 +1,16 @@
+[package]
+name = "attunellm-audio"
+description = "Audio for AttuneLLM's speech models: decoding, resampling and log-mel features"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustfft = "6"
+symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+attunellm-loader.workspace = true
+attunellm-quant.workspace = true
+attunellm-core.workspace = true

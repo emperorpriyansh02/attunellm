@@ -639,6 +639,7 @@ impl Engine {
                         seed: options.sampling.seed.wrapping_add(id as u64),
                         ..options.sampling
                     },
+                    media: None,
                 },
             })
             .collect();

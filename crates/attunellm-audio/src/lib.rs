@@ -1,0 +1,429 @@
+//! Audio for AttuneLLM's speech models: an adapter beside the core, which
+//! knows nothing about file formats.
+//!
+//! - `decode`: any WAV, FLAC, MP3 or Ogg Vorbis file to mono `f32` samples;
+//! - `resample`: to the rate a model wants (windowed sinc);
+//! - `LogMel`: the log-mel spectrogram Whisper reads, computed as Hugging
+//!   Face's `WhisperFeatureExtractor` computes it (centred STFT with reflect
+//!   padding, periodic Hann window, Slaney mel filters, log10, floored at
+//!   the maximum minus 8, then `(x + 4) / 4`), in windows of
+//!   `chunk_length` seconds.
+
+use std::f64::consts::PI;
+use std::io::Cursor;
+use std::sync::Arc;
+
+use rustfft::num_complex::Complex32;
+use rustfft::{Fft, FftPlanner};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AudioError {
+    #[error("cannot decode the audio: {0}")]
+    Decode(String),
+    #[error("the audio holds no samples")]
+    Empty,
+    #[error("feature settings: {0}")]
+    Config(String),
+}
+
+/// Mono samples in [-1, 1] at `rate` per second.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pcm {
+    pub samples: Vec<f32>,
+    pub rate: u32,
+}
+
+impl Pcm {
+    pub fn seconds(&self) -> f64 {
+        self.samples.len() as f64 / f64::from(self.rate.max(1))
+    }
+}
+
+/// Decodes a whole audio file (WAV, FLAC, MP3, Ogg Vorbis) and averages its
+/// channels to mono.
+pub fn decode(bytes: &[u8]) -> Result<Pcm, AudioError> {
+    let err = |e: SymphoniaError| AudioError::Decode(e.to_string());
+    let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(err)?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| AudioError::Decode("no audio track".to_string()))?;
+    let track_id = track.id;
+    let rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| AudioError::Decode("no sample rate".to_string()))?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(err)?;
+    let mut samples = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => break,
+            Err(e) => return Err(err(e)),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue, // a damaged packet
+            Err(e) => return Err(err(e)),
+        };
+        let channels = decoded.spec().channels.count().max(1);
+        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        buf.copy_interleaved_ref(decoded);
+        for frame in buf.samples().chunks_exact(channels) {
+            samples.push(frame.iter().sum::<f32>() / channels as f32);
+        }
+    }
+    if samples.is_empty() {
+        return Err(AudioError::Empty);
+    }
+    Ok(Pcm { samples, rate })
+}
+
+/// Resamples `samples` from `from` to `to` per second with a Hann-windowed
+/// sinc of 32 zero crossings, low-passed below the lower Nyquist frequency.
+pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let ratio = f64::from(to) / f64::from(from);
+    let cutoff = ratio.min(1.0);
+    let half = (16.0 / cutoff).ceil() as i64; // input taps on each side
+    let n_out = (samples.len() as f64 * ratio).round() as usize;
+    let mut out = Vec::with_capacity(n_out);
+    for i in 0..n_out {
+        let p = i as f64 / ratio; // position in the input
+        let centre = p.floor() as i64;
+        let mut acc = 0.0f64;
+        for j in centre - half + 1..=centre + half {
+            if j < 0 || j as usize >= samples.len() {
+                continue;
+            }
+            let x = p - j as f64;
+            let w = 0.5 + 0.5 * (PI * x / half as f64).cos(); // Hann
+            let s = if x.abs() < 1e-12 {
+                cutoff
+            } else {
+                (PI * cutoff * x).sin() / (PI * x)
+            };
+            acc += f64::from(samples[j as usize]) * s * w;
+        }
+        out.push(acc as f32);
+    }
+    out
+}
+
+/// Hertz to mels on the Slaney scale (linear below 1 kHz, log above).
+fn hz_to_mel(f: f64) -> f64 {
+    if f >= 1000.0 {
+        15.0 + (f / 1000.0).ln() * 27.0 / 6.4f64.ln()
+    } else {
+        3.0 * f / 200.0
+    }
+}
+
+fn mel_to_hz(m: f64) -> f64 {
+    if m >= 15.0 {
+        1000.0 * ((m - 15.0) * 6.4f64.ln() / 27.0).exp()
+    } else {
+        200.0 * m / 3.0
+    }
+}
+
+/// Slaney-normalized triangular mel filters, `n_bins × n_mels` (bin-major),
+/// as `transformers.audio_utils.mel_filter_bank(norm="slaney",
+/// mel_scale="slaney")`: triangles in hertz, computed in f64, stored in f32.
+pub fn mel_filters(n_bins: usize, n_mels: usize, rate: u32, f_min: f64, f_max: f64) -> Vec<f32> {
+    let (m_lo, m_hi) = (hz_to_mel(f_min), hz_to_mel(f_max));
+    let filter_hz: Vec<f64> = (0..n_mels + 2)
+        .map(|i| mel_to_hz(m_lo + (m_hi - m_lo) * i as f64 / (n_mels + 1) as f64))
+        .collect();
+    let nyquist = f64::from(rate / 2);
+    let fft_hz: Vec<f64> = (0..n_bins)
+        .map(|k| nyquist * k as f64 / (n_bins - 1) as f64)
+        .collect();
+    let mut out = vec![0.0f32; n_bins * n_mels];
+    for (k, &f) in fft_hz.iter().enumerate() {
+        for m in 0..n_mels {
+            let down = -(filter_hz[m] - f) / (filter_hz[m + 1] - filter_hz[m]);
+            let up = (filter_hz[m + 2] - f) / (filter_hz[m + 2] - filter_hz[m + 1]);
+            let tri = down.min(up).max(0.0) as f32;
+            let enorm = 2.0 / (filter_hz[m + 2] - filter_hz[m]);
+            out[k * n_mels + m] = (f64::from(tri) * enorm) as f32;
+        }
+    }
+    out
+}
+
+/// A log-mel spectrogram's settings (Whisper's `preprocessor_config.json`).
+#[derive(Clone)]
+pub struct LogMel {
+    pub n_mels: usize,
+    pub n_fft: usize,
+    pub hop: usize,
+    pub rate: u32,
+    /// Samples in one window (30 s for Whisper); audio is cut or padded to it.
+    pub window_samples: usize,
+    filters: Vec<f32>,
+    hann: Vec<f32>,
+    fft: Arc<dyn Fft<f32>>,
+}
+
+impl std::fmt::Debug for LogMel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogMel")
+            .field("n_mels", &self.n_mels)
+            .field("n_fft", &self.n_fft)
+            .field("hop", &self.hop)
+            .field("rate", &self.rate)
+            .field("window_samples", &self.window_samples)
+            .finish()
+    }
+}
+
+impl LogMel {
+    /// Whisper's features: `n_mels` bins, 400-point FFT, hop 160, 16 kHz,
+    /// windows of `chunk_seconds`.
+    pub fn whisper(n_mels: usize, chunk_seconds: usize) -> Self {
+        Self::new(n_mels, 400, 160, 16_000, chunk_seconds * 16_000, 8000.0)
+    }
+
+    pub fn new(
+        n_mels: usize,
+        n_fft: usize,
+        hop: usize,
+        rate: u32,
+        window_samples: usize,
+        f_max: f64,
+    ) -> Self {
+        let n_bins = n_fft / 2 + 1;
+        let hann = (0..n_fft)
+            .map(|n| (0.5 - 0.5 * (2.0 * PI * n as f64 / n_fft as f64).cos()) as f32)
+            .collect();
+        Self {
+            n_mels,
+            n_fft,
+            hop,
+            rate,
+            window_samples,
+            filters: mel_filters(n_bins, n_mels, rate, 0.0, f_max),
+            hann,
+            fft: FftPlanner::new().plan_fft_forward(n_fft),
+        }
+    }
+
+    /// Reads a Whisper `preprocessor_config.json`.
+    pub fn from_preprocessor_json(text: &str) -> Result<Self, AudioError> {
+        let v: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| AudioError::Config(e.to_string()))?;
+        let num = |k: &str, d: u64| v[k].as_u64().unwrap_or(d) as usize;
+        let rate = num("sampling_rate", 16_000) as u32;
+        let n_fft = num("n_fft", 400);
+        let samples = match v["n_samples"].as_u64() {
+            Some(n) => n as usize,
+            None => num("chunk_length", 30) * rate as usize,
+        };
+        if v["feature_extractor_type"]
+            .as_str()
+            .is_some_and(|t| t != "WhisperFeatureExtractor")
+        {
+            return Err(AudioError::Config(format!(
+                "feature extractor {}",
+                v["feature_extractor_type"]
+            )));
+        }
+        Ok(Self::new(
+            num("feature_size", 80),
+            n_fft,
+            num("hop_length", 160),
+            rate,
+            samples,
+            f64::from(rate / 2).min(8000.0),
+        ))
+    }
+
+    /// Frames in one window.
+    pub fn frames(&self) -> usize {
+        self.window_samples / self.hop
+    }
+
+    /// Splits `samples` into the windows the model reads: `window_samples`
+    /// each, the last one shorter (it is padded with silence).
+    pub fn windows<'a>(&self, samples: &'a [f32]) -> impl Iterator<Item = &'a [f32]> {
+        samples.chunks(self.window_samples.max(1))
+    }
+
+    /// The log-mel spectrogram of one window (padded with zeros or cut to
+    /// `window_samples`): `frames() × n_mels` values, frame-major.
+    pub fn features(&self, samples: &[f32]) -> Vec<f32> {
+        let n = self.window_samples;
+        let mut x = vec![0.0f32; n];
+        let take = samples.len().min(n);
+        x[..take].copy_from_slice(&samples[..take]);
+        let pad = self.n_fft / 2;
+        // Reflect padding, as torch.stft(center=True).
+        let at = |i: isize| -> f32 {
+            let len = n as isize;
+            let j = if i < 0 {
+                -i
+            } else if i >= len {
+                2 * (len - 1) - i
+            } else {
+                i
+            };
+            x[j.clamp(0, len - 1) as usize]
+        };
+        let (frames, bins) = (self.frames(), self.n_fft / 2 + 1);
+        let mut out = vec![0.0f32; frames * self.n_mels];
+        let mut buf = vec![Complex32::new(0.0, 0.0); self.n_fft];
+        let mut power = vec![0.0f32; bins];
+        let mut max = f32::NEG_INFINITY;
+        for t in 0..frames {
+            let start = (t * self.hop) as isize - pad as isize;
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = Complex32::new(at(start + i as isize) * self.hann[i], 0.0);
+            }
+            self.fft.process(&mut buf);
+            for (k, p) in power.iter_mut().enumerate() {
+                *p = buf[k].norm_sqr();
+            }
+            let row = &mut out[t * self.n_mels..(t + 1) * self.n_mels];
+            for (k, &p) in power.iter().enumerate() {
+                let f = &self.filters[k * self.n_mels..(k + 1) * self.n_mels];
+                for (r, w) in row.iter_mut().zip(f) {
+                    *r += w * p;
+                }
+            }
+            for r in row.iter_mut() {
+                *r = r.max(1e-10).log10();
+                max = max.max(*r);
+            }
+        }
+        for v in out.iter_mut() {
+            *v = (v.max(max - 8.0) + 4.0) / 4.0;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 16-bit mono WAV file of `samples` at `rate`.
+    pub fn wav(samples: &[f32], rate: u32) -> Vec<u8> {
+        let data: Vec<u8> = samples
+            .iter()
+            .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+            .collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn sine(freq: f32, rate: u32, seconds: f32) -> Vec<f32> {
+        (0..(rate as f32 * seconds) as usize)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn a_wav_file_decodes_to_its_samples() {
+        let s = sine(440.0, 8000, 0.25);
+        let pcm = decode(&wav(&s, 8000)).unwrap();
+        assert_eq!((pcm.rate, pcm.samples.len()), (8000, s.len()));
+        let worst = pcm
+            .samples
+            .iter()
+            .zip(&s)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 1e-4, "{worst}");
+        assert!(decode(b"not audio").is_err());
+    }
+
+    #[test]
+    fn resampling_keeps_a_tone_at_its_frequency() {
+        let s = sine(440.0, 8000, 0.5);
+        let up = resample(&s, 8000, 16_000);
+        assert_eq!(up.len(), 8000);
+        let want = sine(440.0, 16_000, 0.5);
+        // Away from the edges the two agree closely.
+        let worst = up[400..7600]
+            .iter()
+            .zip(&want[400..7600])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 5e-3, "{worst}");
+    }
+
+    #[test]
+    fn mel_filters_are_slaney_triangles() {
+        let f = mel_filters(201, 80, 16_000, 0.0, 8000.0);
+        // Every filter has weight somewhere, and none is negative.
+        for m in 0..80 {
+            let col: Vec<f32> = (0..201).map(|k| f[k * 80 + m]).collect();
+            assert!(
+                col.iter().all(|&v| v >= 0.0) && col.iter().any(|&v| v > 0.0),
+                "filter {m}"
+            );
+        }
+        // The Slaney scale is linear below 1 kHz: 15 mels there.
+        assert!((hz_to_mel(1000.0) - 15.0).abs() < 1e-12);
+        assert!((mel_to_hz(hz_to_mel(5123.0)) - 5123.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_tone_lights_the_mel_bin_of_its_frequency() {
+        let lm = LogMel::whisper(80, 1);
+        let f = lm.features(&sine(1000.0, 16_000, 1.0));
+        assert_eq!(f.len(), 100 * 80);
+        let row = &f[50 * 80..51 * 80];
+        let peak = row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        let filters = mel_filters(201, 80, 16_000, 0.0, 8000.0);
+        let k = 1000 / 40; // the FFT bin of 1 kHz
+        let best = (0..80)
+            .max_by(|&a, &b| filters[k * 80 + a].total_cmp(&filters[k * 80 + b]))
+            .unwrap();
+        assert_eq!(peak, best);
+    }
+}

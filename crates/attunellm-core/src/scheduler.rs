@@ -20,7 +20,9 @@
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 
-use crate::batch::{BatchLanguageModel, SeqChunk};
+use std::sync::Arc;
+
+use crate::batch::{BatchLanguageModel, Media, SeqChunk};
 use crate::generate::{GenerateError, argmax};
 use crate::kv::{PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
@@ -37,6 +39,8 @@ pub struct Request {
     /// Tokens that end the request (and are kept), such as end-of-sequence.
     pub stop: Vec<u32>,
     pub sampling: SamplingParams,
+    /// Input besides the prompt, such as audio for a speech model.
+    pub media: Option<Arc<Media>>,
 }
 
 /// The order in which waiting requests join the batch.
@@ -67,6 +71,8 @@ pub struct SchedulerConfig {
     /// Keep computed pages for reuse.
     pub prefix_cache: bool,
     pub policy: Policy,
+    /// The most new sequences with media (each runs an encoder) per step.
+    pub max_media: usize,
 }
 
 impl SchedulerConfig {
@@ -81,6 +87,7 @@ impl SchedulerConfig {
             max_context: model.max_context(),
             prefix_cache: true,
             policy: Policy::LongestPrefix,
+            max_media: model.max_media(),
         }
     }
 }
@@ -121,6 +128,8 @@ struct Sequence {
     preemptions: usize,
     /// The model's state slot while the sequence runs.
     slot: Option<usize>,
+    /// Input besides the prompt (audio), given to the model with the first chunk.
+    media: Option<Arc<Media>>,
 }
 
 impl Sequence {
@@ -247,6 +256,7 @@ impl Scheduler {
             stop: r.stop,
             rng: Rng::new(r.sampling.seed),
             sampling: r.sampling,
+            media: r.media,
             computed: 0,
             pages: SeqPages::new(),
             cached: 0,
@@ -328,12 +338,20 @@ impl Scheduler {
                 self.preempt_last();
             }
         }
-        // Waiting requests, in the policy's order, while there is room.
+        // Waiting requests, in the policy's order, while there is room (and,
+        // for those with media, encoder room in this step).
         let mut budget = c.max_tokens - self.plan.iter().map(|p| p.1).sum::<usize>();
+        let mut media = 0;
         while self.running.len() < c.max_batch && budget > 0 {
             let Some(k) = self.next_waiting() else {
                 break;
             };
+            if self.waiting[k].media.is_some() {
+                if media >= c.max_media {
+                    break;
+                }
+                media += 1;
+            }
             let mut s = self.waiting.remove(k).expect("an index from next_waiting");
             self.attach_prefix(&mut s);
             let n = s.remaining().min(budget);
@@ -425,6 +443,11 @@ impl Scheduler {
                     pos: s.computed,
                     pages: s.pages.pages(),
                     slot: s.slot.expect("a running sequence holds a slot"),
+                    media: if s.computed == 0 {
+                        s.media.as_deref()
+                    } else {
+                        None
+                    },
                 }
             })
             .collect();
@@ -496,6 +519,7 @@ mod tests {
             max_new,
             stop: Vec::new(),
             sampling: SamplingParams::default(),
+            media: None,
         }
     }
 
