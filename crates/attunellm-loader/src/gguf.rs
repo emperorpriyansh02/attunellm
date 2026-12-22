@@ -32,7 +32,15 @@ fn format_of(ggml_type: u32) -> Option<NumberFormat> {
         0 => Some(NumberFormat::F32),
         1 => Some(NumberFormat::F16),
         2 => Some(NumberFormat::Q4_0),
+        3 => Some(NumberFormat::Q4_1),
+        6 => Some(NumberFormat::Q5_0),
+        7 => Some(NumberFormat::Q5_1),
         8 => Some(NumberFormat::Q8_0),
+        10 => Some(NumberFormat::Q2_K),
+        11 => Some(NumberFormat::Q3_K),
+        12 => Some(NumberFormat::Q4_K),
+        13 => Some(NumberFormat::Q5_K),
+        14 => Some(NumberFormat::Q6_K),
         30 => Some(NumberFormat::Bf16),
         39 => Some(NumberFormat::Mxfp4),
         40 => Some(NumberFormat::Nvfp4),
@@ -84,20 +92,91 @@ fn skip_value(reader: &mut ByteReader, value_type: u32, depth: u32) -> Result<()
     Ok(())
 }
 
+/// Reads one metadata value of type `value_type` as JSON (numbers, booleans,
+/// strings, arrays). `depth` counts how many arrays this value sits inside.
+fn read_value(
+    reader: &mut ByteReader,
+    value_type: u32,
+    depth: u32,
+) -> Result<serde_json::Value, WeightError> {
+    use serde_json::Value;
+    let mut bytes = |n: usize| -> Result<[u8; 8], WeightError> {
+        let mut b = [0u8; 8];
+        b[..n].copy_from_slice(reader.take(n)?);
+        Ok(b)
+    };
+    Ok(match value_type {
+        TYPE_UINT8 => Value::from(bytes(1)?[0]),
+        TYPE_INT8 => Value::from(bytes(1)?[0] as i8),
+        TYPE_BOOL => Value::from(bytes(1)?[0] != 0),
+        TYPE_UINT16 => {
+            let b = bytes(2)?;
+            Value::from(u16::from_le_bytes([b[0], b[1]]))
+        }
+        TYPE_INT16 => {
+            let b = bytes(2)?;
+            Value::from(i16::from_le_bytes([b[0], b[1]]))
+        }
+        TYPE_UINT32 => {
+            let b = bytes(4)?;
+            Value::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+        TYPE_INT32 => {
+            let b = bytes(4)?;
+            Value::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+        TYPE_FLOAT32 => {
+            let b = bytes(4)?;
+            Value::from(f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        }
+        TYPE_UINT64 => Value::from(u64::from_le_bytes(bytes(8)?)),
+        TYPE_INT64 => Value::from(i64::from_le_bytes(bytes(8)?)),
+        TYPE_FLOAT64 => Value::from(f64::from_le_bytes(bytes(8)?)),
+        TYPE_STRING => Value::from(reader.string()?),
+        TYPE_ARRAY => {
+            if depth >= MAX_NESTING {
+                return Err(WeightError::Malformed(
+                    "metadata arrays are nested too deeply".to_string(),
+                ));
+            }
+            let element_type = reader.u32()?;
+            let count = reader.u64()?;
+            let mut items = Vec::new();
+            for _ in 0..count {
+                items.push(read_value(reader, element_type, depth + 1)?);
+            }
+            Value::Array(items)
+        }
+        other => {
+            return Err(WeightError::Malformed(format!(
+                "unknown metadata value type {other}"
+            )));
+        }
+    })
+}
+
 /// Rounds `offset` up to the next multiple of `alignment`.
 fn align_up(offset: usize, alignment: usize) -> usize {
     offset.div_ceil(alignment) * alignment
 }
 
-/// Reads `kv_count` metadata pairs, keeping only `general.alignment`.
-/// Returns the alignment, 32 if the file does not set one.
-fn read_metadata(reader: &mut ByteReader, kv_count: u64) -> Result<usize, WeightError> {
+/// Reads `kv_count` metadata pairs: the alignment (32 if the file sets
+/// none) and every pair as a JSON object (`keep`), or none of them.
+fn read_metadata(
+    reader: &mut ByteReader,
+    kv_count: u64,
+    keep: bool,
+) -> Result<(usize, serde_json::Map<String, serde_json::Value>), WeightError> {
     let mut alignment = DEFAULT_ALIGNMENT;
+    let mut all = serde_json::Map::new();
     for _ in 0..kv_count {
         let key = reader.string()?;
         let value_type = reader.u32()?;
         if key == "general.alignment" && value_type == TYPE_UINT32 {
             alignment = reader.u32()? as usize;
+            all.insert(key.to_string(), alignment.into());
+        } else if keep {
+            all.insert(key.to_string(), read_value(reader, value_type, 0)?);
         } else {
             skip_value(reader, value_type, 0)?;
         }
@@ -107,11 +186,25 @@ fn read_metadata(reader: &mut ByteReader, kv_count: u64) -> Result<usize, Weight
             "alignment {alignment} is not a positive multiple of 8"
         )));
     }
-    Ok(alignment)
+    Ok((alignment, all))
 }
 
 /// Reads the header and tensor descriptions of a GGUF file and indexes every tensor.
 pub fn parse(bytes: &[u8]) -> Result<TensorIndex, WeightError> {
+    Ok(parse_with(bytes, false)?.0)
+}
+
+/// `parse`, and the file's metadata as a JSON object (`general.architecture`,
+/// the model's numbers, `tokenizer.ggml.*`, ...).
+pub fn parse_with_metadata(bytes: &[u8]) -> Result<(TensorIndex, serde_json::Value), WeightError> {
+    let (index, metadata) = parse_with(bytes, true)?;
+    Ok((index, serde_json::Value::Object(metadata)))
+}
+
+fn parse_with(
+    bytes: &[u8],
+    keep: bool,
+) -> Result<(TensorIndex, serde_json::Map<String, serde_json::Value>), WeightError> {
     let mut reader = ByteReader::new(bytes);
     if reader.take(4)? != MAGIC {
         return Err(WeightError::Malformed("missing GGUF magic".to_string()));
@@ -124,7 +217,7 @@ pub fn parse(bytes: &[u8]) -> Result<TensorIndex, WeightError> {
     }
     let tensor_count = reader.u64()?;
     let kv_count = reader.u64()?;
-    let alignment = read_metadata(&mut reader, kv_count)?;
+    let (alignment, metadata) = read_metadata(&mut reader, kv_count, keep)?;
 
     // Untrusted counts are never used to pre-allocate: a bad file runs out of
     // bytes and errors instead of exhausting memory.
@@ -171,7 +264,7 @@ pub fn parse(bytes: &[u8]) -> Result<TensorIndex, WeightError> {
         let start = data_start.saturating_add(offset);
         index.push(info, start..start.saturating_add(len), bytes.len())?;
     }
-    Ok(index)
+    Ok((index, metadata))
 }
 
 #[cfg(test)]
@@ -249,8 +342,16 @@ mod tests {
         string(&mut meta, "hi");
         string(&mut meta, "there");
         let mut reader = ByteReader::new(&meta);
-        assert_eq!(read_metadata(&mut reader, 4).unwrap(), 32);
+        assert_eq!(read_metadata(&mut reader, 4, false).unwrap().0, 32);
         assert_eq!(reader.position(), meta.len());
+        // Kept, as JSON.
+        let mut reader = ByteReader::new(&meta);
+        let (_, all) = read_metadata(&mut reader, 4, true).unwrap();
+        assert_eq!(reader.position(), meta.len());
+        assert_eq!(all["a.u8"], 7);
+        assert_eq!(all["a.f64"], 1.5);
+        assert_eq!(all["a.name"], "llama");
+        assert_eq!(all["a.tokens"], serde_json::json!(["hi", "there"]));
     }
 
     #[test]
@@ -259,7 +360,7 @@ mod tests {
         u32_pair(&mut meta, "llama.block_count", 30);
         u32_pair(&mut meta, "general.alignment", 64);
         let mut reader = ByteReader::new(&meta);
-        assert_eq!(read_metadata(&mut reader, 2).unwrap(), 64);
+        assert_eq!(read_metadata(&mut reader, 2, true).unwrap().0, 64);
     }
 
     #[test]
@@ -268,7 +369,7 @@ mod tests {
         u32_pair(&mut meta, "general.alignment", 12);
         let mut reader = ByteReader::new(&meta);
         assert!(matches!(
-            read_metadata(&mut reader, 1),
+            read_metadata(&mut reader, 1, false),
             Err(WeightError::Malformed(_))
         ));
     }
@@ -288,7 +389,7 @@ mod tests {
         meta.extend_from_slice(&0u64.to_le_bytes());
         let mut reader = ByteReader::new(&meta);
         assert!(matches!(
-            read_metadata(&mut reader, 1),
+            read_metadata(&mut reader, 1, false),
             Err(WeightError::Malformed(_))
         ));
     }
@@ -300,7 +401,7 @@ mod tests {
         meta.extend_from_slice(&99u32.to_le_bytes());
         let mut reader = ByteReader::new(&meta);
         assert!(matches!(
-            read_metadata(&mut reader, 1),
+            read_metadata(&mut reader, 1, false),
             Err(WeightError::Malformed(_))
         ));
     }
@@ -329,10 +430,10 @@ mod tests {
         let mut bytes = file(0, &[], 32);
         // The tensor's type field sits 12 bytes before the end of its description.
         let type_at = 4 + 4 + 8 + 8 + (8 + 1) + 4 + 16;
-        bytes[type_at..type_at + 4].copy_from_slice(&12u32.to_le_bytes()); // Q4_K
+        bytes[type_at..type_at + 4].copy_from_slice(&16u32.to_le_bytes()); // IQ2_XXS
         assert!(matches!(
             parse(&bytes),
-            Err(WeightError::Unsupported { kind, .. }) if kind == "ggml type 12"
+            Err(WeightError::Unsupported { kind, .. }) if kind == "ggml type 16"
         ));
     }
 

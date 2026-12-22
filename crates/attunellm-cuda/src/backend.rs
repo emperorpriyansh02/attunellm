@@ -17,7 +17,7 @@ use attunellm_core::backend::{
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix,
+    DeviceIndices, Dtype, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix,
     RelPosAttention, SPAN, f32_to_f16,
 };
 
@@ -196,6 +196,23 @@ fn caches_are(
     Ok((dtype == Dtype::F16) as i32)
 }
 
+/// The ggml type of a GGUF block format the kernels read.
+fn ggml_type(f: NumberFormat) -> Option<i32> {
+    Some(match f {
+        NumberFormat::Q4_0 => 2,
+        NumberFormat::Q4_1 => 3,
+        NumberFormat::Q5_0 => 6,
+        NumberFormat::Q5_1 => 7,
+        NumberFormat::Q8_0 => 8,
+        NumberFormat::Q2_K => 10,
+        NumberFormat::Q3_K => 11,
+        NumberFormat::Q4_K => 12,
+        NumberFormat::Q5_K => 13,
+        NumberFormat::Q6_K => 14,
+        _ => return None,
+    })
+}
+
 impl Backend for CudaBackend {
     type Buffer = CudaBuffer;
     type Indices = CudaIndices;
@@ -225,8 +242,15 @@ impl Backend for CudaBackend {
     }
 
     fn quant_codes(&self) -> Vec<QuantCode> {
-        // int8, AWQ and GPTQ 4-bit (U4), GPTQ 8-bit (U8).
-        vec![QuantCode::I8, QuantCode::U4, QuantCode::U8]
+        // int8, AWQ and GPTQ 4-bit (U4), GPTQ 8-bit (U8), and GGUF's blocks.
+        let mut codes = vec![QuantCode::I8, QuantCode::U4, QuantCode::U8];
+        codes.extend(
+            NumberFormat::ALL
+                .into_iter()
+                .filter(|&f| ggml_type(f).is_some())
+                .map(QuantCode::Blocks),
+        );
+        codes
     }
 
     fn upload_quant(&self, m: &QuantMatrix, fallback: Dtype) -> Result<CudaBuffer, BackendError> {
@@ -503,12 +527,15 @@ impl Backend for CudaBackend {
                     QuantCode::U4 => (1, "matmul uint4"),
                     QuantCode::U8 => (2, "matmul uint8"),
                     QuantCode::F8E4M3 => (3, "matmul fp8"),
-                    QuantCode::Blocks(_) => {
-                        return Err(BackendError::Shape {
-                            op,
-                            detail: format!("{} blocks are not read here", q.code.name()),
-                        });
-                    }
+                    QuantCode::Blocks(f) => match ggml_type(f) {
+                        Some(t) => (100 + t, "matmul gguf"),
+                        None => {
+                            return Err(BackendError::Shape {
+                                op,
+                                detail: format!("{} blocks are not read here", q.code.name()),
+                            });
+                        }
+                    },
                 };
                 // SAFETY: as above, with `w` holding the outs × cols codes,
                 // then their scales and zeros where its layout says.

@@ -294,9 +294,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         }
         first = false;
     }
-    if a.dir.is_none() {
+    let Some(dir) = &a.dir else {
         return Err("--model-dir is required".to_string());
-    }
+    };
+    // A .gguf file (or a folder of one) becomes a model folder.
+    let folder =
+        attunellm_cli::gguf_folder(std::path::Path::new(dir)).map_err(|e| e.to_string())?;
+    a.dir = Some(folder.display().to_string());
     let needs_prompts = matches!(
         a.command,
         Command::Generate | Command::Bench | Command::Embed

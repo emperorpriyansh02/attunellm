@@ -8,7 +8,8 @@
 
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HostIndices,
-    PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, attention_tiles, round_to_f16,
+    NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, attention_tiles,
+    round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -522,8 +523,88 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
     }
 }
 
-/// Not a check: how long a step's matmul takes with f16, int8 and 4-bit
-/// weights, for the row counts a server sees (decoding 1 to 256
+/// Random blocks of a GGUF format, each block's f16 fields (scales, mins)
+/// set to finite values.
+fn random_blocks(format: NumberFormat, rows: usize, cols: usize, seed: u64) -> QuantMatrix {
+    let info = format.info();
+    let halves: &[usize] = match format {
+        NumberFormat::Q4_0 | NumberFormat::Q5_0 | NumberFormat::Q8_0 => &[0],
+        NumberFormat::Q4_1 | NumberFormat::Q5_1 | NumberFormat::Q4_K | NumberFormat::Q5_K => {
+            &[0, 2]
+        }
+        NumberFormat::Q2_K => &[80, 82],
+        NumberFormat::Q3_K => &[108],
+        NumberFormat::Q6_K => &[208],
+        other => panic!("{other:?}"),
+    };
+    let blocks = rows * cols / info.block_values;
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut codes: Vec<u8> = (0..blocks * info.block_bytes)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        })
+        .collect();
+    let small = data(blocks * halves.len(), seed + 1);
+    for (b, block) in codes.chunks_exact_mut(info.block_bytes).enumerate() {
+        for (k, &at) in halves.iter().enumerate() {
+            let h = attunellm_core::f32_to_f16(small[b * halves.len() + k] * 0.02);
+            block[at..at + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    let m = QuantMatrix::block_format(format, rows, cols, codes);
+    m.validate().unwrap();
+    m
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
+    let (g, c) = (gpu(), CpuBackend);
+    let formats: Vec<NumberFormat> = g
+        .quant_codes()
+        .into_iter()
+        .filter_map(|code| match code {
+            QuantCode::Blocks(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert!(!formats.is_empty());
+    for format in formats {
+        for (i, (outs, cols)) in [(64, 256), (577, 512), (1536, 1024), (300, 2560)]
+            .into_iter()
+            .enumerate()
+        {
+            let m = random_blocks(format, outs, cols, 70 + i as u64);
+            let gw = g.upload_quant(&m, Dtype::F16).unwrap();
+            let cw = c.upload_quant(&m, Dtype::F16).unwrap();
+            for rows in [1, 3, 16, 17, 64, 300] {
+                let x = data(rows * cols, 9 + rows as u64);
+                let mut out = g.alloc(rows * outs).unwrap();
+                g.matmul(&gw, &up(&g, &x), rows, cols, &mut out).unwrap();
+                let mut expected = vec![0.0; rows * outs];
+                c.matmul(&cw, &x, rows, cols, &mut expected).unwrap();
+                let what = format!("{format:?} matmul {rows} rows, {outs}x{cols}");
+                let got = down(&g, &out, rows * outs);
+                // K-quant blocks decode to values up to a hundred, whose
+                // products cancel to near zero in some outputs, so the
+                // order of the f32 sums alone moves those by more than
+                // TOL of themselves (Q6_K, 1,024 inputs: 2.6e-4); measured
+                // against the largest output instead.
+                if rows <= 16 {
+                    assert_scaled(&what, &got, &expected, 2e-5);
+                } else {
+                    assert_scaled(&what, &got, &expected, 5e-3);
+                }
+            }
+        }
+    }
+}
+
+/// Not a check: how long a step's matmul takes with f16, int8, 4-bit and
+/// GGUF weights, for the row counts a server sees (decoding 1 to 256
 /// sequences, a prompt of 512), at an 8B model's widths. Printed for the
 /// build log.
 #[test]
@@ -542,6 +623,30 @@ fn quantized_and_f16_matmul_times() {
             (
                 "uint4 (AWQ, GPTQ)",
                 g.upload_quant(&u4, Dtype::F16).unwrap(),
+            ),
+            (
+                "Q8_0",
+                g.upload_quant(
+                    &random_blocks(NumberFormat::Q8_0, outs, cols, 4),
+                    Dtype::F16,
+                )
+                .unwrap(),
+            ),
+            (
+                "Q4_K",
+                g.upload_quant(
+                    &random_blocks(NumberFormat::Q4_K, outs, cols, 5),
+                    Dtype::F16,
+                )
+                .unwrap(),
+            ),
+            (
+                "Q6_K",
+                g.upload_quant(
+                    &random_blocks(NumberFormat::Q6_K, outs, cols, 6),
+                    Dtype::F16,
+                )
+                .unwrap(),
             ),
         ];
         for rows in [1, 2, 4, 8, 16, 32, 64, 256, 512] {

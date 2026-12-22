@@ -291,20 +291,21 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
 }
 
 /// The output layer's own matrix (`None` when tied to the table).
-fn load_lm_head(r: &Reader<'_>, c: &LlamaConfig) -> Result<Option<Vec<f32>>, ModelError> {
+fn load_lm_head(r: &Reader<'_>, c: &LlamaConfig) -> Result<Option<Matrix>, ModelError> {
     if c.tie_word_embeddings {
         return Ok(None);
     }
     let name = if r.prefix == "language_model.model." {
-        "language_model.lm_head.weight"
+        "language_model.lm_head"
     } else {
-        "lm_head.weight"
+        "lm_head"
     };
-    Ok(Some(tensor(
+    Ok(Some(load_matrix(
         r.source,
         r.registry,
+        &r.quant,
         name,
-        &[c.vocab_size, c.hidden_size],
+        [c.vocab_size, c.hidden_size],
     )?))
 }
 
@@ -330,7 +331,7 @@ impl LlamaWeights {
             embed: r.get("embed_tokens.weight", &[c.vocab_size, d])?,
             layers,
             final_norm: r.norm("norm.weight", d)?,
-            lm_head: load_lm_head(&r, c)?,
+            lm_head: load_lm_head(&r, c)?.map(Matrix::into_dense),
         })
     }
 }
@@ -361,7 +362,7 @@ pub trait LlamaWeightSet {
     fn embed(&self) -> Result<Held<'_, [f32]>, ModelError>;
     fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError>;
     /// The output layer's own matrix, `None` when tied to the table.
-    fn lm_head(&self) -> Result<Option<Held<'_, [f32]>>, ModelError>;
+    fn lm_head(&self) -> Result<Option<Matrix>, ModelError>;
     /// Every weight value, all tensors together: the model's size in values.
     fn values(&self) -> usize;
 }
@@ -383,8 +384,8 @@ impl LlamaWeightSet for LlamaWeights {
     fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError> {
         Ok(Held::Borrowed(&self.final_norm))
     }
-    fn lm_head(&self) -> Result<Option<Held<'_, [f32]>>, ModelError> {
-        Ok(self.lm_head.as_deref().map(Held::Borrowed))
+    fn lm_head(&self) -> Result<Option<Matrix>, ModelError> {
+        Ok(self.lm_head.clone().map(Matrix::Dense))
     }
     fn values(&self) -> usize {
         LlamaWeights::values(self)
@@ -436,8 +437,8 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
             self.reader.norm("norm.weight", self.config.hidden_size)?,
         ))
     }
-    fn lm_head(&self) -> Result<Option<Held<'_, [f32]>>, ModelError> {
-        Ok(load_lm_head(&self.reader, &self.config)?.map(Held::Read))
+    fn lm_head(&self) -> Result<Option<Matrix>, ModelError> {
+        load_lm_head(&self.reader, &self.config)
     }
     fn values(&self) -> usize {
         // The decoder's tensors and its own output layer (a vision tower or

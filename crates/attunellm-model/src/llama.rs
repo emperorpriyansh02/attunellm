@@ -355,7 +355,7 @@ impl<B: Backend> Llama<B> {
         // Gemma scales the table when it looks tokens up, not when the tied
         // output layer reads it: the two then differ.
         let output = match weights.lm_head()? {
-            Some(head) => Some(b.upload_as(&head, wd)?),
+            Some(head) => Some(upload_matrix(b, &[&head], wd)?),
             None if wd != Dtype::F32 || c.embed_scale.is_some() => {
                 Some(b.upload_as(&weights.embed()?, wd)?)
             }

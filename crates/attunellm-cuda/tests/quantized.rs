@@ -280,3 +280,57 @@ fn every_family_runs_every_checkpoint_format_as_on_the_cpu() {
         assert!(long < 2e-2, "{family} {format}: {long}");
     }
 }
+
+fn gguf<B: Backend>(backend: B, name: &str) -> Llama<B> {
+    let gguf =
+        attunellm_loader::GgufWeights::open(fixture(&format!("tiny_gguf/{name}.gguf"))).unwrap();
+    let config = LlamaConfig::from_json(
+        &attunellm_loader::hf_files(&gguf)
+            .unwrap()
+            .config
+            .to_string(),
+    )
+    .unwrap();
+    let registry = DequantRegistry::with_defaults();
+    let weights = LazyLlamaWeights::new(&gguf, &registry, &config);
+    Llama::with_precision(
+        backend,
+        config,
+        &weights,
+        KvLayout::for_batch(2, 64, 4),
+        Precision::all(attunellm_core::Dtype::F16),
+    )
+    .unwrap()
+}
+
+/// GGUF files of every family (and one of k-quants), their matrices in
+/// their blocks on the GPU, against the CPU.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn every_family_runs_from_gguf_as_on_the_cpu() {
+    let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 90).collect();
+    let pages: Vec<u32> = (16..26).collect();
+    for name in ["llama", "qwen2", "qwen3", "gemma3", "qwen3k"] {
+        let (mut g, mut c) = (gguf(gpu(), name), gguf(CpuBackend, name));
+        let mut worst = 0.0f32;
+        for (pos, &t) in prompt[..8].iter().enumerate() {
+            let want = c.forward(t, pos).unwrap().to_vec();
+            worst = worst.max(relative(g.forward(t, pos).unwrap(), &want));
+        }
+        let chunk = [SeqChunk {
+            tokens: &prompt,
+            pos: 0,
+            pages: &pages,
+            slot: 1,
+            media: None,
+            prompt_len: prompt.len(),
+        }];
+        let want = c.step_logits(&chunk).unwrap().to_vec();
+        let long = relative(g.step_logits(&chunk).unwrap(), &want);
+        println!(
+            "gguf {name}: one token a step within {worst:.2e}, a 40-token prompt within {long:.2e}"
+        );
+        assert!(worst < 2e-3, "{name}: {worst}");
+        assert!(long < 2e-2, "{name}: {long}");
+    }
+}
