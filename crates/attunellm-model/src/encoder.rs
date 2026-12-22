@@ -148,9 +148,14 @@ impl EncoderConfig {
                 if v["rotary_emb_interleaved"].as_bool() == Some(true) {
                     return unsupported("interleaved rotary".to_string());
                 }
-                if !v["rotary_scaling_factor"].is_null() {
-                    return unsupported("NomicBERT's dynamic NTK rotary scaling".to_string());
-                }
+                // Dynamic NTK rotary changes the frequencies only for inputs
+                // longer than max_trained_positions: up to there it is plain
+                // rotary, so inputs are cut there.
+                let ntk_limit = if v["rotary_scaling_factor"].is_null() {
+                    None
+                } else {
+                    Some(num(&v, "max_trained_positions").unwrap_or(2048))
+                };
                 if v["parallel_block"].as_bool() == Some(true) {
                     return unsupported("parallel blocks".to_string());
                 }
@@ -190,7 +195,9 @@ impl EncoderConfig {
                     mlp,
                     position_offset: 0,
                     rotary: Some((theta, rotary_dim)),
-                    max_positions: num(&v, "n_positions").unwrap_or(2048),
+                    max_positions: num(&v, "n_positions")
+                        .unwrap_or(2048)
+                        .min(ntk_limit.unwrap_or(usize::MAX)),
                     type_vocab_size: num(&v, "type_vocab_size").unwrap_or(0),
                     attn_bias: v["qkv_proj_bias"].as_bool().unwrap_or(true),
                     mlp_bias: v["mlp_fc1_bias"].as_bool().unwrap_or(true),

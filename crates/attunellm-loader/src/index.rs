@@ -11,6 +11,9 @@ pub struct TensorIndex {
     infos: Vec<TensorInfo>,
     ranges: Vec<Range<usize>>,
     by_name: HashMap<String, usize>,
+    /// Tensors stored in a type AttuneLLM cannot read (such as an `I64`
+    /// buffer of position ids): skipped, and an error only if asked for.
+    unreadable: HashMap<String, String>,
 }
 
 impl TensorIndex {
@@ -60,8 +63,19 @@ impl TensorIndex {
         &self.infos
     }
 
+    /// Notes a tensor stored as `kind`, which AttuneLLM cannot read.
+    pub fn skip(&mut self, name: String, kind: String) {
+        self.unreadable.insert(name, kind);
+    }
+
     /// The info and byte range of one tensor.
     pub fn get(&self, name: &str) -> Result<(&TensorInfo, Range<usize>), WeightError> {
+        if let Some(kind) = self.unreadable.get(name) {
+            return Err(WeightError::Unsupported {
+                tensor: name.to_string(),
+                kind: kind.clone(),
+            });
+        }
         let i = *self
             .by_name
             .get(name)

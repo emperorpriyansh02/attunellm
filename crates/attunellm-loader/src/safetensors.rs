@@ -51,10 +51,12 @@ pub fn parse(bytes: &[u8]) -> Result<TensorIndex, WeightError> {
 
     let mut index = TensorIndex::new();
     for (name, entry) in entries {
-        let format = format_of(&entry.dtype).ok_or_else(|| WeightError::Unsupported {
-            tensor: name.clone(),
-            kind: entry.dtype.clone(),
-        })?;
+        // A tensor of another type (an I64 buffer of position ids, say) is
+        // skipped: reading it is an error, reading the others is not.
+        let Some(format) = format_of(&entry.dtype) else {
+            index.skip(name, entry.dtype);
+            continue;
+        };
         let [begin, end] = entry.data_offsets;
         let range = data_start.saturating_add(begin)..data_start.saturating_add(end);
         let info = TensorInfo {
@@ -94,13 +96,16 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_dtype_is_unsupported() {
+    fn an_unknown_dtype_is_unsupported_only_when_read() {
         let bytes = file(
-            r#"{"a":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}}"#,
-            &[0; 8],
+            r#"{"a":{"dtype":"I64","shape":[1],"data_offsets":[0,8]},
+                "b":{"dtype":"F32","shape":[1],"data_offsets":[8,12]}}"#,
+            &[0; 12],
         );
+        let index = parse(&bytes).unwrap();
+        assert!(index.get("b").is_ok());
         assert!(matches!(
-            parse(&bytes),
+            index.get("a"),
             Err(WeightError::Unsupported { tensor, kind }) if tensor == "a" && kind == "I64"
         ));
     }

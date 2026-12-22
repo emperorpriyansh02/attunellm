@@ -158,14 +158,21 @@ impl LlamaWeights {
         registry: &DequantRegistry,
         c: &LlamaConfig,
     ) -> Result<Self, ModelError> {
+        // A model saved whole has `model.`; a bare decoder (Qwen3Model, as
+        // sentence-transformers saves Qwen3-Embedding) has none.
+        let prefix = if c.architecture == Architecture::Qwen35 {
+            "model.language_model."
+        } else if source.tensor_info("model.embed_tokens.weight").is_err()
+            && source.tensor_info("embed_tokens.weight").is_ok()
+        {
+            ""
+        } else {
+            "model."
+        };
         let r = Reader {
             source,
             registry,
-            prefix: if c.architecture == Architecture::Qwen35 {
-                "model.language_model."
-            } else {
-                "model."
-            },
+            prefix,
             zero_centered: c.zero_centered_norms,
         };
         let (d, ff) = (c.hidden_size, c.intermediate_size);
