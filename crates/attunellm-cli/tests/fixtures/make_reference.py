@@ -44,8 +44,17 @@ def main():
         tok = PreTrainedTokenizerFast(tokenizer_file=os.path.join(a.model_dir, "tokenizer.json"))
     else:
         tok = AutoTokenizer.from_pretrained(a.model_dir)
-    model = AutoModelForCausalLM.from_pretrained(a.model_dir, dtype=torch.float32,
-                                                 attn_implementation="eager").to(a.device).eval()
+    # A model with a vision tower (Qwen3.5) runs as a whole: its text model
+    # alone would read the text config's tie_word_embeddings, not the top
+    # level's that the checkpoint was saved with.
+    with open(os.path.join(a.model_dir, "config.json")) as f:
+        vision = "vision_config" in json.load(f)
+    if vision:
+        from transformers import AutoModelForImageTextToText as Auto
+    else:
+        Auto = AutoModelForCausalLM
+    model = Auto.from_pretrained(a.model_dir, dtype=torch.float32,
+                                 attn_implementation="eager").to(a.device).eval()
     items = []
     start = time.time()
     for p in PROMPTS:
