@@ -80,7 +80,7 @@ pub struct LlamaWeights<T = Vec<f32>> {
 }
 
 /// Loads one tensor after checking its shape.
-fn tensor(
+pub(crate) fn tensor(
     source: &dyn WeightSource,
     registry: &DequantRegistry,
     name: &str,
@@ -164,22 +164,29 @@ impl LlamaWeights {
         c: &LlamaConfig,
     ) -> Result<Self, ModelError> {
         // A model saved whole has `model.`; one inside a model with another
-        // modality has `model.language_model.` (Qwen3.5, Qwen3-ASR) or
-        // `language_model.` (Hima, as converted); a bare
-        // decoder (Qwen3Model, as sentence-transformers saves
-        // Qwen3-Embedding) has none.
-        let prefix = ["model.", "model.language_model.", "language_model.", ""]
-            .into_iter()
-            .find(|p| {
-                source
-                    .tensor_info(&format!("{p}embed_tokens.weight"))
-                    .is_ok()
-            })
-            .unwrap_or(if c.architecture == Architecture::Qwen35 {
-                "model.language_model."
-            } else {
-                "model."
-            });
+        // modality has `model.language_model.` (Qwen3.5, Qwen3-ASR),
+        // `language_model.model.` (Voxtral, its output layer then
+        // `language_model.lm_head`) or `language_model.` (Hima, as
+        // converted); a bare decoder (Qwen3Model, as sentence-transformers
+        // saves Qwen3-Embedding) has none.
+        let prefix = [
+            "model.",
+            "model.language_model.",
+            "language_model.model.",
+            "language_model.",
+            "",
+        ]
+        .into_iter()
+        .find(|p| {
+            source
+                .tensor_info(&format!("{p}embed_tokens.weight"))
+                .is_ok()
+        })
+        .unwrap_or(if c.architecture == Architecture::Qwen35 {
+            "model.language_model."
+        } else {
+            "model."
+        });
         let r = Reader {
             source,
             registry,
@@ -220,12 +227,12 @@ impl LlamaWeights {
         let lm_head = if c.tie_word_embeddings {
             None
         } else {
-            Some(tensor(
-                source,
-                registry,
-                "lm_head.weight",
-                &[c.vocab_size, d],
-            )?)
+            let name = if prefix == "language_model.model." {
+                "language_model.lm_head.weight"
+            } else {
+                "lm_head.weight"
+            };
+            Some(tensor(source, registry, name, &[c.vocab_size, d])?)
         };
         Ok(Self {
             embed: r.get("embed_tokens.weight", &[c.vocab_size, d])?,

@@ -234,3 +234,80 @@ fn a_hima_folder_writes_what_hima_writes() {
     let text = reference["a"]["text"].as_str().unwrap();
     assert_eq!(texts, [text, text]);
 }
+
+/// The tiny Voxtral of make_voxtral_fixtures.py as a folder: its prompt is
+/// mistral_common's (the language as `lang:en`), its features AttuneLLM's
+/// own, and with the reference's 12 tokens it writes what transformers wrote.
+#[test]
+fn a_voxtral_folder_writes_what_transformers_writes() {
+    use attunellm_core::{Event, Scheduler, SchedulerConfig};
+    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_voxtral"]);
+    assert!(is_speech_model(&dir));
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir(&[
+            "attunellm-model",
+            "tests",
+            "fixtures",
+            "tiny_voxtral_ref.json",
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let front = SpeechFront::open(&dir).unwrap();
+    let wav = std::fs::read(crate_dir(&[
+        "attunellm-audio",
+        "tests",
+        "fixtures",
+        "speech.wav",
+    ]))
+    .unwrap();
+    let samples = front.load_audio(&wav).unwrap();
+    let mut requests = front
+        .requests(
+            &samples,
+            Some("en"),
+            Task::Transcribe,
+            SamplingParams::default(),
+            || 0,
+        )
+        .unwrap();
+    assert_eq!(requests.len(), 1);
+    let want: Vec<u32> = serde_json::from_value(reference["a"]["prompt"].clone()).unwrap();
+    assert_eq!(requests[0].prompt, want);
+    // Without a language, no `lang:` tokens.
+    let auto = front
+        .requests(
+            &samples,
+            None,
+            Task::Transcribe,
+            SamplingParams::default(),
+            || 0,
+        )
+        .unwrap();
+    assert_eq!(auto[0].prompt.len(), want.len() - 1);
+    let layout = WhisperLayout {
+        page_size: 16,
+        max_batch: 4,
+        max_tokens: 1600,
+        max_media: 2,
+    };
+    let (mut model, description) =
+        open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
+    println!("{description}");
+    let mut request = requests.remove(0);
+    request.max_new = 12;
+    let mut s = Scheduler::new(SchedulerConfig::for_model(model.as_ref()));
+    s.submit(request).unwrap();
+    let mut tokens = Vec::new();
+    while !s.is_idle() {
+        for e in s.step(model.as_mut()).unwrap() {
+            if let Event::Finished { tokens: t, .. } = e {
+                tokens = t.clone();
+            }
+        }
+    }
+    let want: Vec<u32> = serde_json::from_value(reference["a"]["tokens"].clone()).unwrap();
+    assert_eq!(tokens, want);
+    let text: Vec<String> = want.iter().map(|t| format!("w{t}")).collect();
+    assert_eq!(front.text(&tokens, 12).unwrap(), text.join(" "));
+}

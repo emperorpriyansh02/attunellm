@@ -15,6 +15,7 @@ pub mod error;
 pub mod hima;
 pub mod llama;
 pub mod qwen3_asr;
+pub mod voxtral;
 pub mod weights;
 pub mod whisper;
 
@@ -27,5 +28,9 @@ pub use llama::{Injection, Llama, SCRATCH_ROWS};
 pub use qwen3_asr::{
     AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,
 };
+pub use voxtral::{Voxtral, VoxtralConfig, VoxtralWeights};
 pub use weights::{AttentionWeights, LayerWeights, LinearWeights, LlamaWeights, Mixer, TensorKind};
-pub use whisper::{Task, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout, WhisperWeights};
+pub use whisper::{
+    EncoderShape, Task, Whisper, WhisperConfig, WhisperEncoderWeights, WhisperGeneration,
+    WhisperLayout, WhisperWeights,
+};
