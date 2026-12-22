@@ -27,7 +27,7 @@ thiserror.workspace = true
 # The OpenAI-compatible HTTP server (`attunellm serve`).
 axum = { version = "0.8", features = ["multipart"] }
 futures-util = "0.3"
-minijinja = { version = "2", features = ["loader"] }
+minijinja = { version = "2", features = ["loader", "loop_controls"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 # Hima's text form (clean_text): NFC and Unicode categories.
 unicode-normalization = "0.1"

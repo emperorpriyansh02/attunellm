@@ -1,9 +1,16 @@
 //! Chat messages to a prompt, with the model's own chat template: the Jinja
 //! template Hugging Face ships in `chat_template.jinja` or in
 //! `tokenizer_config.json`, rendered as transformers renders it (messages,
-//! `add_generation_prompt`, `bos_token`, `eos_token`, `raise_exception`, and
-//! Python string methods such as `.strip()`). A model without a template
+//! `add_generation_prompt`, `bos_token`, `eos_token`, `raise_exception`,
+//! Python string methods such as `.strip()`, `{% break %}` and
+//! `{% continue %}`, and its whitespace rules: trim_blocks and
+//! lstrip_blocks). A model without a template
 //! gets ChatML.
+//!
+//! transformers' own tags `{% generation %}` and `{% endgeneration %}`
+//! (Qwen3-ASR's template has them) mark the assistant's tokens for training
+//! and render what they hold as it is: here they are `{% if true %}` and
+//! `{% endif %}`, with the same whitespace control.
 
 use std::path::Path;
 
@@ -33,6 +40,10 @@ impl ChatTemplate {
     /// `template` in Jinja, with the tokenizer's BOS and EOS texts.
     pub fn new(template: &str, bos: &str, eos: &str, own: bool) -> Result<Self, String> {
         let mut env = Environment::new();
+        // As transformers compiles chat templates: a block tag takes the
+        // newline after it and the spaces before it on its line.
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
         minijinja_contrib::add_to_environment(&mut env);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function(
@@ -41,7 +52,7 @@ impl ChatTemplate {
                 Err(Error::new(ErrorKind::InvalidOperation, message))
             },
         );
-        env.add_template_owned("chat", template.to_string())
+        env.add_template_owned("chat", plain_generation_tags(template))
             .map_err(|e| format!("the chat template does not parse: {e}"))?;
         Ok(Self {
             env,
@@ -104,9 +115,76 @@ impl ChatTemplate {
     }
 }
 
+/// `template` with transformers' `{% generation %}` and
+/// `{% endgeneration %}` as `{% if true %}` and `{% endif %}`, keeping their
+/// `-` and `+` markers; everything else as it is.
+fn plain_generation_tags(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        let Some(end) = tag.find("%}") else {
+            out.push_str(tag);
+            return out;
+        };
+        let inner = &tag[2..end];
+        let marker = |c: Option<char>| c.filter(|c| matches!(c, '-' | '+'));
+        let left = marker(inner.chars().next());
+        let inner = &inner[left.map_or(0, char::len_utf8)..];
+        let right = marker(inner.chars().last());
+        let inner = &inner[..inner.len() - right.map_or(0, char::len_utf8)];
+        let plain = match inner.trim() {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        match plain {
+            Some(statement) => {
+                out.push_str("{%");
+                out.extend(left);
+                out.push(' ');
+                out.push_str(statement);
+                out.push(' ');
+                out.extend(right);
+                out.push_str("%}");
+            }
+            None => out.push_str(&tag[..end + 2]),
+        }
+        rest = &tag[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The template's output as transformers renders it (its
+    /// render_jinja_template, with its generation tags).
+    #[test]
+    fn generation_tags_render_what_they_hold() {
+        let template = "{%- for m in messages -%}\n{{- '<|im_start|>' + m.role + '\\n' -}}\n{%- if m.role == 'assistant' -%}\n    {%- generation -%}\n    {{- m.content | trim -}}\n    {%-endgeneration-%}\n{%- else -%}\n{{- m.content -}}\n{%- endif %}\n<|im_end|>\n{% endfor -%}\n{%- if add_generation_prompt %}<|im_start|>assistant\n{% generation %}{% endgeneration %}{% endif %}";
+        let chat = ChatTemplate::new(template, "", "", true).unwrap();
+        let messages = [("user", "Hi"), ("assistant", "  Hello!  "), ("user", "Bye")].map(
+            |(role, content)| Message {
+                role: role.into(),
+                content: content.into(),
+            },
+        );
+        assert_eq!(
+            chat.render(&messages).unwrap(),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"
+        );
+        // Other statements, and text that only looks like a tag, are kept.
+        let kept = "{% if x %}{{ '{%' }} generation {% endif %}{% raw %}%}{% endraw %}";
+        assert_eq!(plain_generation_tags(kept), kept);
+        assert_eq!(
+            plain_generation_tags("{%+ generation -%}a{%endgeneration%}"),
+            "{%+ if true -%}a{% endif %}"
+        );
+    }
 
     fn messages() -> Vec<Message> {
         vec![
