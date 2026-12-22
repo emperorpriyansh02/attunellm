@@ -682,12 +682,15 @@ fn swiglu_matches_the_cpu() {
 fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
     // Qwen2 shapes (bias, head of 64) and Qwen3 shapes (QK-norm, heads of 128
-    // and of 64), each with and without the norm where the head allows.
-    for (heads, kv_heads, head_dim, bias, norm) in [
-        (14, 2, 64, true, false),
-        (16, 8, 128, false, true),
-        (4, 2, 64, true, true),
-        (3, 1, 32, false, true),
+    // and of 64), each with and without the norm where the head allows; and
+    // Qwen3.5's, rotary over a quarter of the head (0: the whole head).
+    for (heads, kv_heads, head_dim, bias, norm, rotary) in [
+        (14, 2, 64, true, false, 0),
+        (16, 8, 128, false, true, 0),
+        (4, 2, 64, true, true, 0),
+        (3, 1, 32, false, true, 0),
+        (8, 2, 256, false, true, 64),
+        (4, 2, 32, false, true, 8),
     ] {
         let l = QkvLayout {
             n_heads: heads,
@@ -708,14 +711,14 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
             q_norm: norm.then_some(&gqn),
             k_norm: norm.then_some(&gkn),
             norm_eps: 1e-6,
-            rotary_dim: 0,
+            rotary_dim: rotary,
         };
         let cprep = QkvPrep {
             bias: bias.then_some(&b),
             q_norm: norm.then_some(&qn),
             k_norm: norm.then_some(&kn),
             norm_eps: 1e-6,
-            rotary_dim: 0,
+            rotary_dim: rotary,
         };
         let mut gq = g.alloc(rows * l.q_dim()).unwrap();
         let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
@@ -747,7 +750,9 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
             Dtype::F32,
         )
         .unwrap();
-        let what = format!("{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}");
+        let what = format!(
+            "{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}, rotary {rotary}"
+        );
         assert_close(
             &format!("{what}: q"),
             &down(&g, &gq, rows * l.q_dim()),

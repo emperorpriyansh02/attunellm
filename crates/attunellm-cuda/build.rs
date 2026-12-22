@@ -7,7 +7,14 @@
 //! (default `native`, the GPU in this machine; `sm_75` for a T4, `sm_100`
 //! for a B200).
 
-const KERNELS: [&str; 5] = ["memory", "elementwise", "rows", "matmul", "attention"];
+const KERNELS: [&str; 6] = [
+    "memory",
+    "elementwise",
+    "rows",
+    "matmul",
+    "attention",
+    "deltanet",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels");

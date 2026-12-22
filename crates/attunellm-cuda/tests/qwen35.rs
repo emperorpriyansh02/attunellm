@@ -1,0 +1,321 @@
+//! Qwen3.5's Gated DeltaNet on the GPU: each kernel against the CPU
+//! reference, then the tiny Qwen3.5 of attunellm-model's tests (see its
+//! make_qwen35_fixtures.py) against transformers and the CPU.
+//!
+//! Needs a CUDA GPU: `cargo test -p attunellm-cuda --features cuda -- --ignored`
+
+#![cfg(feature = "cuda")]
+
+use std::path::PathBuf;
+
+use attunellm_core::{
+    Backend, DeltaNet, DeviceIndices, Dtype, HostIndices, Precision, SPAN, generate,
+    generate_batch, load_f32,
+};
+use attunellm_cpu::CpuBackend;
+use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
+use attunellm_loader::WeightFile;
+use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
+use attunellm_quant::DequantRegistry;
+
+const TOLERANCE: f32 = 1e-4;
+/// f16 on the GPU against f16 on the CPU: see qwen.rs.
+const F16_TOLERANCE: f32 = 1e-3;
+const VOCAB: usize = 96;
+
+fn data(n: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (0..n)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        })
+        .collect()
+}
+
+fn gpu() -> CudaBackend {
+    CudaBackend::new().expect("a CUDA GPU")
+}
+
+fn up(g: &CudaBackend, v: &[f32]) -> CudaBuffer {
+    g.upload(v).unwrap()
+}
+
+fn down(g: &CudaBackend, b: &CudaBuffer, n: usize) -> Vec<f32> {
+    let mut out = vec![0.0; n];
+    g.download(b, &mut out).unwrap();
+    out
+}
+
+fn indices(g: &CudaBackend, values: &[u32], limit: u32) -> (CudaIndices, HostIndices) {
+    let mut on_gpu = g.alloc_indices(values.len()).unwrap();
+    g.write_indices(values, limit, &mut on_gpu).unwrap();
+    let mut on_cpu = CpuBackend.alloc_indices(values.len()).unwrap();
+    CpuBackend
+        .write_indices(values, limit, &mut on_cpu)
+        .unwrap();
+    assert_eq!(on_cpu.count(), values.len());
+    (on_gpu, on_cpu)
+}
+
+fn assert_close(what: &str, gpu: &[f32], cpu: &[f32], tolerance: f32) {
+    assert_eq!(gpu.len(), cpu.len(), "{what}: length");
+    let worst = gpu
+        .iter()
+        .zip(cpu)
+        .map(|(g, c)| (g - c).abs() / c.abs().max(1.0))
+        .fold(0.0, f32::max);
+    println!("{what}: largest relative difference {worst:.2e}");
+    assert!(worst <= tolerance, "{what}: {worst} > {tolerance}");
+}
+
+/// Runs the convolution, the delta rule and the gated norm on both backends
+/// for two steps over the same states, and compares outputs and states.
+fn delta_net_matches_the_cpu(net: DeltaNet) {
+    let (g, c) = (gpu(), CpuBackend);
+    let slots = 3;
+    // Step 1: a fresh 5-token chunk in slot 2 and a fresh 1-token one in
+    // slot 0. Step 2: both continue, and slot 1 starts.
+    let steps: [&[u32]; 2] = [
+        &[0, 5, 2, 1, 5, 1, 0, 1],
+        &[0, 1, 2, 0, 1, 3, 0, 0, 4, 2, 1, 1],
+    ];
+    let rows = 6;
+    let w = net.in_width();
+    let weight = data(net.conv_dim() * net.conv_kernel, 1);
+    let (a_log, dt_bias) = (data(net.n_v_heads, 2), data(net.n_v_heads, 3));
+    let norm = data(net.v_dim, 4);
+    let (gw, ga, gd, gn) = (
+        up(&g, &weight),
+        up(&g, &a_log),
+        up(&g, &dt_bias),
+        up(&g, &norm),
+    );
+    let mut cs = (
+        vec![0.5; slots * net.conv_state()],
+        vec![0.5; slots * net.recurrent_state()],
+    );
+    let mut gs = (up(&g, &cs.0), up(&g, &cs.1));
+    for (k, spans) in steps.iter().enumerate() {
+        let input: Vec<f32> = data(rows * w, 10 + k as u64)
+            .iter()
+            .map(|x| 3.0 * x)
+            .collect();
+        let gi = up(&g, &input);
+        let (gsp, csp) = indices(&g, spans, 16);
+        let mut cconv = vec![0.0; rows * net.conv_dim()];
+        let mut gconv = g.alloc(rows * net.conv_dim()).unwrap();
+        c.conv1d_silu(&input, net, &weight, &csp, &mut cs.0, &mut cconv)
+            .unwrap();
+        g.conv1d_silu(&gi, net, &gw, &gsp, &mut gs.0, &mut gconv)
+            .unwrap();
+        let what = format!("{net:?}, step {k}");
+        let used: usize = spans.chunks_exact(SPAN).map(|s| s[1] as usize).sum();
+        let n = used * net.conv_dim();
+        assert_close(
+            &format!("{what}: conv"),
+            &down(&g, &gconv, n),
+            &cconv[..n],
+            TOLERANCE,
+        );
+        let mut ccore = vec![0.0; rows * net.value_dim()];
+        let mut gcore = g.alloc(rows * net.value_dim()).unwrap();
+        c.gated_delta_rule(
+            &cconv, &input, net, &a_log, &dt_bias, &csp, &mut cs.1, &mut ccore,
+        )
+        .unwrap();
+        g.gated_delta_rule(&gconv, &gi, net, &ga, &gd, &gsp, &mut gs.1, &mut gcore)
+            .unwrap();
+        let n = used * net.value_dim();
+        assert_close(
+            &format!("{what}: delta rule"),
+            &down(&g, &gcore, n),
+            &ccore[..n],
+            TOLERANCE,
+        );
+        let mut cnorm = vec![0.0; rows * net.value_dim()];
+        let mut gnorm = g.alloc(rows * net.value_dim()).unwrap();
+        c.gated_rms_norm(&ccore, &input, net, &norm, 1e-6, used, &mut cnorm)
+            .unwrap();
+        g.gated_rms_norm(&gcore, &gi, net, &gn, 1e-6, used, &mut gnorm)
+            .unwrap();
+        assert_close(
+            &format!("{what}: gated norm"),
+            &down(&g, &gnorm, n),
+            &cnorm[..n],
+            TOLERANCE,
+        );
+    }
+    assert_close(
+        "conv states",
+        &down(&g, &gs.0, cs.0.len()),
+        &cs.0,
+        TOLERANCE,
+    );
+    assert_close(
+        "recurrent states",
+        &down(&g, &gs.1, cs.1.len()),
+        &cs.1,
+        TOLERANCE,
+    );
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn the_delta_net_kernels_match_the_cpu() {
+    // The tiny fixture's shape, and Qwen3.5's: key and value heads of 128,
+    // 16 key heads shared by 32 value heads.
+    for net in [
+        DeltaNet {
+            n_k_heads: 2,
+            n_v_heads: 4,
+            k_dim: 16,
+            v_dim: 16,
+            conv_kernel: 4,
+        },
+        DeltaNet {
+            n_k_heads: 16,
+            n_v_heads: 32,
+            k_dim: 128,
+            v_dim: 128,
+            conv_kernel: 4,
+        },
+    ] {
+        delta_net_matches_the_cpu(net);
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn sigmoid_mul_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    let n = 1000;
+    let (x, gate) = (data(n, 7), data(n, 8));
+    let mut cx = x.clone();
+    c.sigmoid_mul(&mut cx, &gate, n).unwrap();
+    let mut gx = up(&g, &x);
+    g.sigmoid_mul(&mut gx, &up(&g, &gate), n).unwrap();
+    assert_close("sigmoid_mul", &down(&g, &gx, n), &cx, TOLERANCE);
+}
+
+fn fixture(name: &str) -> PathBuf {
+    [
+        env!("CARGO_MANIFEST_DIR"),
+        "..",
+        "attunellm-model",
+        "tests",
+        "fixtures",
+        name,
+    ]
+    .iter()
+    .collect()
+}
+
+fn tiny<B: Backend>(backend: B, layout: KvLayout, precision: Precision) -> Llama<B> {
+    let config = LlamaConfig::from_json(
+        &std::fs::read_to_string(fixture("tiny_qwen35/config.json")).unwrap(),
+    )
+    .unwrap();
+    let file = WeightFile::open(fixture("tiny_qwen35/model.safetensors")).unwrap();
+    let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+    Llama::with_precision(backend, config, &weights, layout, precision).unwrap()
+}
+
+fn reference() -> (Vec<u32>, Vec<u32>, Vec<f32>) {
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("tiny_qwen35_ref.json")).unwrap())
+            .unwrap();
+    let ids = |key: &str| -> Vec<u32> {
+        json[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect()
+    };
+    let file = WeightFile::open(fixture("tiny_qwen35_ref.safetensors")).unwrap();
+    let logits = load_f32(&file, &DequantRegistry::with_defaults(), "logits").unwrap();
+    (ids("input_ids"), ids("greedy_16"), logits)
+}
+
+fn max_difference(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn tiny_qwen35_on_the_gpu_matches_transformers() {
+    let (input, greedy, logits) = reference();
+    let mut model = tiny(gpu(), KvLayout::for_batch(1, 64, 4), Precision::default());
+    for (pos, &token) in input.iter().enumerate() {
+        let diff = max_difference(
+            model.forward(token, pos).unwrap(),
+            &logits[pos * VOCAB..(pos + 1) * VOCAB],
+        );
+        assert!(
+            diff < TOLERANCE,
+            "position {pos}: largest difference {diff}"
+        );
+    }
+    let mut model = tiny(gpu(), KvLayout::for_batch(1, 64, 4), Precision::default());
+    assert_eq!(generate(&mut model, &input, 16, &[]).unwrap(), greedy);
+    // Again from position 0, with graphs replaying recorded decode steps.
+    assert_eq!(generate(&mut model, &input, 16, &[]).unwrap(), greedy);
+    println!("qwen3.5: transformers' logits and tokens on the GPU");
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn tiny_qwen35_f16_on_the_gpu_matches_f16_on_the_cpu() {
+    let (input, _, _) = reference();
+    let half = Precision::all(Dtype::F16);
+    let mut g = tiny(gpu(), KvLayout::for_batch(1, 64, 4), half);
+    let mut c = tiny(CpuBackend, KvLayout::for_batch(1, 64, 4), half);
+    for (pos, &token) in input.iter().enumerate() {
+        let want = c.forward(token, pos).unwrap().to_vec();
+        let got = g.forward(token, pos).unwrap();
+        let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+        let diff = max_difference(got, &want) / scale;
+        assert!(diff < F16_TOLERANCE, "position {pos}: {diff}");
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn tiny_qwen35_batches_on_the_gpu_give_each_sequences_own_tokens() {
+    let prompts: Vec<Vec<u32>> = vec![
+        vec![1, 5, 9, 13, 17, 21],
+        vec![2, 4],
+        vec![90],
+        vec![7, 7, 7, 30, 61],
+    ];
+    let mut one = tiny(
+        CpuBackend,
+        KvLayout::for_batch(1, 32, 4),
+        Precision::default(),
+    );
+    let expected: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| generate(&mut one, p, 10, &[]).unwrap())
+        .collect();
+    let mut many = tiny(
+        gpu(),
+        KvLayout {
+            max_tokens: 4,
+            ..KvLayout::for_batch(4, 32, 4)
+        },
+        Precision::default(),
+    );
+    assert_eq!(
+        generate_batch(&mut many, &prompts, 10, &[]).unwrap(),
+        expected
+    );
+}

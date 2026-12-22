@@ -8,12 +8,13 @@ use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
-    check_argmax, check_copy, check_gather, check_indices, check_matmul, check_paged_attention,
-    check_rope, check_rope_write_kv, check_rows, check_swiglu, check_write_kv,
+    check_argmax, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm, check_gather,
+    check_indices, check_matmul, check_paged_attention, check_rope, check_rope_write_kv,
+    check_rows, check_sigmoid_mul, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, PagedAttention,
-    QkvLayout, QkvPrep, f32_to_f16,
+    AttentionKernel, Backend, BackendError, DeltaNet, DeviceBuffer, DeviceIndices, Dtype,
+    PagedAttention, QkvLayout, QkvPrep, SPAN, f32_to_f16,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
@@ -539,6 +540,7 @@ impl Backend for CudaBackend {
         let ptr = |b: Option<&CudaBuffer>| b.map_or(std::ptr::null(), |b| b.as_ptr());
         let (bias, q_norm, k_norm) = (ptr(prep.bias), ptr(prep.q_norm), ptr(prep.k_norm));
         let r = int(op, rows)?;
+        let rotary = int(op, prep.rotary(layout.head_dim))?;
         let bytes = rows
             * (layout.width() * 4 + layout.q_dim() * 4 + 2 * layout.kv_dim() * cache_dtype.bytes());
         // SAFETY: `qkv` holds `rows` rows of the layout and `q` rows of
@@ -556,6 +558,7 @@ impl Backend for CudaBackend {
                     dim,
                     positions.as_ptr(),
                     theta,
+                    rotary,
                     slots.as_ptr(),
                     r,
                     q.as_mut_ptr(),
@@ -565,6 +568,191 @@ impl Backend for CudaBackend {
                 )
             })
         })
+    }
+
+    fn sigmoid_mul(
+        &self,
+        x: &mut CudaBuffer,
+        gate: &CudaBuffer,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        let op = "sigmoid_mul";
+        check_sigmoid_mul(x.len(), gate.len(), n)?;
+        f32s(op, &[x, gate])?;
+        let n32 = int(op, n)?;
+        // SAFETY: both buffers hold at least `n` floats (checked above).
+        self.timed(op, [n, 0, 0], n * 12, || {
+            check(unsafe { ffi::atl_sigmoid_mul(x.as_mut_ptr(), gate.as_ptr(), n32) })
+        })
+    }
+
+    fn conv1d_silu(
+        &self,
+        input: &CudaBuffer,
+        net: DeltaNet,
+        weight: &CudaBuffer,
+        spans: &CudaIndices,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "conv1d_silu";
+        f32s(op, &[input, weight, state, out])?;
+        // The spans' values are on the device: the kernel clamps every chunk
+        // to the rows both buffers hold and skips a slot beyond the state.
+        let max_rows = (input.len() / net.in_width().max(1)).min(out.len() / net.conv_dim().max(1));
+        let slots = check_conv1d(
+            net,
+            input.len(),
+            weight.len(),
+            state.len(),
+            max_rows,
+            out.len(),
+        )?;
+        let n_spans = spans.count() / SPAN;
+        let (w, c, k) = (
+            int(op, net.in_width())?,
+            int(op, net.conv_dim())?,
+            int(op, net.conv_kernel)?,
+        );
+        let (n, sl, mr) = (int(op, n_spans)?, int(op, slots)?, int(op, max_rows)?);
+        let bytes = max_rows * net.conv_dim() * 8;
+        // SAFETY: the kernel reads rows below `max_rows` of `input` and
+        // writes those of `out`, and only slots below `slots` of `state`,
+        // whose sizes were checked above.
+        self.timed(op, [n_spans, net.conv_dim(), 0], bytes, || {
+            check(unsafe {
+                ffi::atl_conv1d_silu(
+                    input.as_ptr(),
+                    w,
+                    c,
+                    k,
+                    weight.as_ptr(),
+                    spans.as_ptr(),
+                    n,
+                    sl,
+                    mr,
+                    state.as_mut_ptr(),
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn gated_delta_rule(
+        &self,
+        conv: &CudaBuffer,
+        input: &CudaBuffer,
+        net: DeltaNet,
+        a_log: &CudaBuffer,
+        dt_bias: &CudaBuffer,
+        spans: &CudaIndices,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "gated_delta_rule";
+        f32s(op, &[conv, input, a_log, dt_bias, state, out])?;
+        let max_rows = (conv.len() / net.conv_dim().max(1))
+            .min(input.len() / net.in_width().max(1))
+            .min(out.len() / net.value_dim().max(1));
+        let slots = check_delta_rule(
+            net,
+            conv.len(),
+            input.len(),
+            a_log.len(),
+            dt_bias.len(),
+            state.len(),
+            max_rows,
+            out.len(),
+        )?;
+        if !(net.k_dim.is_multiple_of(16) && net.k_dim <= 128 && net.v_dim <= 1024) {
+            return Err(BackendError::Shape {
+                op,
+                detail: format!("key heads of 16 to 128 in steps of 16, not {:?}", net),
+            });
+        }
+        let n_spans = spans.count() / SPAN;
+        let (w, nk, nv) = (
+            int(op, net.in_width())?,
+            int(op, net.n_k_heads)?,
+            int(op, net.n_v_heads)?,
+        );
+        let (dk, dv) = (int(op, net.k_dim)?, int(op, net.v_dim)?);
+        let (n, sl, mr) = (int(op, n_spans)?, int(op, slots)?, int(op, max_rows)?);
+        let bytes = n_spans * net.recurrent_state() * 8;
+        // SAFETY: as conv1d_silu: rows clamped to `max_rows` of every
+        // buffer, slots below `slots` of `state`, sizes checked above.
+        self.timed(
+            op,
+            [n_spans, net.n_v_heads, net.k_dim * net.v_dim],
+            bytes,
+            || {
+                check(unsafe {
+                    ffi::atl_gated_delta_rule(
+                        conv.as_ptr(),
+                        input.as_ptr(),
+                        w,
+                        nk,
+                        nv,
+                        dk,
+                        dv,
+                        a_log.as_ptr(),
+                        dt_bias.as_ptr(),
+                        spans.as_ptr(),
+                        n,
+                        sl,
+                        mr,
+                        state.as_mut_ptr(),
+                        out.as_mut_ptr(),
+                    )
+                })
+            },
+        )
+    }
+
+    fn gated_rms_norm(
+        &self,
+        x: &CudaBuffer,
+        input: &CudaBuffer,
+        net: DeltaNet,
+        weight: &CudaBuffer,
+        eps: f32,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "gated_rms_norm";
+        check_gated_rms_norm(net, x.len(), input.len(), weight.len(), rows, out.len())?;
+        f32s(op, &[x, input, weight, out])?;
+        int(op, rows * net.value_dim())?;
+        let (w, z, nv, dv) = (
+            int(op, net.in_width())?,
+            int(op, net.z_at())?,
+            int(op, net.n_v_heads)?,
+            int(op, net.v_dim)?,
+        );
+        let r = int(op, rows)?;
+        // SAFETY: `x` and `out` hold `rows` rows of value_dim and `input`
+        // rows of in_width (checked above).
+        self.timed(
+            op,
+            [rows, net.value_dim(), 0],
+            rows * net.value_dim() * 12,
+            || {
+                check(unsafe {
+                    ffi::atl_gated_rms_norm(
+                        x.as_ptr(),
+                        input.as_ptr(),
+                        w,
+                        z,
+                        nv,
+                        dv,
+                        weight.as_ptr(),
+                        eps,
+                        r,
+                        out.as_mut_ptr(),
+                    )
+                })
+            },
+        )
     }
 
     fn swiglu(

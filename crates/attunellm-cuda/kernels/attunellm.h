@@ -78,12 +78,38 @@ int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
 // Rows of fused q|k|v: plus `bias` (may be null), each query and key head
 // RMS-normed with q_norm / k_norm (both null, or both head_dim long; then
-// head_dim must be 32 to 256 in steps of 32), rotated; queries to q, keys
-// and values to cache slot slots[r], stored as half when kv_half.
+// head_dim must be 32 to 256 in steps of 32), rotated over its first
+// `rotary` values (head_dim for all; less only with the norms, and with
+// rotary / 2 a multiple of head_dim / 32); queries to q, keys and values to
+// cache slot slots[r], stored as half when kv_half.
 int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
-                      const unsigned int* positions, float theta, const unsigned int* slots,
-                      int rows, float* q, void* k_cache, void* v_cache, int kv_half);
+                      const unsigned int* positions, float theta, int rotary,
+                      const unsigned int* slots, int rows, float* q, void* k_cache, void* v_cache,
+                      int kv_half);
+// Qwen3.5's Gated DeltaNet (deltanet.cu). `spans` holds n_spans chunks of 4
+// values: first row, rows, state slot, 1 if the chunk starts its sequence.
+// Rows of `input` are in_width long: q|k|v (conv_dim), z (value_dim), b, a.
+// x[i] *= sigmoid(gate[i]) for the first n values.
+int atl_sigmoid_mul(float* x, const float* gate, int n);
+// Causal depthwise convolution (kernel taps per channel) and SiLU over the
+// first conv_dim values of each row; state: slots x conv_dim x (kernel - 1).
+// Chunks are clamped to max_rows rows; a chunk naming a slot beyond `slots`
+// is skipped.
+int atl_conv1d_silu(const float* input, int in_width, int conv_dim, int kernel,
+                    const float* weight, const unsigned int* spans, int n_spans, int slots,
+                    int max_rows, float* state, float* out);
+// The gated delta rule per value head, token by token; state: slots x
+// n_v_heads x k_dim x v_dim. k_dim 16 to 128 in steps of 16, v_dim <= 1024.
+int atl_gated_delta_rule(const float* conv, const float* input, int in_width, int n_k_heads,
+                         int n_v_heads, int k_dim, int v_dim, const float* a_log,
+                         const float* dt_bias, const unsigned int* spans, int n_spans, int slots,
+                         int max_rows, float* state, float* out);
+// RMSNorm of each value head of x (rows x n_v_heads x v_dim) times silu(z),
+// z at column z_at of each row of input.
+int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_at,
+                       int n_v_heads, int v_dim, const float* weight, float eps, int rows,
+                       float* out);
 // Rows of fused gate|up, ff each: out = silu(gate) * up.
 int atl_swiglu(const float* gate_up, int ff, int rows, float* out);
 

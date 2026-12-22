@@ -123,12 +123,59 @@ unsafe extern "C" {
         head_dim: i32,
         positions: *const u32,
         theta: f32,
+        rotary: i32,
         slots: *const u32,
         rows: i32,
         q: *mut f32,
         k_cache: *mut c_void,
         v_cache: *mut c_void,
         kv_half: i32,
+    ) -> i32;
+    pub fn atl_sigmoid_mul(x: *mut f32, gate: *const f32, n: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_conv1d_silu(
+        input: *const f32,
+        in_width: i32,
+        conv_dim: i32,
+        kernel: i32,
+        weight: *const f32,
+        spans: *const u32,
+        n_spans: i32,
+        slots: i32,
+        max_rows: i32,
+        state: *mut f32,
+        out: *mut f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_gated_delta_rule(
+        conv: *const f32,
+        input: *const f32,
+        in_width: i32,
+        n_k_heads: i32,
+        n_v_heads: i32,
+        k_dim: i32,
+        v_dim: i32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        spans: *const u32,
+        n_spans: i32,
+        slots: i32,
+        max_rows: i32,
+        state: *mut f32,
+        out: *mut f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_gated_rms_norm(
+        x: *const f32,
+        input: *const f32,
+        in_width: i32,
+        z_at: i32,
+        n_v_heads: i32,
+        v_dim: i32,
+        weight: *const f32,
+        eps: f32,
+        rows: i32,
+        out: *mut f32,
     ) -> i32;
     pub fn atl_swiglu(gate_up: *const f32, ff: i32, rows: i32, out: *mut f32) -> i32;
     pub fn atl_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
