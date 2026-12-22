@@ -129,8 +129,10 @@ unsafe extern "C" {
         splits: i32,
         n_tiles: i32,
         tile_rows: i32,
-        window: i32,
         kv_half: i32,
+        window: i32,
+        softcap: f32,
+        scale: f32,
     ) -> i32;
     pub fn atl_argmax_rows(logits: *const f32, vocab: i32, rows: i32, out: *mut u32) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -170,6 +172,7 @@ unsafe extern "C" {
     ) -> i32;
     pub fn atl_bias_add(x: *mut f32, bias: *const f32, rows: i32, cols: i32) -> i32;
     pub fn atl_gelu(x: *mut f32, n: i32, tanh_form: i32) -> i32;
+    pub fn atl_softcap(x: *mut f32, n: i32, cap: f32) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_im2col_2d(
         x: *const f32,

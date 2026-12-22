@@ -89,7 +89,7 @@ fn reads_mistral_s_config() {
     assert_eq!(c.architecture, Architecture::Mistral);
     assert_eq!(c.sliding_window, Some(16));
     assert_eq!(c.sliding_layers, [true, true, true]);
-    assert_eq!((c.window(0), c.context_limit()), (16, 256));
+    assert_eq!((c.layer_rules(0).window, c.context_limit()), (16, 256));
     assert!(c.yarn.is_none() && c.query_scale.is_none());
 }
 

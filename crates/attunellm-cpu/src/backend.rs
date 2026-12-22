@@ -448,6 +448,14 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn softcap(&self, x: &mut Vec<f32>, n: usize, cap: f32) -> Result<(), BackendError> {
+        check_rows("softcap", 1, n, &[x.len()])?;
+        if cap > 0.0 {
+            x[..n].iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
+        }
+        Ok(())
+    }
+
     fn activate(&self, x: &mut Vec<f32>, n: usize, act: Activation) -> Result<(), BackendError> {
         check_rows("activate", 1, n, &[x.len()])?;
         conformer::activate(&mut x[..n], act);

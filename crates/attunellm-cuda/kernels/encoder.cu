@@ -121,6 +121,17 @@ int atl_bias_add(float* x, const float* bias, int rows, int cols) {
     return launch_status();
 }
 
+__global__ void softcap_kernel(float* x, int n, float cap) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = cap * tanhf(x[i] / cap);
+}
+
+int atl_softcap(float* x, int n, float cap) {
+    if (n == 0) return 0;
+    softcap_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n, cap);
+    return launch_status();
+}
+
 int atl_gelu(float* x, int n, int tanh_form) {
     if (n == 0) return 0;
     gelu_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n, tanh_form);

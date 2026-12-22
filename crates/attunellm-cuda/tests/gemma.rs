@@ -1,0 +1,79 @@
+//! The tiny Gemma 1, 2 and 3 models (attunellm-model's
+//! make_gemma_family_fixtures.py) on the GPU: transformers' greedy tokens in
+//! f32 with every attention kernel that can run them (sliding windows,
+//! soft-capped scores and a query scale of their own), and f16 against f16
+//! on the CPU.
+//!
+//! Needs a CUDA GPU: `cargo test -p attunellm-cuda --features cuda -- --ignored`
+
+#![cfg(feature = "cuda")]
+
+use std::path::PathBuf;
+
+use attunellm_core::{AttentionKernel, AttentionPlan, Dtype, Precision, generate_batch};
+use attunellm_cpu::CpuBackend;
+use attunellm_cuda::CudaBackend;
+use attunellm_loader::WeightFile;
+use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
+use attunellm_quant::DequantRegistry;
+
+const MODELS: [&str; 4] = [
+    "tiny_gemma",
+    "tiny_gemma2",
+    "tiny_gemma3_long",
+    "tiny_gemma3_vlm",
+];
+
+fn fixture(name: &str) -> PathBuf {
+    [
+        env!("CARGO_MANIFEST_DIR"),
+        "..",
+        "attunellm-model",
+        "tests",
+        "fixtures",
+        name,
+    ]
+    .iter()
+    .collect()
+}
+
+fn tiny<B: attunellm_core::Backend>(backend: B, name: &str, precision: Precision) -> Llama<B> {
+    let c = LlamaConfig::from_json(
+        &std::fs::read_to_string(fixture(name).join("config.json")).unwrap(),
+    )
+    .unwrap();
+    let file = WeightFile::open(fixture(name).join("model.safetensors")).unwrap();
+    let w = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &c).unwrap();
+    Llama::with_precision(backend, c, &w, KvLayout::for_batch(4, 64, 16), precision).unwrap()
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn gemma_tokens_on_the_gpu_match_transformers_with_every_kernel_that_can_run_them() {
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("tiny_gemma_family_ref.json")).unwrap(),
+    )
+    .unwrap();
+    let prompts: Vec<Vec<u32>> = serde_json::from_value(json["prompts"].clone()).unwrap();
+    for name in MODELS {
+        let want: Vec<Vec<u32>> = serde_json::from_value(json[name]["greedy_12"].clone()).unwrap();
+        let mut ran = Vec::new();
+        for kernel in AttentionKernel::ALL {
+            let mut m = tiny(CudaBackend::new().unwrap(), name, Precision::default());
+            m.set_attention_plan(AttentionPlan::only(kernel));
+            let got = generate_batch(&mut m, &prompts, 12, &[]).unwrap();
+            assert_eq!(got, want, "{name} with {kernel:?} (or its fallback)");
+            ran.push(kernel);
+        }
+        // f16 weights and caches on the GPU against the same on the CPU.
+        let half = Precision::all(Dtype::F16);
+        let mut cpu = tiny(CpuBackend, name, half);
+        let mut gpu = tiny(CudaBackend::new().unwrap(), name, half);
+        assert_eq!(
+            generate_batch(&mut gpu, &prompts, 12, &[]).unwrap(),
+            generate_batch(&mut cpu, &prompts, 12, &[]).unwrap(),
+            "{name} in f16"
+        );
+        println!("{name}: transformers' tokens on the GPU, plans {ran:?}");
+    }
+}
