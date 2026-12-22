@@ -11,16 +11,16 @@ use std::sync::Arc;
 use attunellm_audio::{LogMel, NemoMel, decode, resample};
 use attunellm_core::TextTokenizer;
 use attunellm_core::{
-    Backend, BatchLanguageModel, CtcModel, Dtype, Event, Media, Precision, Request, SamplingParams,
-    Scheduler, SchedulerConfig, transcribe_all,
+    Backend, BatchLanguageModel, ClipModel, Dtype, Event, Media, Precision, Request,
+    SamplingParams, Scheduler, SchedulerConfig, transcribe_all,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
 use attunellm_model::{
     AudioTowerConfig, AudioTowerWeights, FastConformer, FastConformerConfig, FastConformerWeights,
     HimaConfig, HimaWeights, KvLayout, LlamaWeights, ModelError, ProjectorWeights, Qwen3Asr,
-    Qwen3AsrConfig, Task, Voxtral, VoxtralConfig, VoxtralWeights, Whisper, WhisperConfig,
-    WhisperGeneration, WhisperLayout, WhisperWeights,
+    Qwen3AsrConfig, Task, Transducer, TransducerConfig, TransducerWeights, Voxtral, VoxtralConfig,
+    VoxtralWeights, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout, WhisperWeights,
 };
 
 use crate::server::chat::ChatTemplate;
@@ -38,6 +38,7 @@ pub fn is_speech_model(dir: &Path) -> bool {
             || HimaConfig::is_hima(&t)
             || VoxtralConfig::is_voxtral(&t)
             || FastConformerConfig::is_fastconformer(&t)
+            || FastConformerConfig::is_transducer(&t)
     })
 }
 
@@ -52,7 +53,7 @@ const CTC_PIECES: usize = 4;
 /// or a CTC model that gives a clip's pieces in one pass.
 pub enum SpeechModel {
     Generative(Box<dyn BatchLanguageModel>),
-    Ctc(Box<dyn CtcModel>),
+    Clip(Box<dyn ClipModel>),
 }
 
 impl SpeechModel {
@@ -61,7 +62,7 @@ impl SpeechModel {
     pub fn max_context(&self) -> usize {
         match self {
             SpeechModel::Generative(m) => m.max_context(),
-            SpeechModel::Ctc(_) => usize::MAX,
+            SpeechModel::Clip(_) => usize::MAX,
         }
     }
 }
@@ -350,9 +351,9 @@ fn audio_error(e: impl std::fmt::Display) -> EngineError {
 
 /// What differs between the families on the front end.
 enum Family {
-    /// FastConformer (Parakeet) with a CTC head: NeMo's features, no
-    /// prompt.
-    Ctc {
+    /// FastConformer (Parakeet) with a CTC head or a transducer: NeMo's
+    /// features, no prompt.
+    Clip {
         features: Box<NemoMel>,
     },
     Whisper {
@@ -388,7 +389,8 @@ pub struct SpeechFront {
 impl SpeechFront {
     pub fn open(dir: &Path) -> Result<Self, EngineError> {
         let text = read(&dir.join("config.json"))?;
-        if FastConformerConfig::is_fastconformer(&text) {
+        if FastConformerConfig::is_fastconformer(&text) || FastConformerConfig::is_transducer(&text)
+        {
             let config = FastConformerConfig::from_json(&text)?;
             let features =
                 NemoMel::from_preprocessor_json(&read(&dir.join("preprocessor_config.json"))?)
@@ -408,7 +410,7 @@ impl SpeechFront {
                     30 * features.rate as usize,
                     8000.0,
                 ),
-                family: Family::Ctc {
+                family: Family::Clip {
                     features: Box::new(features),
                 },
                 tokenizer: HfTokenizer::from_file(dir.join("tokenizer.json"))?,
@@ -493,7 +495,7 @@ impl SpeechFront {
             Family::Qwen3Asr { .. }
             | Family::Hima { .. }
             | Family::Voxtral { .. }
-            | Family::Ctc { .. } => false,
+            | Family::Clip { .. } => false,
         }
     }
 
@@ -502,7 +504,7 @@ impl SpeechFront {
     pub fn spaces_windows(&self) -> bool {
         matches!(
             self.family,
-            Family::Hima { .. } | Family::Voxtral { .. } | Family::Ctc { .. }
+            Family::Hima { .. } | Family::Voxtral { .. } | Family::Clip { .. }
         )
     }
 
@@ -528,7 +530,7 @@ impl SpeechFront {
         sampling: SamplingParams,
         mut next_id: impl FnMut() -> usize,
     ) -> Result<Vec<Request>, EngineError> {
-        if let Family::Ctc { features } = &self.family {
+        if let Family::Clip { features } = &self.family {
             if task == Task::Translate {
                 return Err(audio_error(
                     "a CTC model transcribes; it does not translate",
@@ -567,7 +569,7 @@ impl SpeechFront {
             self.mel.windows(samples).collect()
         };
         match &self.family {
-            Family::Ctc { .. } => unreachable!("CTC requests are made above"),
+            Family::Clip { .. } => unreachable!("a clip model's requests are made above"),
             Family::Voxtral { config, tokens } => {
                 if task == Task::Translate {
                     return Err(audio_error(
@@ -725,7 +727,7 @@ impl SpeechFront {
     /// unless the length stopped it) in its form of text.
     pub fn text(&self, tokens: &[u32], max_new: usize) -> Result<String, EngineError> {
         match &self.family {
-            Family::Ctc { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
+            Family::Clip { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
             Family::Whisper { .. } => Ok(self.tokenizer.decode_text(tokens)?),
             Family::Voxtral { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
             Family::Qwen3Asr { .. } => Ok(qwen3_asr_text(&self.tokenizer.decode(tokens)?)),
@@ -798,75 +800,109 @@ pub fn open_model(
     if device == Device::Cuda && !cfg!(feature = "cuda") {
         return Err(EngineError::NoCuda);
     }
-    if FastConformerConfig::is_fastconformer(&text) {
-        let (model, description) = open_ctc(dir, &text, device, precision)?;
-        return Ok((SpeechModel::Ctc(model), description));
+    if FastConformerConfig::is_fastconformer(&text) || FastConformerConfig::is_transducer(&text) {
+        let (model, description) = open_clip_model(dir, &text, device, precision)?;
+        return Ok((SpeechModel::Clip(model), description));
     }
     let (model, description) = open_generative(dir, &text, device, precision, layout)?;
     Ok((SpeechModel::Generative(model), description))
 }
 
-fn build_ctc<B: Backend + 'static>(
+/// A FastConformer's parts: with a CTC head, or a transducer's networks.
+enum ClipParts {
+    Ctc(FastConformerConfig, Box<FastConformerWeights>),
+    Transducer(TransducerConfig, Box<TransducerWeights>),
+}
+
+/// Clips a transducer decodes in one call.
+const TRANSDUCER_CLIPS: usize = 256;
+
+fn build_clip<B: Backend + 'static>(
     backend: B,
-    config: FastConformerConfig,
-    weights: &FastConformerWeights,
+    parts: ClipParts,
     precision: Precision,
     max_frames: usize,
     max_rows: usize,
-) -> Result<(Box<dyn CtcModel>, String), EngineError> {
+) -> Result<(Box<dyn ClipModel>, String), EngineError> {
     let name = backend.name();
-    let model = FastConformer::new(backend, config, weights, precision, max_frames, max_rows)?;
-    Ok((Box::new(model), name))
+    let model: Box<dyn ClipModel> = match parts {
+        ClipParts::Ctc(c, w) => Box::new(FastConformer::new(
+            backend, c, &w, precision, max_frames, max_rows,
+        )?),
+        ClipParts::Transducer(c, w) => Box::new(Transducer::new(
+            backend,
+            c,
+            &w,
+            precision,
+            max_frames,
+            max_rows,
+            TRANSDUCER_CLIPS,
+        )?),
+    };
+    Ok((model, name))
 }
 
 #[cfg(feature = "cuda")]
-fn build_ctc_cuda(
-    config: FastConformerConfig,
-    weights: &FastConformerWeights,
+fn build_clip_cuda(
+    parts: ClipParts,
     precision: Precision,
     max_frames: usize,
     max_rows: usize,
-) -> Result<(Box<dyn CtcModel>, String), EngineError> {
+) -> Result<(Box<dyn ClipModel>, String), EngineError> {
     let backend = attunellm_cuda::CudaBackend::new()?;
-    build_ctc(backend, config, weights, precision, max_frames, max_rows)
+    build_clip(backend, parts, precision, max_frames, max_rows)
 }
 
 #[cfg(not(feature = "cuda"))]
-fn build_ctc_cuda(
-    _: FastConformerConfig,
-    _: &FastConformerWeights,
+fn build_clip_cuda(
+    _: ClipParts,
     _: Precision,
     _: usize,
     _: usize,
-) -> Result<(Box<dyn CtcModel>, String), EngineError> {
+) -> Result<(Box<dyn ClipModel>, String), EngineError> {
     Err(EngineError::NoCuda)
 }
 
-/// A FastConformer CTC model, with room for `CTC_PIECES` pieces of
-/// `CTC_SECONDS` at once.
-fn open_ctc(
+/// A FastConformer with a CTC head or a transducer (TDT, RNN-T), with room
+/// for `CTC_PIECES` pieces of `CTC_SECONDS` at once.
+fn open_clip_model(
     dir: &Path,
     text: &str,
     device: Device,
     precision: Precision,
-) -> Result<(Box<dyn CtcModel>, String), EngineError> {
-    let config = FastConformerConfig::from_json(text)?;
+) -> Result<(Box<dyn ClipModel>, String), EngineError> {
     let features = NemoMel::from_preprocessor_json(&read(&dir.join("preprocessor_config.json"))?)
         .map_err(audio_error)?;
     let file = open_model_weights(dir)?;
-    let weights =
-        FastConformerWeights::load(file.as_ref(), &DequantRegistry::with_defaults(), &config)?;
+    let registry = DequantRegistry::with_defaults();
+    let (encoder, parts, kind) = if FastConformerConfig::is_transducer(text) {
+        let generation = std::fs::read_to_string(dir.join("generation_config.json")).ok();
+        let c = TransducerConfig::from_json(text, generation.as_deref())?;
+        let w = TransducerWeights::load(file.as_ref(), &registry, &c)?;
+        let kind = if c.durations.is_empty() {
+            "RNN-T".to_string()
+        } else {
+            format!("TDT, durations {:?}", c.durations)
+        };
+        (
+            c.encoder.clone(),
+            ClipParts::Transducer(c, Box::new(w)),
+            kind,
+        )
+    } else {
+        let c = FastConformerConfig::from_json(text)?;
+        let w = FastConformerWeights::load(file.as_ref(), &registry, &c)?;
+        (c.clone(), ClipParts::Ctc(c, Box::new(w)), "CTC".to_string())
+    };
     let max_frames = features.frames_for(CTC_SECONDS * features.rate as usize);
-    let max_rows = CTC_PIECES * config.rows(max_frames);
+    let max_rows = CTC_PIECES * encoder.rows(max_frames);
     let shape = format!(
-        "FastConformer CTC ({} layers, d_model {}, {} mel bins, {} pieces)",
-        config.layers, config.d_model, config.n_mels, config.vocab
+        "FastConformer {kind} ({} layers, d_model {}, {} mel bins, {} pieces)",
+        encoder.layers, encoder.d_model, encoder.n_mels, encoder.vocab
     );
     let (model, on) = match device {
-        Device::Cpu => build_ctc(
-            CpuBackend, config, &weights, precision, max_frames, max_rows,
-        )?,
-        Device::Cuda => build_ctc_cuda(config, &weights, precision, max_frames, max_rows)?,
+        Device::Cpu => build_clip(CpuBackend, parts, precision, max_frames, max_rows)?,
+        Device::Cuda => build_clip_cuda(parts, precision, max_frames, max_rows)?,
     };
     let description = format!(
         "{shape} on {on}, {} weights, up to {max_rows} encoder rows at once ({CTC_SECONDS} s pieces)",
@@ -1140,7 +1176,7 @@ pub fn transcribe(
 ) -> Result<Vec<String>, EngineError> {
     let model = match model {
         SpeechModel::Generative(m) => m.as_mut(),
-        SpeechModel::Ctc(m) => {
+        SpeechModel::Clip(m) => {
             let mut owner = Vec::new();
             let mut requests = Vec::new();
             for (k, samples) in audios.iter().enumerate() {

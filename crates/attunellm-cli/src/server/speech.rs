@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
-use attunellm_core::{LiveIo, SamplingParams, SchedulerConfig, serve_ctc_live, serve_live};
+use attunellm_core::{LiveIo, SamplingParams, SchedulerConfig, serve_clip_live, serve_live};
 use attunellm_model::Task;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{StatusCode, header};
@@ -51,7 +51,7 @@ impl LiveEngine for SpeechEngine {
                 let config = SchedulerConfig::for_model(m.as_ref());
                 serve_live(m.as_mut(), config, io);
             }
-            SpeechModel::Ctc(m) => serve_ctc_live(m.as_mut(), io),
+            SpeechModel::Clip(m) => serve_clip_live(m.as_mut(), io),
         }
     }
 }

@@ -377,3 +377,56 @@ fn a_parakeet_folder_transcribes_a_file_as_transformers_does() {
     .unwrap();
     assert_eq!(texts, [want.clone(), want]);
 }
+
+/// A Parakeet TDT folder (make_transducer_fixtures.py): the pieces
+/// transformers' generate writes for speech.wav, as text.
+#[test]
+fn a_parakeet_tdt_folder_transcribes_a_file_as_transformers_does() {
+    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_parakeet_tdt"]);
+    assert!(is_speech_model(&dir));
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir(&[
+            "attunellm-model",
+            "tests",
+            "fixtures",
+            "tiny_transducer_ref.json",
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let ids: Vec<u32> = serde_json::from_value(reference["tdt"]["a"]["pieces"].clone()).unwrap();
+    let want = ids
+        .iter()
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let front = SpeechFront::open(&dir).unwrap();
+    let wav = std::fs::read(crate_dir(&[
+        "attunellm-audio",
+        "tests",
+        "fixtures",
+        "speech.wav",
+    ]))
+    .unwrap();
+    let samples = front.load_audio(&wav).unwrap();
+    let layout = WhisperLayout {
+        page_size: 16,
+        max_batch: 4,
+        max_tokens: 64,
+        max_media: 2,
+    };
+    let (mut model, description) =
+        open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
+    println!("{description}");
+    assert!(description.contains("TDT"));
+    let texts = transcribe(
+        &mut model,
+        &front,
+        &[samples.clone(), samples],
+        None,
+        Task::Transcribe,
+        SamplingParams::default(),
+    )
+    .unwrap();
+    assert_eq!(texts, [want.clone(), want]);
+}

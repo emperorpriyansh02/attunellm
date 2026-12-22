@@ -957,6 +957,24 @@ pub trait Backend {
         })
     }
 
+    /// One step of an LSTM's cell for the first `rows` rows: `gates` holds
+    /// each row's input, forget, cell and output pre-activations, `hidden`
+    /// each, PyTorch's order (the two matmuls and biases already summed);
+    /// `c = σ(f)·c + σ(i)·tanh(g)`, then `h = σ(o)·tanh(c)`, both in place.
+    fn lstm_cell(
+        &self,
+        _gates: &Self::Buffer,
+        _rows: usize,
+        _hidden: usize,
+        _c: &mut Self::Buffer,
+        _h: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "lstm_cell",
+            detail: "this backend has no LSTM cell".to_string(),
+        })
+    }
+
     /// Attention with Transformer-XL's relative positions (FastConformer):
     /// row i, head h, attends to every row j of its window (`bounds`) with
     /// score `((q_i + u_h)·k_j + (q_i + v_h)·p[centre − (i − j)]) / √head_dim`.
@@ -1425,6 +1443,18 @@ pub fn check_bounds(
         ));
     }
     Ok(())
+}
+
+pub fn check_lstm_cell(
+    gates: usize,
+    c: usize,
+    h: usize,
+    rows: usize,
+    hidden: usize,
+) -> Result<(), BackendError> {
+    let op = "lstm_cell";
+    check_rows(op, 4 * hidden, rows, &[gates])?;
+    check_rows(op, hidden, rows, &[c, h])
 }
 
 pub fn check_depthwise_conv1d(
@@ -2033,6 +2063,9 @@ mod tests {
         assert!(check_rel_pos_attention(71, 42, 6, 6, a, 24).is_err());
         assert!(check_bounds("x", 8, 5, 4).is_ok());
         assert!(check_bounds("x", 8, 6, 4).is_err());
+        assert!(check_lstm_cell(8, 2, 2, 1, 2).is_ok());
+        assert!(check_lstm_cell(7, 2, 2, 1, 2).is_err());
+        assert!(check_lstm_cell(16, 4, 3, 2, 2).is_err());
     }
 
     #[test]

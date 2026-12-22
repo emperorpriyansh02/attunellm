@@ -1,8 +1,8 @@
-//! Speech models that read all of a clip at once and give every piece in
-//! one pass (CTC: FastConformer, wav2vec2): no prompt, no KV cache, no
-//! token-by-token decoding, so no scheduler. Requests carry their clip as
-//! `Media` (features frame by frame, real frames only) and get their pieces
-//! back in one `Finished` event. Clips are batched by encoder rows.
+//! Speech models that read all of a clip at once and give its pieces in one
+//! call (CTC and transducers: FastConformer, Parakeet TDT, wav2vec2): no
+//! prompt and no KV cache shared with the scheduler. Requests carry their
+//! clip as `Media` (features frame by frame, real frames only) and get their
+//! pieces back in one `Finished` event. Clips are batched by encoder rows.
 
 use std::collections::VecDeque;
 
@@ -12,11 +12,15 @@ use crate::live::{Command, LiveIo};
 use crate::scheduler::{Event, Request};
 
 /// The port a CTC model implements.
-pub trait CtcModel {
+pub trait ClipModel {
     /// The most frames one clip may have.
     fn max_frames(&self) -> usize;
     /// The most encoder rows one call may hold, every clip together.
     fn max_rows(&self) -> usize;
+    /// The most clips one call may hold.
+    fn max_clips(&self) -> usize {
+        usize::MAX
+    }
     /// Encoder rows for a clip of `frames` frames.
     fn rows(&self, frames: usize) -> usize;
     /// The pieces of each clip, in order.
@@ -24,7 +28,7 @@ pub trait CtcModel {
 }
 
 /// Why a clip cannot run at all.
-fn refuse(model: &dyn CtcModel, media: Option<&Media>) -> Option<GenerateError> {
+fn refuse(model: &dyn ClipModel, media: Option<&Media>) -> Option<GenerateError> {
     match media {
         None => Some(GenerateError::Model("a request without audio".to_string())),
         Some(m) if m.frames == 0 => Some(GenerateError::EmptyPrompt),
@@ -38,12 +42,12 @@ fn refuse(model: &dyn CtcModel, media: Option<&Media>) -> Option<GenerateError> 
 }
 
 /// How many of `waiting`, from the first, fit in one call (at least one).
-fn fitting(model: &dyn CtcModel, waiting: &VecDeque<Request>) -> usize {
+fn fitting(model: &dyn ClipModel, waiting: &VecDeque<Request>) -> usize {
     let mut rows = 0;
     let mut n = 0;
     for r in waiting {
         let need = r.media.as_ref().map_or(0, |m| model.rows(m.frames));
-        if n > 0 && rows + need > model.max_rows() {
+        if n > 0 && (rows + need > model.max_rows() || n == model.max_clips()) {
             break;
         }
         rows += need;
@@ -54,7 +58,7 @@ fn fitting(model: &dyn CtcModel, waiting: &VecDeque<Request>) -> usize {
 
 /// Every request's pieces, in order, batched as rows allow.
 pub fn transcribe_all(
-    model: &mut dyn CtcModel,
+    model: &mut dyn ClipModel,
     requests: &[Request],
 ) -> Result<Vec<Vec<u32>>, GenerateError> {
     let mut out = Vec::with_capacity(requests.len());
@@ -75,7 +79,7 @@ pub fn transcribe_all(
 
 /// Serves commands from `io` on `model` until a `Stop` comes: whatever has
 /// arrived runs together, as many clips as the rows allow.
-pub fn serve_ctc_live(model: &mut dyn CtcModel, io: &mut dyn LiveIo) {
+pub fn serve_clip_live(model: &mut dyn ClipModel, io: &mut dyn LiveIo) {
     let mut waiting: VecDeque<Request> = VecDeque::new();
     let mut commands = Vec::new();
     loop {
@@ -132,7 +136,7 @@ mod tests {
         calls: Vec<usize>,
     }
 
-    impl CtcModel for Fake {
+    impl ClipModel for Fake {
         fn max_frames(&self) -> usize {
             10
         }
@@ -224,7 +228,7 @@ mod tests {
             events: Vec::new(),
             rejected: Vec::new(),
         };
-        serve_ctc_live(&mut m, &mut io);
+        serve_clip_live(&mut m, &mut io);
         assert_eq!(io.rejected, [2]);
         let finished: Vec<(usize, Vec<u32>)> = io
             .events

@@ -81,6 +81,23 @@ pub fn depthwise_conv2d(
     }
 }
 
+/// One LSTM cell step per row (gates i, f, g, o, each `hidden` wide).
+pub fn lstm_cell(gates: &[f32], hidden: usize, c: &mut [f32], h: &mut [f32]) {
+    let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+    for ((g, c), h) in gates
+        .chunks_exact(4 * hidden)
+        .zip(c.chunks_exact_mut(hidden))
+        .zip(h.chunks_exact_mut(hidden))
+    {
+        for k in 0..hidden {
+            let (i, f) = (sigmoid(g[k]), sigmoid(g[hidden + k]));
+            let (cell, o) = (g[2 * hidden + k].tanh(), sigmoid(g[3 * hidden + k]));
+            c[k] = f * c[k] + i * cell;
+            h[k] = o * c[k].tanh();
+        }
+    }
+}
+
 /// Row i, head h: softmax over its window's rows j of
 /// `((q_i + u)·k_j + (q_i + v)·p[centre − (i − j)]) / √d`, times v_j.
 pub fn rel_pos_attention(
@@ -133,6 +150,19 @@ pub fn rel_pos_attention(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_lstm_cell_steps_as_pytorch_does() {
+        // i = σ(0) = 0.5, f = σ(0) = 0.5, g = tanh(0) = 0, o = σ(0) = 0.5.
+        let (mut c, mut h) = (vec![2.0], vec![9.0]);
+        lstm_cell(&[0.0, 0.0, 0.0, 0.0], 1, &mut c, &mut h);
+        assert_eq!(c, [1.0]);
+        assert!((h[0] - 0.5 * 1f32.tanh()).abs() < 1e-7);
+        // A large input gate and cell: c = 0·c_old... f = σ(−50) ≈ 0.
+        let (mut c, mut h) = (vec![2.0], vec![0.0]);
+        lstm_cell(&[50.0, -50.0, 50.0, 50.0], 1, &mut c, &mut h);
+        assert!((c[0] - 1.0).abs() < 1e-6 && (h[0] - 1f32.tanh()).abs() < 1e-6);
+    }
 
     #[test]
     fn relu_and_silu() {
