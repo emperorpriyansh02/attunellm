@@ -22,7 +22,7 @@ pub mod tune;
 pub mod weights;
 
 pub use backend::{
-    AttentionKernel, Backend, BackendError, Conv1d, DeltaNet, DeviceBuffer, DeviceIndices,
+    AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer, DeviceIndices,
     HostIndices, PagedAttention, QkvLayout, QkvPrep, SPAN, attention_tiles,
 };
 pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};

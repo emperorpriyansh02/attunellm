@@ -75,3 +75,35 @@ fn a_preprocessor_config_sets_the_window() {
     // Longer audio comes in windows of that length.
     assert_eq!(lm.windows(&pcm.samples).count(), 3);
 }
+
+/// Qwen3-ASR's features of a whole clip (no 30 s window), against its
+/// feature extractor (attunellm-model's make_qwen3_asr_fixtures.py).
+#[test]
+fn whole_clip_features_match_qwen3_asr_s_extractor() {
+    let model: PathBuf = [
+        env!("CARGO_MANIFEST_DIR"),
+        "..",
+        "attunellm-model",
+        "tests",
+        "fixtures",
+    ]
+    .iter()
+    .collect();
+    let pcm = decode(&std::fs::read(fixture("speech.wav")).unwrap()).unwrap();
+    let lm = LogMel::whisper(128, 30);
+    let (got, frames) = lm.features_whole(&pcm.samples, 8000, 100);
+    assert_eq!((frames, got.len()), (250, 300 * 128));
+    let file = WeightFile::open(model.join("tiny_qwen3_asr_ref.safetensors")).unwrap();
+    let want = load_f32(&file, &DequantRegistry::with_defaults(), "features_a").unwrap();
+    let mut worst = 0.0f32;
+    for t in 0..300 {
+        for m in 0..128 {
+            worst = worst.max((got[t * 128 + m] - want[m * 300 + t]).abs());
+        }
+    }
+    println!("whole clip: largest difference {worst:.2e}");
+    assert!(worst < 1e-4, "{worst}");
+    // A clip under half a second is padded to it.
+    let (short, frames) = lm.features_whole(&pcm.samples[..1000], 8000, 100);
+    assert_eq!((frames, short.len()), (50, 100 * 128));
+}

@@ -294,10 +294,37 @@ impl LogMel {
         let mut x = vec![0.0f32; n];
         let take = samples.len().min(n);
         x[..take].copy_from_slice(&samples[..take]);
+        self.log_mel(&x, self.frames())
+    }
+
+    /// The log-mel spectrogram of a whole clip, as Qwen3-ASR's feature
+    /// extractor makes it: the clip zero-padded to `min_samples` if shorter,
+    /// one frame per hop (`len / hop`), then zero frames up to a multiple of
+    /// `multiple`. Returns the features (frame-major) and the real frames.
+    pub fn features_whole(
+        &self,
+        samples: &[f32],
+        min_samples: usize,
+        multiple: usize,
+    ) -> (Vec<f32>, usize) {
+        let mut x = samples.to_vec();
+        if x.len() < min_samples {
+            x.resize(min_samples, 0.0);
+        }
+        let frames = x.len() / self.hop;
+        let mut out = self.log_mel(&x, frames);
+        let padded = frames.div_ceil(multiple.max(1)) * multiple.max(1);
+        out.resize(padded * self.n_mels, 0.0);
+        (out, frames)
+    }
+
+    /// `frames` frames of `x`, reflect-padded at both ends as
+    /// torch.stft(center=True) does, then mel, log10, floored at the maximum
+    /// minus 8, and `(x + 4) / 4`.
+    fn log_mel(&self, x: &[f32], frames: usize) -> Vec<f32> {
         let pad = self.n_fft / 2;
-        // Reflect padding, as torch.stft(center=True).
+        let len = x.len() as isize;
         let at = |i: isize| -> f32 {
-            let len = n as isize;
             let j = if i < 0 {
                 -i
             } else if i >= len {
@@ -307,7 +334,7 @@ impl LogMel {
             };
             x[j.clamp(0, len - 1) as usize]
         };
-        let (frames, bins) = (self.frames(), self.n_fft / 2 + 1);
+        let bins = self.n_fft / 2 + 1;
         let mut out = vec![0.0f32; frames * self.n_mels];
         let mut buf = vec![Complex32::new(0.0, 0.0); self.n_fft];
         let mut power = vec![0.0f32; bins];

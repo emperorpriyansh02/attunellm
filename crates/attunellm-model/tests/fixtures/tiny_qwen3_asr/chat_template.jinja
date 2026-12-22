@@ -1,0 +1,1 @@
+{% for m in messages %}<|im_start|>{% if m.role == 'user' %}<|user|>{% endif %}{% for p in m.content %}{% if p.type == 'audio' %}<|audio_start|><|audio_pad|><|audio_end|>{% endif %}{% endfor %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}

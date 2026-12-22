@@ -9,13 +9,13 @@ use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm,
-    check_gather, check_im2col, check_indices, check_layer_norm, check_matmul,
-    check_paged_attention, check_rope, check_rope_write_kv, check_rows, check_sigmoid_mul,
-    check_swiglu, check_write_kv,
+    check_gather, check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_matmul,
+    check_paged_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
+    check_sigmoid_mul, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, Conv1d, DeltaNet, DeviceBuffer, DeviceIndices, Dtype,
-    PagedAttention, QkvLayout, QkvPrep, SPAN, f32_to_f16,
+    AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer, DeviceIndices,
+    Dtype, PagedAttention, QkvLayout, QkvPrep, SPAN, f32_to_f16,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
@@ -702,6 +702,75 @@ impl Backend for CudaBackend {
                 )
             })
         })
+    }
+
+    fn im2col_2d(
+        &self,
+        x: &CudaBuffer,
+        conv: Conv2d,
+        batch: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "im2col_2d";
+        let (rows, cols) = check_im2col_2d(x.len(), conv, batch, out.len())?;
+        f32s(op, &[x, out])?;
+        let n = batch * rows * cols * conv.width();
+        let a = [
+            int(op, batch)?,
+            int(op, conv.rows)?,
+            int(op, conv.cols)?,
+            int(op, conv.channels)?,
+            int(op, conv.kernel)?,
+            int(op, conv.stride)?,
+            int(op, conv.pad)?,
+            int(op, rows)?,
+            int(op, cols)?,
+        ];
+        // SAFETY: `x` holds `batch` images and `out` as many unfolded
+        // outputs (checked above).
+        self.timed(op, [batch, rows * cols, conv.width()], n * 8, || {
+            check(unsafe {
+                ffi::atl_im2col_2d(
+                    x.as_ptr(),
+                    a[0],
+                    a[1],
+                    a[2],
+                    a[3],
+                    a[4],
+                    a[5],
+                    a[6],
+                    a[7],
+                    a[8],
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn scatter_rows(
+        &self,
+        src: &CudaBuffer,
+        row_len: usize,
+        rows: &CudaIndices,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "scatter_rows";
+        check_scatter(src.len(), row_len, rows.count(), rows.limit(), out.len())?;
+        f32s(op, &[src, out])?;
+        let (len, count) = (int(op, row_len)?, int(op, rows.count())?);
+        int(op, rows.count() * row_len)?;
+        // SAFETY: `src` holds a row per index, and every index names a row
+        // of `out` (checked above).
+        self.timed(
+            op,
+            [rows.count(), row_len, 0],
+            rows.count() * row_len * 8,
+            || {
+                check(unsafe {
+                    ffi::atl_scatter_rows(src.as_ptr(), len, rows.as_ptr(), count, out.as_mut_ptr())
+                })
+            },
+        )
     }
 
     fn gelu(&self, x: &mut CudaBuffer, n: usize, tanh: bool) -> Result<(), BackendError> {

@@ -103,6 +103,14 @@ int atl_gelu(float* x, int n, int tanh_form);
 // rows t * stride - pad + j for j < kernel (zeros outside the sequence).
 int atl_im2col(const float* x, int batch, int rows, int channels, int kernel, int stride, int pad,
                int out_rows, float* out);
+// im2col for a 2-D convolution over batch images of rows x cols positions, channels
+// last: out has batch * out_rows * out_cols positions of kernel * kernel * channels
+// values, taps row-major (zeros outside the image).
+int atl_im2col_2d(const float* x, int batch, int rows, int cols, int channels, int kernel,
+                  int stride, int pad, int out_rows, int out_cols, float* out);
+// out[rows[i]] = src[i] for count rows of row_len values (the inverse of gather).
+int atl_scatter_rows(const float* src, int row_len, const unsigned int* rows, int count,
+                     float* out);
 // x[i] *= sigmoid(gate[i]) for the first n values.
 int atl_sigmoid_mul(float* x, const float* gate, int n);
 // Causal depthwise convolution (kernel taps per channel) and SiLU over the

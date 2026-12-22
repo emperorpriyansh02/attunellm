@@ -1,0 +1,7 @@
+{
+ "eos_token_id": [
+  2,
+  3
+ ],
+ "max_new_tokens": 10
+}

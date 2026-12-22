@@ -13,6 +13,17 @@ __global__ void gather_rows_kernel(const float* table, int row_len, const unsign
     }
 }
 
+// The inverse of gather: row i of src goes to row rows[i] of out.
+__global__ void scatter_rows_kernel(const float* src, int row_len, const unsigned int* rows,
+                                    int count, float* out) {
+    size_t n = static_cast<size_t>(count) * row_len;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        size_t r = i / row_len;
+        out[static_cast<size_t>(rows[r]) * row_len + i % row_len] = src[i];
+    }
+}
+
 // RMSNorm: one block per row.
 __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, float* out,
                                 int n) {
@@ -299,6 +310,14 @@ int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, in
     int n = rows * row_len;
     if (n == 0) return 0;
     gather_rows_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(table, row_len, ids, rows, out);
+    return launch_status();
+}
+
+int atl_scatter_rows(const float* src, int row_len, const unsigned int* rows, int count,
+                     float* out) {
+    size_t n = static_cast<size_t>(count) * row_len;
+    if (n == 0) return 0;
+    scatter_rows_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(src, row_len, rows, count, out);
     return launch_status();
 }
 

@@ -101,3 +101,77 @@ fn the_prompt_follows_the_generation_config() {
     );
     assert!(front.load_audio(b"not audio").is_err());
 }
+
+#[test]
+fn a_qwen3_asr_folder_transcribes_a_file_as_transformers_does() {
+    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_qwen3_asr"]);
+    assert!(is_speech_model(&dir));
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir(&[
+            "attunellm-model",
+            "tests",
+            "fixtures",
+            "tiny_qwen3_asr_ref.json",
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let front = SpeechFront::open(&dir).unwrap();
+    let wav = std::fs::read(crate_dir(&[
+        "attunellm-audio",
+        "tests",
+        "fixtures",
+        "speech.wav",
+    ]))
+    .unwrap();
+    let samples = front.load_audio(&wav).unwrap();
+    // The prompt: the chat template, the audio token once per row, the
+    // forced language.
+    let requests = front
+        .requests(
+            &samples,
+            Some("en"),
+            Task::Transcribe,
+            SamplingParams::default(),
+            || 0,
+        )
+        .unwrap();
+    let want: Vec<u32> = serde_json::from_value(reference["a"]["prompt"].clone()).unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].prompt, want);
+    assert_eq!(
+        (requests[0].max_new, requests[0].stop.clone()),
+        (10, vec![2, 3])
+    );
+    let layout = WhisperLayout {
+        page_size: 16,
+        max_batch: 4,
+        max_tokens: 160,
+        max_media: 2,
+    };
+    let (mut model, description) =
+        open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
+    println!("{description}");
+    let texts = transcribe(
+        model.as_mut(),
+        &front,
+        &[samples.clone(), samples],
+        Some("en"),
+        Task::Transcribe,
+        SamplingParams::default(),
+    )
+    .unwrap();
+    let text = reference["transcript"].as_str().unwrap();
+    assert_eq!(texts, [text, text]);
+    assert!(
+        front
+            .requests(
+                &[0.0; 100],
+                None,
+                Task::Translate,
+                SamplingParams::default(),
+                || 0
+            )
+            .is_err()
+    );
+}

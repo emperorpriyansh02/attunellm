@@ -438,6 +438,43 @@ impl Conv1d {
     }
 }
 
+/// A 2-D convolution over images of `rows` × `cols` positions of `channels`
+/// values, stored row by row with the channels last: a square kernel of
+/// `kernel` taps, the same `stride` and `pad` both ways (Qwen3-ASR's audio
+/// stem: 3, 2 and 1 over time × frequency).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv2d {
+    pub rows: usize,
+    pub cols: usize,
+    pub channels: usize,
+    pub kernel: usize,
+    pub stride: usize,
+    pub pad: usize,
+}
+
+impl Conv2d {
+    /// Output rows and columns of each image, or None if the kernel does not
+    /// fit.
+    pub fn out_shape(&self) -> Option<(usize, usize)> {
+        let along = |n: usize| {
+            Conv1d {
+                rows: n,
+                channels: self.channels,
+                kernel: self.kernel,
+                stride: self.stride,
+                pad: self.pad,
+            }
+            .out_rows()
+        };
+        Some((along(self.rows)?, along(self.cols)?))
+    }
+
+    /// Values in one output position of `im2col_2d`: every tap's channels.
+    pub fn width(&self) -> usize {
+        self.kernel * self.kernel * self.channels
+    }
+}
+
 /// convolution reads (`conv_dim`), the output gate `z` (`value_dim`), then
 /// `b` and `a` (one value per value head each). The query and key heads are
 /// shared by `n_v_heads / n_k_heads` value heads each.
@@ -821,6 +858,41 @@ pub trait Backend {
         })
     }
 
+    /// Unfolds a 2-D convolution's input: `x` holds `batch` images of
+    /// `conv.rows` × `conv.cols` positions (channels last); output position
+    /// (r, c) of an image holds input positions (r·stride − pad + i,
+    /// c·stride − pad + j) for every tap (i, j), i major, each `channels`
+    /// long (zeros outside the image). Output positions go row by row, so a
+    /// matmul with weights laid out as [out][i][j][in] convolves and leaves
+    /// the result channels last.
+    fn im2col_2d(
+        &self,
+        _x: &Self::Buffer,
+        _conv: Conv2d,
+        _batch: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "im2col_2d",
+            detail: "this backend has no im2col_2d".to_string(),
+        })
+    }
+
+    /// Row `rows[i]` of `out` = row `i` of `src`, for every index in use: the
+    /// inverse of `gather_rows` (rows put in place of some tokens' embeddings).
+    fn scatter_rows(
+        &self,
+        _src: &Self::Buffer,
+        _row_len: usize,
+        _rows: &Self::Indices,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "scatter_rows",
+            detail: "this backend has no scatter".to_string(),
+        })
+    }
+
     /// `x[i] *= sigmoid(gate[i])` for the first `n` values: the output gate
     /// of Qwen3.5's attention.
     fn sigmoid_mul(
@@ -1174,6 +1246,45 @@ pub fn check_im2col(
     check_rows(op, seqs, conv.channels, &[x])?;
     check_rows(op, product(op, batch, rows)?, conv.width(), &[out])?;
     Ok(rows)
+}
+
+/// The convolution fits, `x` holds `batch` of its images and `out` as many
+/// unfolded outputs. Returns each image's output rows and columns.
+pub fn check_im2col_2d(
+    x: usize,
+    conv: Conv2d,
+    batch: usize,
+    out: usize,
+) -> Result<(usize, usize), BackendError> {
+    let op = "im2col_2d";
+    let (rows, cols) = conv
+        .out_shape()
+        .ok_or_else(|| shape(op, format!("{conv:?} has no output")))?;
+    if conv.channels == 0 {
+        return Err(shape(op, "no channels".to_string()));
+    }
+    let images = product(op, batch, product(op, conv.rows, conv.cols)?)?;
+    check_rows(op, images, conv.channels, &[x])?;
+    let outs = product(op, batch, product(op, rows, cols)?)?;
+    check_rows(op, outs, conv.width(), &[out])?;
+    Ok((rows, cols))
+}
+
+/// `src` holds a row for each index in use, every index names a row of
+/// `out` (below `limit`), and `out` holds them.
+pub fn check_scatter(
+    src: usize,
+    row_len: usize,
+    count: usize,
+    limit: u32,
+    out: usize,
+) -> Result<(), BackendError> {
+    let op = "scatter_rows";
+    if row_len == 0 {
+        return Err(shape(op, "rows of no values".to_string()));
+    }
+    check_rows(op, count, row_len, &[src])?;
+    check_rows(op, limit as usize, row_len, &[out])
 }
 
 /// `x` and `gate` hold `n` values each.
@@ -1704,6 +1815,36 @@ mod tests {
         assert_eq!(no_room.out_rows(), None);
         assert!(check_im2col(0, no_room, 1, 0).is_err());
         assert!(check_im2col(10, Conv1d { stride: 0, ..conv }, 1, 10).is_err());
+    }
+
+    #[test]
+    fn im2col_2d_and_scatter_check_their_shapes() {
+        // Qwen3-ASR's first convolution: a 1 s chunk, 100 frames × 128 bins.
+        let conv = Conv2d {
+            rows: 100,
+            cols: 128,
+            channels: 1,
+            kernel: 3,
+            stride: 2,
+            pad: 1,
+        };
+        assert_eq!(conv.out_shape(), Some((50, 64)));
+        assert_eq!(
+            check_im2col_2d(3 * 12_800, conv, 3, 3 * 3200 * 9),
+            Ok((50, 64))
+        );
+        assert!(check_im2col_2d(3 * 12_800 - 1, conv, 3, 3 * 3200 * 9).is_err());
+        assert!(check_im2col_2d(3 * 12_800, conv, 3, 3 * 3200 * 9 - 1).is_err());
+        let tiny = Conv2d {
+            rows: 0,
+            pad: 0,
+            ..conv
+        };
+        assert!(check_im2col_2d(0, tiny, 1, 0).is_err());
+        assert!(check_scatter(6, 3, 2, 4, 12).is_ok());
+        assert!(check_scatter(5, 3, 2, 4, 12).is_err());
+        assert!(check_scatter(6, 3, 2, 5, 12).is_err());
+        assert!(check_scatter(6, 0, 2, 4, 12).is_err());
     }
 
     #[test]

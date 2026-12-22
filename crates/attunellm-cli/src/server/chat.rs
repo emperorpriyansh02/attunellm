@@ -86,10 +86,16 @@ impl ChatTemplate {
 
     /// The prompt for `messages`, ready for the assistant's reply.
     pub fn render(&self, messages: &[Message]) -> Result<String, String> {
+        self.render_json(&serde_json::to_value(messages).map_err(|e| e.to_string())?)
+    }
+
+    /// The prompt for `messages` as JSON, whose content may be a list of
+    /// parts (`{"type": "audio"}`), ready for the assistant's reply.
+    pub fn render_json(&self, messages: &serde_json::Value) -> Result<String, String> {
         let template = self.env.get_template("chat").map_err(|e| e.to_string())?;
         template
             .render(context! {
-                messages => messages,
+                messages => minijinja::Value::from_serialize(messages),
                 add_generation_prompt => true,
                 bos_token => &self.bos,
                 eos_token => &self.eos,
@@ -113,6 +119,21 @@ mod tests {
                 content: "  Hi!  ".into(),
             },
         ]
+    }
+
+    #[test]
+    fn content_parts_reach_the_template() {
+        let t = ChatTemplate::new(
+            "{% for m in messages %}{% for p in m.content %}{% if p.type == 'audio' %}<A>\
+             {% else %}{{ p.text }}{% endif %}{% endfor %}{% endfor %}",
+            "",
+            "",
+            true,
+        )
+        .unwrap();
+        let messages = serde_json::json!([{"role": "user", "content": [
+            {"type": "text", "text": "hear: "}, {"type": "audio"}]}]);
+        assert_eq!(t.render_json(&messages).unwrap(), "hear: <A>");
     }
 
     #[test]
