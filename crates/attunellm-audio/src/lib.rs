@@ -7,7 +7,9 @@
 //!   Face's `WhisperFeatureExtractor` computes it (centred STFT with reflect
 //!   padding, periodic Hann window, Slaney mel filters, log10, floored at
 //!   the maximum minus 8, then `(x + 4) / 4`), in windows of
-//!   `chunk_length` seconds.
+//!   `chunk_length` seconds;
+//! - `NemoMel`: NeMo's (Parakeet, FastConformer), as Hugging Face's
+//!   `ParakeetFeatureExtractor` computes it.
 
 use std::f64::consts::PI;
 use std::io::Cursor;
@@ -226,14 +228,7 @@ impl LogMel {
             .map(|n| (0.5 - 0.5 * (2.0 * PI * n as f64 / n_fft as f64).cos()) as f32)
             .collect();
         let dense = mel_filters(n_bins, n_mels, rate, 0.0, f_max);
-        let filters = (0..n_mels)
-            .map(|m| {
-                let w: Vec<f32> = (0..n_bins).map(|k| dense[k * n_mels + m]).collect();
-                let first = w.iter().position(|&v| v != 0.0).unwrap_or(0);
-                let last = w.iter().rposition(|&v| v != 0.0).map_or(first, |k| k + 1);
-                (first, w[first..last].to_vec())
-            })
-            .collect();
+        let filters = sparse_filters(&dense, n_bins, n_mels);
         Self {
             n_mels,
             n_fft,
@@ -362,6 +357,170 @@ impl LogMel {
             *v = (v.max(max - 8.0) + 4.0) / 4.0;
         }
         out
+    }
+}
+
+/// Each mel filter's nonzero weights and the first frequency bin they start
+/// at, from `[n_bins][n_mels]` dense filters.
+fn sparse_filters(dense: &[f32], n_bins: usize, n_mels: usize) -> Vec<(usize, Vec<f32>)> {
+    (0..n_mels)
+        .map(|m| {
+            let w: Vec<f32> = (0..n_bins).map(|k| dense[k * n_mels + m]).collect();
+            let first = w.iter().position(|&v| v != 0.0).unwrap_or(0);
+            let last = w.iter().rposition(|&v| v != 0.0).map_or(first, |k| k + 1);
+            (first, w[first..last].to_vec())
+        })
+        .collect()
+}
+
+/// NeMo's log-mel front end, as `ParakeetFeatureExtractor` computes it:
+/// preemphasis; a centred STFT with zero padding and a symmetric Hann window
+/// of `win` samples in the middle of `n_fft`; power; Slaney mel filters; the
+/// natural log of the energy plus 2⁻²⁴; then each mel bin normalized over
+/// the clip's real frames (mean, and the sample standard deviation plus
+/// 1e-5). The STFT makes one frame more than the clip's real ones (`len /
+/// hop`): it stays, at zero.
+pub struct NemoMel {
+    pub n_mels: usize,
+    pub rate: u32,
+    n_fft: usize,
+    hop: usize,
+    preemphasis: f32,
+    /// The Hann window, zero-padded to `n_fft`.
+    window: Vec<f32>,
+    filters: Vec<(usize, Vec<f32>)>,
+    fft: Arc<dyn Fft<f32>>,
+}
+
+impl std::fmt::Debug for NemoMel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NemoMel")
+            .field("n_mels", &self.n_mels)
+            .field("rate", &self.rate)
+            .field("n_fft", &self.n_fft)
+            .field("hop", &self.hop)
+            .field("preemphasis", &self.preemphasis)
+            .finish()
+    }
+}
+
+impl NemoMel {
+    pub fn new(
+        n_mels: usize,
+        n_fft: usize,
+        win: usize,
+        hop: usize,
+        rate: u32,
+        preemphasis: f32,
+    ) -> Self {
+        let win = win.min(n_fft);
+        let left = (n_fft - win) / 2;
+        let mut window = vec![0.0f32; n_fft];
+        for n in 0..win {
+            let phase = if win > 1 {
+                2.0 * PI * n as f64 / (win - 1) as f64
+            } else {
+                0.0
+            };
+            window[left + n] = (0.5 - 0.5 * phase.cos()) as f32;
+        }
+        let n_bins = n_fft / 2 + 1;
+        let dense = mel_filters(n_bins, n_mels, rate, 0.0, f64::from(rate) / 2.0);
+        Self {
+            n_mels,
+            rate,
+            n_fft,
+            hop,
+            preemphasis,
+            window,
+            filters: sparse_filters(&dense, n_bins, n_mels),
+            fft: FftPlanner::new().plan_fft_forward(n_fft),
+        }
+    }
+
+    /// From a `preprocessor_config.json` of a `ParakeetFeatureExtractor`.
+    pub fn from_preprocessor_json(text: &str) -> Result<Self, AudioError> {
+        let v: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| AudioError::Config(e.to_string()))?;
+        let num = |key: &str, default: u64| v[key].as_u64().unwrap_or(default) as usize;
+        Ok(Self::new(
+            num("feature_size", 80),
+            num("n_fft", 512),
+            num("win_length", 400),
+            num("hop_length", 160),
+            num("sampling_rate", 16_000) as u32,
+            v["preemphasis"].as_f64().unwrap_or(0.97) as f32,
+        ))
+    }
+
+    /// The frames the STFT makes for `samples` samples: one more than the
+    /// real ones.
+    pub fn frames_for(&self, samples: usize) -> usize {
+        1 + samples / self.hop
+    }
+
+    /// The normalized log-mel spectrogram of a clip, frame-major
+    /// (`frames_for(len) × n_mels`, the frames past the real ones at zero),
+    /// and the number of real frames.
+    pub fn features(&self, samples: &[f32]) -> (Vec<f32>, usize) {
+        let len = samples.len();
+        let mut x = Vec::with_capacity(len);
+        for (i, &s) in samples.iter().enumerate() {
+            x.push(if i == 0 {
+                s
+            } else {
+                s - self.preemphasis * samples[i - 1]
+            });
+        }
+        let frames = self.frames_for(len);
+        let real = (len + self.n_fft / 2 * 2).saturating_sub(self.n_fft) / self.hop;
+        let pad = (self.n_fft / 2) as isize;
+        let at = |i: isize| -> f32 {
+            if i < 0 || i >= len as isize {
+                0.0
+            } else {
+                x[i as usize]
+            }
+        };
+        let bins = self.n_fft / 2 + 1;
+        let mut out = vec![0.0f32; frames * self.n_mels];
+        let mut buf = vec![Complex32::new(0.0, 0.0); self.n_fft];
+        let mut power = vec![0.0f32; bins];
+        let guard = 2f32.powi(-24);
+        for t in 0..frames {
+            let start = (t * self.hop) as isize - pad;
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = Complex32::new(at(start + i as isize) * self.window[i], 0.0);
+            }
+            self.fft.process(&mut buf);
+            for (k, p) in power.iter_mut().enumerate() {
+                *p = buf[k].norm_sqr();
+            }
+            let row = &mut out[t * self.n_mels..(t + 1) * self.n_mels];
+            for (r, (first, w)) in row.iter_mut().zip(&self.filters) {
+                let acc: f32 = w.iter().zip(&power[*first..]).map(|(a, b)| a * b).sum();
+                *r = (acc + guard).ln();
+            }
+        }
+        // Each bin over the real frames: zero mean, unit (sample) deviation.
+        let real = real.min(frames);
+        for m in 0..self.n_mels {
+            let column = || (0..real).map(|t| out[t * self.n_mels + m]);
+            let n = real.max(1) as f64;
+            let mean = column().map(f64::from).sum::<f64>() / n;
+            let var = column().map(|v| (f64::from(v) - mean).powi(2)).sum::<f64>()
+                / (real.saturating_sub(1).max(1)) as f64;
+            let (mean, std) = (mean as f32, var.sqrt() as f32);
+            for t in 0..frames {
+                let v = &mut out[t * self.n_mels + m];
+                *v = if t < real {
+                    (*v - mean) / (std + 1e-5)
+                } else {
+                    0.0
+                };
+            }
+        }
+        (out, real)
     }
 }
 
