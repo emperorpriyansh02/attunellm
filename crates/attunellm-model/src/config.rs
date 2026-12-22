@@ -141,6 +141,11 @@ struct RawConfig {
     #[serde(default)]
     use_sliding_window: bool,
     layer_types: Option<Vec<String>>,
+    /// Gemma 3 without `layer_types` (older configs): every this many'th
+    /// layer is global, the others slide (transformers' default is 6).
+    sliding_window_pattern: Option<usize>,
+    #[serde(rename = "_sliding_window_pattern")]
+    sliding_window_pattern_saved: Option<usize>,
     #[serde(default)]
     mlp_bias: bool,
     rope_theta: Option<f32>,
@@ -222,7 +227,29 @@ impl LlamaConfig {
         }
         let hybrid = architecture == Architecture::Qwen35;
         let mut sliding_layers = vec![false; raw.num_hidden_layers];
-        let layer_kinds = match &raw.layer_types {
+        // As transformers fills them in for a Gemma 3 config without them.
+        let derived: Vec<String>;
+        let layer_types = match (&raw.layer_types, gemma) {
+            (None, true) => {
+                let pattern = raw
+                    .sliding_window_pattern
+                    .or(raw.sliding_window_pattern_saved)
+                    .unwrap_or(6)
+                    .max(1);
+                derived = (0..raw.num_hidden_layers)
+                    .map(|i| {
+                        if (i + 1) % pattern == 0 {
+                            "full_attention".to_string()
+                        } else {
+                            "sliding_attention".to_string()
+                        }
+                    })
+                    .collect();
+                Some(&derived)
+            }
+            (types, _) => types.as_ref(),
+        };
+        let layer_kinds = match layer_types {
             None => vec![LayerKind::Attention; raw.num_hidden_layers],
             Some(types) => types
                 .iter()
@@ -534,6 +561,30 @@ mod tests {
             LlamaConfig::from_json(&llama_bias),
             Err(ModelError::Unsupported(_))
         ));
+    }
+
+    /// An older Gemma 3 config names no layer types: transformers makes
+    /// every sixth layer (or every `sliding_window_pattern`th) global.
+    #[test]
+    fn gemma3_without_layer_types_takes_its_pattern() {
+        let text = include_str!("../tests/fixtures/tiny_gemma3/config.json");
+        let full = LlamaConfig::from_json(text).unwrap();
+        let mut raw: serde_json::Value = serde_json::from_str(text).unwrap();
+        raw.as_object_mut().unwrap().remove("layer_types");
+        let derived = LlamaConfig::from_json(&raw.to_string()).unwrap();
+        assert_eq!(derived.sliding_layers, full.sliding_layers);
+        assert_eq!(full.sliding_layers, [true, true, true, true, true, false]);
+        raw.as_object_mut()
+            .unwrap()
+            .remove("_sliding_window_pattern");
+        raw["sliding_window_pattern"] = 2.into();
+        let every_other = LlamaConfig::from_json(&raw.to_string()).unwrap();
+        assert_eq!(
+            every_other.sliding_layers,
+            [true, false, true, false, true, false]
+        );
+        assert_eq!(every_other.theta(0), 10_000.0);
+        assert_eq!(every_other.theta(1), 1_000_000.0);
     }
 
     #[test]
