@@ -34,7 +34,7 @@ use attunellm_core::{
 use attunellm_quant::DequantRegistry;
 
 use crate::cache::{KvLayout, PagedKvCache};
-use crate::config::LlamaConfig;
+use crate::config::{LlamaConfig, MlpActivation};
 use crate::error::ModelError;
 use crate::weights::{LlamaWeights, Mixer};
 
@@ -43,9 +43,12 @@ use crate::weights::{LlamaWeights, Mixer};
 struct DeviceLayer<T> {
     attn_norm: T,
     mixer: DeviceMixer<T>,
+    /// Gemma's norms on the mixer's and the feed-forward's outputs.
+    post_attn_norm: Option<T>,
     mlp_norm: T,
     w_gate_up: T,
     w_down: T,
+    post_mlp_norm: Option<T>,
 }
 
 /// A layer's token mixer on the device.
@@ -194,6 +197,8 @@ pub struct Llama<B: Backend> {
     ffn: B::Buffer,
     /// The attention and feed-forward outputs, before they join the residual.
     proj: B::Buffer,
+    /// An output after its norm, before it joins the residual (Gemma).
+    post: Option<B::Buffer>,
     /// The attention output gate, `q_dim` per row (Qwen3.5).
     gate: Option<B::Buffer>,
     /// Gated DeltaNet scratch (Qwen3.5).
@@ -273,7 +278,7 @@ impl<B: Backend> Llama<B> {
         }
         let max_context = layout
             .max_context
-            .min(config.max_position_embeddings)
+            .min(config.context_limit())
             .min(layout.pages * layout.page_size);
         let max_pages = max_context.div_ceil(layout.page_size);
         let c = &config;
@@ -319,9 +324,11 @@ impl<B: Backend> Llama<B> {
             layers.push(DeviceLayer {
                 attn_norm: b.upload(&l.attn_norm)?,
                 mixer,
+                post_attn_norm: l.post_attn_norm.as_ref().map(|w| b.upload(w)).transpose()?,
                 mlp_norm: b.upload(&l.mlp_norm)?,
                 w_gate_up: b.upload_as(&stack(&[&l.w_gate, &l.w_up]), wd)?,
                 w_down: b.upload_as(&l.w_down, wd)?,
+                post_mlp_norm: l.post_mlp_norm.as_ref().map(|w| b.upload(w)).transpose()?,
             });
         }
         let net = match (c.delta_net, n_linear) {
@@ -335,13 +342,23 @@ impl<B: Backend> Llama<B> {
         };
         // A tied output layer reads the whole table every step, so with f16
         // weights it gets an f16 copy; the table itself stays f32.
+        // Gemma scales the table when it looks tokens up, not when the tied
+        // output layer reads it: the two then differ.
+        let scaled = c.embed_scale.map(|scale| {
+            weights
+                .embed
+                .iter()
+                .map(|v| v * scale)
+                .collect::<Vec<f32>>()
+        });
         let output = match (&weights.lm_head, wd) {
             (Some(head), _) => Some(b.upload_as(head, wd)?),
             (None, Dtype::F16) => Some(b.upload_as(&weights.embed, wd)?),
+            (None, _) if scaled.is_some() => Some(b.upload(&weights.embed)?),
             (None, _) => None,
         };
         let weights = DeviceWeights {
-            embed: b.upload(&weights.embed)?,
+            embed: b.upload(scaled.as_ref().unwrap_or(&weights.embed))?,
             layers,
             final_norm: b.upload(&weights.final_norm)?,
             output,
@@ -360,6 +377,11 @@ impl<B: Backend> Llama<B> {
         let gate_up = b.alloc(rows * 2 * c.intermediate_size)?;
         let ffn = b.alloc(rows * c.intermediate_size)?;
         let proj = b.alloc(rows * c.hidden_size)?;
+        let post = if c.sandwich_norms {
+            Some(b.alloc(rows * c.hidden_size)?)
+        } else {
+            None
+        };
         let last = b.alloc(n * c.hidden_size)?;
         let last_normed = b.alloc(n * c.hidden_size)?;
         let logits = b.alloc(n * c.vocab_size)?;
@@ -430,6 +452,7 @@ impl<B: Backend> Llama<B> {
             gate_up,
             ffn,
             proj,
+            post,
             gate,
             linear,
             conv_states,
@@ -712,7 +735,7 @@ impl<B: Backend> Llama<B> {
     ) -> Result<(), ModelError> {
         let c = &self.config;
         let (d, ff, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
-        let (eps, theta) = (c.rms_norm_eps, c.rope_theta);
+        let eps = c.rms_norm_eps;
         let q_dim = c.q_dim();
         let layout = QkvLayout {
             n_heads: c.n_heads,
@@ -765,7 +788,7 @@ impl<B: Backend> Llama<B> {
                         layout,
                         prep,
                         &self.positions,
-                        theta,
+                        c.theta(l),
                         &self.slots,
                         &mut self.q,
                         k_cache,
@@ -826,30 +849,36 @@ impl<B: Backend> Llama<B> {
                     b.matmul(w_out, &s.normed, n, net.value_dim(), &mut self.proj)?;
                 }
             }
+            // Gemma norms the mixer's output before it joins the residual.
+            let out = match (&layer.post_attn_norm, &mut self.post) {
+                (Some(w), Some(post)) => {
+                    b.rms_norm(&self.proj, w, eps, n, post)?;
+                    &*post
+                }
+                _ => &self.proj,
+            };
             // x += attention; xb = norm(x), in one kernel.
-            b.add_rms_norm(
-                &mut self.x,
-                &self.proj,
-                &layer.mlp_norm,
-                eps,
-                n,
-                &mut self.xb,
-            )?;
-            // Feed-forward block (SwiGLU).
+            b.add_rms_norm(&mut self.x, out, &layer.mlp_norm, eps, n, &mut self.xb)?;
+            // Feed-forward block: SwiGLU, or GeGLU (Gemma).
             b.matmul(&layer.w_gate_up, &self.xb, n, d, &mut self.gate_up)?;
-            b.swiglu(&self.gate_up, ff, n, &mut self.ffn)?;
+            match c.mlp_activation {
+                MlpActivation::Silu => b.swiglu(&self.gate_up, ff, n, &mut self.ffn)?,
+                MlpActivation::GeluTanh => b.geglu(&self.gate_up, ff, n, &mut self.ffn)?,
+            }
             b.matmul(&layer.w_down, &self.ffn, n, ff, &mut self.proj)?;
+            let out = match (&layer.post_mlp_norm, &mut self.post) {
+                (Some(w), Some(post)) => {
+                    b.rms_norm(&self.proj, w, eps, n, post)?;
+                    &*post
+                }
+                _ => &self.proj,
+            };
             // x += feed-forward, normed for the next layer when there is one.
             match layers.get(l + 1) {
-                Some(next) => b.add_rms_norm(
-                    &mut self.x,
-                    &self.proj,
-                    &next.attn_norm,
-                    eps,
-                    n,
-                    &mut self.xb,
-                )?,
-                None => b.add_in_place(&mut self.x, &self.proj, n * d)?,
+                Some(next) => {
+                    b.add_rms_norm(&mut self.x, out, &next.attn_norm, eps, n, &mut self.xb)?
+                }
+                None => b.add_in_place(&mut self.x, out, n * d)?,
             }
         }
         Ok(())

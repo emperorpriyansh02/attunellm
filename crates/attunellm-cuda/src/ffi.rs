@@ -224,6 +224,7 @@ unsafe extern "C" {
         out: *mut f32,
     ) -> i32;
     pub fn atl_swiglu(gate_up: *const f32, ff: i32, rows: i32, out: *mut f32) -> i32;
+    pub fn atl_geglu(gate_up: *const f32, ff: i32, rows: i32, out: *mut f32) -> i32;
     pub fn atl_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
     pub fn atl_profile(on: i32) -> i32;
     pub fn atl_profile_mark(index: *mut i32) -> i32;

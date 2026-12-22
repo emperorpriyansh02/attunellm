@@ -254,6 +254,28 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn geglu(
+        &self,
+        gate_up: &Vec<f32>,
+        ff: usize,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_swiglu(gate_up.len(), ff, rows, out.len())?;
+        for (gu, o) in gate_up
+            .chunks_exact(2 * ff)
+            .zip(out.chunks_exact_mut(ff))
+            .take(rows)
+        {
+            o.copy_from_slice(&gu[..ff]);
+            gelu(o, true);
+            for (v, u) in o.iter_mut().zip(&gu[ff..]) {
+                *v *= u;
+            }
+        }
+        Ok(())
+    }
+
     fn swiglu(
         &self,
         gate_up: &Vec<f32>,
@@ -760,6 +782,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn geglu_is_gelu_tanh_of_the_gate_times_the_up() {
+        let (ff, rows) = (3, 2);
+        let gate_up = vec![
+            0.5, -1.0, 2.0, 3.0, 1.0, -2.0, 0.0, 1.5, -0.3, 4.0, 2.0, 1.0,
+        ];
+        let mut out = vec![0.0; rows * ff];
+        CpuBackend.geglu(&gate_up, ff, rows, &mut out).unwrap();
+        for r in 0..rows {
+            for i in 0..ff {
+                let mut g = [gate_up[r * 2 * ff + i]];
+                gelu(&mut g, true);
+                assert_eq!(out[r * ff + i], g[0] * gate_up[r * 2 * ff + ff + i]);
+            }
+        }
+        // gelu_tanh(0.5) = 0.345714...
+        assert!((out[0] / 3.0 - 0.345_714).abs() < 1e-5);
     }
 
     #[test]

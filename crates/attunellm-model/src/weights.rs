@@ -60,10 +60,15 @@ pub enum Mixer<T = Vec<f32>> {
 pub struct LayerWeights<T = Vec<f32>> {
     pub attn_norm: T,
     pub mixer: Mixer<T>,
+    /// The norm on the mixer's output before it joins the residual (Gemma).
+    pub post_attn_norm: Option<T>,
     pub mlp_norm: T,
     pub w_gate: T,
     pub w_up: T,
     pub w_down: T,
+    /// The norm on the feed-forward's output before it joins the residual
+    /// (Gemma).
+    pub post_mlp_norm: Option<T>,
 }
 
 pub struct LlamaWeights<T = Vec<f32>> {
@@ -188,13 +193,27 @@ impl LlamaWeights {
                 LayerKind::Attention => Mixer::Attention(attention(&r, c, &p)?),
                 LayerKind::Linear => Mixer::Linear(linear(&r, c, &p)?),
             };
+            // Gemma's post_attention_layernorm is the norm after attention;
+            // its pre_feedforward_layernorm is the usual one before the MLP.
+            let norm = |n: &str| r.norm(&format!("{p}.{n}.weight"), d);
+            let (post_attn_norm, mlp_norm, post_mlp_norm) = if c.sandwich_norms {
+                (
+                    Some(norm("post_attention_layernorm")?),
+                    norm("pre_feedforward_layernorm")?,
+                    Some(norm("post_feedforward_layernorm")?),
+                )
+            } else {
+                (None, norm("post_attention_layernorm")?, None)
+            };
             layers.push(LayerWeights {
-                attn_norm: r.norm(&format!("{p}.input_layernorm.weight"), d)?,
+                attn_norm: norm("input_layernorm")?,
                 mixer,
-                mlp_norm: r.norm(&format!("{p}.post_attention_layernorm.weight"), d)?,
+                post_attn_norm,
+                mlp_norm,
                 w_gate: r.get(&format!("{p}.mlp.gate_proj.weight"), &[ff, d])?,
                 w_up: r.get(&format!("{p}.mlp.up_proj.weight"), &[ff, d])?,
                 w_down: r.get(&format!("{p}.mlp.down_proj.weight"), &[d, ff])?,
+                post_mlp_norm,
             });
         }
         let lm_head = if c.tie_word_embeddings {
@@ -342,13 +361,23 @@ impl<T> LlamaWeights<T> {
                     w_out: f(&w.w_out, Matrix)?,
                 }),
             };
+            let post_attn_norm = match &l.post_attn_norm {
+                Some(t) => Some(f(t, Norm)?),
+                None => None,
+            };
+            let post_mlp_norm = match &l.post_mlp_norm {
+                Some(t) => Some(f(t, Norm)?),
+                None => None,
+            };
             layers.push(LayerWeights {
                 attn_norm: f(&l.attn_norm, Norm)?,
                 mixer,
+                post_attn_norm,
                 mlp_norm: f(&l.mlp_norm, Norm)?,
                 w_gate: f(&l.w_gate, Matrix)?,
                 w_up: f(&l.w_up, Matrix)?,
                 w_down: f(&l.w_down, Matrix)?,
+                post_mlp_norm,
             });
         }
         let lm_head = match &self.lm_head {
@@ -384,10 +413,12 @@ mod tests {
                 k_norm: Some(t.clone()),
                 w_out_gate: None,
             }),
+            post_attn_norm: None,
             mlp_norm: t.clone(),
             w_gate: t.clone(),
             w_up: t.clone(),
             w_down: t,
+            post_mlp_norm: None,
         }
     }
 
@@ -406,10 +437,12 @@ mod tests {
                 norm: t.clone(),
                 w_out: t.clone(),
             }),
+            post_attn_norm: None,
             mlp_norm: t.clone(),
             w_gate: t.clone(),
             w_up: t.clone(),
             w_down: t,
+            post_mlp_norm: None,
         }
     }
 

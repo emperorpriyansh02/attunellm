@@ -133,6 +133,8 @@ int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_a
                        float* out);
 // Rows of fused gate|up, ff each: out = silu(gate) * up.
 int atl_swiglu(const float* gate_up, int ff, int rows, float* out);
+// The same with GELU (tanh form) for the gate: out = gelu_tanh(gate) * up.
+int atl_geglu(const float* gate_up, int ff, int rows, float* out);
 
 // Profiling: atl_profile(1) starts recording an event at each mark on the
 // engine's stream; atl_profile_mark gives its index (-1 when off);
