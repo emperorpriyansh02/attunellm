@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use attunellm_cli::speech::{SpeechFront, is_speech_model, open_model, transcribe};
+use attunellm_cli::speech::{SpeechFront, SpeechModel, is_speech_model, open_model, transcribe};
 use attunellm_cli::{Device, PrecisionChoice};
 use attunellm_core::SamplingParams;
 use attunellm_model::{Task, WhisperLayout};
@@ -52,7 +52,7 @@ fn a_whisper_folder_transcribes_a_file_as_transformers_does() {
     println!("{description}");
     // The same file twice: six windows, two encoded a step.
     let texts = transcribe(
-        model.as_mut(),
+        &mut model,
         &front,
         &[samples.clone(), samples],
         None,
@@ -153,7 +153,7 @@ fn a_qwen3_asr_folder_transcribes_a_file_as_transformers_does() {
         open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
     println!("{description}");
     let texts = transcribe(
-        model.as_mut(),
+        &mut model,
         &front,
         &[samples.clone(), samples],
         Some("en"),
@@ -223,7 +223,7 @@ fn a_hima_folder_writes_what_hima_writes() {
         open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
     println!("{description}");
     let texts = transcribe(
-        model.as_mut(),
+        &mut model,
         &front,
         &[samples.clone(), samples],
         None,
@@ -291,9 +291,12 @@ fn a_voxtral_folder_writes_what_transformers_writes() {
         max_tokens: 1600,
         max_media: 2,
     };
-    let (mut model, description) =
+    let (model, description) =
         open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
     println!("{description}");
+    let SpeechModel::Generative(mut model) = model else {
+        panic!("Voxtral writes token by token");
+    };
     let mut request = requests.remove(0);
     request.max_new = 12;
     let mut s = Scheduler::new(SchedulerConfig::for_model(model.as_ref()));
@@ -310,4 +313,67 @@ fn a_voxtral_folder_writes_what_transformers_writes() {
     assert_eq!(tokens, want);
     let text: Vec<String> = want.iter().map(|t| format!("w{t}")).collect();
     assert_eq!(front.text(&tokens, 12).unwrap(), text.join(" "));
+}
+
+/// A Parakeet CTC folder (make_parakeet_fixtures.py): NeMo's features of
+/// speech.wav, the encoder and greedy CTC, as transformers' ParakeetForCTC.
+#[test]
+fn a_parakeet_folder_transcribes_a_file_as_transformers_does() {
+    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_parakeet"]);
+    assert!(is_speech_model(&dir));
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir(&[
+            "attunellm-model",
+            "tests",
+            "fixtures",
+            "tiny_parakeet_ref.json",
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let ids: Vec<u32> = serde_json::from_value(reference["a"]["ids"].clone()).unwrap();
+    let want = ids
+        .iter()
+        .map(|i| format!("p{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let front = SpeechFront::open(&dir).unwrap();
+    let wav = std::fs::read(crate_dir(&[
+        "attunellm-audio",
+        "tests",
+        "fixtures",
+        "speech.wav",
+    ]))
+    .unwrap();
+    let samples = front.load_audio(&wav).unwrap();
+    let requests = front
+        .requests(
+            &samples,
+            None,
+            Task::Transcribe,
+            SamplingParams::default(),
+            || 0,
+        )
+        .unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].media.as_ref().unwrap().frames, 250);
+    let layout = WhisperLayout {
+        page_size: 16,
+        max_batch: 4,
+        max_tokens: 64,
+        max_media: 2,
+    };
+    let (mut model, description) =
+        open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
+    println!("{description}");
+    let texts = transcribe(
+        &mut model,
+        &front,
+        &[samples.clone(), samples],
+        None,
+        Task::Transcribe,
+        SamplingParams::default(),
+    )
+    .unwrap();
+    assert_eq!(texts, [want.clone(), want]);
 }

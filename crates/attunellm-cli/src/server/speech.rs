@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
-use attunellm_core::{BatchLanguageModel, LiveIo, SamplingParams, SchedulerConfig, serve_live};
+use attunellm_core::{LiveIo, SamplingParams, SchedulerConfig, serve_ctc_live, serve_live};
 use attunellm_model::Task;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{StatusCode, header};
@@ -25,14 +25,14 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{ApiError, EngineFacts, EngineThread, FromEngine, LiveEngine, ToEngine, now};
-use crate::speech::SpeechFront;
+use crate::speech::{SpeechFront, SpeechModel};
 
 /// The largest file a request may upload.
 const MAX_UPLOAD: usize = 1 << 30;
 
 /// The engine side: a speech model, served by the live loop.
 pub struct SpeechEngine {
-    pub model: Box<dyn BatchLanguageModel>,
+    pub model: SpeechModel,
     pub description: String,
 }
 
@@ -46,8 +46,13 @@ impl LiveEngine for SpeechEngine {
     }
 
     fn serve(&mut self, io: &mut dyn LiveIo) {
-        let config = SchedulerConfig::for_model(self.model.as_ref());
-        serve_live(self.model.as_mut(), config, io);
+        match &mut self.model {
+            SpeechModel::Generative(m) => {
+                let config = SchedulerConfig::for_model(m.as_ref());
+                serve_live(m.as_mut(), config, io);
+            }
+            SpeechModel::Ctc(m) => serve_ctc_live(m.as_mut(), io),
+        }
     }
 }
 

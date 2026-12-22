@@ -8,18 +8,19 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use attunellm_audio::{LogMel, decode, resample};
+use attunellm_audio::{LogMel, NemoMel, decode, resample};
 use attunellm_core::TextTokenizer;
 use attunellm_core::{
-    Backend, BatchLanguageModel, Dtype, Event, Media, Precision, Request, SamplingParams,
-    Scheduler, SchedulerConfig,
+    Backend, BatchLanguageModel, CtcModel, Dtype, Event, Media, Precision, Request, SamplingParams,
+    Scheduler, SchedulerConfig, transcribe_all,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
 use attunellm_model::{
-    AudioTowerConfig, AudioTowerWeights, HimaConfig, HimaWeights, KvLayout, LlamaWeights,
-    ModelError, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig, Task, Voxtral, VoxtralConfig,
-    VoxtralWeights, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout, WhisperWeights,
+    AudioTowerConfig, AudioTowerWeights, FastConformer, FastConformerConfig, FastConformerWeights,
+    HimaConfig, HimaWeights, KvLayout, LlamaWeights, ModelError, ProjectorWeights, Qwen3Asr,
+    Qwen3AsrConfig, Task, Voxtral, VoxtralConfig, VoxtralWeights, Whisper, WhisperConfig,
+    WhisperGeneration, WhisperLayout, WhisperWeights,
 };
 
 use crate::server::chat::ChatTemplate;
@@ -36,7 +37,33 @@ pub fn is_speech_model(dir: &Path) -> bool {
             || Qwen3AsrConfig::is_qwen3_asr(&t)
             || HimaConfig::is_hima(&t)
             || VoxtralConfig::is_voxtral(&t)
+            || FastConformerConfig::is_fastconformer(&t)
     })
+}
+
+/// Seconds of audio in one CTC request: longer audio is cut into pieces of
+/// this length, each its own request, and their texts joined.
+pub const CTC_SECONDS: usize = 120;
+
+/// Pieces of `CTC_SECONDS` a CTC model holds at once.
+const CTC_PIECES: usize = 4;
+
+/// A speech model: one that writes token by token through the scheduler,
+/// or a CTC model that gives a clip's pieces in one pass.
+pub enum SpeechModel {
+    Generative(Box<dyn BatchLanguageModel>),
+    Ctc(Box<dyn CtcModel>),
+}
+
+impl SpeechModel {
+    /// The most tokens a request may hold (no limit for CTC: its pieces
+    /// come with its audio).
+    pub fn max_context(&self) -> usize {
+        match self {
+            SpeechModel::Generative(m) => m.max_context(),
+            SpeechModel::Ctc(_) => usize::MAX,
+        }
+    }
 }
 
 /// Windows of 30 s in one Voxtral prompt: longer audio is cut into pieces
@@ -323,6 +350,11 @@ fn audio_error(e: impl std::fmt::Display) -> EngineError {
 
 /// What differs between the families on the front end.
 enum Family {
+    /// FastConformer (Parakeet) with a CTC head: NeMo's features, no
+    /// prompt.
+    Ctc {
+        features: Box<NemoMel>,
+    },
     Whisper {
         generation: WhisperGeneration,
         max_context: usize,
@@ -347,6 +379,8 @@ enum Family {
 /// requests and tokens into text. The HTTP handlers share one.
 pub struct SpeechFront {
     family: Family,
+    /// Whisper's log-mel windows (a CTC model's features are its own; this
+    /// then only gives the rate).
     pub mel: LogMel,
     tokenizer: HfTokenizer,
 }
@@ -354,6 +388,32 @@ pub struct SpeechFront {
 impl SpeechFront {
     pub fn open(dir: &Path) -> Result<Self, EngineError> {
         let text = read(&dir.join("config.json"))?;
+        if FastConformerConfig::is_fastconformer(&text) {
+            let config = FastConformerConfig::from_json(&text)?;
+            let features =
+                NemoMel::from_preprocessor_json(&read(&dir.join("preprocessor_config.json"))?)
+                    .map_err(audio_error)?;
+            if features.n_mels != config.n_mels {
+                return Err(audio_error(format!(
+                    "the preprocessor makes {} bins; the model reads {}",
+                    features.n_mels, config.n_mels
+                )));
+            }
+            return Ok(Self {
+                mel: LogMel::new(
+                    config.n_mels,
+                    400,
+                    160,
+                    features.rate,
+                    30 * features.rate as usize,
+                    8000.0,
+                ),
+                family: Family::Ctc {
+                    features: Box::new(features),
+                },
+                tokenizer: HfTokenizer::from_file(dir.join("tokenizer.json"))?,
+            });
+        }
         if VoxtralConfig::is_voxtral(&text) {
             let config = VoxtralConfig::from_json(&text)?;
             let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
@@ -430,14 +490,20 @@ impl SpeechFront {
     pub fn translates(&self) -> bool {
         match &self.family {
             Family::Whisper { generation, .. } => generation.tasks.contains_key("translate"),
-            Family::Qwen3Asr { .. } | Family::Hima { .. } | Family::Voxtral { .. } => false,
+            Family::Qwen3Asr { .. }
+            | Family::Hima { .. }
+            | Family::Voxtral { .. }
+            | Family::Ctc { .. } => false,
         }
     }
 
     /// Whether windows' texts are joined with a space (Hima's text has none
     /// at its start; Whisper's and Qwen3-ASR's tokens carry their own).
     pub fn spaces_windows(&self) -> bool {
-        matches!(self.family, Family::Hima { .. } | Family::Voxtral { .. })
+        matches!(
+            self.family,
+            Family::Hima { .. } | Family::Voxtral { .. } | Family::Ctc { .. }
+        )
     }
 
     /// A file's audio (WAV, FLAC, MP3, Ogg) as mono samples at the model's
@@ -462,12 +528,46 @@ impl SpeechFront {
         sampling: SamplingParams,
         mut next_id: impl FnMut() -> usize,
     ) -> Result<Vec<Request>, EngineError> {
+        if let Family::Ctc { features } = &self.family {
+            if task == Task::Translate {
+                return Err(audio_error(
+                    "a CTC model transcribes; it does not translate",
+                ));
+            }
+            let piece = CTC_SECONDS * features.rate as usize;
+            let pieces: Vec<&[f32]> = if samples.is_empty() {
+                vec![samples]
+            } else {
+                samples.chunks(piece).collect()
+            };
+            return Ok(pieces
+                .into_iter()
+                .map(|x| {
+                    let (mut f, real) = features.features(x);
+                    let frames = real.max(1).min(f.len() / features.n_mels);
+                    f.truncate(frames * features.n_mels);
+                    Request {
+                        id: next_id(),
+                        prompt: Vec::new(),
+                        max_new: 0,
+                        stop: Vec::new(),
+                        sampling,
+                        media: Some(Arc::new(Media {
+                            features: f,
+                            frames,
+                            bins: features.n_mels,
+                        })),
+                    }
+                })
+                .collect());
+        }
         let windows: Vec<&[f32]> = if samples.is_empty() {
             vec![samples]
         } else {
             self.mel.windows(samples).collect()
         };
         match &self.family {
+            Family::Ctc { .. } => unreachable!("CTC requests are made above"),
             Family::Voxtral { config, tokens } => {
                 if task == Task::Translate {
                     return Err(audio_error(
@@ -625,6 +725,7 @@ impl SpeechFront {
     /// unless the length stopped it) in its form of text.
     pub fn text(&self, tokens: &[u32], max_new: usize) -> Result<String, EngineError> {
         match &self.family {
+            Family::Ctc { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
             Family::Whisper { .. } => Ok(self.tokenizer.decode_text(tokens)?),
             Family::Voxtral { .. } => Ok(self.tokenizer.decode_text(tokens)?.trim().to_string()),
             Family::Qwen3Asr { .. } => Ok(qwen3_asr_text(&self.tokenizer.decode(tokens)?)),
@@ -680,14 +781,14 @@ fn build_cuda(
 }
 
 /// Opens the model of `dir` on `device` (f16 on a GPU, f32 on the CPU unless
-/// told otherwise), its suppressed tokens set. Returns it with a line that
-/// describes it.
+/// told otherwise), Whisper's suppressed tokens set. Returns it with a line
+/// that describes it.
 pub fn open_model(
     dir: &Path,
     device: Device,
     precision: PrecisionChoice,
     layout: WhisperLayout,
-) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+) -> Result<(SpeechModel, String), EngineError> {
     let text = read(&dir.join("config.json"))?;
     let precision = match (precision, device) {
         (PrecisionChoice::Fixed(p), _) => p,
@@ -697,13 +798,97 @@ pub fn open_model(
     if device == Device::Cuda && !cfg!(feature = "cuda") {
         return Err(EngineError::NoCuda);
     }
-    if Qwen3AsrConfig::is_qwen3_asr(&text) || HimaConfig::is_hima(&text) {
-        return open_qwen3_asr(dir, &text, device, precision, layout);
+    if FastConformerConfig::is_fastconformer(&text) {
+        let (model, description) = open_ctc(dir, &text, device, precision)?;
+        return Ok((SpeechModel::Ctc(model), description));
     }
-    if VoxtralConfig::is_voxtral(&text) {
-        return open_voxtral(dir, &text, device, precision, layout);
+    let (model, description) = open_generative(dir, &text, device, precision, layout)?;
+    Ok((SpeechModel::Generative(model), description))
+}
+
+fn build_ctc<B: Backend + 'static>(
+    backend: B,
+    config: FastConformerConfig,
+    weights: &FastConformerWeights,
+    precision: Precision,
+    max_frames: usize,
+    max_rows: usize,
+) -> Result<(Box<dyn CtcModel>, String), EngineError> {
+    let name = backend.name();
+    let model = FastConformer::new(backend, config, weights, precision, max_frames, max_rows)?;
+    Ok((Box::new(model), name))
+}
+
+#[cfg(feature = "cuda")]
+fn build_ctc_cuda(
+    config: FastConformerConfig,
+    weights: &FastConformerWeights,
+    precision: Precision,
+    max_frames: usize,
+    max_rows: usize,
+) -> Result<(Box<dyn CtcModel>, String), EngineError> {
+    let backend = attunellm_cuda::CudaBackend::new()?;
+    build_ctc(backend, config, weights, precision, max_frames, max_rows)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn build_ctc_cuda(
+    _: FastConformerConfig,
+    _: &FastConformerWeights,
+    _: Precision,
+    _: usize,
+    _: usize,
+) -> Result<(Box<dyn CtcModel>, String), EngineError> {
+    Err(EngineError::NoCuda)
+}
+
+/// A FastConformer CTC model, with room for `CTC_PIECES` pieces of
+/// `CTC_SECONDS` at once.
+fn open_ctc(
+    dir: &Path,
+    text: &str,
+    device: Device,
+    precision: Precision,
+) -> Result<(Box<dyn CtcModel>, String), EngineError> {
+    let config = FastConformerConfig::from_json(text)?;
+    let features = NemoMel::from_preprocessor_json(&read(&dir.join("preprocessor_config.json"))?)
+        .map_err(audio_error)?;
+    let file = open_model_weights(dir)?;
+    let weights =
+        FastConformerWeights::load(file.as_ref(), &DequantRegistry::with_defaults(), &config)?;
+    let max_frames = features.frames_for(CTC_SECONDS * features.rate as usize);
+    let max_rows = CTC_PIECES * config.rows(max_frames);
+    let shape = format!(
+        "FastConformer CTC ({} layers, d_model {}, {} mel bins, {} pieces)",
+        config.layers, config.d_model, config.n_mels, config.vocab
+    );
+    let (model, on) = match device {
+        Device::Cpu => build_ctc(
+            CpuBackend, config, &weights, precision, max_frames, max_rows,
+        )?,
+        Device::Cuda => build_ctc_cuda(config, &weights, precision, max_frames, max_rows)?,
+    };
+    let description = format!(
+        "{shape} on {on}, {} weights, up to {max_rows} encoder rows at once ({CTC_SECONDS} s pieces)",
+        precision.weights.name(),
+    );
+    Ok((model, description))
+}
+
+fn open_generative(
+    dir: &Path,
+    text: &str,
+    device: Device,
+    precision: Precision,
+    layout: WhisperLayout,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    if Qwen3AsrConfig::is_qwen3_asr(text) || HimaConfig::is_hima(text) {
+        return open_qwen3_asr(dir, text, device, precision, layout);
     }
-    let config = WhisperConfig::from_json(&text)?;
+    if VoxtralConfig::is_voxtral(text) {
+        return open_voxtral(dir, text, device, precision, layout);
+    }
+    let config = WhisperConfig::from_json(text)?;
     let generation = WhisperGeneration::from_json(&read(&dir.join("generation_config.json"))?)?;
     let file = open_model_weights(dir)?;
     let weights = WhisperWeights::load(file.as_ref(), &DequantRegistry::with_defaults(), &config)?;
@@ -946,13 +1131,40 @@ fn open_voxtral(
 /// Transcribes (or translates) every audio, all at once through the
 /// scheduler, and returns each one's text.
 pub fn transcribe(
-    model: &mut dyn BatchLanguageModel,
+    model: &mut SpeechModel,
     front: &SpeechFront,
     audios: &[Vec<f32>],
     language: Option<&str>,
     task: Task,
     sampling: SamplingParams,
 ) -> Result<Vec<String>, EngineError> {
+    let model = match model {
+        SpeechModel::Generative(m) => m.as_mut(),
+        SpeechModel::Ctc(m) => {
+            let mut owner = Vec::new();
+            let mut requests = Vec::new();
+            for (k, samples) in audios.iter().enumerate() {
+                let mut next = requests.len();
+                for r in front.requests(samples, language, task, sampling, || {
+                    next += 1;
+                    next - 1
+                })? {
+                    owner.push(k);
+                    requests.push(r);
+                }
+            }
+            let pieces = transcribe_all(m.as_mut(), &requests)?;
+            let mut texts = vec![String::new(); audios.len()];
+            for (k, p) in owner.into_iter().zip(pieces) {
+                let piece = front.text(&p, 0)?;
+                if !texts[k].is_empty() && !piece.is_empty() {
+                    texts[k].push(' ');
+                }
+                texts[k].push_str(&piece);
+            }
+            return Ok(texts);
+        }
+    };
     let mut scheduler = Scheduler::new(SchedulerConfig::for_model(model));
     let mut owner = Vec::new();
     let mut limits = Vec::new();
