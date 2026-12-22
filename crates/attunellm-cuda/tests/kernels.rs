@@ -8,7 +8,7 @@
 
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HostIndices,
-    PagedAttention, QkvLayout, QkvPrep, attention_tiles, round_to_f16,
+    PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, attention_tiles, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -55,6 +55,22 @@ fn indices(g: &CudaBackend, values: &[u32], limit: u32) -> (CudaIndices, HostInd
 
 /// The GPU adds in a different order than the CPU, so results differ in the
 /// last bits. Relative to the size of the value, with a floor for tiny values.
+/// The largest difference relative to the largest magnitude in `cpu`: for
+/// the paths that round weights and activations to f16 (the tensor cores),
+/// whose error scales with the row, not with each output.
+fn assert_scaled(what: &str, gpu: &[f32], cpu: &[f32], tolerance: f32) {
+    assert_eq!(gpu.len(), cpu.len(), "{what}: length");
+    let scale = cpu.iter().fold(1.0f32, |m, c| m.max(c.abs()));
+    let worst = gpu
+        .iter()
+        .zip(cpu)
+        .map(|(g, c)| (g - c).abs())
+        .fold(0.0, f32::max)
+        / scale;
+    println!("{what}: largest difference {worst:.2e} of the largest value");
+    assert!(worst <= tolerance, "{what}: {worst} > {tolerance}");
+}
+
 fn assert_close(what: &str, gpu: &[f32], cpu: &[f32], tolerance: f32) {
     assert_eq!(gpu.len(), cpu.len(), "{what}: length");
     let worst = gpu
@@ -273,12 +289,13 @@ fn every_attention_kernel_matches_the_cpu() {
         let (q, k, v) = (data(q_len, 9), data(cache, 10), data(cache, 11));
         let (gt, ct) = indices(&g, &table, pages as u32);
         let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
-        for dtype in Dtype::ALL {
+        for dtype in [Dtype::F32, Dtype::F16] {
             // A half cache holds the values rounded to f16: the CPU reads those.
             let stored = |x: &[f32]| -> Vec<f32> {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
                     Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
+                    Dtype::I8 => unreachable!("int8 is for weights only"),
                 }
             };
             let (k, v) = (stored(&k), stored(&v));
@@ -359,6 +376,211 @@ fn f16_weights_match_the_cpu_with_rounded_weights() {
             assert_close(&what, &down(&g, &out, rows * outs), &expected, tolerance);
         }
     }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn int8_weights_match_the_cpu_with_the_same_int8_weights() {
+    let (g, c) = (gpu(), CpuBackend);
+    // The CPU stores what int8 reads back as (each value times its group's
+    // scale), so up to 16 rows (our int8 kernel, f32 activations) match it
+    // as the f32 matvec does; more rows use the tensor cores (dequantizing
+    // tile by tile, or the whole matrix for cuBLAS past 256 rows), rounding
+    // weights and activations to half.
+    for rows in [1, 2, 3, 4, 5, 9, 16, 17, 64, 256, 300] {
+        // Columns in sixteens (16-byte loads, whole groups per row), a row
+        // not a multiple of 128 (groups across rows), and odd.
+        for (outs, cols) in [
+            (1, 1),
+            (3, 33),
+            (5, 10),
+            (576, 576),
+            (1536, 576),
+            (577, 1536),
+            (64, 208),
+        ] {
+            let (w, x) = (data(outs * cols, 6), data(rows * cols, 7));
+            let gw = g.upload_as(&w, Dtype::I8).unwrap();
+            assert_eq!((gw.dtype(), gw.len()), (Dtype::I8, outs * cols));
+            let cw = c.upload_as(&w, Dtype::I8).unwrap();
+            let mut out = g.alloc(rows * outs).unwrap();
+            g.matmul(&gw, &up(&g, &x), rows, cols, &mut out).unwrap();
+            let mut expected = vec![0.0; rows * outs];
+            c.matmul(&cw, &x, rows, cols, &mut expected).unwrap();
+            let what = format!("int8 matmul {rows} rows, {outs}x{cols}");
+            let got = down(&g, &out, rows * outs);
+            if rows <= 16 {
+                assert_close(&what, &got, &expected, TOL);
+            } else {
+                assert_scaled(&what, &got, &expected, 5e-3);
+            }
+        }
+    }
+}
+
+/// A quantized matrix of random codes, scales and zeros.
+fn random_quant(
+    code: QuantCode,
+    (rows, cols): (usize, usize),
+    (group, block_rows): (usize, usize),
+    seed: u64,
+) -> QuantMatrix {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut byte = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u8
+    };
+    let mut m = QuantMatrix {
+        code,
+        rows,
+        cols,
+        group,
+        block_rows,
+        codes: Vec::new(),
+        scales: Vec::new(),
+        zeros: Vec::new(),
+    };
+    let n_codes = code.code_bytes(rows * cols).unwrap();
+    // fp8: no NaN codes (0x7f, 0xff).
+    m.codes = (0..n_codes)
+        .map(|_| match (code, byte()) {
+            (QuantCode::F8E4M3, b) if b & 0x7f == 0x7f => b & 0xf0,
+            (_, b) => b,
+        })
+        .collect();
+    let blocks = m.blocks();
+    m.scales = (0..blocks)
+        .map(|_| {
+            let s = 0.002 + f32::from(byte()) / 255.0 * 0.03;
+            if code == QuantCode::F8E4M3 {
+                s / 20.0
+            } else {
+                attunellm_core::round_to_f16(s)
+            }
+        })
+        .collect();
+    if code.has_zeros() {
+        let top = if code == QuantCode::U4 { 16 } else { 256 };
+        m.zeros = (0..blocks)
+            .map(|_| (u32::from(byte()) % top) as u8)
+            .collect();
+    }
+    m.validate().unwrap();
+    m
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
+    let (g, c) = (gpu(), CpuBackend);
+    let codes = g.quant_codes();
+    println!("codes read on the GPU: {codes:?}");
+    // (outs, cols, group, block rows): groups along the flat array, groups
+    // across rows, tiled blocks (fp8's 128 × 128, partial at the edges), a
+    // whole-matrix block, and shapes the 16-byte loads do not fit.
+    let layouts = [
+        (576, 576, 64, 1),
+        (1536, 576, 128, 1),
+        (577, 1536, 128, 1),
+        (64, 208, 32, 1),
+        (5, 10, 2, 1),
+        (300, 384, 128, 128),
+        (257, 200, 128, 128),
+        (96, 160, 160, 96),
+    ];
+    for code in codes {
+        for (i, &(outs, cols, group, block_rows)) in layouts.iter().enumerate() {
+            let m = random_quant(code, (outs, cols), (group, block_rows), 31 + i as u64);
+            let gw = g.upload_quant(&m, Dtype::F16).unwrap();
+            assert_eq!((gw.dtype(), gw.len()), (Dtype::I8, outs * cols));
+            let cw = c.upload_quant(&m, Dtype::F16).unwrap();
+            for rows in [1, 2, 5, 16, 17, 64, 100, 256, 300] {
+                let x = data(rows * cols, 8 + rows as u64);
+                let mut out = g.alloc(rows * outs).unwrap();
+                g.matmul(&gw, &up(&g, &x), rows, cols, &mut out).unwrap();
+                let mut expected = vec![0.0; rows * outs];
+                c.matmul(&cw, &x, rows, cols, &mut expected).unwrap();
+                let what = format!(
+                    "{} matmul {rows} rows, {outs}x{cols}, blocks {block_rows}x{group}",
+                    code.name()
+                );
+                let got = down(&g, &out, rows * outs);
+                if rows <= 16 {
+                    assert_close(&what, &got, &expected, TOL);
+                } else {
+                    assert_scaled(&what, &got, &expected, 5e-3);
+                }
+            }
+        }
+    }
+}
+
+/// Not a check: how long a step's matmul takes with f16 and int8 weights,
+/// for the row counts a server sees (decoding 1 to 256 sequences), at an
+/// 8B model's two widths. Printed for the build log.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn int8_and_f16_matmul_times() {
+    let g = gpu();
+    for (outs, cols) in [(4096, 4096), (24576, 4096), (4096, 12288)] {
+        let w = data(outs * cols, 12);
+        let (w16, w8) = (
+            g.upload_as(&w, Dtype::F16).unwrap(),
+            g.upload_as(&w, Dtype::I8).unwrap(),
+        );
+        for rows in [1, 2, 4, 8, 16, 32, 64, 256] {
+            let x = up(&g, &data(rows * cols, 13));
+            let mut out = g.alloc(rows * outs).unwrap();
+            let mut probe = vec![0.0; 1];
+            let mut time = |w: &CudaBuffer| {
+                for _ in 0..3 {
+                    g.matmul(w, &x, rows, cols, &mut out).unwrap();
+                }
+                g.download(&out, &mut probe).unwrap();
+                let start = std::time::Instant::now();
+                let n = 20;
+                for _ in 0..n {
+                    g.matmul(w, &x, rows, cols, &mut out).unwrap();
+                }
+                g.download(&out, &mut probe).unwrap();
+                start.elapsed().as_secs_f64() * 1e6 / n as f64
+            };
+            let (t16, t8) = (time(&w16), time(&w8));
+            println!(
+                "matmul {outs}x{cols}, {rows} rows: f16 {t16:.0} us, int8 {t8:.0} us ({:.2}x)",
+                t16 / t8
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn gather_rows_reads_an_f16_table() {
+    let (g, c) = (gpu(), CpuBackend);
+    let (rows, len) = (50, 96);
+    let table = data(rows * len, 9);
+    let ids: Vec<u32> = vec![3, 0, 49, 3, 17];
+    let (gi, ci) = indices(&g, &ids, rows as u32);
+    let mut want = vec![0.0; ids.len() * len];
+    c.gather_rows(
+        &c.upload_as(&table, Dtype::F16).unwrap(),
+        len,
+        &ci,
+        &mut want,
+    )
+    .unwrap();
+    let mut got = g.alloc(ids.len() * len).unwrap();
+    g.gather_rows(
+        &g.upload_as(&table, Dtype::F16).unwrap(),
+        len,
+        &gi,
+        &mut got,
+    )
+    .unwrap();
+    assert_eq!(down(&g, &got, ids.len() * len), want);
 }
 
 #[test]
@@ -515,11 +737,12 @@ fn flash_decode_merges_its_splits_launch_after_launch() {
     let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
     let none = c.alloc_indices(0).unwrap();
     let gnone = g.alloc_indices(0).unwrap();
-    for dtype in Dtype::ALL {
+    for dtype in [Dtype::F32, Dtype::F16] {
         let stored = |x: &[f32]| -> Vec<f32> {
             match dtype {
                 Dtype::F32 => x.to_vec(),
                 Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
+                Dtype::I8 => unreachable!("int8 is for weights only"),
             }
         };
         let (ks, vs) = (stored(&k), stored(&v));
@@ -783,11 +1006,12 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
         let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
         let none = c.alloc_indices(0).unwrap();
         let gnone = g.alloc_indices(0).unwrap();
-        for dtype in Dtype::ALL {
+        for dtype in [Dtype::F32, Dtype::F16] {
             let stored = |x: &[f32]| -> Vec<f32> {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
                     Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
+                    Dtype::I8 => unreachable!("int8 is for weights only"),
                 }
             };
             let (ks, vs) = (stored(&k), stored(&v));

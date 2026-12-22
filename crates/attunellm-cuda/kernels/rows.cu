@@ -13,6 +13,18 @@ __global__ void gather_rows_kernel(const float* table, int row_len, const unsign
     }
 }
 
+// The same, from a table stored as f16 (an embedding table with f16 or
+// int8 weights).
+__global__ void gather_rows_h_kernel(const __half* table, int row_len, const unsigned int* ids,
+                                     int rows, float* out) {
+    size_t n = static_cast<size_t>(rows) * row_len;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        size_t r = i / row_len;
+        out[i] = __half2float(table[static_cast<size_t>(ids[r]) * row_len + i % row_len]);
+    }
+}
+
 // The inverse of gather: row i of src goes to row rows[i] of out.
 __global__ void scatter_rows_kernel(const float* src, int row_len, const unsigned int* rows,
                                     int count, float* out) {
@@ -303,6 +315,15 @@ __global__ void argmax_rows_kernel(const float* logits, int vocab, unsigned int*
         __syncthreads();
     }
     if (threadIdx.x == 0) out[blockIdx.x] = best_idx[0];
+}
+
+int atl_gather_rows_h(const void* table, int row_len, const unsigned int* ids, int rows,
+                      float* out) {
+    int n = rows * row_len;
+    if (n == 0) return 0;
+    gather_rows_h_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(static_cast<const __half*>(table),
+                                                                 row_len, ids, rows, out);
+    return launch_status();
 }
 
 int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, int rows,

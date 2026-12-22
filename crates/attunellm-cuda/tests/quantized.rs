@@ -1,0 +1,214 @@
+//! Quantized weights in every model family on the GPU against the CPU with
+//! the same weights (attunellm-model's fixtures): decoders (Llama, Qwen2,
+//! Qwen3, Qwen3.5, Gemma 3), encoders (BERT, XLM-R, NomicBERT) and Whisper.
+//! One token a step uses the GPU's quantized matvec (f32 activations); a
+//! 40-token prompt uses its tensor-core kernel (f16 activations).
+//!
+//! `cargo test -p attunellm-cuda --features cuda --test quantized -- --ignored`
+
+#![cfg(feature = "cuda")]
+
+use std::path::PathBuf;
+
+use attunellm_core::{
+    Backend, EmbedSpec, Media, Pooling, Precision, SeqChunk, cosine, embed_all, load_f32,
+};
+use attunellm_cpu::CpuBackend;
+use attunellm_cuda::CudaBackend;
+use attunellm_loader::WeightFile;
+use attunellm_model::{
+    Encoder, EncoderConfig, EncoderWeights, KvLayout, LazyLlamaWeights, Llama, LlamaConfig,
+    Whisper, WhisperConfig, WhisperLayout, WhisperWeights,
+};
+use attunellm_quant::DequantRegistry;
+
+fn fixture(name: &str) -> PathBuf {
+    [
+        env!("CARGO_MANIFEST_DIR"),
+        "..",
+        "attunellm-model",
+        "tests",
+        "fixtures",
+        name,
+    ]
+    .iter()
+    .collect()
+}
+
+fn gpu() -> CudaBackend {
+    CudaBackend::new().expect("a CUDA GPU")
+}
+
+/// The largest difference relative to the largest magnitude in `want`.
+fn relative(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len());
+    let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+    got.iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max)
+        / scale
+}
+
+/// The precisions with quantized matrices: int8 made at load.
+fn quantized() -> Vec<Precision> {
+    vec![Precision::int8()]
+}
+
+fn decoder<B: Backend>(backend: B, name: &str, precision: Precision) -> Llama<B> {
+    let dir = fixture(&format!("tiny_{name}"));
+    let config =
+        LlamaConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+    let registry = DequantRegistry::with_defaults();
+    let weights = LazyLlamaWeights::new(&file, &registry, &config);
+    Llama::with_precision(
+        backend,
+        config,
+        &weights,
+        KvLayout::for_batch(2, 64, 4),
+        precision,
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn every_decoder_with_quantized_weights_matches_the_cpu() {
+    let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 90).collect();
+    let pages: Vec<u32> = (16..26).collect();
+    for name in ["llama", "qwen2", "qwen3", "qwen35", "gemma3"] {
+        for precision in quantized() {
+            let (mut g, mut c) = (
+                decoder(gpu(), name, precision),
+                decoder(CpuBackend, name, precision),
+            );
+            // One token a step.
+            let mut worst = 0.0f32;
+            for (pos, &t) in prompt[..8].iter().enumerate() {
+                let want = c.forward(t, pos).unwrap().to_vec();
+                worst = worst.max(relative(g.forward(t, pos).unwrap(), &want));
+            }
+            println!(
+                "{name} {}: one token a step, within {worst:.2e}",
+                precision.name()
+            );
+            assert!(worst < 1e-3, "{name}: {worst}");
+            // A 40-token prompt in one chunk, in a fresh sequence.
+            let chunk = [SeqChunk {
+                tokens: &prompt,
+                pos: 0,
+                pages: &pages,
+                slot: 1,
+                media: None,
+                prompt_len: prompt.len(),
+            }];
+            let want = c.step_logits(&chunk).unwrap().to_vec();
+            let got = relative(g.step_logits(&chunk).unwrap(), &want);
+            println!(
+                "{name} {}: a 40-token prompt, within {got:.2e}",
+                precision.name()
+            );
+            assert!(got < 2e-2, "{name}: {got}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn every_encoder_with_quantized_weights_matches_the_cpu() {
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("tiny_embed_ref.json")).unwrap())
+            .unwrap();
+    let inputs: Vec<Vec<u32>> = serde_json::from_value(json["inputs"].clone()).unwrap();
+    let spec = EmbedSpec {
+        pooling: Pooling::Mean,
+        normalize: true,
+    };
+    for name in ["bert", "xlmr", "nomic"] {
+        for precision in quantized() {
+            let dir = fixture(&format!("tiny_{name}"));
+            let config = EncoderConfig::from_json(
+                &std::fs::read_to_string(dir.join("config.json")).unwrap(),
+            )
+            .unwrap();
+            let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+            let weights =
+                EncoderWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+            let mut g =
+                Encoder::new(gpu(), config.clone(), &weights, spec, precision, 4, 64, 64).unwrap();
+            let mut c =
+                Encoder::new(CpuBackend, config, &weights, spec, precision, 4, 64, 64).unwrap();
+            let (got, want) = (
+                embed_all(&mut g, &inputs).unwrap(),
+                embed_all(&mut c, &inputs).unwrap(),
+            );
+            for (a, b) in got.iter().zip(&want) {
+                let cos = cosine(a, b);
+                println!(
+                    "{name} {}: GPU against CPU, cosine {cos:.6}",
+                    precision.name()
+                );
+                assert!(cos > 0.9999, "{name}: {cos}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn whisper_with_quantized_weights_matches_the_cpu() {
+    let (frames, mels) = (100, 80);
+    let file = WeightFile::open(fixture("tiny_whisper_ref.safetensors")).unwrap();
+    let mel_major = load_f32(&file, &DequantRegistry::with_defaults(), "features_a").unwrap();
+    let mut features = vec![0.0; frames * mels];
+    for m in 0..mels {
+        for t in 0..frames {
+            features[t * mels + m] = mel_major[m * frames + t];
+        }
+    }
+    let audio = Media {
+        features,
+        frames,
+        bins: mels,
+    };
+    fn build<B: Backend>(backend: B, precision: Precision) -> Whisper<B> {
+        let dir = fixture("tiny_whisper");
+        let config =
+            WhisperConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+        let weights =
+            WhisperWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+        let layout = WhisperLayout {
+            page_size: 16,
+            max_batch: 4,
+            max_tokens: 64,
+            max_media: 2,
+        };
+        Whisper::new(backend, config, &weights, layout, precision).unwrap()
+    }
+    for precision in quantized() {
+        let (mut g, mut c) = (build(gpu(), precision), build(CpuBackend, precision));
+        // The encoder reads 50 frames a window at once: the tensor cores.
+        let enc = relative(g.encode(&[&audio]).unwrap(), c.encode(&[&audio]).unwrap());
+        let mut worst = 0.0f32;
+        for (pos, t) in [1u32, 4, 7, 10].iter().enumerate() {
+            let chunk = |pos| SeqChunk {
+                tokens: std::slice::from_ref(t),
+                pos,
+                pages: &[0],
+                slot: 0,
+                media: (pos == 0).then_some(&audio),
+                prompt_len: 0,
+            };
+            let want = c.step_logits(&[chunk(pos)]).unwrap().to_vec();
+            worst = worst.max(relative(g.step_logits(&[chunk(pos)]).unwrap(), &want));
+        }
+        println!(
+            "whisper {}: encoder within {enc:.2e}, logits within {worst:.2e}",
+            precision.name()
+        );
+        assert!(enc < 2e-2 && worst < 2e-2, "{enc} {worst}");
+    }
+}

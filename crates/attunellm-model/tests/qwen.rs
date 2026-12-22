@@ -148,3 +148,82 @@ fn f16_storage_stays_close_to_transformers() {
         }
     }
 }
+
+/// Weights read a layer at a time from the file (as the CLI loads an 8B
+/// model) build the same model as weights read whole.
+#[test]
+fn weights_read_a_layer_at_a_time_build_the_same_model() {
+    use attunellm_model::LazyLlamaWeights;
+    for name in MODELS {
+        let (input, _, logits) = reference(name);
+        let config = config(name);
+        let file = WeightFile::open(fixture(&format!("tiny_{name}/model.safetensors"))).unwrap();
+        let registry = DequantRegistry::with_defaults();
+        let lazy = LazyLlamaWeights::new(&file, &registry, &config);
+        let whole = LlamaWeights::load(&file, &registry, &config).unwrap();
+        assert_eq!(
+            attunellm_model::LlamaWeightSet::values(&lazy),
+            whole.values()
+        );
+        let mut model = Llama::with_precision(
+            CpuBackend,
+            config,
+            &lazy,
+            KvLayout::for_batch(1, 64, 4),
+            Precision::default(),
+        )
+        .unwrap();
+        for (pos, &token) in input.iter().enumerate() {
+            let got = model.forward(token, pos).unwrap();
+            assert!(max_difference(got, &logits[pos * 96..(pos + 1) * 96]) < TOLERANCE);
+        }
+    }
+}
+
+/// int8 weights (a scale per 128 values) and an f16 cache: the logits stay
+/// within 8% of each position's largest of transformers' f32, and an int8
+/// KV cache is refused.
+#[test]
+fn int8_weights_stay_close_to_transformers() {
+    for name in MODELS {
+        let (input, greedy, logits) = reference(name);
+        let mut model = tiny(name, KvLayout::for_batch(1, 64, 4), Precision::int8());
+        // Relative to the position's largest logit, as the CLI's precision
+        // check measures. A step of int8 is about 3% of a typical weight
+        // here (f16's is 0.05%), and 64-wide layers average few terms: these
+        // tiny models land at 2-7%, 20-30 times their f16 error (measured).
+        let mut worst = 0.0f32;
+        for (pos, &token) in input.iter().enumerate() {
+            let got = model.forward(token, pos).unwrap();
+            let want = &logits[pos * 96..(pos + 1) * 96];
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            worst = worst.max(max_difference(got, want) / scale);
+        }
+        println!(
+            "{name}: int8 logits within {:.1}% of the largest",
+            worst * 100.0
+        );
+        assert!(worst < 0.08, "{name}: {worst}");
+        let mut model = tiny(name, KvLayout::for_batch(1, 64, 4), Precision::int8());
+        let got = generate(&mut model, &input, 16, &[]).unwrap();
+        let same = got.iter().zip(&greedy).take_while(|(a, b)| a == b).count();
+        println!("{name}: int8 greedy agrees on the first {same} of 16");
+    }
+    let config = config("qwen3");
+    let file = WeightFile::open(fixture("tiny_qwen3/model.safetensors")).unwrap();
+    let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+    let bad = Precision {
+        weights: Dtype::I8,
+        kv_cache: Dtype::I8,
+    };
+    assert!(
+        Llama::with_precision(
+            CpuBackend,
+            config,
+            &weights,
+            KvLayout::for_batch(1, 64, 4),
+            bad
+        )
+        .is_err()
+    );
+}

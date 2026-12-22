@@ -53,10 +53,21 @@ int atl_graph_free(void* exec);
 // Operations: the same arithmetic as attunellm-cpu's batched kernels.
 int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, int rows,
                     float* out);
+// The same from an f16 table.
+int atl_gather_rows_h(const void* table, int row_len, const unsigned int* ids, int rows,
+                      float* out);
 int atl_rms_norm(const float* x, const float* weight, float eps, float* out, int n, int rows);
 int atl_matmul(const float* w, const float* x, float* out, int rows, int cols, int outs);
 // The same with half-precision weights (`w` holds outs × cols halves).
 int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols, int outs);
+// The same with quantized weights (QuantMatrix in attunellm-core): `code` 0 is
+// int8, 1 uint4 (two a byte), 2 uint8, 3 fp8 e4m3; value (o, c) is
+// (code - zero) * scale with one scale (f16, or f32 for fp8) and zero (a byte,
+// for uint4 and uint8; `zeros` null otherwise) per block of block_rows rows ×
+// `group` columns, numbered along the flat array when block_rows is 1. A
+// code this build does not read gives cudaErrorNotSupported.
+int atl_matmul_q(int code, const void* codes, const void* scales, const void* zeros, int group,
+                 int block_rows, const float* x, float* out, int rows, int cols, int outs);
 // x += y, then out = RMSNorm(x), for `rows` rows of n.
 int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, float* out, int n,
                      int rows);

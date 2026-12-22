@@ -14,7 +14,8 @@ use attunellm_core::backend::{
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
-    Dtype, HostIndices, PagedAttention, QkvLayout, QkvPrep, RelPosAttention, round_to_f16,
+    Dtype, HostIndices, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix,
+    RelPosAttention, round_to_f16, round_to_i8,
 };
 
 use crate::activation::gelu;
@@ -44,10 +45,11 @@ impl Backend for CpuBackend {
     }
 
     /// The CPU computes in f32 whatever the storage type; a value "stored as
-    /// f16" is kept as the f32 that f16 reads back as, so the CPU gives what
-    /// a GPU storing f16 and computing in f32 gives.
+    /// f16" (or quantized) is kept as the f32 that f16 (or the codes with
+    /// their scales and zeros) read back as, so the CPU gives what a GPU
+    /// storing it and computing in f32 gives.
     fn dtypes(&self) -> Vec<Dtype> {
-        vec![Dtype::F32, Dtype::F16]
+        vec![Dtype::F32, Dtype::F16, Dtype::I8]
     }
 
     fn alloc_as(&self, len: usize, _dtype: Dtype) -> Result<Vec<f32>, BackendError> {
@@ -58,7 +60,21 @@ impl Backend for CpuBackend {
         Ok(match dtype {
             Dtype::F32 => data.to_vec(),
             Dtype::F16 => data.iter().map(|&x| round_to_f16(x)).collect(),
+            Dtype::I8 => round_to_i8(data),
         })
+    }
+
+    /// Every code, as the reference: the values the matrix stands for.
+    fn quant_codes(&self) -> Vec<QuantCode> {
+        QuantCode::all()
+    }
+
+    fn upload_quant(&self, m: &QuantMatrix, _fallback: Dtype) -> Result<Vec<f32>, BackendError> {
+        m.validate().map_err(|detail| BackendError::Shape {
+            op: "upload_quant",
+            detail,
+        })?;
+        Ok(m.dequantize())
     }
 
     fn alloc_indices(&self, capacity: usize) -> Result<HostIndices, BackendError> {

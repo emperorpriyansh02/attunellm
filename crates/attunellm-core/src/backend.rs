@@ -13,6 +13,7 @@
 //! checks live here, once, and every backend uses them.
 
 use crate::half::Dtype;
+use crate::quant::{QuantCode, QuantMatrix};
 
 /// What can go wrong on a device.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -638,6 +639,18 @@ pub trait Backend {
             Dtype::F32 => self.upload(data),
             other => Err(unsupported(other)),
         }
+    }
+
+    /// The quantized codes this backend's `matmul` reads as they are stored.
+    fn quant_codes(&self) -> Vec<QuantCode> {
+        Vec::new()
+    }
+
+    /// Copies a quantized weight matrix into a new buffer for `matmul`
+    /// (its `w`). A backend that does not read `m.code` stores the values
+    /// instead, rounded to `fallback`, as the default does.
+    fn upload_quant(&self, m: &QuantMatrix, fallback: Dtype) -> Result<Self::Buffer, BackendError> {
+        self.upload_as(&m.dequantize(), fallback)
     }
 
     /// Starts recording the operations that follow instead of running them,

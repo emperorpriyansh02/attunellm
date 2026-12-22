@@ -28,7 +28,7 @@ use attunellm_core::{
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
-use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError};
+use attunellm_model::{KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeightSet, ModelError};
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
 
@@ -126,9 +126,14 @@ impl std::str::FromStr for PrecisionChoice {
         if s == "auto" {
             return Ok(PrecisionChoice::Auto);
         }
-        Dtype::from_name(s)
-            .map(|d| PrecisionChoice::Fixed(Precision::all(d)))
-            .ok_or_else(|| format!("unknown precision `{s}`: use auto, f32 or f16"))
+        match Dtype::from_name(s) {
+            // int8 is for weights; their cache is f16.
+            Some(Dtype::I8) => Ok(PrecisionChoice::Fixed(Precision::int8())),
+            Some(d) => Ok(PrecisionChoice::Fixed(Precision::all(d))),
+            None => Err(format!(
+                "unknown precision `{s}`: use auto, f32, f16 or int8"
+            )),
+        }
     }
 }
 
@@ -307,7 +312,7 @@ type Built = (
 /// tokens. `f16` is kept if it passes, else the `f32` model is built again.
 fn build_on<B: Backend + Clone + 'static>(
     backend: B,
-    weights: &LlamaWeights,
+    weights: &dyn LlamaWeightSet,
     config: LlamaConfig,
     layout: KvLayout,
     choice: PrecisionChoice,
@@ -326,6 +331,30 @@ fn build_on<B: Backend + Clone + 'static>(
     };
     if let Some(precision) = fixed {
         return Ok((Box::new(build(precision)?), name, None, None));
+    }
+    // A quantized checkpoint's matrices stay as it stores them; the rest is
+    // f16 (on a backend that reads none of its codes, the matrices too).
+    if config.quant.is_quantized() {
+        let note = format!(
+            "{} matrices as the checkpoint stores them, the rest f16",
+            config.quant.name()
+        );
+        return Ok((Box::new(build(half)?), name, None, Some(note)));
+    }
+    // A model whose f16 weights take most of the device (7B and more on a
+    // 15 GB GPU) gets int8 weights and an f16 cache, unchecked: neither
+    // f32 nor f16 fits to check against.
+    let f16_bytes = weights.values() * 2;
+    if let Some(free) = backend.free_memory()
+        && backend.dtypes().contains(&Dtype::I8)
+        && f16_bytes > free / 10 * 7
+    {
+        let note = format!(
+            "int8 unchecked: the f16 model ({:.1} GB) leaves too little of {:.1} GB free for its cache",
+            f16_bytes as f64 / 1e9,
+            free as f64 / 1e9
+        );
+        return Ok((Box::new(build(Precision::int8())?), name, None, Some(note)));
     }
     // The check needs the f32 model on the device; a bigger model than fits
     // (a 4B model on a 15 GB GPU) gets f16 unchecked, and says so.
@@ -371,7 +400,7 @@ fn build_on<B: Backend + Clone + 'static>(
 
 #[cfg(feature = "cuda")]
 fn build_on_cuda(
-    weights: &LlamaWeights,
+    weights: &dyn LlamaWeightSet,
     config: LlamaConfig,
     layout: KvLayout,
     choice: PrecisionChoice,
@@ -383,7 +412,7 @@ fn build_on_cuda(
 
 #[cfg(not(feature = "cuda"))]
 fn build_on_cuda(
-    _: &LlamaWeights,
+    _: &dyn LlamaWeightSet,
     _: LlamaConfig,
     _: KvLayout,
     _: PrecisionChoice,
@@ -451,9 +480,10 @@ impl Engine {
         }
         let file = open_model_weights(dir)?;
         let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
-        let weights =
-            LlamaWeights::load(file.as_ref(), &DequantRegistry::with_defaults(), &config)?;
-        drop(file);
+        // Read a layer at a time while the model uploads it: an 8B model is
+        // 33 GB in f32, more than the host may have.
+        let registry = DequantRegistry::with_defaults();
+        let weights = LazyLlamaWeights::new(file.as_ref(), &registry, &config);
         let layout = limits.layout();
         let choice = limits.precision;
         let (mut model, device, precision_check, precision_note) = match device {
@@ -831,7 +861,8 @@ mod tests {
         .unwrap();
         let file = WeightFile::open(weights_file).unwrap();
         let weights =
-            LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
+            attunellm_model::LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config)
+                .unwrap();
         let layout = KvLayout::for_batch(1, 64, 4);
         let probes = vec![vec![1, 5, 9, 13], vec![2, 4, 6]];
         let (model, _, check, _) = build_on(

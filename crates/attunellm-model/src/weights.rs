@@ -4,20 +4,27 @@
 //! file fails at load, not halfway through a forward pass.
 //!
 //! The structs are generic over what holds a tensor: `Vec<f32>` on the host
-//! after loading, anything else (a size, a kind) through `map_kinds`.
+//! after loading, anything else (a size, a kind) through `map_kinds`; and
+//! over what holds a weight matrix (`M`): the same, or a `Matrix`, dense or
+//! as a quantized checkpoint stores it.
 
 use attunellm_core::{WeightSource, load_f32};
 use attunellm_quant::DequantRegistry;
 
 use crate::config::{Architecture, LayerKind, LlamaConfig};
 use crate::error::ModelError;
+use crate::matrix::{CheckpointQuant, Matrix, load_matrix};
+
+/// A layer as `LlamaWeightSet` hands it over: matrices dense or quantized.
+pub type LoadedLayer = LayerWeights<Vec<f32>, Matrix>;
 
 /// Softmax attention's weights. Matrices keep PyTorch's `[out, in]` layout.
-pub struct AttentionWeights<T = Vec<f32>> {
-    pub wq: T,
-    pub wk: T,
-    pub wv: T,
-    pub wo: T,
+#[derive(Clone)]
+pub struct AttentionWeights<T = Vec<f32>, M = T> {
+    pub wq: M,
+    pub wk: M,
+    pub wv: M,
+    pub wo: M,
     /// Qwen2's biases on q, k and v.
     pub bq: Option<T>,
     pub bk: Option<T>,
@@ -27,18 +34,19 @@ pub struct AttentionWeights<T = Vec<f32>> {
     pub k_norm: Option<T>,
     /// Qwen3.5's output gate projection (`q_dim × hidden`): the second half
     /// of each head's rows in its `q_proj`.
-    pub w_out_gate: Option<T>,
+    pub w_out_gate: Option<M>,
 }
 
 /// A Gated DeltaNet's weights (Qwen3.5's linear attention).
-pub struct LinearWeights<T = Vec<f32>> {
+#[derive(Clone)]
+pub struct LinearWeights<T = Vec<f32>, M = T> {
     /// Queries, keys and values for the convolution: `conv_dim × hidden`.
-    pub w_qkv: T,
+    pub w_qkv: M,
     /// The output gate: `value_dim × hidden`.
-    pub w_z: T,
+    pub w_z: M,
     /// β and the decay's input: `n_v_heads × hidden` each.
-    pub w_b: T,
-    pub w_a: T,
+    pub w_b: M,
+    pub w_a: M,
     /// The depthwise convolution: `conv_dim × conv_kernel`.
     pub conv: T,
     /// Per value head: the decay rate's log, and the bias added to `a`.
@@ -47,28 +55,74 @@ pub struct LinearWeights<T = Vec<f32>> {
     /// The gated RMSNorm's weights (`v_dim`, plain, not offsets from 1).
     pub norm: T,
     /// The output projection: `hidden × value_dim`.
-    pub w_out: T,
+    pub w_out: M,
 }
 
 /// What mixes tokens in one layer.
-pub enum Mixer<T = Vec<f32>> {
-    Attention(AttentionWeights<T>),
-    Linear(LinearWeights<T>),
+#[derive(Clone)]
+pub enum Mixer<T = Vec<f32>, M = T> {
+    Attention(AttentionWeights<T, M>),
+    Linear(LinearWeights<T, M>),
 }
 
 /// One layer: its token mixer, then the SwiGLU feed-forward.
-pub struct LayerWeights<T = Vec<f32>> {
+#[derive(Clone)]
+pub struct LayerWeights<T = Vec<f32>, M = T> {
     pub attn_norm: T,
-    pub mixer: Mixer<T>,
+    pub mixer: Mixer<T, M>,
     /// The norm on the mixer's output before it joins the residual (Gemma).
     pub post_attn_norm: Option<T>,
     pub mlp_norm: T,
-    pub w_gate: T,
-    pub w_up: T,
-    pub w_down: T,
+    pub w_gate: M,
+    pub w_up: M,
+    pub w_down: M,
     /// The norm on the feed-forward's output before it joins the residual
     /// (Gemma).
     pub post_mlp_norm: Option<T>,
+}
+
+impl<T, M> LayerWeights<T, M> {
+    /// The same layer with each weight matrix replaced by `f` of it.
+    pub fn map_matrices<N, E>(
+        self,
+        mut f: impl FnMut(M) -> Result<N, E>,
+    ) -> Result<LayerWeights<T, N>, E> {
+        let mixer = match self.mixer {
+            Mixer::Attention(a) => Mixer::Attention(AttentionWeights {
+                wq: f(a.wq)?,
+                wk: f(a.wk)?,
+                wv: f(a.wv)?,
+                wo: f(a.wo)?,
+                bq: a.bq,
+                bk: a.bk,
+                bv: a.bv,
+                q_norm: a.q_norm,
+                k_norm: a.k_norm,
+                w_out_gate: a.w_out_gate.map(&mut f).transpose()?,
+            }),
+            Mixer::Linear(w) => Mixer::Linear(LinearWeights {
+                w_qkv: f(w.w_qkv)?,
+                w_z: f(w.w_z)?,
+                w_b: f(w.w_b)?,
+                w_a: f(w.w_a)?,
+                conv: w.conv,
+                a_log: w.a_log,
+                dt_bias: w.dt_bias,
+                norm: w.norm,
+                w_out: f(w.w_out)?,
+            }),
+        };
+        Ok(LayerWeights {
+            attn_norm: self.attn_norm,
+            mixer,
+            post_attn_norm: self.post_attn_norm,
+            mlp_norm: self.mlp_norm,
+            w_gate: f(self.w_gate)?,
+            w_up: f(self.w_up)?,
+            w_down: f(self.w_down)?,
+            post_mlp_norm: self.post_mlp_norm,
+        })
+    }
 }
 
 pub struct LlamaWeights<T = Vec<f32>> {
@@ -114,9 +168,23 @@ struct Reader<'a> {
     prefix: &'static str,
     /// RMSNorm weights stored as offsets from 1.
     zero_centered: bool,
+    /// How the checkpoint stores its matrices.
+    quant: CheckpointQuant,
 }
 
 impl Reader<'_> {
+    /// The weight matrix `{name}.weight`, `[out, in]`, as the checkpoint
+    /// stores it.
+    fn matrix(&self, name: &str, shape: [usize; 2]) -> Result<Matrix, ModelError> {
+        load_matrix(
+            self.source,
+            self.registry,
+            &self.quant,
+            &format!("{}{name}", self.prefix),
+            shape,
+        )
+    }
+
     fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, ModelError> {
         tensor(
             self.source,
@@ -156,6 +224,90 @@ fn split_query_gate(
     (q, gate)
 }
 
+/// The prefix a decoder's tensors sit under in `source`.
+fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
+    // A model saved whole has `model.`; one inside a model with another
+    // modality has `model.language_model.` (Qwen3.5, Qwen3-ASR),
+    // `language_model.model.` (Voxtral, its output layer then
+    // `language_model.lm_head`) or `language_model.` (Hima, as
+    // converted); a bare decoder (Qwen3Model, as sentence-transformers
+    // saves Qwen3-Embedding) has none.
+    [
+        "model.",
+        "model.language_model.",
+        "language_model.model.",
+        "text_decoder.model.",
+        "language_model.",
+        "",
+    ]
+    .into_iter()
+    .find(|p| {
+        source
+            .tensor_info(&format!("{p}embed_tokens.weight"))
+            .is_ok()
+    })
+    .unwrap_or(if c.architecture == Architecture::Qwen35 {
+        "model.language_model."
+    } else {
+        "model."
+    })
+}
+
+/// Layer `i`'s weights, by Hugging Face's names.
+fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, ModelError> {
+    let d = c.hidden_size;
+    let ff = c.intermediate_size;
+    let p = format!("layers.{i}");
+    let kind = c
+        .layer_kinds
+        .get(i)
+        .ok_or_else(|| ModelError::Config(format!("no layer {i}")))?;
+    let mixer = match kind {
+        LayerKind::Attention => Mixer::Attention(attention(r, c, &p)?),
+        LayerKind::Linear => Mixer::Linear(linear(r, c, &p)?),
+    };
+    // Gemma's post_attention_layernorm is the norm after attention;
+    // its pre_feedforward_layernorm is the usual one before the MLP.
+    let norm = |n: &str| r.norm(&format!("{p}.{n}.weight"), d);
+    let (post_attn_norm, mlp_norm, post_mlp_norm) = if c.sandwich_norms {
+        (
+            Some(norm("post_attention_layernorm")?),
+            norm("pre_feedforward_layernorm")?,
+            Some(norm("post_feedforward_layernorm")?),
+        )
+    } else {
+        (None, norm("post_attention_layernorm")?, None)
+    };
+    Ok(LayerWeights {
+        attn_norm: norm("input_layernorm")?,
+        mixer,
+        post_attn_norm,
+        mlp_norm,
+        w_gate: r.matrix(&format!("{p}.mlp.gate_proj"), [ff, d])?,
+        w_up: r.matrix(&format!("{p}.mlp.up_proj"), [ff, d])?,
+        w_down: r.matrix(&format!("{p}.mlp.down_proj"), [d, ff])?,
+        post_mlp_norm,
+    })
+}
+
+/// The output layer's own matrix (`None` when tied to the table).
+fn load_lm_head(r: &Reader<'_>, c: &LlamaConfig) -> Result<Option<Vec<f32>>, ModelError> {
+    if c.tie_word_embeddings {
+        return Ok(None);
+    }
+    let name = if r.prefix == "language_model.model." {
+        "language_model.lm_head.weight"
+    } else {
+        "lm_head.weight"
+    };
+    Ok(Some(tensor(
+        r.source,
+        r.registry,
+        name,
+        &[c.vocab_size, c.hidden_size],
+    )?))
+}
+
 impl LlamaWeights {
     /// Reads every tensor the model needs, using Hugging Face's names.
     pub fn load(
@@ -163,103 +315,165 @@ impl LlamaWeights {
         registry: &DequantRegistry,
         c: &LlamaConfig,
     ) -> Result<Self, ModelError> {
-        // A model saved whole has `model.`; one inside a model with another
-        // modality has `model.language_model.` (Qwen3.5, Qwen3-ASR),
-        // `language_model.model.` (Voxtral, its output layer then
-        // `language_model.lm_head`) or `language_model.` (Hima, as
-        // converted); a bare decoder (Qwen3Model, as sentence-transformers
-        // saves Qwen3-Embedding) has none.
-        let prefix = [
-            "model.",
-            "model.language_model.",
-            "language_model.model.",
-            "text_decoder.model.",
-            "language_model.",
-            "",
-        ]
-        .into_iter()
-        .find(|p| {
-            source
-                .tensor_info(&format!("{p}embed_tokens.weight"))
-                .is_ok()
-        })
-        .unwrap_or(if c.architecture == Architecture::Qwen35 {
-            "model.language_model."
-        } else {
-            "model."
-        });
         let r = Reader {
             source,
             registry,
-            prefix,
+            prefix: decoder_prefix(source, c),
             zero_centered: c.zero_centered_norms,
+            quant: c.quant.clone(),
         };
-        let (d, ff) = (c.hidden_size, c.intermediate_size);
-        let mut layers = Vec::with_capacity(c.n_layers);
-        for (i, kind) in c.layer_kinds.iter().enumerate() {
-            let p = format!("layers.{i}");
-            let mixer = match kind {
-                LayerKind::Attention => Mixer::Attention(attention(&r, c, &p)?),
-                LayerKind::Linear => Mixer::Linear(linear(&r, c, &p)?),
-            };
-            // Gemma's post_attention_layernorm is the norm after attention;
-            // its pre_feedforward_layernorm is the usual one before the MLP.
-            let norm = |n: &str| r.norm(&format!("{p}.{n}.weight"), d);
-            let (post_attn_norm, mlp_norm, post_mlp_norm) = if c.sandwich_norms {
-                (
-                    Some(norm("post_attention_layernorm")?),
-                    norm("pre_feedforward_layernorm")?,
-                    Some(norm("post_feedforward_layernorm")?),
-                )
-            } else {
-                (None, norm("post_attention_layernorm")?, None)
-            };
-            layers.push(LayerWeights {
-                attn_norm: norm("input_layernorm")?,
-                mixer,
-                post_attn_norm,
-                mlp_norm,
-                w_gate: r.get(&format!("{p}.mlp.gate_proj.weight"), &[ff, d])?,
-                w_up: r.get(&format!("{p}.mlp.up_proj.weight"), &[ff, d])?,
-                w_down: r.get(&format!("{p}.mlp.down_proj.weight"), &[d, ff])?,
-                post_mlp_norm,
-            });
-        }
-        let lm_head = if c.tie_word_embeddings {
-            None
-        } else {
-            let name = if prefix == "language_model.model." {
-                "language_model.lm_head.weight"
-            } else {
-                "lm_head.weight"
-            };
-            Some(tensor(source, registry, name, &[c.vocab_size, d])?)
-        };
+        let d = c.hidden_size;
+        let layers = (0..c.layer_kinds.len())
+            .map(|i| load_layer(&r, c, i)?.map_matrices(|m| Ok(m.into_dense())))
+            .collect::<Result<Vec<_>, ModelError>>()?;
         Ok(Self {
             embed: r.get("embed_tokens.weight", &[c.vocab_size, d])?,
             layers,
             final_norm: r.norm("norm.weight", d)?,
-            lm_head,
+            lm_head: load_lm_head(&r, c)?,
         })
     }
 }
 
-fn attention(r: &Reader<'_>, c: &LlamaConfig, p: &str) -> Result<AttentionWeights, ModelError> {
+/// A value either borrowed from weights in memory or read just now.
+pub enum Held<'a, T: ?Sized + ToOwned> {
+    Borrowed(&'a T),
+    Read(<T as ToOwned>::Owned),
+}
+
+impl<T: ?Sized + ToOwned> std::ops::Deref for Held<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Held::Borrowed(t) => t,
+            Held::Read(t) => std::borrow::Borrow::borrow(t),
+        }
+    }
+}
+
+/// Where a model's constructor reads its weights from while it uploads
+/// them: all in memory (`LlamaWeights`), or a file read a layer at a time
+/// (`LazyLlamaWeights`), so a model bigger in f32 than the host's memory
+/// (an 8B model is 33 GB) still loads, one layer in memory at a time.
+pub trait LlamaWeightSet {
+    fn layer_count(&self) -> usize;
+    fn layer(&self, i: usize) -> Result<LoadedLayer, ModelError>;
+    fn embed(&self) -> Result<Held<'_, [f32]>, ModelError>;
+    fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError>;
+    /// The output layer's own matrix, `None` when tied to the table.
+    fn lm_head(&self) -> Result<Option<Held<'_, [f32]>>, ModelError>;
+    /// Every weight value, all tensors together: the model's size in values.
+    fn values(&self) -> usize;
+}
+
+impl LlamaWeightSet for LlamaWeights {
+    fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+    fn layer(&self, i: usize) -> Result<LoadedLayer, ModelError> {
+        let l = self
+            .layers
+            .get(i)
+            .ok_or_else(|| ModelError::Config(format!("no layer {i}")))?;
+        l.clone().map_matrices(|m| Ok(Matrix::Dense(m)))
+    }
+    fn embed(&self) -> Result<Held<'_, [f32]>, ModelError> {
+        Ok(Held::Borrowed(&self.embed))
+    }
+    fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError> {
+        Ok(Held::Borrowed(&self.final_norm))
+    }
+    fn lm_head(&self) -> Result<Option<Held<'_, [f32]>>, ModelError> {
+        Ok(self.lm_head.as_deref().map(Held::Borrowed))
+    }
+    fn values(&self) -> usize {
+        LlamaWeights::values(self)
+    }
+}
+
+/// A decoder's weights read from `source` only when the constructor asks
+/// for them.
+pub struct LazyLlamaWeights<'a> {
+    reader: Reader<'a>,
+    config: LlamaConfig,
+}
+
+impl<'a> LazyLlamaWeights<'a> {
+    pub fn new(
+        source: &'a dyn WeightSource,
+        registry: &'a DequantRegistry,
+        c: &LlamaConfig,
+    ) -> Self {
+        Self {
+            reader: Reader {
+                source,
+                registry,
+                prefix: decoder_prefix(source, c),
+                zero_centered: c.zero_centered_norms,
+                quant: c.quant.clone(),
+            },
+            config: c.clone(),
+        }
+    }
+}
+
+impl LlamaWeightSet for LazyLlamaWeights<'_> {
+    fn layer_count(&self) -> usize {
+        self.config.layer_kinds.len()
+    }
+    fn layer(&self, i: usize) -> Result<LoadedLayer, ModelError> {
+        load_layer(&self.reader, &self.config, i)
+    }
+    fn embed(&self) -> Result<Held<'_, [f32]>, ModelError> {
+        let c = &self.config;
+        Ok(Held::Read(self.reader.get(
+            "embed_tokens.weight",
+            &[c.vocab_size, c.hidden_size],
+        )?))
+    }
+    fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError> {
+        Ok(Held::Read(
+            self.reader.norm("norm.weight", self.config.hidden_size)?,
+        ))
+    }
+    fn lm_head(&self) -> Result<Option<Held<'_, [f32]>>, ModelError> {
+        Ok(load_lm_head(&self.reader, &self.config)?.map(Held::Read))
+    }
+    fn values(&self) -> usize {
+        // The decoder's tensors and its own output layer (a vision tower or
+        // audio encoder in the same file is not counted).
+        let prefix = self.reader.prefix;
+        self.reader
+            .source
+            .tensors()
+            .iter()
+            .filter(|t| t.name.starts_with(prefix) || t.name.ends_with("lm_head.weight"))
+            .map(|t| t.n_values())
+            .sum()
+    }
+}
+
+fn attention(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+    p: &str,
+) -> Result<AttentionWeights<Vec<f32>, Matrix>, ModelError> {
     let (d, q, kv, hd) = (c.hidden_size, c.q_dim(), c.kv_dim(), c.head_dim);
     let name = |t: &str| format!("{p}.self_attn.{t}");
     let (wq, w_out_gate) = if c.attn_output_gate {
-        let both = r.get(&name("q_proj.weight"), &[2 * q, d])?;
+        // Split by rows: a quantized q_proj is dequantized first.
+        let both = r.matrix(&name("q_proj"), [2 * q, d])?.into_dense();
         let (wq, gate) = split_query_gate(&both, c.n_heads, hd, d);
-        (wq, Some(gate))
+        (Matrix::Dense(wq), Some(Matrix::Dense(gate)))
     } else {
-        (r.get(&name("q_proj.weight"), &[q, d])?, None)
+        (r.matrix(&name("q_proj"), [q, d])?, None)
     };
     let bias = c.attention_bias;
     Ok(AttentionWeights {
         wq,
-        wk: r.get(&name("k_proj.weight"), &[kv, d])?,
-        wv: r.get(&name("v_proj.weight"), &[kv, d])?,
-        wo: r.get(&name("o_proj.weight"), &[d, q])?,
+        wk: r.matrix(&name("k_proj"), [kv, d])?,
+        wv: r.matrix(&name("v_proj"), [kv, d])?,
+        wo: r.matrix(&name("o_proj"), [d, q])?,
         bq: optional(bias, || r.get(&name("q_proj.bias"), &[q]))?,
         bk: optional(bias, || r.get(&name("k_proj.bias"), &[kv]))?,
         bv: optional(bias, || r.get(&name("v_proj.bias"), &[kv]))?,
@@ -269,7 +483,11 @@ fn attention(r: &Reader<'_>, c: &LlamaConfig, p: &str) -> Result<AttentionWeight
     })
 }
 
-fn linear(r: &Reader<'_>, c: &LlamaConfig, p: &str) -> Result<LinearWeights, ModelError> {
+fn linear(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+    p: &str,
+) -> Result<LinearWeights<Vec<f32>, Matrix>, ModelError> {
     let net = c
         .delta_net
         .ok_or_else(|| ModelError::Config("a linear layer without its shape".to_string()))?;
@@ -277,15 +495,15 @@ fn linear(r: &Reader<'_>, c: &LlamaConfig, p: &str) -> Result<LinearWeights, Mod
     let (conv, value, nv) = (net.conv_dim(), net.value_dim(), net.n_v_heads);
     let name = |t: &str| format!("{p}.linear_attn.{t}");
     Ok(LinearWeights {
-        w_qkv: r.get(&name("in_proj_qkv.weight"), &[conv, d])?,
-        w_z: r.get(&name("in_proj_z.weight"), &[value, d])?,
-        w_b: r.get(&name("in_proj_b.weight"), &[nv, d])?,
-        w_a: r.get(&name("in_proj_a.weight"), &[nv, d])?,
+        w_qkv: r.matrix(&name("in_proj_qkv"), [conv, d])?,
+        w_z: r.matrix(&name("in_proj_z"), [value, d])?,
+        w_b: r.matrix(&name("in_proj_b"), [nv, d])?,
+        w_a: r.matrix(&name("in_proj_a"), [nv, d])?,
         conv: r.get(&name("conv1d.weight"), &[conv, 1, net.conv_kernel])?,
         a_log: r.get(&name("A_log"), &[nv])?,
         dt_bias: r.get(&name("dt_bias"), &[nv])?,
         norm: r.get(&name("norm.weight"), &[net.v_dim])?,
-        w_out: r.get(&name("out_proj.weight"), &[d, value])?,
+        w_out: r.matrix(&name("out_proj"), [d, value])?,
     })
 }
 
