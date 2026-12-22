@@ -379,3 +379,52 @@ fn tiny_qwen3_asr_on_the_gpu_matches_transformers() {
         assert_eq!(out[id], want, "{key}");
     }
 }
+
+/// The tiny Parakeet (make_parakeet_fixtures.py) on the GPU against
+/// transformers: f32 to the CPU's tolerance, f16 weights to the same CTC
+/// pieces; both clips alone and together.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn fastconformer_matches_transformers_on_the_gpu() {
+    use attunellm_model::{FastConformer, FastConformerConfig, FastConformerWeights};
+    let dir = fixture("tiny_parakeet");
+    let c =
+        FastConformerConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+            .unwrap();
+    let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+    let w = FastConformerWeights::load(&file, &DequantRegistry::with_defaults(), &c).unwrap();
+    let reference = WeightFile::open(fixture("tiny_parakeet_ref.safetensors")).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("tiny_parakeet_ref.json")).unwrap())
+            .unwrap();
+    // Features, real frames, logits and pieces of each clip.
+    type Clip = (Vec<f32>, usize, Vec<f32>, Vec<u32>);
+    let clips: Vec<Clip> = ["a", "b"]
+        .iter()
+        .map(|k| {
+            (
+                tensor(&reference, &format!("features_{k}")),
+                json[k]["real"].as_u64().unwrap() as usize,
+                tensor(&reference, &format!("logits_{k}")),
+                serde_json::from_value(json[k]["ids"].clone()).unwrap(),
+            )
+        })
+        .collect();
+    let batch: Vec<(&[f32], usize)> = clips.iter().map(|c| (c.0.as_slice(), c.1)).collect();
+    let want_logits = [clips[0].2.clone(), clips[1].2.clone()].concat();
+    let want_ids: Vec<Vec<u32>> = clips.iter().map(|c| c.3.clone()).collect();
+    for dtype in [Dtype::F32, Dtype::F16] {
+        let mut m =
+            FastConformer::new(gpu(), c.clone(), &w, Precision::all(dtype), 300, 64).unwrap();
+        let logits = m.logits(&batch).unwrap();
+        let diff = largest_difference(&logits, &want_logits);
+        println!("{}: logits within {diff:.2e}", dtype.name());
+        if dtype == Dtype::F32 {
+            assert!(diff < 1e-3, "{diff}");
+        }
+        assert_eq!(m.transcribe(&batch).unwrap(), want_ids, "{}", dtype.name());
+        for (k, clip) in batch.iter().enumerate() {
+            assert_eq!(m.transcribe(&[*clip]).unwrap()[0], want_ids[k]);
+        }
+    }
+}
