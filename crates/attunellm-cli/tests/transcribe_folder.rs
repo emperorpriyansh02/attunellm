@@ -382,7 +382,18 @@ fn a_parakeet_folder_transcribes_a_file_as_transformers_does() {
 /// transformers' generate writes for speech.wav, as text.
 #[test]
 fn a_parakeet_tdt_folder_transcribes_a_file_as_transformers_does() {
-    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_parakeet_tdt"]);
+    tdt_folder("tiny_parakeet_tdt", "tdt");
+}
+
+/// A folder laid out as parakeet-tdt-0.6b-v3: no biases, no input scale, and
+/// the feature settings only in processor_config.json.
+#[test]
+fn a_v3_style_tdt_folder_transcribes_a_file_as_transformers_does() {
+    tdt_folder("tiny_parakeet_tdt_nobias", "tdt_nobias");
+}
+
+fn tdt_folder(folder: &str, kind: &str) {
+    let dir = crate_dir(&["attunellm-model", "tests", "fixtures", folder]);
     assert!(is_speech_model(&dir));
     let reference: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(crate_dir(&[
@@ -394,7 +405,7 @@ fn a_parakeet_tdt_folder_transcribes_a_file_as_transformers_does() {
         .unwrap(),
     )
     .unwrap();
-    let ids: Vec<u32> = serde_json::from_value(reference["tdt"]["a"]["pieces"].clone()).unwrap();
+    let ids: Vec<u32> = serde_json::from_value(reference[kind]["a"]["pieces"].clone()).unwrap();
     let want = ids
         .iter()
         .map(|i| format!("p{i}"))

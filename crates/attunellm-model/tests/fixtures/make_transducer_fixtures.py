@@ -50,10 +50,12 @@ vocab = {f"p{i}": i for i in range(V - 1)}
 vocab["<blank>"] = V - 1
 
 
-def build(kind, seed, decoder_std):
+def build(kind, seed, decoder_std, variant=None, encoder=None, blank=None):
+    """A tiny transducer; `variant`, `encoder` and `blank` for a variant (the no-bias
+    TDT is laid out as parakeet-tdt-0.6b-v3: processor_config.json only)."""
     torch.manual_seed(seed)
     common = dict(vocab_size=V, blank_token_id=V - 1, pad_token_id=V - 1, decoder_hidden_size=32,
-                  num_decoder_layers=2, encoder_config=enc.to_dict(), max_symbols_per_step=3)
+                  num_decoder_layers=2, encoder_config=(encoder or enc).to_dict(), max_symbols_per_step=3)
     model = (ParakeetForTDT(ParakeetTDTConfig(**common)) if kind == "tdt"
              else ParakeetForRNNT(ParakeetRNNTConfig(**common)))
     for name, p in model.named_parameters():
@@ -78,17 +80,21 @@ def build(kind, seed, decoder_std):
     # only): lift the pieces' biases so the two agree here.
     # Biases set so that the tiny models write some pieces, skip some
     # frames and stay below the step limit.
-    model.joint.head.bias[V - 1] += BLANK[kind]
+    model.joint.head.bias[V - 1] += BLANK[kind] if blank is None else blank
     if kind == "tdt":
         model.joint.head.bias[V:] = torch.tensor([-4.0, -2.0, -2.5, -3.0, -3.5])
     model = model.float().eval()
     model.config._attn_implementation = "eager"
     model.generation_config.decoder_start_token_id = V - 1
-    folder = os.path.join(HERE, f"tiny_parakeet_{kind}")
+    folder = os.path.join(HERE, f"tiny_parakeet_{variant or kind}")
     if os.path.exists(folder):
         shutil.rmtree(folder)
     model.save_pretrained(folder)
-    fe.save_pretrained(folder)
+    if variant is None:
+        fe.save_pretrained(folder)
+    else:
+        json.dump({"feature_extractor": fe.to_dict(), "processor_class": "ParakeetProcessor"},
+                  open(os.path.join(folder, "processor_config.json"), "w"), indent=1)
     tok = Tokenizer(models.WordLevel(vocab, unk_token="<blank>"))
     tok.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     tok.save(os.path.join(folder, "tokenizer.json"))
@@ -135,8 +141,11 @@ def nemo_greedy(model, f, max_symbols):
 
 meta["tdt"] = build("tdt", 11, 0.3)
 meta["rnnt"] = build("rnnt", 12, 0.3)
+nobias = ParakeetEncoderConfig(**{**enc.to_dict(), "attention_bias": False, "convolution_bias": False,
+                                  "scale_input": False})
+meta["tdt_nobias"] = build("tdt", 13, 0.3, variant="tdt_nobias", encoder=nobias, blank=-1.0)
 json.dump(meta, open(os.path.join(HERE, "tiny_transducer_ref.json"), "w"), indent=1)
-for kind in ("tdt", "rnnt"):
+for kind in ("tdt", "rnnt", "tdt_nobias"):
     for k in "ab":
         r = meta[kind][k]
         print(kind, k, "steps", len(r["sequence"]) - 1, "pieces", len(r["pieces"]), r["pieces"][:10],

@@ -108,3 +108,10 @@ fn tdt_writes_what_transformers_writes() {
 fn rnnt_writes_what_transformers_writes() {
     check("rnnt");
 }
+
+/// Without biases on the attention, feed-forward and convolution layers, and
+/// without scaling the input (as parakeet-tdt-0.6b-v3).
+#[test]
+fn tdt_without_biases_writes_what_transformers_writes() {
+    check("tdt_nobias");
+}
