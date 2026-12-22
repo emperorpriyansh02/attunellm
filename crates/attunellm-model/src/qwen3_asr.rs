@@ -13,12 +13,12 @@
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, Conv2d, DeviceBuffer,
-    GenerateError, Media, Precision, SeqChunk, WeightSource, load_f32,
+    GenerateError, Media, PagedAttention, Precision, SeqChunk, WeightSource, load_f32,
 };
 use attunellm_quant::DequantRegistry;
 use serde_json::Value;
 
-use crate::audio_encoder::{EncoderLayer, LayerBuffers, upload_layer};
+use crate::audio_encoder::{EncoderLayer, LayerBuffers, PAGE, upload_layer};
 use crate::cache::KvLayout;
 use crate::config::LlamaConfig;
 use crate::error::ModelError;
@@ -523,7 +523,16 @@ impl<B: Backend> Qwen3Asr<B> {
             c3: b.alloc(g * out_positions(2) * ch)?,
             piece: b.alloc(g * per_chunk * d)?,
             conv_rows: b.alloc(max_rows * d)?,
-            layers: LayerBuffers::new(b, max_rows, windows, window, d, c.heads, c.ffn)?,
+            layers: LayerBuffers::new(
+                b,
+                max_rows,
+                windows,
+                window,
+                d,
+                c.heads,
+                c.ffn,
+                precision.kv_cache,
+            )?,
             valid: b.alloc_indices(max_rows)?,
             mid: b.alloc(max_rows * projector.hidden())?,
             pre: if projector.ln.is_some() {
@@ -535,14 +544,44 @@ impl<B: Backend> Qwen3Asr<B> {
             joined: None,
             at: b.alloc_indices(max_rows + max_media)?,
         };
-        let llm = Llama::with_precision(backend, config.text.clone(), decoder, layout, precision)?;
+        let mut llm =
+            Llama::with_precision(backend, config.text.clone(), decoder, layout, precision)?;
+        // Untuned, each kind of step takes the kernel built for it: the
+        // decoder's, and the tower's prefill kernel for its windows.
+        let kernels = llm.backend().attention_kernels();
+        let text = &config.text;
+        let decoder_plan = AttentionPlan::default_for(
+            &kernels,
+            &PagedAttention {
+                n_heads: text.n_heads,
+                n_kv_heads: text.n_kv_heads,
+                head_dim: text.head_dim,
+                page_size: layout.page_size,
+                max_pages: layout.max_context.div_ceil(layout.page_size),
+                kernel: AttentionKernel::Reference,
+                kv_dtype: precision.kv_cache,
+            },
+        );
+        let tower_plan = AttentionPlan::default_for(
+            &kernels,
+            &PagedAttention {
+                n_heads: c.heads,
+                n_kv_heads: c.heads,
+                head_dim: c.d_model / c.heads,
+                page_size: PAGE,
+                max_pages: window.div_ceil(PAGE),
+                kernel: AttentionKernel::Reference,
+                kv_dtype: precision.kv_cache,
+            },
+        );
+        llm.set_attention_plan(decoder_plan);
         Ok(Self {
             llm,
             tower: tower_device,
             s,
             max_media,
             max_chunks,
-            plan: AttentionKernel::Tiled,
+            plan: tower_plan.prefill,
             host: Host::default(),
             config,
         })

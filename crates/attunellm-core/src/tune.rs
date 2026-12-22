@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use crate::backend::AttentionKernel;
+use crate::backend::{AttentionKernel, PagedAttention};
 use crate::batch::{BatchLanguageModel, SeqChunk};
 use crate::generate::GenerateError;
 use crate::kv::{PagePool, SeqPages};
@@ -37,6 +37,33 @@ impl AttentionPlan {
             decode: kernel,
             decode_one: kernel,
             prefill: kernel,
+        }
+    }
+
+    /// A plan made without measuring, for a model that is not tuned: for
+    /// each kind of step the first kernel, in the order of what it is built
+    /// for, that the backend offers (`kernels`) and that runs `shape`;
+    /// otherwise the reference. Prefill: tensor-prefill, tiled. Many
+    /// decoding sequences: tensor-decode, batch-decode, flash-decode. A few:
+    /// flash-decode, tensor-decode.
+    pub fn default_for(kernels: &[AttentionKernel], shape: &PagedAttention) -> Self {
+        let pick = |order: &[AttentionKernel]| {
+            order
+                .iter()
+                .copied()
+                .find(|&kernel| {
+                    kernels.contains(&kernel) && PagedAttention { kernel, ..*shape }.supported()
+                })
+                .unwrap_or(AttentionKernel::Reference)
+        };
+        Self {
+            prefill: pick(&[AttentionKernel::TensorPrefill, AttentionKernel::Tiled]),
+            decode: pick(&[
+                AttentionKernel::TensorDecode,
+                AttentionKernel::BatchDecode,
+                AttentionKernel::FlashDecode,
+            ]),
+            decode_one: pick(&[AttentionKernel::FlashDecode, AttentionKernel::TensorDecode]),
         }
     }
 
@@ -408,6 +435,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::half::Dtype;
 
     /// A model whose logits depend on the kernel only for `Grouped` (wrong),
     /// and whose steps take a fixed time per kernel and kind of step.
@@ -450,6 +478,8 @@ mod tests {
                 (AttentionKernel::FlashDecode, _) => 7,
                 (AttentionKernel::BatchDecode, _) => 9,
                 (AttentionKernel::TensorDecode, _) => 10,
+                (AttentionKernel::TensorPrefill, true) => 11,
+                (AttentionKernel::TensorPrefill, false) => 3,
             };
             std::thread::sleep(Duration::from_millis(ms));
             kernel
@@ -531,6 +561,44 @@ mod tests {
                 .iter()
                 .filter(|r| r.passed())
                 .all(|r| r.decode_ms.is_some() && r.decode_one_ms.is_some())
+        );
+    }
+
+    #[test]
+    fn an_untuned_plan_takes_what_each_kernel_is_built_for() {
+        let shape = |head_dim, kv_dtype| PagedAttention {
+            n_heads: 20,
+            n_kv_heads: 20,
+            head_dim,
+            page_size: 16,
+            max_pages: 94,
+            kernel: AttentionKernel::Reference,
+            kv_dtype,
+        };
+        let all = AttentionKernel::ALL;
+        let half = AttentionPlan::default_for(&all, &shape(64, Dtype::F16));
+        assert_eq!(
+            half,
+            AttentionPlan {
+                decode: AttentionKernel::TensorDecode,
+                decode_one: AttentionKernel::FlashDecode,
+                prefill: AttentionKernel::TensorPrefill,
+            }
+        );
+        // The tensor-core kernels read f16 caches only.
+        let full = AttentionPlan::default_for(&all, &shape(64, Dtype::F32));
+        assert_eq!(
+            (full.decode, full.prefill),
+            (AttentionKernel::BatchDecode, AttentionKernel::Tiled)
+        );
+        // A backend with the reference only (the CPU) keeps it.
+        let cpu = AttentionPlan::default_for(&[AttentionKernel::Reference], &shape(64, Dtype::F16));
+        assert_eq!(cpu, AttentionPlan::only(AttentionKernel::Reference));
+        // A head of 256 is too wide for the tiled and tensor kernels.
+        let wide = AttentionPlan::default_for(&all, &shape(256, Dtype::F16));
+        assert_eq!(
+            (wide.prefill, wide.decode),
+            (AttentionKernel::Reference, AttentionKernel::BatchDecode)
         );
     }
 

@@ -1109,6 +1109,7 @@ impl Backend for CudaBackend {
             AttentionKernel::FlashDecode => 4,
             AttentionKernel::BatchDecode => 5,
             AttentionKernel::TensorDecode => 6,
+            AttentionKernel::TensorPrefill => 7,
         };
         let splits = match p.kernel {
             // As many splits per row as the scratch holds for these rows (at

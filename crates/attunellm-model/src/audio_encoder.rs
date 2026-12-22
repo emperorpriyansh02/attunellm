@@ -133,7 +133,10 @@ pub(crate) struct LayerBuffers<B: Backend> {
 
 impl<B: Backend> LayerBuffers<B> {
     /// Buffers for `rows` rows of `d` values in at most `windows` windows of
-    /// at most `max_window` rows, `heads` heads, a feed-forward of `ffn`.
+    /// at most `max_window` rows, `heads` heads, a feed-forward of `ffn`;
+    /// the keys and values stored as `kv_dtype` (f16 runs the
+    /// tensor-prefill kernel).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         b: &B,
         rows: usize,
@@ -142,6 +145,7 @@ impl<B: Backend> LayerBuffers<B> {
         d: usize,
         heads: usize,
         ffn: usize,
+        kv_dtype: Dtype,
     ) -> Result<Self, ModelError> {
         let max_pages = max_window.div_ceil(PAGE).max(1);
         let pages = rows.div_ceil(PAGE) + windows + 1;
@@ -152,7 +156,7 @@ impl<B: Backend> LayerBuffers<B> {
             page_size: PAGE,
             max_pages,
             kernel: AttentionKernel::Tiled,
-            kv_dtype: Dtype::F32,
+            kv_dtype,
         };
         Ok(Self {
             h: b.alloc(rows * d)?,
@@ -163,8 +167,8 @@ impl<B: Backend> LayerBuffers<B> {
             proj: b.alloc(rows * d)?,
             up: b.alloc(rows * ffn)?,
             scores: b.alloc(scratch(heads, d / heads, PAGE, max_pages, rows))?,
-            k_cache: b.alloc(pages * PAGE * d)?,
-            v_cache: b.alloc(pages * PAGE * d)?,
+            k_cache: b.alloc_as(pages * PAGE * d, kv_dtype)?,
+            v_cache: b.alloc_as(pages * PAGE * d, kv_dtype)?,
             zeros: b.alloc_indices(rows)?,
             slots: b.alloc_indices(rows)?,
             table: b.alloc_indices(rows * max_pages)?,
@@ -269,7 +273,7 @@ impl<B: Backend> LayerBuffers<B> {
                 &mut self.q,
                 &mut self.k_cache,
                 &mut self.v_cache,
-                Dtype::F32,
+                self.shape.kv_dtype,
             )?;
             b.paged_attention(
                 &self.q,

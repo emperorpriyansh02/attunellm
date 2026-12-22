@@ -144,10 +144,16 @@ pub enum AttentionKernel {
     /// the softmax in registers (flash-attention 2's layout). f16 caches,
     /// head sizes 64 and 128.
     TensorDecode,
+    /// Flash-attention 2 on tensor cores for prompt chunks and encoder
+    /// windows: one block per query head and tile of up to
+    /// `TENSOR_PREFILL_ROWS` rows, 16 rows a warp; keys and values go
+    /// through shared memory 64 at a time, the scores and the softmax stay
+    /// in registers. f16 caches, head sizes 64 and 128.
+    TensorPrefill,
 }
 
 impl AttentionKernel {
-    pub const ALL: [AttentionKernel; 7] = [
+    pub const ALL: [AttentionKernel; 8] = [
         AttentionKernel::Reference,
         AttentionKernel::Grouped,
         AttentionKernel::SplitKv,
@@ -155,6 +161,7 @@ impl AttentionKernel {
         AttentionKernel::FlashDecode,
         AttentionKernel::BatchDecode,
         AttentionKernel::TensorDecode,
+        AttentionKernel::TensorPrefill,
     ];
 
     pub fn name(self) -> &'static str {
@@ -166,6 +173,7 @@ impl AttentionKernel {
             AttentionKernel::FlashDecode => "flash-decode",
             AttentionKernel::BatchDecode => "batch-decode",
             AttentionKernel::TensorDecode => "tensor-decode",
+            AttentionKernel::TensorPrefill => "tensor-prefill",
         }
     }
 
@@ -195,8 +203,11 @@ pub const FLASH_MAX_GROUP: usize = 8;
 /// The largest head size the flash-decode kernel holds: 8 values a lane.
 pub const FLASH_MAX_HEAD_DIM: usize = 256;
 
-/// The head sizes the tensor-decode kernel is built for.
+/// The head sizes the tensor-decode and tensor-prefill kernels are built for.
 pub const TENSOR_HEAD_DIMS: [usize; 2] = [64, 128];
+
+/// Rows per tile of the tensor-prefill kernel: 16 for each of its 4 warps.
+pub const TENSOR_PREFILL_ROWS: usize = 64;
 
 /// The most query values (rows × query heads × head_dim) one block of the
 /// grouped, split-KV and tiled kernels holds in shared memory: 16 KB.
@@ -255,9 +266,13 @@ impl PagedAttention {
             .clamp(1, FLASH_MAX_SPLITS)
     }
 
-    /// Rows per tile in the tiled kernel: as many as fit in `QUERY_TILE`,
-    /// between 1 and 16.
+    /// Rows per tile: `TENSOR_PREFILL_ROWS` for the tensor-prefill kernel;
+    /// for the tiled kernel (and the others, which take no tiles) as many as
+    /// fit in `QUERY_TILE`, between 1 and 16.
     pub fn tile_rows(&self) -> usize {
+        if self.kernel == AttentionKernel::TensorPrefill {
+            return TENSOR_PREFILL_ROWS;
+        }
         let queries = (QUERY_TILE / self.head_dim.max(1)).min(TILED_MAX_QUERIES);
         (queries / self.group().max(1)).clamp(1, 16)
     }
@@ -286,6 +301,9 @@ impl PagedAttention {
                     && TENSOR_HEAD_DIMS.contains(&self.head_dim)
                     && self.group() <= FLASH_MAX_GROUP
             }
+            AttentionKernel::TensorPrefill => {
+                self.kv_dtype == Dtype::F16 && TENSOR_HEAD_DIMS.contains(&self.head_dim)
+            }
         }
     }
 
@@ -302,7 +320,7 @@ impl PagedAttention {
                 .n_heads
                 .checked_mul(self.splits())?
                 .checked_mul(self.head_dim + 2)?,
-            AttentionKernel::Tiled => 0,
+            AttentionKernel::Tiled | AttentionKernel::TensorPrefill => 0,
             AttentionKernel::FlashDecode
             | AttentionKernel::BatchDecode
             | AttentionKernel::TensorDecode => {
@@ -1001,8 +1019,9 @@ pub trait Backend {
 
     /// Attention for every row in use (one per entry of `seq_lens`), each
     /// over its own pages up to its own length, with `p.kernel`. `scores` is
-    /// scratch of `p.scratch(rows)` values. `tiles` is used by the tiled
-    /// kernel only: (first row, rows) pairs from `attention_tiles`.
+    /// scratch of `p.scratch(rows)` values. `tiles` is used by the tiled and
+    /// tensor-prefill kernels only: (first row, rows) pairs from
+    /// `attention_tiles`, of at most `p.tile_rows()` rows.
     #[allow(clippy::too_many_arguments)]
     fn paged_attention(
         &self,
@@ -1486,8 +1505,10 @@ pub fn check_paged_attention(
     if !p.supported() {
         return fail(format!("the {} kernel cannot run {p:?}", kernel.name()));
     }
-    if kernel == AttentionKernel::Tiled
-        && (tiles_count == 0 || !tiles_count.is_multiple_of(2) || tiles_limit as usize > batch + 1)
+    if matches!(
+        kernel,
+        AttentionKernel::Tiled | AttentionKernel::TensorPrefill
+    ) && (tiles_count == 0 || !tiles_count.is_multiple_of(2) || tiles_limit as usize > batch + 1)
     {
         return fail(format!(
             "{tiles_count} tile values below {tiles_limit} are not (first row, rows) pairs of {batch} rows"
@@ -1759,6 +1780,57 @@ mod tests {
         assert!(!check(&tiled, 0, 0, 0)); // no tiles
         assert!(!check(&tiled, 3, 3, 0)); // not pairs
         assert!(!check(&tiled, 2, 4, 0)); // past the rows
+        // Tensor-prefill: the same tiles, of up to 64 rows, on an f16 cache.
+        let tensor = PagedAttention {
+            kv_dtype: Dtype::F16,
+            head_dim: 64,
+            ..with(AttentionKernel::TensorPrefill)
+        };
+        assert_eq!((tensor.tile_rows(), tensor.scratch(1000)), (64, Some(0)));
+        let fits = |p: &PagedAttention, tiles, tiles_limit| {
+            let cache = 5 * 4 * 2 * 64;
+            check_paged_attention(
+                2 * 4 * 64,
+                cache,
+                cache,
+                p,
+                6,
+                5,
+                2,
+                13,
+                tiles,
+                tiles_limit,
+                0,
+                2 * 4 * 64,
+            )
+            .is_ok()
+        };
+        assert!(fits(&tensor, 2, 3));
+        assert!(!fits(&tensor, 0, 0)); // no tiles
+        assert!(!fits(&tensor, 2, 4)); // past the rows
+    }
+
+    #[test]
+    fn tensor_prefill_runs_half_caches_with_heads_of_64_or_128() {
+        let p = |head_dim, kv_dtype| PagedAttention {
+            n_heads: 16,
+            n_kv_heads: 4,
+            head_dim,
+            page_size: 16,
+            max_pages: 94,
+            kernel: AttentionKernel::TensorPrefill,
+            kv_dtype,
+        };
+        assert!(p(64, Dtype::F16).supported() && p(128, Dtype::F16).supported());
+        assert!(!p(64, Dtype::F32).supported()); // tensor cores read halves
+        assert!(!p(96, Dtype::F16).supported() && !p(256, Dtype::F16).supported());
+        // Any group: a block runs one query head.
+        let mha = PagedAttention {
+            n_kv_heads: 16,
+            ..p(64, Dtype::F16)
+        };
+        assert!(mha.supported());
+        assert_eq!(mha.tile_rows(), TENSOR_PREFILL_ROWS);
     }
 
     #[test]
