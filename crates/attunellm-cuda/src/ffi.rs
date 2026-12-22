@@ -204,6 +204,13 @@ unsafe extern "C" {
         out_cols: i32,
         out: *mut f32,
     ) -> i32;
+    pub fn atl_lstm_cell(
+        gates: *const f32,
+        rows: i32,
+        hidden: i32,
+        c: *mut f32,
+        h: *mut f32,
+    ) -> i32;
     pub fn atl_rel_pos_attention(
         qkv: *const f32,
         p: *const f32,

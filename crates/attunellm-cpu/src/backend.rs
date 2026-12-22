@@ -7,7 +7,7 @@
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_bounds, check_conv1d, check_copy, check_delta_rule,
     check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm, check_gather,
-    check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_matmul,
+    check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_lstm_cell, check_matmul,
     check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
     check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
 };
@@ -452,6 +452,24 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         check_depthwise_conv2d(x.len(), w.len(), bias.len(), conv, batch, out.len())?;
         conformer::depthwise_conv2d(x, w, bias, conv, batch, out);
+        Ok(())
+    }
+
+    fn lstm_cell(
+        &self,
+        gates: &Vec<f32>,
+        rows: usize,
+        hidden: usize,
+        c: &mut Vec<f32>,
+        h: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_lstm_cell(gates.len(), c.len(), h.len(), rows, hidden)?;
+        conformer::lstm_cell(
+            &gates[..rows * 4 * hidden],
+            hidden,
+            &mut c[..rows * hidden],
+            &mut h[..rows * hidden],
+        );
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use std::ffi::{CStr, c_char};
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_bounds, check_conv1d, check_copy, check_delta_rule,
     check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm, check_gather,
-    check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_matmul,
+    check_im2col, check_im2col_2d, check_indices, check_layer_norm, check_lstm_cell, check_matmul,
     check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
     check_scatter, check_sigmoid_mul, check_swiglu, check_write_kv,
 };
@@ -894,6 +894,27 @@ impl Backend for CudaBackend {
                 })
             },
         )
+    }
+
+    fn lstm_cell(
+        &self,
+        gates: &CudaBuffer,
+        rows: usize,
+        hidden: usize,
+        c: &mut CudaBuffer,
+        h: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "lstm_cell";
+        check_lstm_cell(gates.len(), c.len(), h.len(), rows, hidden)?;
+        f32s(op, &[gates, c, h])?;
+        let (r32, h32) = (int(op, rows)?, int(op, hidden)?);
+        // SAFETY: the buffers hold `rows` rows of 4·hidden and hidden floats
+        // (checked above).
+        self.timed(op, [rows, hidden, 0], rows * hidden * 28, || {
+            check(unsafe {
+                ffi::atl_lstm_cell(gates.as_ptr(), r32, h32, c.as_mut_ptr(), h.as_mut_ptr())
+            })
+        })
     }
 
     fn rel_pos_attention(

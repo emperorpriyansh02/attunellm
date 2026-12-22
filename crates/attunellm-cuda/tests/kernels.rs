@@ -969,6 +969,19 @@ fn the_conformer_ops_match_the_cpu() {
         g.activate(&mut gx, n, act).unwrap();
         assert_close(&format!("{act:?}"), &down(&g, &gx, n), &cx, TOL);
     }
+    // An LSTM cell step: 5 rows of 48 units.
+    let (rows, hidden) = (5, 48);
+    let (gates, c0, h0) = (
+        data(rows * 4 * hidden, 35),
+        data(rows * hidden, 36),
+        data(rows * hidden, 37),
+    );
+    let (mut cc, mut ch) = (c0.clone(), h0.clone());
+    c.lstm_cell(&gates, rows, hidden, &mut cc, &mut ch).unwrap();
+    let (gg, mut gc, mut gh) = (up(&g, &gates), up(&g, &c0), up(&g, &h0));
+    g.lstm_cell(&gg, rows, hidden, &mut gc, &mut gh).unwrap();
+    assert_close("lstm c", &down(&g, &gc, rows * hidden), &cc, TOL);
+    assert_close("lstm h", &down(&g, &gh, rows * hidden), &ch, TOL);
     // Windows of 7, 1 and 12 rows.
     let windows = [7usize, 1, 12];
     let rows: usize = windows.iter().sum();

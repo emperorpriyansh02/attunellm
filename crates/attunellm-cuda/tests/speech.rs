@@ -428,3 +428,55 @@ fn fastconformer_matches_transformers_on_the_gpu() {
         }
     }
 }
+
+/// The tiny transducers (make_transducer_fixtures.py) on the GPU: the
+/// pieces transformers' generate writes, f32 and f16 weights, both clips
+/// together.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn transducers_match_transformers_on_the_gpu() {
+    use attunellm_model::{Transducer, TransducerConfig, TransducerWeights};
+    let reference = WeightFile::open(fixture("tiny_transducer_ref.safetensors")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("tiny_transducer_ref.json")).unwrap(),
+    )
+    .unwrap();
+    let features: Vec<Vec<f32>> = ["a", "b"]
+        .iter()
+        .map(|k| tensor(&reference, &format!("features_{k}")))
+        .collect();
+    let real: Vec<usize> = ["a", "b"]
+        .iter()
+        .map(|k| json[k]["real"].as_u64().unwrap() as usize)
+        .collect();
+    let clips: Vec<(&[f32], usize)> = vec![(&features[0], real[0]), (&features[1], real[1])];
+    for kind in ["tdt", "rnnt"] {
+        let dir = fixture(&format!("tiny_parakeet_{kind}"));
+        let c = TransducerConfig::from_json(
+            &std::fs::read_to_string(dir.join("config.json")).unwrap(),
+            std::fs::read_to_string(dir.join("generation_config.json"))
+                .ok()
+                .as_deref(),
+        )
+        .unwrap();
+        let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+        let w = TransducerWeights::load(&file, &DequantRegistry::with_defaults(), &c).unwrap();
+        let want: Vec<Vec<u32>> = ["a", "b"]
+            .iter()
+            .map(|k| serde_json::from_value(json[kind][k]["pieces"].clone()).unwrap())
+            .collect();
+        for dtype in [Dtype::F32, Dtype::F16] {
+            let mut m =
+                Transducer::new(gpu(), c.clone(), &w, Precision::all(dtype), 300, 64, 4).unwrap();
+            let got = m.transcribe(&clips).unwrap();
+            println!(
+                "{kind} {}: {:?}",
+                dtype.name(),
+                got.iter().map(Vec::len).collect::<Vec<_>>()
+            );
+            if dtype == Dtype::F32 {
+                assert_eq!(got, want, "{kind}");
+            }
+        }
+    }
+}

@@ -123,6 +123,8 @@ int atl_depthwise_conv1d(const float* x, const float* w, const float* bias,
 int atl_depthwise_conv2d(const float* x, const float* w, const float* bias, int batch, int rows,
                          int cols, int channels, int kernel, int stride, int pad, int out_rows,
                          int out_cols, float* out);
+// One LSTM cell step per row: gates [rows][4 hidden] (i, f, g, o); c and h in place.
+int atl_lstm_cell(const float* gates, int rows, int hidden, float* c, float* h);
 int atl_rel_pos_attention(const float* qkv, const float* p, const float* u, const float* v,
                           const unsigned int* bounds, int rows, int heads, int head_dim,
                           int centre, int max_window, float* out);

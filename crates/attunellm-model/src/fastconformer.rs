@@ -20,7 +20,7 @@
 //! is not padded.
 
 use attunellm_core::{
-    Activation, Backend, Conv2d, CtcModel, Media, Precision, RelPosAttention, WeightSource,
+    Activation, Backend, ClipModel, Conv2d, Media, Precision, RelPosAttention, WeightSource,
 };
 use attunellm_quant::DequantRegistry;
 use serde_json::Value;
@@ -47,24 +47,41 @@ pub struct FastConformerConfig {
     /// Pieces plus the blank.
     pub vocab: usize,
     pub blank: u32,
+    /// A CTC head (`parakeet_ctc`); otherwise a transducer's decoder reads
+    /// the encoder (`parakeet_tdt`, `parakeet_rnnt`).
+    pub ctc: bool,
     /// The feed-forwards' activation is SiLU, and the subsampling's ReLU.
     pub eps: f32,
 }
 
 impl FastConformerConfig {
+    /// A Parakeet with a CTC head.
     pub fn is_fastconformer(config_json: &str) -> bool {
         serde_json::from_str::<Value>(config_json)
             .is_ok_and(|v| v["model_type"].as_str() == Some("parakeet_ctc"))
     }
 
+    /// A Parakeet transducer (TDT or RNN-T).
+    pub fn is_transducer(config_json: &str) -> bool {
+        serde_json::from_str::<Value>(config_json).is_ok_and(|v| {
+            matches!(
+                v["model_type"].as_str(),
+                Some("parakeet_tdt") | Some("parakeet_rnnt")
+            )
+        })
+    }
+
     pub fn from_json(text: &str) -> Result<Self, ModelError> {
         let v: Value = serde_json::from_str(text).map_err(|e| ModelError::Config(e.to_string()))?;
-        if v["model_type"].as_str() != Some("parakeet_ctc") {
-            return Err(ModelError::Config(format!(
-                "model_type {:?} is not parakeet_ctc",
-                v["model_type"]
-            )));
-        }
+        let ctc = match v["model_type"].as_str() {
+            Some("parakeet_ctc") => true,
+            Some("parakeet_tdt") | Some("parakeet_rnnt") => false,
+            other => {
+                return Err(ModelError::Config(format!(
+                    "model_type {other:?} is not a Parakeet"
+                )));
+            }
+        };
         let e = &v["encoder_config"];
         let num = |x: &Value, key: &str, default: Option<u64>| {
             x[key]
@@ -119,7 +136,12 @@ impl FastConformerConfig {
             )));
         }
         let vocab = num(&v, "vocab_size", Some(1025))?;
-        let blank = num(&v, "pad_token_id", Some(vocab as u64 - 1))?;
+        let blank_key = if ctc {
+            "pad_token_id"
+        } else {
+            "blank_token_id"
+        };
+        let blank = num(&v, blank_key, Some(vocab as u64 - 1))?;
         if blank >= vocab {
             return Err(ModelError::Config(format!(
                 "the blank {blank} is not one of {vocab} pieces"
@@ -137,6 +159,7 @@ impl FastConformerConfig {
             scale_input: e["scale_input"].as_bool().unwrap_or(true),
             vocab,
             blank: blank as u32,
+            ctc,
             eps: 1e-5,
         })
     }
@@ -275,7 +298,8 @@ pub struct Subsampling<T> {
 pub struct FastConformerWeights {
     pub subsampling: Subsampling<Vec<f32>>,
     pub layers: Vec<ConformerLayer<Vec<f32>>>,
-    pub ctc: (Vec<f32>, Vec<f32>),
+    /// The CTC head, when the model has one.
+    pub ctc: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 impl FastConformerWeights {
@@ -404,10 +428,14 @@ impl FastConformerWeights {
                 linear: (linear, b),
             },
             layers,
-            ctc: (
-                get("ctc_head.weight", &[c.vocab, d, 1])?,
-                get("ctc_head.bias", &[c.vocab])?,
-            ),
+            ctc: if c.ctc {
+                Some((
+                    get("ctc_head.weight", &[c.vocab, d, 1])?,
+                    get("ctc_head.bias", &[c.vocab])?,
+                ))
+            } else {
+                None
+            },
         })
     }
 }
@@ -469,7 +497,7 @@ pub struct FastConformer<B: Backend> {
     pub config: FastConformerConfig,
     sub: Subsampling<B::Buffer>,
     layers: Vec<ConformerLayer<B::Buffer>>,
-    ctc: (B::Buffer, B::Buffer),
+    ctc: Option<(B::Buffer, B::Buffer)>,
     buffers: Buffers<B>,
     max_rows: usize,
     max_frames: usize,
@@ -520,7 +548,10 @@ impl<B: Backend> FastConformer<B> {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ctc = (b.upload_as(&w.ctc.0, wd)?, up(&w.ctc.1)?);
+        let ctc = match &w.ctc {
+            Some((cw, cb)) => Some((b.upload_as(cw, wd)?, up(cb)?)),
+            None => None,
+        };
 
         let c = &config;
         let (d, ch) = (c.d_model, c.channels);
@@ -550,7 +581,7 @@ impl<B: Backend> FastConformer<B> {
             wide: b.alloc(max_rows * c.ffn.max(d))?,
             table: b.alloc(positions * d)?,
             p: b.alloc(positions * d)?,
-            logits: b.alloc(max_rows * c.vocab)?,
+            logits: b.alloc(if c.ctc { max_rows * c.vocab } else { 1 })?,
             bounds: b.alloc_indices(2 * max_rows)?,
             ids: b.alloc_indices(max_rows)?,
         };
@@ -576,6 +607,15 @@ impl<B: Backend> FastConformer<B> {
 
     pub fn max_rows(&self) -> usize {
         self.max_rows
+    }
+
+    fn needs_ctc(&self) -> Result<(), ModelError> {
+        if self.ctc.is_none() {
+            return Err(ModelError::Config(
+                "this FastConformer has no CTC head (a transducer decodes it)".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Subsamples one clip (`frames` × `n_mels`, frame-major) into rows
@@ -609,6 +649,7 @@ impl<B: Backend> FastConformer<B> {
     /// The CTC pieces of each clip (`clips`: features frame-major and real
     /// frames), most likely row by row, repeats merged and blanks dropped.
     pub fn transcribe(&mut self, clips: &[(&[f32], usize)]) -> Result<Vec<Vec<u32>>, ModelError> {
+        self.needs_ctc()?;
         let (rows, counts) = self.encode(clips)?;
         let mut ids = vec![0u32; rows];
         self.backend.read_indices(&self.buffers.ids, &mut ids)?;
@@ -623,15 +664,25 @@ impl<B: Backend> FastConformer<B> {
 
     /// The CTC logits of every row of every clip, clip after clip.
     pub fn logits(&mut self, clips: &[(&[f32], usize)]) -> Result<Vec<f32>, ModelError> {
+        self.needs_ctc()?;
         let (rows, _) = self.encode(clips)?;
         let mut out = vec![0.0; rows * self.config.vocab];
         self.backend.download(&self.buffers.logits, &mut out)?;
         Ok(out)
     }
 
-    /// Runs the encoder and the head; returns the rows in all and each
-    /// clip's rows. The logits and their argmax stay on the device.
-    fn encode(&mut self, clips: &[(&[f32], usize)]) -> Result<(usize, Vec<usize>), ModelError> {
+    /// The encoder's output rows (after `encode`), clip after clip.
+    pub(crate) fn encoded(&self) -> &B::Buffer {
+        &self.buffers.x
+    }
+
+    /// Runs the encoder, then the CTC head if there is one; returns the rows
+    /// in all and each clip's rows. The logits and their argmax stay on the
+    /// device.
+    pub(crate) fn encode(
+        &mut self,
+        clips: &[(&[f32], usize)],
+    ) -> Result<(usize, Vec<usize>), ModelError> {
         let c = self.config.clone();
         let n_mels = c.n_mels;
         let mut counts = Vec::with_capacity(clips.len());
@@ -730,9 +781,11 @@ impl<B: Backend> FastConformer<B> {
             b.layer_norm(&s.x, &l.out_ln.0, &l.out_ln.1, c.eps, rows, &mut s.h)?;
             std::mem::swap(&mut s.x, &mut s.h);
         }
-        b.matmul(&self.ctc.0, &s.x, rows, d, &mut s.logits)?;
-        b.bias_add(&mut s.logits, &self.ctc.1, rows)?;
-        b.argmax_rows(&s.logits, c.vocab, rows, &mut s.ids)?;
+        if let Some((w, bias)) = &self.ctc {
+            b.matmul(w, &s.x, rows, d, &mut s.logits)?;
+            b.bias_add(&mut s.logits, bias, rows)?;
+            b.argmax_rows(&s.logits, c.vocab, rows, &mut s.ids)?;
+        }
         Ok((rows, counts))
     }
 
@@ -756,7 +809,7 @@ impl<B: Backend> FastConformer<B> {
     }
 }
 
-impl<B: Backend> CtcModel for FastConformer<B> {
+impl<B: Backend> ClipModel for FastConformer<B> {
     fn max_frames(&self) -> usize {
         self.max_frames
     }

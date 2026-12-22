@@ -11,6 +11,21 @@ __global__ void activate_kernel(float* x, int n, int act) {
     x[i] = act == 0 ? fmaxf(v, 0.0f) : v / (1.0f + expf(-v));
 }
 
+// One thread per (row, unit) of an LSTM cell step.
+__global__ void lstm_cell_kernel(const float* gates, int rows, int hidden, float* c, float* h) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(rows) * hidden) return;
+    size_t r = i / hidden, k = i % hidden;
+    const float* g = gates + r * 4 * hidden;
+    float in = 1.0f / (1.0f + expf(-g[k]));
+    float forget = 1.0f / (1.0f + expf(-g[hidden + k]));
+    float cell = tanhf(g[2 * hidden + k]);
+    float out = 1.0f / (1.0f + expf(-g[3 * hidden + k]));
+    float next = forget * c[i] + in * cell;
+    c[i] = next;
+    h[i] = out * tanhf(next);
+}
+
 // One thread per (row, channel); the row reads only rows of its window.
 __global__ void depthwise_conv1d_kernel(const float* x, const float* w, const float* bias,
                                         const unsigned int* bounds, int rows, int channels,
@@ -114,6 +129,14 @@ __global__ void rel_pos_attention_kernel(const float* qkv, const float* p, const
 int atl_activate(float* x, int n, int act) {
     if (n == 0) return 0;
     activate_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n, act);
+    return launch_status();
+}
+
+int atl_lstm_cell(const float* gates, int rows, int hidden, float* c, float* h) {
+    size_t n = static_cast<size_t>(rows) * hidden;
+    if (n == 0) return 0;
+    lstm_cell_kernel<<<static_cast<unsigned int>((n + BLOCK - 1) / BLOCK), BLOCK, 0, g_stream>>>(
+        gates, rows, hidden, c, h);
     return launch_status();
 }
 
