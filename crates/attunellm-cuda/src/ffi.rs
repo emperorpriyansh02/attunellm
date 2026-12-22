@@ -144,6 +144,18 @@ unsafe extern "C" {
     ) -> i32;
     pub fn atl_bias_add(x: *mut f32, bias: *const f32, rows: i32, cols: i32) -> i32;
     pub fn atl_gelu(x: *mut f32, n: i32, tanh_form: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_im2col(
+        x: *const f32,
+        batch: i32,
+        rows: i32,
+        channels: i32,
+        kernel: i32,
+        stride: i32,
+        pad: i32,
+        out_rows: i32,
+        out: *mut f32,
+    ) -> i32;
     pub fn atl_sigmoid_mul(x: *mut f32, gate: *const f32, n: i32) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_conv1d_silu(

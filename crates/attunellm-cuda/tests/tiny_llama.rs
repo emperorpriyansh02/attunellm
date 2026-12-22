@@ -144,6 +144,7 @@ fn a_batch_on_the_gpu_matches_the_cpu() {
                 pages: pages[s],
                 slot: s,
                 media: None,
+                prompt_len: 0,
             })
             .collect();
         let expected = on_cpu.step_logits(&batch).unwrap().to_vec();
@@ -190,6 +191,7 @@ fn prompt_chunks_on_the_gpu_match_the_cpu() {
                 pages: pages_a,
                 slot: 0,
                 media: None,
+                prompt_len: 0,
             },
             SeqChunk {
                 tokens: &b[k..k + 1],
@@ -197,6 +199,7 @@ fn prompt_chunks_on_the_gpu_match_the_cpu() {
                 pages: pages_b,
                 slot: 1,
                 media: None,
+                prompt_len: 0,
             },
         ];
         let expected = on_cpu.step_logits(&chunks).unwrap().to_vec();
@@ -274,6 +277,7 @@ fn every_attention_kernel_gives_the_cpu_logits_and_tokens() {
                 pages: pages_a,
                 slot: 0,
                 media: None,
+                prompt_len: 0,
             },
             SeqChunk {
                 tokens: &b[k..k + 1],
@@ -281,6 +285,7 @@ fn every_attention_kernel_gives_the_cpu_logits_and_tokens() {
                 pages: pages_b,
                 slot: 1,
                 media: None,
+                prompt_len: 0,
             },
         ];
         expected.push(on_cpu.step_logits(&chunks).unwrap().to_vec());
@@ -301,6 +306,7 @@ fn every_attention_kernel_gives_the_cpu_logits_and_tokens() {
                     pages: pages_a,
                     slot: 0,
                     media: None,
+                    prompt_len: 0,
                 },
                 SeqChunk {
                     tokens: &b[k..k + 1],
@@ -308,6 +314,7 @@ fn every_attention_kernel_gives_the_cpu_logits_and_tokens() {
                     pages: pages_b,
                     slot: 1,
                     media: None,
+                    prompt_len: 0,
                 },
             ];
             let diff = max_difference(on_gpu.step_logits(&chunks).unwrap(), &expected[k]);
@@ -361,6 +368,7 @@ fn f16_on_the_gpu_matches_f16_on_the_cpu() {
                 pages: pages[s],
                 slot: s,
                 media: None,
+                prompt_len: 0,
             })
             .collect();
         let expected = on_cpu.step_logits(&batch).unwrap().to_vec();
@@ -378,6 +386,7 @@ fn f16_on_the_gpu_matches_f16_on_the_cpu() {
             pages: &[3, 4, 6],
             slot: 0,
             media: None,
+            prompt_len: 0,
         },
         SeqChunk {
             tokens: &prompts[0][4..5],
@@ -385,6 +394,7 @@ fn f16_on_the_gpu_matches_f16_on_the_cpu() {
             pages: pages[0],
             slot: 1,
             media: None,
+            prompt_len: 0,
         },
     ];
     let expected = on_cpu.step_logits(&chunks).unwrap().to_vec();

@@ -410,6 +410,34 @@ impl<B> QkvPrep<'_, B> {
 ///
 /// A step's input for these layers is one matmul with four projections
 /// stacked, so each row holds, in order: the queries, keys and values the
+/// A 1-D convolution over sequences of `rows` rows of `channels` values:
+/// `kernel` taps, a step of `stride` rows and `pad` zero rows at each end
+/// (Whisper's audio stem: kernel 3, pad 1, stride 1 then 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv1d {
+    pub rows: usize,
+    pub channels: usize,
+    pub kernel: usize,
+    pub stride: usize,
+    pub pad: usize,
+}
+
+impl Conv1d {
+    /// Output rows of each sequence, or None if the kernel does not fit.
+    pub fn out_rows(&self) -> Option<usize> {
+        let padded = self.rows.checked_add(2 * self.pad)?;
+        if self.kernel == 0 || self.stride == 0 || padded < self.kernel {
+            return None;
+        }
+        Some((padded - self.kernel) / self.stride + 1)
+    }
+
+    /// Values in one output row of `im2col`: every tap's channels.
+    pub fn width(&self) -> usize {
+        self.kernel * self.channels
+    }
+}
+
 /// convolution reads (`conv_dim`), the output gate `z` (`value_dim`), then
 /// `b` and `a` (one value per value head each). The query and key heads are
 /// shared by `n_v_heads / n_k_heads` value heads each.
@@ -565,6 +593,15 @@ pub trait Backend {
 
     /// Copies the first `out.len()` index values in use to the host.
     fn read_indices(&self, src: &Self::Indices, out: &mut [u32]) -> Result<(), BackendError>;
+
+    /// Copies `data` from the host to the first `data.len()` values of `dst`
+    /// (an f32 buffer): a step's input, written where the step reads it.
+    fn write(&self, _data: &[f32], _dst: &mut Self::Buffer) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "write",
+            detail: "this backend cannot write into a buffer".to_string(),
+        })
+    }
 
     /// Copies `len` values from `src[src_at..]` to `dst[dst_at..]`.
     fn copy(
@@ -763,6 +800,24 @@ pub trait Backend {
         Err(BackendError::Shape {
             op: "gelu",
             detail: "this backend has no GELU".to_string(),
+        })
+    }
+
+    /// Unfolds a convolution's input (im2col): `x` holds `batch` sequences of
+    /// `conv.rows` rows; output row `t` of a sequence holds its input rows
+    /// `t·stride − pad + j` for `j` in `0..kernel`, one after another (zeros
+    /// outside the sequence), so a matmul with weights laid out as
+    /// [out][kernel][in] convolves.
+    fn im2col(
+        &self,
+        _x: &Self::Buffer,
+        _conv: Conv1d,
+        _batch: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "im2col",
+            detail: "this backend has no im2col".to_string(),
         })
     }
 
@@ -1098,6 +1153,27 @@ pub fn check_bias_add(x: usize, bias: usize, rows: usize) -> Result<(), BackendE
         return Err(shape("bias_add", "an empty bias".to_string()));
     }
     check_rows("bias_add", rows, bias, &[x])
+}
+
+/// The convolution fits, `x` holds `batch` sequences of its input and `out`
+/// as many of its unfolded output. Returns the output rows per sequence.
+pub fn check_im2col(
+    x: usize,
+    conv: Conv1d,
+    batch: usize,
+    out: usize,
+) -> Result<usize, BackendError> {
+    let op = "im2col";
+    let rows = conv
+        .out_rows()
+        .ok_or_else(|| shape(op, format!("{conv:?} has no output rows")))?;
+    if conv.channels == 0 {
+        return Err(shape(op, "no channels".to_string()));
+    }
+    let seqs = product(op, batch, conv.rows)?;
+    check_rows(op, seqs, conv.channels, &[x])?;
+    check_rows(op, product(op, batch, rows)?, conv.width(), &[out])?;
+    Ok(rows)
 }
 
 /// `x` and `gate` hold `n` values each.
@@ -1596,6 +1672,38 @@ mod tests {
         attention_tiles([1, 5, 2], 2, &mut tiles);
         // chunk 0: row 0; chunk 1: rows 1-5 as 1-2, 3-4, 5; chunk 2: rows 6-7.
         assert_eq!(tiles, vec![0, 1, 1, 2, 3, 2, 5, 1, 6, 2]);
+    }
+
+    #[test]
+    fn im2col_needs_a_kernel_that_fits_and_room_for_its_rows() {
+        let conv = Conv1d {
+            rows: 3000,
+            channels: 80,
+            kernel: 3,
+            stride: 2,
+            pad: 1,
+        };
+        assert_eq!(conv.out_rows(), Some(1500));
+        assert_eq!(
+            check_im2col(2 * 3000 * 80, conv, 2, 2 * 1500 * 240),
+            Ok(1500)
+        );
+        assert!(check_im2col(2 * 3000 * 80 - 1, conv, 2, 2 * 1500 * 240).is_err());
+        assert!(check_im2col(2 * 3000 * 80, conv, 2, 2 * 1500 * 240 - 1).is_err());
+        let one_row = Conv1d {
+            rows: 1,
+            pad: 1,
+            ..conv
+        };
+        assert_eq!(one_row.out_rows(), Some(1));
+        let no_room = Conv1d {
+            rows: 0,
+            pad: 0,
+            ..conv
+        };
+        assert_eq!(no_room.out_rows(), None);
+        assert!(check_im2col(0, no_room, 1, 0).is_err());
+        assert!(check_im2col(10, Conv1d { stride: 0, ..conv }, 1, 10).is_err());
     }
 
     #[test]

@@ -98,6 +98,11 @@ int atl_layer_norm(const float* x, const float* add, const float* weight, const 
 int atl_bias_add(float* x, const float* bias, int rows, int cols);
 // GELU of the first n values in place: erf, or the tanh form when tanh_form.
 int atl_gelu(float* x, int n, int tanh_form);
+// im2col for a 1-D convolution over batch sequences of rows rows of channels:
+// out has batch * out_rows rows of kernel * channels values; row t holds input
+// rows t * stride - pad + j for j < kernel (zeros outside the sequence).
+int atl_im2col(const float* x, int batch, int rows, int channels, int kernel, int stride, int pad,
+               int out_rows, float* out);
 // x[i] *= sigmoid(gate[i]) for the first n values.
 int atl_sigmoid_mul(float* x, const float* gate, int n);
 // Causal depthwise convolution (kernel taps per channel) and SiLU over the

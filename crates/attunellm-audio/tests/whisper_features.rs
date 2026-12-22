@@ -40,3 +40,38 @@ fn log_mel_matches_the_whisper_feature_extractor() {
         assert!(worst < 1e-4, "{bins} bins: {worst}");
     }
 }
+
+/// The tiny Whisper's preprocessor (1 s windows) reads as transformers'
+/// feature extractor does: its window, and the same features.
+#[test]
+fn a_preprocessor_config_sets_the_window() {
+    let model: PathBuf = [
+        env!("CARGO_MANIFEST_DIR"),
+        "..",
+        "attunellm-model",
+        "tests",
+        "fixtures",
+    ]
+    .iter()
+    .collect();
+    let text = std::fs::read_to_string(model.join("tiny_whisper").join("preprocessor_config.json"))
+        .unwrap();
+    let lm = LogMel::from_preprocessor_json(&text).unwrap();
+    assert_eq!(
+        (lm.frames(), lm.n_mels, lm.window_samples),
+        (100, 80, 16_000)
+    );
+    let pcm = decode(&std::fs::read(fixture("speech.wav")).unwrap()).unwrap();
+    let got = lm.features(&pcm.samples[..16_000]);
+    let file = WeightFile::open(model.join("tiny_whisper_ref.safetensors")).unwrap();
+    let want = load_f32(&file, &DequantRegistry::with_defaults(), "features_a").unwrap();
+    let mut worst = 0.0f32;
+    for t in 0..100 {
+        for m in 0..80 {
+            worst = worst.max((got[t * 80 + m] - want[m * 100 + t]).abs());
+        }
+    }
+    assert!(worst < 1e-4, "{worst}");
+    // Longer audio comes in windows of that length.
+    assert_eq!(lm.windows(&pcm.samples).count(), 3);
+}

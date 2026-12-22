@@ -934,6 +934,7 @@ impl<B: Backend> Llama<B> {
             pages: &pages[..used],
             slot: 0,
             media: None,
+            prompt_len: 0,
         }]);
         self.solo.pages = pages;
         let n = result?;
@@ -953,7 +954,7 @@ impl<B: Backend> Llama<B> {
 /// The device memory kept free beside the KV cache, for cuBLAS, recorded
 /// graphs, the half-precision scratch and fragmentation: a tenth of what is
 /// free, and at least 512 MiB.
-fn reserve(free: usize) -> usize {
+pub(crate) fn reserve(free: usize) -> usize {
     (free / 10).max(512 << 20)
 }
 
@@ -1079,6 +1080,7 @@ impl<B: Backend> EmbeddingModel for Llama<B> {
                 pages,
                 slot,
                 media: None,
+                prompt_len: 0,
             })
             .collect();
         self.hidden_rows(&chunks)?;

@@ -6,16 +6,18 @@
 
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_conv1d, check_copy, check_delta_rule, check_gated_rms_norm,
-    check_gather, check_indices, check_layer_norm, check_matmul, check_paged_attention, check_rope,
-    check_rope_write_kv, check_rows, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
+    check_gather, check_im2col, check_indices, check_layer_norm, check_matmul,
+    check_paged_attention, check_rope, check_rope_write_kv, check_rows, check_sigmoid_mul,
+    check_spans, check_swiglu, check_write_kv,
 };
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, DeltaNet, DeviceIndices, Dtype, HostIndices,
+    AttentionKernel, Backend, BackendError, Conv1d, DeltaNet, DeviceIndices, Dtype, HostIndices,
     PagedAttention, QkvLayout, QkvPrep, round_to_f16,
 };
 
 use crate::activation::gelu;
 use crate::batch;
+use crate::conv;
 use crate::deltanet;
 use crate::norm::{layer_norm, rms_norm};
 use crate::rope::rope_partial;
@@ -97,6 +99,12 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         check_copy(src.len(), src_at, dst.len(), dst_at, len)?;
         dst[dst_at..dst_at + len].copy_from_slice(&src[src_at..src_at + len]);
+        Ok(())
+    }
+
+    fn write(&self, data: &[f32], dst: &mut Vec<f32>) -> Result<(), BackendError> {
+        check_rows("write", 1, data.len(), &[dst.len()])?;
+        dst[..data.len()].copy_from_slice(data);
         Ok(())
     }
 
@@ -327,6 +335,18 @@ impl Backend for CpuBackend {
     fn gelu(&self, x: &mut Vec<f32>, n: usize, tanh: bool) -> Result<(), BackendError> {
         check_rows("gelu", 1, n, &[x.len()])?;
         gelu(&mut x[..n], tanh);
+        Ok(())
+    }
+
+    fn im2col(
+        &self,
+        x: &Vec<f32>,
+        conv: Conv1d,
+        batch: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_im2col(x.len(), conv, batch, out.len())?;
+        conv::im2col(x, conv, batch, out);
         Ok(())
     }
 

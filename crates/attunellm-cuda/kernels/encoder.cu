@@ -1,5 +1,6 @@
-// Encoder (BERT-family) operations: LayerNorm, post-norm residual, bias,
-// GELU. Each must match the CPU reference in attunellm-cpu.
+// Encoder operations: LayerNorm, post-norm residual, bias, GELU (BERT
+// family), and im2col for a 1-D convolution (Whisper's audio stem). Each must
+// match the CPU reference in attunellm-cpu.
 
 #include "common.cuh"
 
@@ -46,7 +47,32 @@ __global__ void gelu_kernel(float* x, int n, int tanh_form) {
     }
 }
 
+// One thread per output value of im2col: output row (b, t), tap j, channel
+// c reads input row t * stride - pad + j of sequence b, or zero outside it.
+__global__ void im2col_kernel(const float* x, int rows, int channels, int kernel, int stride,
+                              int pad, int out_rows, size_t n, float* out) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int c = static_cast<int>(i % channels);
+    size_t r = i / channels;  // (b * out_rows + t) * kernel + j
+    int j = static_cast<int>(r % kernel);
+    size_t bt = r / kernel;
+    int t = static_cast<int>(bt % out_rows);
+    size_t b = bt / out_rows;
+    int src = t * stride - pad + j;
+    out[i] = (src >= 0 && src < rows) ? x[(b * rows + src) * channels + c] : 0.0f;
+}
+
 }  // namespace
+
+int atl_im2col(const float* x, int batch, int rows, int channels, int kernel, int stride, int pad,
+               int out_rows, float* out) {
+    size_t n = static_cast<size_t>(batch) * out_rows * kernel * channels;
+    if (n == 0) return 0;
+    im2col_kernel<<<static_cast<unsigned int>((n + BLOCK - 1) / BLOCK), BLOCK, 0, g_stream>>>(
+        x, rows, channels, kernel, stride, pad, out_rows, n, out);
+    return launch_status();
+}
 
 int atl_layer_norm(const float* x, const float* add, const float* weight, const float* bias,
                    float eps, int rows, int n, float* out) {

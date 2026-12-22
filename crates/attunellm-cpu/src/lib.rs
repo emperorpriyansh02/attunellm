@@ -11,6 +11,7 @@ pub mod activation;
 pub mod attention;
 pub mod backend;
 pub mod batch;
+pub mod conv;
 pub mod deltanet;
 pub mod matvec;
 pub mod norm;
