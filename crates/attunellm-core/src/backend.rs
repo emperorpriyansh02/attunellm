@@ -204,8 +204,10 @@ pub const FLASH_MAX_GROUP: usize = 8;
 /// The largest head size the flash-decode kernel holds: 8 values a lane.
 pub const FLASH_MAX_HEAD_DIM: usize = 256;
 
-/// The head sizes the tensor-decode and tensor-prefill kernels are built for.
+/// The head sizes the tensor-prefill kernel is built for.
 pub const TENSOR_HEAD_DIMS: [usize; 2] = [64, 128];
+/// Head sizes the tensor-core decode kernel runs: Gemma's 256 as well.
+pub const TENSOR_DECODE_HEAD_DIMS: [usize; 3] = [64, 128, 256];
 
 /// Rows per tile of the tensor-prefill kernel: 16 for each of its 4 warps.
 pub const TENSOR_PREFILL_ROWS: usize = 64;
@@ -355,7 +357,7 @@ impl PagedAttention {
     /// keeps a head's output in registers.
     pub fn supported(&self) -> bool {
         let group_fits = self.group() * self.head_dim <= QUERY_TILE;
-        // The tiled and tensor-core kernels have windows, but no caps or scales.
+        // The tiled and tensor-prefill kernels have windows, but no caps or scales.
         let plain = self.rules.plain_scores();
         match self.kernel {
             AttentionKernel::Reference => true,
@@ -373,9 +375,8 @@ impl PagedAttention {
                     && self.group() <= FLASH_MAX_GROUP
             }
             AttentionKernel::TensorDecode => {
-                plain
-                    && self.kv_dtype == Dtype::F16
-                    && TENSOR_HEAD_DIMS.contains(&self.head_dim)
+                self.kv_dtype == Dtype::F16
+                    && TENSOR_DECODE_HEAD_DIMS.contains(&self.head_dim)
                     && self.group() <= FLASH_MAX_GROUP
             }
             AttentionKernel::TensorPrefill => {
@@ -2245,7 +2246,7 @@ mod tests {
     }
 
     #[test]
-    fn tensor_decode_needs_an_f16_cache_and_a_head_of_64_or_128() {
+    fn tensor_decode_needs_an_f16_cache_and_a_head_of_64_128_or_256() {
         let p = PagedAttention {
             n_heads: 12,
             n_kv_heads: 2,
@@ -2266,8 +2267,24 @@ mod tests {
             .supported()
         );
         assert!(!PagedAttention { head_dim: 96, ..p }.supported());
-        assert!(!PagedAttention { head_dim: 256, ..p }.supported());
+        assert!(PagedAttention { head_dim: 256, ..p }.supported());
+        assert!(!PagedAttention { head_dim: 512, ..p }.supported());
         assert!(!PagedAttention { n_heads: 18, ..p }.supported()); // a group of 9
+        // It has the score rules; tensor-prefill does not.
+        let gemma = ScoreRules {
+            window: 4096,
+            softcap: 50.0,
+            scale: 0.0625,
+        };
+        assert!(PagedAttention { rules: gemma, ..p }.supported());
+        assert!(
+            !PagedAttention {
+                rules: gemma,
+                kernel: AttentionKernel::TensorPrefill,
+                ..p
+            }
+            .supported()
+        );
         // The same scratch as flash-decode.
         let flash = PagedAttention {
             kernel: AttentionKernel::FlashDecode,

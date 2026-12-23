@@ -1241,8 +1241,9 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
 
 /// Gemma's score rules on every kernel that has them: sliding windows
 /// shorter and longer than the rows, soft-capping small enough to bite, and a
-/// scale of its own; heads of 256 (Gemma's) and 128, groups of 1, 2 and 4,
-/// f32 and f16 caches. Kernels that take windows alone refuse the rest.
+/// scale of its own; heads of 256 (Gemma's) and 128, groups of 1, 4 and 8,
+/// f32 and f16 caches (tensor-decode and tensor-prefill: f16 only). Kernels
+/// that take windows alone refuse the rest.
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn the_score_rules_match_the_cpu() {
@@ -1270,7 +1271,7 @@ fn the_score_rules_match_the_cpu() {
             scale: 0.0625,
         },
     ];
-    for (n_heads, n_kv_heads, head_dim) in [(8, 2, 256), (4, 1, 256), (8, 8, 128)] {
+    for (n_heads, n_kv_heads, head_dim) in [(8, 2, 256), (4, 1, 256), (8, 1, 256), (8, 8, 128)] {
         let (page_size, max_pages) = (16, 40);
         // Prefill-like rows (lengths 1..) and decode rows of up to 600.
         let lens: Vec<u32> = [1u32, 5, 7, 8, 33, 64, 257, 300, 301, 599, 600]
@@ -1329,9 +1330,7 @@ fn the_score_rules_match_the_cpu() {
                     // Windows alone: these take no cap and no scale.
                     let windows_only = matches!(
                         kernel,
-                        AttentionKernel::Tiled
-                            | AttentionKernel::TensorDecode
-                            | AttentionKernel::TensorPrefill
+                        AttentionKernel::Tiled | AttentionKernel::TensorPrefill
                     );
                     if windows_only && !rules.plain_scores() {
                         assert!(!p.supported(), "{kernel:?} has no caps or scales");
