@@ -1,16 +1,22 @@
 //! The startup tuner for attention: which kernel to use on this GPU, for this
 //! model.
 //!
-//! Every kernel the backend offers is first checked: one probe step (a long
-//! sequence generating, a prompt chunk, a single token, on scattered pages)
-//! must give the same logits as the reference kernel. The kernels that pass
-//! are then timed on a decode step of the engine's batch, a decode step of one
-//! sequence, and a prefill step shaped like the engine's own limits, and the
-//! fastest of each becomes the plan.
+//! Every kernel the backend offers is first checked, for decode steps and for
+//! steps with prompt chunks separately, against the reference kernel: on the
+//! attention's own output, layer by layer, both on the reference's inputs
+//! (`BatchLanguageModel::compare_attention`). The model's logits would be a
+//! poor judge: f16 rounding in the layers after an attention moves them as
+//! much for a kernel 1e-6 off as for one 3e-4 off. A model that cannot
+//! compare its layers is judged by its logits all the same.
+//!
+//! The kernels that pass are then timed on a decode step of the engine's
+//! batch, a decode step of one sequence, and a prefill step shaped like the
+//! engine's own limits. The fastest of each becomes the plan if it is clearly
+//! faster than the model's default.
 
 use std::time::Instant;
 
-use crate::backend::{AttentionKernel, PagedAttention};
+use crate::backend::{AttentionKernel, PagedAttention, TENSOR_PREFILL_ROWS};
 use crate::batch::{BatchLanguageModel, SeqChunk};
 use crate::generate::GenerateError;
 use crate::kv::{PagePool, SeqPages};
@@ -100,7 +106,8 @@ pub struct TuneSpec {
     pub prefill_tokens: usize,
     /// Timed steps per kernel, after warming up.
     pub steps: usize,
-    /// The largest relative difference from the reference logits that passes.
+    /// The largest relative difference from the reference logits that
+    /// passes, for a model judged by its logits.
     pub tolerance: f32,
 }
 
@@ -116,14 +123,59 @@ impl Default for TuneSpec {
     }
 }
 
+/// How far a kernel's attention output may be from the reference's
+/// (`worst_head`), whatever the model and its precision. In a simulation of
+/// f16 models on the CPU correct kernels stayed below 5e-4 and the mildest
+/// wrong one, a single value of a head missing, was at 1.7e-1.
+pub const LAYER_LIMIT: f32 = 1e-2;
+
+/// How much faster than the default a kernel must be to replace it: timings
+/// this close are noise.
+const CLEARLY_FASTER: f64 = 0.03;
+
+/// A kernel against the reference.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KernelCheck {
+    /// The largest difference, if it ran.
+    pub diff: Option<f32>,
+    /// Why it was ruled out, if it was.
+    pub error: Option<String>,
+}
+
+impl KernelCheck {
+    pub fn passed(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// `diff`, ruled out if it is over `limit` (or not a number).
+    fn within(diff: f32, limit: f32) -> Self {
+        Self {
+            diff: Some(diff),
+            error: (diff.is_nan() || diff > limit)
+                .then(|| format!("differs from the reference by {diff:.2e}")),
+        }
+    }
+
+    /// This check and another of the same kernel: the worse of both.
+    pub fn worse(self, other: Self) -> Self {
+        Self {
+            diff: match (self.diff, other.diff) {
+                (Some(a), Some(b)) => Some(if a.is_nan() { a } else { b.max(a) }),
+                (a, b) => a.or(b),
+            },
+            error: self.error.or(other.error),
+        }
+    }
+}
+
 /// How one kernel did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelResult {
     pub kernel: AttentionKernel,
-    /// The largest relative difference from the reference on the probe, if it ran.
-    pub max_diff: Option<f32>,
-    /// Why it was ruled out, if it was.
-    pub error: Option<String>,
+    /// In steps where every sequence feeds one token.
+    pub decode: KernelCheck,
+    /// In steps with prompt chunks.
+    pub prefill: KernelCheck,
     /// Milliseconds per decode step of the batch, of one sequence, and per
     /// prefill step, if timed.
     pub decode_ms: Option<f64>,
@@ -131,10 +183,27 @@ pub struct KernelResult {
     pub prefill_ms: Option<f64>,
 }
 
-impl KernelResult {
-    pub fn passed(&self) -> bool {
-        self.error.is_none()
+/// The largest difference of any head in any row between two attention
+/// outputs (`heads` heads of `head_dim` a row), as a share of the row's norm
+/// in `want`: a head that is wrong shows however many others are right, and
+/// one that is near zero anyway does not trip it. NaN counts as infinite.
+pub fn worst_head(got: &[f32], want: &[f32], heads: usize, head_dim: usize) -> f32 {
+    let norm =
+        |v: &mut dyn Iterator<Item = f32>| v.map(|x| x as f64 * x as f64).sum::<f64>().sqrt();
+    let width = (heads * head_dim).max(1);
+    let mut worst = 0.0f64;
+    for (g, w) in got.chunks_exact(width).zip(want.chunks_exact(width)) {
+        let row = norm(&mut w.iter().copied());
+        for (gh, wh) in g.chunks_exact(head_dim).zip(w.chunks_exact(head_dim)) {
+            let off = norm(&mut gh.iter().zip(wh).map(|(a, b)| a - b));
+            let share = if off == 0.0 { 0.0 } else { off / row };
+            if share.is_nan() {
+                return f32::INFINITY;
+            }
+            worst = worst.max(share);
+        }
     }
+    worst as f32
 }
 
 /// What the tuner found, and the plan it chose.
@@ -239,6 +308,236 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
     Ok(model.step_logits(&chunks[..n])?.to_vec())
 }
 
+/// The steps the layers are compared on. Decode: a sequence of `LONG` tokens,
+/// the same one at shorter lengths, a new one, and one longer than the
+/// model's sliding window. Prompt chunks:
+/// a prompt of more than one tile (`TENSOR_PREFILL_ROWS`), the long sequence
+/// going on, one crossing its window, and a new token beside them. Lengths
+/// end inside a page wherever the model leaves room.
+struct LayerProbe {
+    /// (first position, tokens, pages) of each chunk.
+    decode: Vec<Chunk>,
+    prefill: Vec<Chunk>,
+    /// The long sequence's tokens before all this, and its pages.
+    long: Vec<u32>,
+    long_pages: Vec<u32>,
+}
+
+struct Chunk {
+    pos: usize,
+    tokens: Vec<u32>,
+    pages: Vec<u32>,
+}
+
+/// Tokens of the long sequence before the compared steps.
+const LONG: usize = 300;
+
+impl LayerProbe {
+    fn new(model: &dyn BatchLanguageModel) -> Result<Self, GenerateError> {
+        let (ps, vocab, max) = (model.page_size(), model.vocab_size(), model.max_context());
+        let mut pool = PagePool::new(model.total_pages());
+        // Scatter the pages: take a few and give them back in another order.
+        let spare: Vec<u32> = (0..3).filter_map(|_| pool.alloc()).collect();
+        for page in spare {
+            pool.release(page);
+        }
+        // `n` tokens at most, not ending at a page's end if that can be.
+        let inside = |start: usize, n: usize| {
+            if n > 1 && (start + n).is_multiple_of(ps) {
+                n - 1
+            } else {
+                n
+            }
+        };
+        let tokens = |seq: usize, pos: usize, n: usize| -> Vec<u32> {
+            (pos..pos + n).map(|i| token(seq, i, vocab)).collect()
+        };
+        let rows = model.max_tokens();
+        // Half the cache at most for the long sequence.
+        let room = max.min((model.total_pages() / 2).max(1) * ps);
+        let next = 20.min(rows).min(room.saturating_sub(2)).max(1);
+        let long = inside(1, LONG.min(room.saturating_sub(next + 1)));
+        let next = inside(long + 1, next);
+        let long_pages = pages_for((long + 1 + next).min(max), ps, &mut pool)?;
+        let long_pages = long_pages.pages().to_vec();
+        // Its next token, and tokens it already holds fed again (which
+        // leaves the cache as it was): a decode step has one row a sequence,
+        // and a small fault shows in some rows only.
+        let mut decode: Vec<Chunk> = [1, 2, 4, 8, 16, 60]
+            .map(|part| inside(1, long / part))
+            .into_iter()
+            .map(|pos| Chunk {
+                pos,
+                tokens: tokens(1, pos, 1),
+                pages: long_pages.clone(),
+            })
+            .collect();
+        decode.dedup_by_key(|c| c.pos);
+        let quarter = (model.total_pages() / 4).max(1) * ps;
+        let prompt = inside(0, (TENSOR_PREFILL_ROWS + 6).min(rows).min(max).min(quarter));
+        let prompt_pages = pages_for(prompt, ps, &mut pool)?.pages().to_vec();
+        let mut prefill = vec![Chunk {
+            pos: 0,
+            tokens: tokens(2, 0, prompt),
+            pages: prompt_pages,
+        }];
+        if long + 1 + next <= max {
+            prefill.push(Chunk {
+                pos: long + 1,
+                tokens: tokens(1, long + 1, next),
+                pages: long_pages.clone(),
+            });
+        }
+        // Past the window. Nothing fills those thousands of positions: their
+        // pages are the long sequence's full ones, again and again, and only
+        // the pages the chunk writes are its own.
+        let full = &long_pages[..long / ps];
+        if let Some(window) = model.attention_window()
+            && !full.is_empty()
+        {
+            // None if the model's context or cache ends before it.
+            let mut past = |pos: usize, n: usize| -> Option<Chunk> {
+                if pos + n > max {
+                    return None;
+                }
+                let own = pages_for(n, ps, &mut pool).ok()?;
+                let mut pages: Vec<u32> = (0..pos / ps).map(|i| full[i % full.len()]).collect();
+                pages.extend(own.pages());
+                Some(Chunk {
+                    pos,
+                    tokens: tokens(4, pos, n),
+                    pages,
+                })
+            };
+            // Each starts a page of its own: half a window past the window
+            // (two pages past it if the context ends before that), and
+            // prompt chunks there and across the window's end.
+            let far = [window + window / 2, window + 2 * ps]
+                .map(|pos| pos / ps * ps)
+                .into_iter()
+                .find(|&pos| pos + 1 + ps <= max);
+            if let Some(pos) = far {
+                decode.extend(past(pos, 1));
+                prefill.extend(past(pos, inside(pos, (ps + ps / 4).min(rows))));
+            }
+            let start = window.saturating_sub(ps / 2) / ps * ps;
+            let across = (window - start + ps).min(rows);
+            prefill.extend(past(start, inside(start, across)));
+        }
+        if let Ok(new) = pages_for(1, ps, &mut pool) {
+            for steps in [&mut decode, &mut prefill] {
+                steps.push(Chunk {
+                    pos: 0,
+                    tokens: tokens(3, 0, 1),
+                    pages: new.pages().to_vec(),
+                });
+            }
+        }
+        Ok(Self {
+            decode,
+            prefill,
+            long: tokens(1, 0, long),
+            long_pages,
+        })
+    }
+
+    /// Each kernel's check over `chunks`, as many in a step as the model
+    /// takes. A step left with single tokens only would be a decode step, so
+    /// it is skipped when `prompts` are compared.
+    fn compare(
+        model: &mut dyn BatchLanguageModel,
+        kernels: &[AttentionKernel],
+        chunks: &[Chunk],
+        prompts: bool,
+    ) -> Result<Option<Vec<KernelCheck>>, GenerateError> {
+        let mut checks = vec![KernelCheck::default(); kernels.len()];
+        let mut from = 0;
+        while from < chunks.len() {
+            let mut rows = 0;
+            let n = chunks[from..]
+                .iter()
+                .take(model.max_batch())
+                .take_while(|c| {
+                    rows += c.tokens.len();
+                    rows <= model.max_tokens()
+                })
+                .count()
+                .max(1);
+            let step: Vec<SeqChunk<'_>> = chunks[from..from + n]
+                .iter()
+                .enumerate()
+                .map(|(slot, c)| SeqChunk {
+                    tokens: &c.tokens,
+                    pos: c.pos,
+                    pages: &c.pages,
+                    slot,
+                    media: None,
+                    prompt_len: 0,
+                })
+                .collect();
+            from += n;
+            if prompts && step.iter().all(|c| c.tokens.len() == 1) {
+                continue;
+            }
+            let Some(found) = model.compare_attention(&step, kernels)? else {
+                return Ok(None);
+            };
+            for (check, new) in checks.iter_mut().zip(found) {
+                let new = match (new.diff, &new.error) {
+                    (Some(d), None) => KernelCheck::within(d, LAYER_LIMIT),
+                    _ => new,
+                };
+                *check = std::mem::take(check).worse(new);
+            }
+        }
+        Ok(Some(checks))
+    }
+}
+
+/// Every kernel's checks in decode steps and in steps with prompt chunks,
+/// layer by layer; `None` if the model cannot compare its layers.
+#[allow(clippy::type_complexity)]
+fn check_layers(
+    model: &mut dyn BatchLanguageModel,
+    kernels: &[AttentionKernel],
+) -> Result<Option<(Vec<KernelCheck>, Vec<KernelCheck>)>, GenerateError> {
+    let p = LayerProbe::new(model)?;
+    model.set_attention_plan(AttentionPlan::only(AttentionKernel::Reference));
+    let mut pages = SeqPages::new();
+    p.long_pages.iter().for_each(|&page| pages.adopt(page));
+    fill(model, &p.long, &pages, 0)?;
+    let Some(decode) = LayerProbe::compare(model, kernels, &p.decode, false)? else {
+        return Ok(None);
+    };
+    let Some(prefill) = LayerProbe::compare(model, kernels, &p.prefill, true)? else {
+        return Ok(None);
+    };
+    Ok(Some((decode, prefill)))
+}
+
+/// The same from the logits of one step with a kernel in place of the
+/// reference in every layer: one check for both kinds of step.
+fn check_logits(
+    model: &mut dyn BatchLanguageModel,
+    kernels: &[AttentionKernel],
+    tolerance: f32,
+) -> Result<Vec<KernelCheck>, GenerateError> {
+    model.set_attention_plan(AttentionPlan::only(AttentionKernel::Reference));
+    let reference = probe(model)?;
+    let mut checks = Vec::with_capacity(kernels.len());
+    for &kernel in kernels {
+        model.set_attention_plan(AttentionPlan::only(kernel));
+        checks.push(match probe(model) {
+            Ok(logits) => KernelCheck::within(max_relative_diff(&logits, &reference), tolerance),
+            Err(e) => KernelCheck {
+                diff: None,
+                error: Some(e.to_string()),
+            },
+        });
+    }
+    Ok(checks)
+}
+
 /// The largest difference between two sets of logits, relative to the
 /// reference value with a floor of 1. NaN counts as infinitely different.
 fn max_relative_diff(got: &[f32], reference: &[f32]) -> f32 {
@@ -251,18 +550,35 @@ fn max_relative_diff(got: &[f32], reference: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// Seconds per step: `steps` steps after one warm-up, each built by `chunks`.
+/// The median seconds of `steps` steps after one warm-up, each built by
+/// `chunks`: one slow step decides nothing.
 fn time_steps(
     model: &mut dyn BatchLanguageModel,
     steps: usize,
     mut run: impl FnMut(&mut dyn BatchLanguageModel, usize) -> Result<(), GenerateError>,
 ) -> Result<f64, GenerateError> {
     run(model, 0)?;
-    let start = Instant::now();
-    for i in 0..steps {
+    let mut seconds = Vec::with_capacity(steps.max(1));
+    for i in 0..steps.max(1) {
+        let start = Instant::now();
         run(model, i)?;
+        seconds.push(start.elapsed().as_secs_f64());
     }
-    Ok(start.elapsed().as_secs_f64() / steps.max(1) as f64)
+    seconds.sort_by(f64::total_cmp);
+    Ok(seconds[seconds.len() / 2])
+}
+
+/// The kernel for one kind of step from the milliseconds of those that
+/// passed: the fastest, but `default` if it is among them and none is
+/// clearly faster.
+fn choose(timed: &[(AttentionKernel, f64)], default: AttentionKernel) -> AttentionKernel {
+    let Some(&(fastest, best)) = timed.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return AttentionKernel::Reference;
+    };
+    match timed.iter().find(|(k, _)| *k == default) {
+        Some(&(_, ms)) if best > ms * (1.0 - CLEARLY_FASTER) => default,
+        _ => fastest,
+    }
 }
 
 /// Checks and times every attention kernel the model's backend offers, sets
@@ -304,8 +620,8 @@ pub fn tune_attention(
         report.plan = AttentionPlan::only(only);
         report.results.push(KernelResult {
             kernel: only,
-            max_diff: Some(0.0),
-            error: None,
+            decode: KernelCheck::within(0.0, LAYER_LIMIT),
+            prefill: KernelCheck::within(0.0, LAYER_LIMIT),
             decode_ms: None,
             decode_one_ms: None,
             prefill_ms: None,
@@ -314,29 +630,20 @@ pub fn tune_attention(
         return Ok(report);
     }
 
-    // 1. Correctness: the probe under each kernel against the reference.
-    model.set_attention_plan(AttentionPlan::only(AttentionKernel::Reference));
-    let reference = probe(model)?;
-    for &kernel in &kernels {
-        model.set_attention_plan(AttentionPlan::only(kernel));
-        let (max_diff, error) = match probe(model) {
-            Ok(logits) => {
-                let d = max_relative_diff(&logits, &reference);
-                if d <= spec.tolerance {
-                    (Some(d), None)
-                } else {
-                    (
-                        Some(d),
-                        Some(format!("differs from the reference by {d:.2e}")),
-                    )
-                }
-            }
-            Err(e) => (None, Some(e.to_string())),
-        };
+    // 1. Correctness, in decode steps and with prompt chunks.
+    let default = model.default_attention_plan();
+    let (decode, prefill) = match check_layers(model, &kernels)? {
+        Some(checks) => checks,
+        None => {
+            let both = check_logits(model, &kernels, spec.tolerance)?;
+            (both.clone(), both)
+        }
+    };
+    for ((&kernel, decode), prefill) in kernels.iter().zip(decode).zip(prefill) {
         report.results.push(KernelResult {
             kernel,
-            max_diff,
-            error,
+            decode,
+            prefill,
             decode_ms: None,
             decode_one_ms: None,
             prefill_ms: None,
@@ -355,7 +662,7 @@ pub fn tune_attention(
         seqs.push(pages);
     }
     let one = [1u32];
-    for r in report.results.iter_mut().filter(|r| r.passed()) {
+    for r in report.results.iter_mut().filter(|r| r.decode.passed()) {
         model.set_attention_plan(AttentionPlan::only(r.kernel));
         // The whole batch, then its first sequence alone (rewriting the
         // same positions, which leaves the cache as it was).
@@ -379,7 +686,7 @@ pub fn tune_attention(
             match (timed, alone) {
                 (Ok(s), false) => r.decode_ms = Some(s * 1e3),
                 (Ok(s), true) => r.decode_one_ms = Some(s * 1e3),
-                (Err(e), _) => r.error = Some(e.to_string()),
+                (Err(e), _) => r.decode.error = Some(e.to_string()),
             }
         }
     }
@@ -391,7 +698,7 @@ pub fn tune_attention(
     }
     let prompt: Vec<u32> = (0..prefill_tokens).map(|i| token(99, i, vocab)).collect();
     let pages = pages_for(prefill_tokens, ps, &mut pool)?;
-    for r in report.results.iter_mut().filter(|r| r.passed()) {
+    for r in report.results.iter_mut().filter(|r| r.prefill.passed()) {
         model.set_attention_plan(AttentionPlan::only(r.kernel));
         let timed = time_steps(model, steps.min(4), |m, _| {
             m.step(&[SeqChunk {
@@ -406,25 +713,30 @@ pub fn tune_attention(
         });
         match timed {
             Ok(s) => r.prefill_ms = Some(s * 1e3),
-            Err(e) => r.error = Some(e.to_string()),
+            Err(e) => r.prefill.error = Some(e.to_string()),
         }
     }
 
-    // 4. The fastest correct kernel for each kind of step.
-    let fastest = |time: fn(&KernelResult) -> Option<f64>| {
-        report
+    // 4. The plan: for each kind of step, the default or a correct kernel
+    // clearly faster than it.
+    let pick = |default: AttentionKernel, time: fn(&KernelResult) -> Option<f64>| {
+        let timed: Vec<_> = report
             .results
             .iter()
-            .filter(|r| r.passed())
-            .filter_map(|r| time(r).map(|t| (r.kernel, t)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(k, _)| k)
-            .unwrap_or_default()
+            .filter_map(|r| time(r).map(|ms| (r.kernel, ms)))
+            .collect();
+        choose(&timed, default)
     };
     report.plan = AttentionPlan {
-        decode: fastest(|r| r.decode_ms),
-        decode_one: fastest(|r| r.decode_one_ms),
-        prefill: fastest(|r| r.prefill_ms),
+        decode: pick(default.decode, |r| {
+            r.decode_ms.filter(|_| r.decode.passed())
+        }),
+        decode_one: pick(default.decode_one, |r| {
+            r.decode_one_ms.filter(|_| r.decode.passed())
+        }),
+        prefill: pick(default.prefill, |r| {
+            r.prefill_ms.filter(|_| r.prefill.passed())
+        }),
     };
     model.set_attention_plan(report.plan);
     Ok(report)
@@ -547,7 +859,8 @@ mod tests {
         let report = tune_attention(&mut m, &quick()).unwrap();
         let grouped = &report.results[1];
         assert_eq!(grouped.kernel, AttentionKernel::Grouped);
-        assert!(!grouped.passed() && grouped.decode_ms.is_none());
+        assert!(!grouped.decode.passed() && !grouped.prefill.passed());
+        assert!(grouped.decode_ms.is_none() && grouped.prefill_ms.is_none());
         let expected = AttentionPlan {
             decode: AttentionKernel::SplitKv,
             decode_one: AttentionKernel::FlashDecode,
@@ -559,9 +872,349 @@ mod tests {
             report
                 .results
                 .iter()
-                .filter(|r| r.passed())
+                .filter(|r| r.decode.passed())
                 .all(|r| r.decode_ms.is_some() && r.decode_one_ms.is_some())
         );
+    }
+
+    /// Ways to get attention wrong.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Wrong {
+        /// Right to rounding: every value off by up to 3e-4 of itself.
+        Rounds,
+        SeesOneFutureToken,
+        MissesTheNewestToken,
+        MissesTheFirstPage,
+        MissesAMiddlePage,
+        OneHeadZero,
+        OneValueOfAHeadZero,
+        IgnoresTheWindow,
+        /// The last rows of a prompt's second tile are left out.
+        SecondTileZero,
+        CannotRun,
+    }
+
+    const HEADS: usize = 40;
+    const DIM: usize = 8;
+
+    /// One layer of real attention over a paged cache of random keys and
+    /// values, where some kernels are wrong in a known way. Its logits
+    /// differ by 0.5 whatever the kernel, as noise in later layers would.
+    struct Layer {
+        plan: AttentionPlan,
+        default: AttentionPlan,
+        wrong: Vec<(AttentionKernel, Wrong)>,
+        kernels: Vec<AttentionKernel>,
+        window: Option<usize>,
+        max_batch: usize,
+        max_tokens: usize,
+        max_context: usize,
+        /// Which token fills each cache slot.
+        cache: Vec<u32>,
+        /// The longest sequence a compared decode step and prompt step held.
+        seen: [usize; 2],
+        out: Vec<u32>,
+        logits: Vec<f32>,
+        steps: usize,
+    }
+
+    const PAGE: usize = 16;
+
+    /// Value `i` of the vector `what` of a token: pseudo-random in [-1, 1].
+    fn value(what: u64, token: u32, i: usize) -> f32 {
+        let mut z = what << 48 ^ (token as u64) << 16 ^ i as u64;
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as u32 as f32 / u32::MAX as f32 * 2.0 - 1.0
+    }
+
+    impl Layer {
+        fn new(wrong: &[(AttentionKernel, Wrong)]) -> Self {
+            let mut kernels = vec![AttentionKernel::Reference];
+            kernels.extend(wrong.iter().map(|w| w.0));
+            Self {
+                plan: AttentionPlan::default(),
+                default: AttentionPlan::default(),
+                wrong: wrong.to_vec(),
+                kernels,
+                window: None,
+                max_batch: 8,
+                max_tokens: 256,
+                max_context: 2048,
+                cache: vec![0; 256 * PAGE],
+                seen: [0; 2],
+                out: Vec::new(),
+                logits: Vec::new(),
+                steps: 0,
+            }
+        }
+
+        fn write(&mut self, chunks: &[SeqChunk<'_>]) {
+            for c in chunks {
+                for (i, &t) in c.tokens.iter().enumerate() {
+                    let pos = c.pos + i;
+                    self.cache[c.pages[pos / PAGE] as usize * PAGE + pos % PAGE] = t;
+                }
+            }
+        }
+
+        /// The output of row `row` of a chunk, `wrong` as given.
+        fn attend(&self, c: &SeqChunk<'_>, row: usize, wrong: Option<Wrong>) -> Vec<f32> {
+            let pos = c.pos + row;
+            let query = c.tokens[row];
+            let first = match self.window {
+                Some(w) if wrong != Some(Wrong::IgnoresTheWindow) => (pos + 1).saturating_sub(w),
+                _ => 0,
+            };
+            let end = c.pos + c.tokens.len();
+            let seen = |t: usize| match wrong {
+                Some(Wrong::SeesOneFutureToken) => t <= pos + 1 && t < end,
+                Some(Wrong::MissesTheNewestToken) => t < pos || pos == 0,
+                Some(Wrong::MissesTheFirstPage) => t >= PAGE || pos < PAGE,
+                Some(Wrong::MissesAMiddlePage) => t / PAGE != 10 || pos / PAGE <= 10,
+                _ => true,
+            } && (t <= pos || wrong == Some(Wrong::SeesOneFutureToken));
+            let mut out = vec![0.0; HEADS * DIM];
+            for h in 0..HEADS {
+                let mut total = 0.0;
+                for t in (first..end.max(pos + 1)).filter(|&t| seen(t)) {
+                    let token = self.cache[c.pages[t / PAGE] as usize * PAGE + t % PAGE];
+                    let score: f32 = (0..DIM)
+                        .map(|d| value(1, query, h * DIM + d) * value(2, token, h * DIM + d))
+                        .sum();
+                    // Positions differ, as with rotary embeddings.
+                    let p = (score + value(3, t as u32, h)).exp();
+                    total += p;
+                    for d in 0..DIM {
+                        out[h * DIM + d] += p * value(4, token, h * DIM + d);
+                    }
+                }
+                out[h * DIM..(h + 1) * DIM]
+                    .iter_mut()
+                    .for_each(|v| *v /= total);
+            }
+            match wrong {
+                Some(Wrong::Rounds) => {
+                    (0..out.len()).for_each(|i| out[i] *= 1.0 + 3e-4 * value(5, query, i))
+                }
+                Some(Wrong::OneHeadZero) => out[..DIM].fill(0.0),
+                Some(Wrong::OneValueOfAHeadZero) => out[3] = 0.0,
+                Some(Wrong::SecondTileZero) if row >= TENSOR_PREFILL_ROWS => out.fill(0.0),
+                _ => {}
+            }
+            out
+        }
+    }
+
+    impl BatchLanguageModel for Layer {
+        fn vocab_size(&self) -> usize {
+            1000
+        }
+        fn page_size(&self) -> usize {
+            PAGE
+        }
+        fn total_pages(&self) -> usize {
+            256
+        }
+        fn max_batch(&self) -> usize {
+            self.max_batch
+        }
+        fn max_tokens(&self) -> usize {
+            self.max_tokens
+        }
+        fn max_context(&self) -> usize {
+            self.max_context
+        }
+        fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
+            self.write(chunks);
+            self.steps += 1;
+            self.out = vec![0; chunks.len()];
+            Ok(&self.out)
+        }
+        fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError> {
+            self.steps += 1;
+            self.logits = vec![self.steps as f32 * 0.5; chunks.len() * 1000];
+            Ok(&self.logits)
+        }
+        fn attention_kernels(&self) -> Vec<AttentionKernel> {
+            self.kernels.clone()
+        }
+        fn set_attention_plan(&mut self, plan: AttentionPlan) {
+            self.plan = plan;
+        }
+        fn attention_plan(&self) -> AttentionPlan {
+            self.plan
+        }
+        fn default_attention_plan(&self) -> AttentionPlan {
+            self.default
+        }
+        fn attention_window(&self) -> Option<usize> {
+            self.window
+        }
+        fn compare_attention(
+            &mut self,
+            chunks: &[SeqChunk<'_>],
+            kernels: &[AttentionKernel],
+        ) -> Result<Option<Vec<KernelCheck>>, GenerateError> {
+            self.write(chunks);
+            let prompts = chunks.iter().any(|c| c.tokens.len() > 1);
+            for c in chunks {
+                let len = c.pos + c.tokens.len();
+                assert!(len <= self.max_context && c.tokens.len() <= self.max_tokens);
+                let seen = &mut self.seen[usize::from(prompts)];
+                *seen = len.max(*seen);
+            }
+            let all = |wrong: Option<Wrong>| -> Vec<f32> {
+                chunks
+                    .iter()
+                    .flat_map(|c| (0..c.tokens.len()).map(move |row| (c, row)))
+                    .flat_map(|(c, row)| self.attend(c, row, wrong))
+                    .collect()
+            };
+            let want = all(None);
+            let checks = kernels.iter().map(|k| {
+                let wrong = self.wrong.iter().find(|w| w.0 == *k).map(|w| w.1);
+                if wrong == Some(Wrong::CannotRun) {
+                    return KernelCheck {
+                        diff: None,
+                        error: Some("no room".to_string()),
+                    };
+                }
+                KernelCheck {
+                    diff: Some(worst_head(&all(wrong), &want, HEADS, DIM)),
+                    error: None,
+                }
+            });
+            Ok(Some(checks.collect()))
+        }
+    }
+
+    /// Whether the tuner let a kernel with this fault run decode steps, and
+    /// steps with prompt chunks.
+    fn passes(wrong: Wrong, window: Option<usize>) -> (bool, bool) {
+        let kernel = AttentionKernel::TensorDecode;
+        let mut m = Layer::new(&[(kernel, wrong)]);
+        m.window = window;
+        let report = tune_attention(&mut m, &quick()).unwrap();
+        let r = &report.results[1];
+        assert_eq!(r.kernel, kernel);
+        println!("{wrong:?}: decode {:?}, prompts {:?}", r.decode, r.prefill);
+        assert!(r.decode.error.is_some() || r.decode_ms.is_some());
+        (r.decode.passed(), r.prefill.passed())
+    }
+
+    #[test]
+    fn a_kernel_that_only_rounds_passes_though_the_logits_are_noisy() {
+        assert_eq!(passes(Wrong::Rounds, None), (true, true));
+        assert_eq!(passes(Wrong::Rounds, Some(100)), (true, true));
+    }
+
+    #[test]
+    fn every_wrong_kernel_is_ruled_out() {
+        for wrong in [
+            Wrong::MissesTheNewestToken,
+            Wrong::MissesTheFirstPage,
+            Wrong::MissesAMiddlePage,
+            Wrong::OneHeadZero,
+            Wrong::OneValueOfAHeadZero,
+            Wrong::CannotRun,
+        ] {
+            assert_eq!(passes(wrong, None), (false, false), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_wrong_in_prompt_chunks_only_still_decodes() {
+        for wrong in [Wrong::SeesOneFutureToken, Wrong::SecondTileZero] {
+            assert_eq!(passes(wrong, None), (true, false), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_that_ignores_the_window_is_ruled_out() {
+        // A window shorter and one longer than the long sequence.
+        for window in [100, 1000] {
+            assert_eq!(
+                passes(Wrong::IgnoresTheWindow, Some(window)),
+                (false, false),
+                "window {window}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_compared_sequences_pass_the_window_and_end_inside_a_page() {
+        let mut m = Layer::new(&[(AttentionKernel::Tiled, Wrong::Rounds)]);
+        m.window = Some(1000);
+        tune_attention(&mut m, &quick()).unwrap();
+        assert!(m.seen[0] > 1000 && m.seen[1] > 1000, "{:?}", m.seen);
+        for window in [None, Some(100), Some(1000)] {
+            m.window = window;
+            let p = LayerProbe::new(&m).unwrap();
+            for c in p.decode.iter().chain(&p.prefill) {
+                let end = c.pos + c.tokens.len();
+                assert!(end % PAGE != 0 && c.pages.len() >= end.div_ceil(PAGE));
+            }
+            assert!(p.prefill[0].tokens.len() > TENSOR_PREFILL_ROWS);
+        }
+    }
+
+    #[test]
+    fn small_models_are_compared_within_their_limits() {
+        for (batch, tokens, context) in [(1, 256, 2048), (2, 8, 2048), (8, 256, 40), (1, 2, 4)] {
+            let mut m = Layer::new(&[(AttentionKernel::Tiled, Wrong::OneHeadZero)]);
+            (m.max_batch, m.max_tokens, m.max_context) = (batch, tokens, context);
+            m.window = Some(16);
+            let report = tune_attention(&mut m, &quick()).unwrap();
+            let r = &report.results[1];
+            assert!(
+                !r.decode.passed() && !r.prefill.passed(),
+                "{batch} chunks, {tokens} tokens, context {context}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_worst_head_is_measured_against_its_row() {
+        // Two rows of 40 heads of 1; one head of the second row missing.
+        let want = vec![1.0f32; 80];
+        let mut got = want.clone();
+        got[57] = 0.0;
+        let share = worst_head(&got, &want, 40, 1);
+        assert!((share - 1.0 / 40f32.sqrt()).abs() < 1e-6, "{share}");
+        // A head near zero that is off by half of itself is no fault.
+        let mut small = want.clone();
+        small[3] = 1e-6;
+        let mut off = small.clone();
+        off[3] = 1.5e-6;
+        assert!(worst_head(&off, &small, 40, 1) < 1e-6);
+        assert_eq!(
+            worst_head(&[f32::NAN, 1.0], &[1.0, 1.0], 1, 2),
+            f32::INFINITY
+        );
+        assert_eq!(worst_head(&[0.0, 0.0], &[0.0, 0.0], 1, 2), 0.0);
+        assert_eq!(worst_head(&[0.1, 0.0], &[0.0, 0.0], 1, 2), f32::INFINITY);
+    }
+
+    #[test]
+    fn the_default_stays_unless_another_is_clearly_faster() {
+        use AttentionKernel::{FlashDecode, Reference, TensorDecode};
+        let timed = [(Reference, 9.9), (FlashDecode, 10.0), (TensorDecode, 12.0)];
+        assert_eq!(choose(&timed, FlashDecode), FlashDecode); // 1% faster
+        assert_eq!(choose(&timed, TensorDecode), Reference);
+        assert_eq!(choose(&timed[..1], FlashDecode), Reference); // default ruled out
+        assert_eq!(choose(&[], FlashDecode), Reference);
+    }
+
+    #[test]
+    fn one_slow_step_does_not_decide_a_timing() {
+        let mut m = Fake::new(vec![AttentionKernel::Reference]);
+        let seconds = time_steps(&mut m, 5, |_, i| {
+            std::thread::sleep(Duration::from_millis(if i == 1 { 60 } else { 2 }));
+            Ok(())
+        });
+        assert!(seconds.unwrap() < 0.02);
     }
 
     #[test]

@@ -13,7 +13,7 @@
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, Conv2d, DeviceBuffer,
-    GenerateError, Media, PagedAttention, Precision, SeqChunk, WeightSource, load_f32,
+    GenerateError, KernelCheck, Media, PagedAttention, Precision, SeqChunk, WeightSource, load_f32,
 };
 use attunellm_quant::DequantRegistry;
 use serde_json::Value;
@@ -901,6 +901,22 @@ impl<B: Backend> BatchLanguageModel for Qwen3Asr<B> {
 
     fn attention_kernels(&self) -> Vec<AttentionKernel> {
         BatchLanguageModel::attention_kernels(&self.llm)
+    }
+
+    fn default_attention_plan(&self) -> AttentionPlan {
+        BatchLanguageModel::default_attention_plan(&self.llm)
+    }
+
+    fn attention_window(&self) -> Option<usize> {
+        BatchLanguageModel::attention_window(&self.llm)
+    }
+
+    fn compare_attention(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        kernels: &[AttentionKernel],
+    ) -> Result<Option<Vec<KernelCheck>>, GenerateError> {
+        BatchLanguageModel::compare_attention(&mut self.llm, chunks, kernels)
     }
 
     fn set_attention_plan(&mut self, plan: AttentionPlan) {

@@ -49,5 +49,8 @@ pub use serve::{
     poisson_arrivals, serve,
 };
 pub use tokenizer::{TextTokenizer, TokenizerError};
-pub use tune::{AttentionPlan, KernelResult, SMALL_DECODE, TuneReport, TuneSpec, tune_attention};
+pub use tune::{
+    AttentionPlan, KernelCheck, KernelResult, LAYER_LIMIT, SMALL_DECODE, TuneReport, TuneSpec,
+    tune_attention, worst_head,
+};
 pub use weights::{RawTensor, TensorInfo, WeightError, WeightSource, load_f32};

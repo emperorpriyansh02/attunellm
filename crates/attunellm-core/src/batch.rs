@@ -11,7 +11,7 @@ use crate::generate::GenerateError;
 use crate::half::Precision;
 use crate::sampling::SamplingParams;
 use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
-use crate::tune::AttentionPlan;
+use crate::tune::{AttentionPlan, KernelCheck};
 
 /// Input a model reads besides its tokens, such as an audio clip's
 /// features: `frames` rows of `bins` values, frame-major.
@@ -108,6 +108,32 @@ pub trait BatchLanguageModel {
 
     fn attention_plan(&self) -> AttentionPlan {
         AttentionPlan::default()
+    }
+
+    /// The plan to use without measuring; the tuner leaves it only for a
+    /// kernel that is clearly faster.
+    fn default_attention_plan(&self) -> AttentionPlan {
+        AttentionPlan::default()
+    }
+
+    /// The longest sliding window of the model's attention layers, if any
+    /// slides.
+    fn attention_window(&self) -> Option<usize> {
+        None
+    }
+
+    /// Feeds `chunks` as `step` does, with the reference attention, and at
+    /// every attention layer also runs each of `kernels` on the inputs the
+    /// reference had, as a step planned on that kernel would (fallbacks
+    /// included). Returns, for each kernel, how far its outputs were from
+    /// the reference's: the `worst_head` of all layers. `None` if the model
+    /// cannot do this.
+    fn compare_attention(
+        &mut self,
+        _chunks: &[SeqChunk<'_>],
+        _kernels: &[AttentionKernel],
+    ) -> Result<Option<Vec<KernelCheck>>, GenerateError> {
+        Ok(None)
     }
 
     /// How the model stores its weights and KV cache.

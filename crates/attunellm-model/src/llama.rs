@@ -29,8 +29,9 @@ use std::sync::Arc;
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
-    EmbedSpec, EmbeddingModel, GenerateError, LanguageModel, PagedAttention, Pooling, Precision,
-    QkvLayout, QkvPrep, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, pool,
+    EmbedSpec, EmbeddingModel, GenerateError, KernelCheck, LanguageModel, PagedAttention, Pooling,
+    Precision, QkvLayout, QkvPrep, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, pool,
+    worst_head,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -318,9 +319,23 @@ pub struct Llama<B: Backend> {
     solo: Solo,
     /// Whether decode steps are recorded and replayed as graphs.
     use_graphs: bool,
+    /// Set while `compare_attention` runs a step: the kernels to compare.
+    comparing: Option<Comparison<B>>,
     /// How `embed` turns hidden states into a vector.
     embed_spec: EmbedSpec,
     graphs: HashMap<GraphKey, Recording<B::Graph>>,
+}
+
+/// Attention kernels being compared with the reference in one step.
+struct Comparison<B: Backend> {
+    /// Each kernel's attention in this step, as `fit_kernel` gives it, with
+    /// the tiles it takes.
+    kernels: Vec<(PagedAttention, B::Indices)>,
+    checks: Vec<KernelCheck>,
+    out: B::Buffer,
+    /// The reference's output and a kernel's, on the host.
+    want: Vec<f32>,
+    got: Vec<f32>,
 }
 
 impl<B: Backend> Llama<B> {
@@ -718,6 +733,7 @@ impl<B: Backend> Llama<B> {
             tiles: b.alloc_indices(2 * rows)?,
             spans: b.alloc_indices(SPAN * n)?,
             plan: AttentionPlan::default(),
+            comparing: None,
             next: b.alloc_indices(n)?,
             host: HostSteps {
                 logits: vec![0.0; n * c.vocab_size],
@@ -1162,6 +1178,45 @@ impl<B: Backend> Llama<B> {
                         &mut self.scores,
                         &mut self.att,
                     )?;
+                    if let Some(cmp) = &mut self.comparing {
+                        let values = n * q_dim;
+                        cmp.want.resize(values, 0.0);
+                        cmp.got.resize(values, 0.0);
+                        b.download(&self.att, &mut cmp.want)?;
+                        for ((step, tiles), check) in cmp.kernels.iter().zip(&mut cmp.checks) {
+                            // The kernel this layer runs in such a step.
+                            let p = fit_layer(c, step, l, n, max_room)?;
+                            if !check.passed() || p.kernel == AttentionKernel::Reference {
+                                continue;
+                            }
+                            let ran = b.paged_attention(
+                                &self.q,
+                                k_cache,
+                                v_cache,
+                                &p,
+                                &self.table,
+                                &self.lens,
+                                tiles,
+                                &mut self.scores,
+                                &mut cmp.out,
+                            );
+                            let found = match ran {
+                                Ok(()) => {
+                                    b.download(&cmp.out, &mut cmp.got)?;
+                                    let (heads, dim) = (p.n_heads, p.head_dim);
+                                    KernelCheck {
+                                        diff: Some(worst_head(&cmp.got, &cmp.want, heads, dim)),
+                                        error: None,
+                                    }
+                                }
+                                Err(e) => KernelCheck {
+                                    diff: None,
+                                    error: Some(e.to_string()),
+                                },
+                            };
+                            *check = std::mem::take(check).worse(found);
+                        }
+                    }
                     if let (Some(_), Some(gate)) = (w_out_gate, &self.gate) {
                         b.sigmoid_mul(&mut self.att, gate, n * q_dim)?;
                     }
@@ -1370,6 +1425,83 @@ impl<B: Backend> Llama<B> {
 
     pub fn embed_spec(&self) -> EmbedSpec {
         self.embed_spec
+    }
+
+    /// Runs `chunks` as a step with the reference attention and, at every
+    /// attention layer, each of `kernels` on the same inputs; returns how far
+    /// each was from the reference (`worst_head`, the worst of all layers).
+    pub fn compare_attention(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        kernels: &[AttentionKernel],
+    ) -> Result<Vec<KernelCheck>, ModelError> {
+        let plan = std::mem::replace(
+            &mut self.plan,
+            AttentionPlan::only(AttentionKernel::Reference),
+        );
+        let ran = self.compare_step(chunks, kernels);
+        self.plan = plan;
+        self.comparing = None;
+        ran
+    }
+
+    fn compare_step(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        kernels: &[AttentionKernel],
+    ) -> Result<Vec<KernelCheck>, ModelError> {
+        let (rows, attn) = self.prepare(chunks, false)?;
+        if attn.kernel != AttentionKernel::Reference {
+            return Err(ModelError::Batch(format!(
+                "the reference attention has no room for {rows} rows"
+            )));
+        }
+        let mut step = Vec::with_capacity(kernels.len());
+        for &kernel in kernels {
+            let p = self.fit_kernel(kernel, rows)?;
+            let mut tiles = Vec::new();
+            attention_tiles(
+                chunks.iter().map(|c| c.tokens.len()),
+                p.tile_rows(),
+                &mut tiles,
+            );
+            let mut on_device = self.backend.alloc_indices(tiles.len())?;
+            self.backend
+                .write_indices(&tiles, rows as u32 + 1, &mut on_device)?;
+            step.push((p, on_device));
+        }
+        self.comparing = Some(Comparison {
+            checks: vec![KernelCheck::default(); step.len()],
+            kernels: step,
+            out: self.backend.alloc(rows * self.config.max_q_dim())?,
+            want: Vec::new(),
+            got: Vec::new(),
+        });
+        self.layers(rows, &attn, None)?;
+        // A kernel no layer runs (each fell back to the reference) is right.
+        Ok(self.comparing.take().map_or_else(Vec::new, |cmp| {
+            cmp.checks
+                .into_iter()
+                .map(|check| KernelCheck {
+                    diff: check.diff.or(check.passed().then_some(0.0)),
+                    ..check
+                })
+                .collect()
+        }))
+    }
+
+    /// The plan for a model that is not tuned (`AttentionPlan::default_for`).
+    pub fn default_attention_plan(&self) -> AttentionPlan {
+        let kernels = BatchLanguageModel::attention_kernels(self);
+        AttentionPlan::default_for(&kernels, &self.attention(AttentionKernel::Reference))
+    }
+
+    /// The longest window of the layers whose attention slides.
+    pub fn attention_window(&self) -> Option<usize> {
+        (0..self.config.n_layers)
+            .map(|l| self.config.layer_rules(l).window)
+            .filter(|&w| w > 0)
+            .max()
     }
 
     /// The attention for a step of `rows` rows: the planned kernel if it can
@@ -1908,6 +2040,22 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn attention_plan(&self) -> AttentionPlan {
         self.plan
+    }
+
+    fn default_attention_plan(&self) -> AttentionPlan {
+        Llama::default_attention_plan(self)
+    }
+
+    fn attention_window(&self) -> Option<usize> {
+        Llama::attention_window(self)
+    }
+
+    fn compare_attention(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        kernels: &[AttentionKernel],
+    ) -> Result<Option<Vec<KernelCheck>>, GenerateError> {
+        Ok(Some(Llama::compare_attention(self, chunks, kernels)?))
     }
 
     fn precision(&self) -> Precision {
