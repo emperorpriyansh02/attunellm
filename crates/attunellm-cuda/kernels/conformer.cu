@@ -58,13 +58,16 @@ __global__ void channel_norm_kernel(const float* x, int rows, int channels, cons
 }
 
 // A grouped convolution over rows, `same` length, within each row's window.
-// A block computes GC_ROWS rows x GC_OUT output channels of one group; the
-// taps go by in chunks: each chunk's input rows of the group and
-// its weights wait in shared memory, and each thread keeps GC_ROWS * GC_OUT /
-// BLOCK sums. Inputs outside a row's window count as zeros. The chunk of taps
-// (`chunk`, 4, 2 or 1) is the largest whose tiles fit 48 KB of shared memory.
-constexpr int GC_ROWS = 64, GC_OUT = 16, GC_MAX_IN = 160;
-constexpr int GC_PER = GC_ROWS * GC_OUT / BLOCK;  // 4 sums a thread
+// A block of GC_THREADS computes GC_ROWS rows x GC_OUT output channels of one
+// group; the taps go by in chunks (4, 2 or 1: the largest whose tiles fit
+// 48 KB): the chunk's input rows of the group and its weights wait in shared
+// memory. Each thread keeps 4 rows x 4 outputs in registers, so 4 input and
+// 4 weight loads feed 16 multiply-adds; its rows are 32 apart (a warp's
+// threads read rows n floats apart, not 4n), its outputs a warp's own
+// (the weights are broadcast). Inputs outside a row's window count as zeros.
+// Groups of up to 85 inputs fit (wav2vec2 base 48, large 64, MMS-1B 80).
+constexpr int GC_THREADS = 128, GC_ROWS = 128, GC_OUT = 16, GC_MAX_IN = 85;
+constexpr int GC_TR = 4, GC_TO = 4;  // rows and outputs a thread
 
 __global__ void grouped_conv1d_kernel(const float* x, const float* w, const float* bias,
                                       const unsigned int* bounds, int rows, int channels, int groups,
@@ -76,58 +79,59 @@ __global__ void grouped_conv1d_kernel(const float* x, const float* w, const floa
     float* xs = smem;                              // (GC_ROWS + chunk - 1) x n
     float* ws = xs + (GC_ROWS + chunk - 1) * n;    // GC_OUT x n x chunk
     __shared__ int first_s[GC_ROWS], end_s[GC_ROWS];
-    // This thread's outputs: one channel, GC_PER rows GC_ROWS / GC_PER apart.
-    int o = threadIdx.x % GC_OUT, r0 = threadIdx.x / GC_OUT;  // r0 < BLOCK / GC_OUT = 16
-    constexpr int STEP = BLOCK / GC_OUT;
-    for (int r = threadIdx.x; r < GC_ROWS; r += BLOCK) {
+    int rg = threadIdx.x % 32, og = threadIdx.x / 32;  // rows rg + 32k, outputs og*4 + q
+    for (int r = threadIdx.x; r < GC_ROWS; r += GC_THREADS) {
         int t = t0 + r;
         first_s[r] = t < rows ? static_cast<int>(bounds[2 * t]) : 0;
         end_s[r] = t < rows ? static_cast<int>(bounds[2 * t + 1]) : 0;
     }
-    int oc = g * n + o0 + o;  // global output channel
-    bool has_o = o0 + o < n;
-    float acc[GC_PER];
-    for (int k = 0; k < GC_PER; ++k) acc[k] = has_o ? bias[oc] : 0.0f;
+    float acc[GC_TR][GC_TO];
+    for (int q = 0; q < GC_TO; ++q) {
+        int o = o0 + og * GC_TO + q;
+        float b0 = o < n ? bias[g * n + o] : 0.0f;
+        for (int k = 0; k < GC_TR; ++k) acc[k][q] = b0;
+    }
     __syncthreads();
     for (int j0 = 0; j0 < kernel; j0 += chunk) {
         int taps = min(chunk, kernel - j0);
-        // Input rows t0 - half + j0 .. + GC_ROWS + taps - 1, this group's n inputs.
         int span = GC_ROWS + taps - 1;
-        for (int e = threadIdx.x; e < span * n; e += BLOCK) {
+        for (int e = threadIdx.x; e < span * n; e += GC_THREADS) {
             int rr = e / n, i = e % n;
             int s = t0 - half + j0 + rr;
             xs[e] = (s >= 0 && s < rows) ? x[static_cast<size_t>(s) * channels + g * n + i] : 0.0f;
         }
-        for (int e = threadIdx.x; e < GC_OUT * n * chunk; e += BLOCK) {
+        for (int e = threadIdx.x; e < GC_OUT * n * chunk; e += GC_THREADS) {
             int oo = e / (n * chunk), rem = e % (n * chunk), i = rem / chunk, jj = rem % chunk;
-            int c = g * n + o0 + oo;
             ws[e] = (o0 + oo < n && jj < taps)
-                        ? w[(static_cast<size_t>(c) * n + i) * kernel + j0 + jj]
+                        ? w[(static_cast<size_t>(g * n + o0 + oo) * n + i) * kernel + j0 + jj]
                         : 0.0f;
         }
         __syncthreads();
-        if (has_o) {
-            for (int k = 0; k < GC_PER; ++k) {
-                int r = r0 + k * STEP;
-                int t = t0 + r;
-                if (t >= rows) continue;
-                float a = 0.0f;
-                for (int jj = 0; jj < taps; ++jj) {
-                    int s = t - half + j0 + jj;
-                    if (s < first_s[r] || s >= end_s[r]) continue;
-                    const float* xr = xs + (r + jj) * n;
-                    const float* wr = ws + o * n * chunk + jj;
-                    for (int i = 0; i < n; ++i) a += wr[i * chunk] * xr[i];
-                }
-                acc[k] += a;
+        for (int jj = 0; jj < taps; ++jj) {
+            // Which of this thread's rows may read this tap (their windows).
+            bool ok[GC_TR];
+            for (int k = 0; k < GC_TR; ++k) {
+                int r = rg + 32 * k, s = t0 + r - half + j0 + jj;
+                ok[k] = t0 + r < rows && s >= first_s[r] && s < end_s[r];
+            }
+            const float* wq = ws + (og * GC_TO) * n * chunk + jj;
+            for (int i = 0; i < n; ++i) {
+                float xv[GC_TR], wv[GC_TO];
+                for (int k = 0; k < GC_TR; ++k) xv[k] = ok[k] ? xs[(rg + 32 * k + jj) * n + i] : 0.0f;
+                for (int q = 0; q < GC_TO; ++q) wv[q] = wq[(q * n + i) * chunk];
+                for (int k = 0; k < GC_TR; ++k)
+                    for (int q = 0; q < GC_TO; ++q) acc[k][q] += xv[k] * wv[q];
             }
         }
         __syncthreads();
     }
-    if (!has_o) return;
-    for (int k = 0; k < GC_PER; ++k) {
-        int t = t0 + r0 + k * STEP;
-        if (t < rows) out[static_cast<size_t>(t) * channels + oc] = acc[k];
+    for (int k = 0; k < GC_TR; ++k) {
+        int t = t0 + rg + 32 * k;
+        if (t >= rows) continue;
+        for (int q = 0; q < GC_TO; ++q) {
+            int o = o0 + og * GC_TO + q;
+            if (o < n) out[static_cast<size_t>(t) * channels + g * n + o] = acc[k][q];
+        }
     }
 }
 
@@ -270,9 +274,11 @@ int atl_grouped_conv1d(const float* x, const float* w, const float* bias, const 
     };
     int chunk = 4;
     while (chunk > 1 && bytes(chunk) > 48 * 1024) chunk /= 2;
+    if (bytes(chunk) > 48 * 1024) return static_cast<int>(cudaErrorInvalidValue);
     dim3 grid((rows + GC_ROWS - 1) / GC_ROWS, groups, (n + GC_OUT - 1) / GC_OUT);
-    grouped_conv1d_kernel<<<grid, BLOCK, bytes(chunk), g_stream>>>(x, w, bias, bounds, rows, channels,
-                                                                  groups, kernel, chunk, out);
+    grouped_conv1d_kernel<<<grid, GC_THREADS, bytes(chunk), g_stream>>>(x, w, bias, bounds, rows,
+                                                                       channels, groups, kernel,
+                                                                       chunk, out);
     return launch_status();
 }
 
