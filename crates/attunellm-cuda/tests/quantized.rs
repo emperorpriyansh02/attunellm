@@ -222,7 +222,9 @@ const QWEN3_ONLY: &[&str] = &["gptq8", "fp8t"];
 /// tiny_quant/, made by make_quant_fixtures.py).
 fn checkpoints() -> Vec<(&'static str, &'static str)> {
     let mut all = Vec::new();
-    for family in ["llama", "qwen3", "gemma3"] {
+    for family in [
+        "llama", "qwen3", "gemma3", "gemma", "gemma2", "gemma4", "gemma3n",
+    ] {
         all.extend(FORMATS.iter().map(|&format| (family, format)));
     }
     all.extend(QWEN3_ONLY.iter().map(|&format| ("qwen3", format)));
@@ -310,7 +312,9 @@ fn gguf<B: Backend>(backend: B, name: &str) -> Llama<B> {
 fn every_family_runs_from_gguf_as_on_the_cpu() {
     let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 90).collect();
     let pages: Vec<u32> = (16..26).collect();
-    for name in ["llama", "qwen2", "qwen3", "gemma3", "qwen3k"] {
+    for name in [
+        "llama", "qwen2", "qwen3", "gemma", "gemma2", "gemma3", "qwen3k",
+    ] {
         let (mut g, mut c) = (gguf(gpu(), name), gguf(CpuBackend, name));
         let mut worst = 0.0f32;
         for (pos, &t) in prompt[..8].iter().enumerate() {

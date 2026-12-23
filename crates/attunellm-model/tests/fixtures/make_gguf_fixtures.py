@@ -2,7 +2,7 @@
 
     pip install gguf && python make_gguf_fixtures.py
 
-For each family, tiny_gguf/<name>.gguf holds the family's tiny model as
+For each family (Llama, Qwen 2 and 3, Gemma 1, 2 and 3), tiny_gguf/<name>.gguf holds the family's tiny model as
 llama.cpp's converter writes it (q and k rows permuted for `llama`, Gemma's
 norms with 1 added), its matrices quantized to the block types listed, with
 llama.cpp's metadata and a byte-level BPE tokenizer of the fixtures' 96
@@ -35,6 +35,8 @@ FAMILIES = {
     "qwen2": ("tiny_qwen2", "qwen2", {"attn": T.Q5_1, "ffn": T.Q4_1, "output": T.Q8_0}),
     "qwen3": ("tiny_qwen3", "qwen3", {"attn": T.Q5_0, "ffn": T.Q4_0, "output": T.Q8_0}),
     "gemma3": ("tiny_gemma3", "gemma3", {"attn": T.Q8_0, "ffn": T.Q4_1, "output": T.Q8_0}),
+    "gemma": ("tiny_gemma", "gemma", {"attn": T.Q8_0, "ffn": T.Q5_0, "output": T.Q8_0}),
+    "gemma2": ("tiny_gemma2", "gemma2", {"attn": T.Q4_0, "ffn": T.Q8_0, "output": T.Q8_0}),
 }
 
 GGUF_NAMES = {
@@ -90,8 +92,11 @@ def metadata(writer, arch, c, n_layers):
     if "head_dim" in c:
         writer.add_key_length(c["head_dim"])
         writer.add_value_length(c["head_dim"])
-    if arch == "gemma3":
+    if arch in ("gemma2", "gemma3"):
         writer.add_sliding_window(c["sliding_window"])
+    if arch == "gemma2":
+        writer.add_attn_logit_softcapping(c["attn_logit_softcapping"])
+        writer.add_final_logit_softcapping(c["final_logit_softcapping"])
     writer.add_file_type(15)
     writer.add_tokenizer_model("gpt2")
     writer.add_tokenizer_pre("qwen2")
@@ -117,7 +122,7 @@ def write(name, arch, config, tensors, types):
             g = permute(w, heads, heads)
         elif arch == "llama" and hf.endswith("k_proj.weight"):
             g = permute(w, heads, kv)
-        if arch == "gemma3" and hf.endswith("norm.weight"):
+        if arch.startswith("gemma") and hf.endswith("norm.weight"):
             g = w + 1.0
         kind = "attn" if "self_attn" in hf else "ffn" if "mlp" in hf else "output" if hf == "lm_head.weight" else None
         qtype = types.get(kind) if w.ndim == 2 and kind is not None and not hf.endswith("norm.weight") else None
@@ -133,7 +138,7 @@ def write(name, arch, config, tensors, types):
             back = unpermute(back, heads)
         elif arch == "llama" and hf.endswith("k_proj.weight"):
             back = unpermute(back, kv)
-        if arch == "gemma3" and hf.endswith("norm.weight"):
+        if arch.startswith("gemma") and hf.endswith("norm.weight"):
             back = back - 1.0
         ref[hf] = np.ascontiguousarray(back.astype(np.float32))
     writer.write_header_to_file()
@@ -201,6 +206,10 @@ def main():
     shutil.rmtree(OUT, ignore_errors=True)
     for name, (src, arch, types) in FAMILIES.items():
         config = json.load(open(os.path.join(HERE, src, "config.json")))
+        if arch == "gemma2":
+            # llama.cpp scales Gemma 2's queries by the head size (27B's by
+            # hidden / heads): the reference is the model the GGUF holds.
+            config["query_pre_attn_scalar"] = config["head_dim"]
         tensors = load_file(os.path.join(HERE, src, "model.safetensors"))
         write(name, arch, config, tensors, types)
     qwen3k()

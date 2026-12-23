@@ -210,7 +210,9 @@ const QWEN3_ONLY: &[&str] = &["gptq8", "fp8t"];
 /// (family, format) of every quantized checkpoint fixture.
 fn checkpoints() -> Vec<(&'static str, &'static str)> {
     let mut all = Vec::new();
-    for family in ["llama", "qwen3", "gemma3"] {
+    for family in [
+        "llama", "qwen3", "gemma3", "gemma", "gemma2", "gemma4", "gemma3n",
+    ] {
         all.extend(FORMATS.iter().map(|&format| (family, format)));
     }
     all.extend(QWEN3_ONLY.iter().map(|&format| ("qwen3", format)));

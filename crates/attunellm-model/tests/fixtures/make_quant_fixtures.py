@@ -2,8 +2,9 @@
 
     python make_quant_fixtures.py
 
-For each family (tiny_llama, tiny_qwen3, tiny_gemma3) and format (awq,
-gptq4 and fp8 for all three; gptq8 and fp8t for qwen3 only), writes tiny_quant/<family>_<format>/ with the family's config.json plus its
+For each family (tiny_llama, tiny_qwen3, tiny_gemma3, tiny_gemma, tiny_gemma2,
+tiny_gemma4, tiny_gemma3n) and format (awq,
+gptq4 and fp8 for all; gptq8 and fp8t for qwen3 only), writes tiny_quant/<family>_<format>/ with the family's config.json plus its
 `quantization_config`, and a model.safetensors whose weight matrices are
 stored as that format stores them (everything else as in the family's own
 fixture). Formats:
@@ -31,7 +32,7 @@ from safetensors.torch import load_file, save_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "tiny_quant")
-FAMILIES = ["llama", "qwen3", "gemma3"]
+FAMILIES = ["llama", "qwen3", "gemma3", "gemma", "gemma2", "gemma4", "gemma3n"]
 GROUP = 32
 BLOCK = 32
 MATRICES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
