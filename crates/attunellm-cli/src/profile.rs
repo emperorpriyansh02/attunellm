@@ -15,7 +15,7 @@ use attunellm_core::{
     AttentionPlan, Dtype, PagePool, Precision, SeqChunk, SeqPages, TuneSpec, tune_attention,
 };
 use attunellm_cuda::{CudaBackend, OpTime};
-use attunellm_model::{Llama, LlamaConfig, LlamaWeights, ModelError};
+use attunellm_model::{LazyLlamaWeights, Llama, LlamaConfig, ModelError};
 use attunellm_quant::DequantRegistry;
 
 use crate::{EngineError, Limits, PrecisionChoice, read, tune_tolerance};
@@ -65,7 +65,10 @@ pub fn profile_decode(
 ) -> Result<ProfileReport, EngineError> {
     let config = LlamaConfig::from_json(&read(&dir.join("config.json"))?)?;
     let file = attunellm_loader::open_model_weights(dir)?;
-    let weights = LlamaWeights::load(file.as_ref(), &DequantRegistry::with_defaults(), &config)?;
+    // A layer at a time, as `Engine::open`: an 8B model is 33 GB in f32, more
+    // than the host may have.
+    let registry = DequantRegistry::with_defaults();
+    let weights = LazyLlamaWeights::new(file.as_ref(), &registry, &config);
     let precision = match limits.precision {
         PrecisionChoice::Auto => Precision::all(Dtype::F16),
         PrecisionChoice::Fixed(p) => p,
@@ -78,7 +81,7 @@ pub fn profile_decode(
         ..limits
     }
     .layout();
-    let mut model = Llama::with_precision(backend, config, &weights, layout, precision)?;
+    let mut model = Llama::with_precision(backend, config.clone(), &weights, layout, precision)?;
     drop(weights);
     let spec = TuneSpec {
         decode_batch: batch,
