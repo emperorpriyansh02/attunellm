@@ -295,7 +295,13 @@ fn every_family_runs_every_checkpoint_format_as_on_the_cpu() {
              within {long:.2e} (its f16 model {plain:.2e})"
         );
         println!("{what}");
-        if worst >= 2e-3 || long >= 2e-2 {
+        // Past 4 rows the GPU also rounds the dequantized weights to f16.
+        // Gemma 4's and 3n's random fixtures magnify that: the same
+        // roundings done on the CPU move gemma4 awq by 2.2e-2 on this prompt
+        // (the T4: 2.7e-2) and by up to 9e-2 on others, the rest by at most
+        // 7.5e-3.
+        let sensitive = matches!(family, "gemma4" | "gemma3n");
+        if worst >= 2e-3 || long >= if sensitive { 6e-2 } else { 2e-2 } {
             misses.push(what);
         }
     }

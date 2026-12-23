@@ -609,6 +609,13 @@ fn activation_sweep_matches_the_cpu() {
 
 // ---------------------------------------------------------------- rotary
 
+/// What two correct f32 rotaries may differ by: the GPU's and the CPU's powf
+/// can differ in a frequency's last place, which at position p turns a pair
+/// by p · 2^-23 more (9.8e-4 at 8,191). At small positions this is `TOL`.
+fn rope_tolerance(positions: &[u32]) -> f32 {
+    TOL + positions.iter().copied().max().unwrap_or(0) as f32 * f32::EPSILON
+}
+
 /// vLLM's HEAD_SIZES, ROTARY_DIMS and SEQ_LENS (core/test_pos_encoding.py):
 /// heads of 64, 80, 120 and 256 (and 128), turned whole or 32 values,
 /// positions up to 8,191, 17 heads; with Qwen2's biases and Qwen3's
@@ -639,7 +646,7 @@ fn rope_sweep_matches_the_cpu() {
                         || format!("rope {n_heads}x{head_dim} at {positions:?}, theta {theta}"),
                         &down(&g, &gx, n),
                         &cx,
-                        TOL,
+                        rope_tolerance(&positions),
                     );
                     rope_write_kv_case(
                         &g, &mut sweep, &mut rng, n_heads, n_kv_heads, head_dim, &positions,
@@ -770,9 +777,24 @@ fn rope_write_kv_case(
                 "rope_write_kv {part}, {n_heads}/{n_kv_heads} heads of {head_dim}, bias {with_bias}, norms {with_norms}, rotary {rotary_dim}, theta {theta}, positions {positions:?}"
             )
         };
-        sweep.check(|| what("q"), &down(g, &gq, rows * l.q_dim()), &cq, TOL);
-        sweep.check(|| what("k"), &down(g, &gk, cache), &ck, TOL);
-        sweep.check(|| what("v"), &down(g, &gv, cache), &cv, TOL);
+        sweep.check(
+            || what("q"),
+            &down(g, &gq, rows * l.q_dim()),
+            &cq,
+            rope_tolerance(positions),
+        );
+        sweep.check(
+            || what("k"),
+            &down(g, &gk, cache),
+            &ck,
+            rope_tolerance(positions),
+        );
+        sweep.check(
+            || what("v"),
+            &down(g, &gv, cache),
+            &cv,
+            rope_tolerance(positions),
+        );
     }
 }
 
