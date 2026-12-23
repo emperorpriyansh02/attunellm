@@ -453,7 +453,9 @@ impl QkvLayout {
         self.n_kv_heads * self.head_dim
     }
 
-    /// One row's values: queries, keys and values.
+    /// One row's values: queries, keys and values. A layout without key and
+    /// value heads is queries alone (a layer that reads another layer's
+    /// keys and values, Gemma 4's KV sharing): nothing is written.
     pub fn width(&self) -> usize {
         self.q_dim() + 2 * self.kv_dim()
     }
@@ -472,6 +474,16 @@ pub struct QkvPrep<'a, B> {
     /// How many leading values of each query and key head rotary turns
     /// (Qwen3.5 turns a quarter); 0 means the whole head.
     pub rotary_dim: usize,
+    /// How many of rotary's `rotary / 2` pairs turn, value `i` with value
+    /// `i + rotary / 2` at frequency `theta^(-2i / rotary)`; 0 means all of
+    /// them. Gemma 4's proportional rotary turns a quarter of a whole head's
+    /// pairs this way and leaves the rest as they are.
+    pub rope_pairs: usize,
+    /// An RMSNorm without weights over each value head (Gemma 4).
+    pub v_norm: bool,
+    /// Linear RoPE scaling: every frequency divided by this (Gemma 3 4B's
+    /// global layers: 8); 0 or 1 means none.
+    pub rope_factor: f32,
 }
 
 impl<B> QkvPrep<'_, B> {
@@ -483,6 +495,27 @@ impl<B> QkvPrep<'_, B> {
             k_norm: None,
             norm_eps: 0.0,
             rotary_dim: 0,
+            rope_pairs: 0,
+            v_norm: false,
+            rope_factor: 0.0,
+        }
+    }
+
+    /// The divisor of every rotary frequency (1 without scaling).
+    pub fn factor(&self) -> f32 {
+        if self.rope_factor > 0.0 {
+            self.rope_factor
+        } else {
+            1.0
+        }
+    }
+
+    /// The pairs of a head of `head_dim` that rotary turns.
+    pub fn pairs(&self, head_dim: usize) -> usize {
+        if self.rope_pairs == 0 {
+            self.rotary(head_dim) / 2
+        } else {
+            self.rope_pairs
         }
     }
 
@@ -495,6 +528,20 @@ impl<B> QkvPrep<'_, B> {
         }
     }
 }
+
+/// How `Backend::mix_rows` combines rows: `rows` rows of `width` values; row
+/// r's coefficient for source j is `coefs[r · stride + at + j] + add`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowMix {
+    pub rows: usize,
+    pub width: usize,
+    pub stride: usize,
+    pub at: usize,
+    pub add: f32,
+}
+
+/// The most sources one `mix_rows` takes.
+pub const MAX_MIX: usize = 4;
 
 /// The shape of a Gated DeltaNet layer: Qwen3.5's linear attention.
 ///
@@ -996,6 +1043,73 @@ pub trait Backend {
         })
     }
 
+    /// `out[r] = base[r] + Σ_j c_rj · srcs[j][r]` for each row r (without a
+    /// base, 0 + …), `c_rj` as `mix` says: Gemma 3n's AltUp predicts and
+    /// corrects its streams this way. At most `MAX_MIX` sources.
+    fn mix_rows(
+        &self,
+        _srcs: &[&Self::Buffer],
+        _coefs: &Self::Buffer,
+        _mix: RowMix,
+        _base: Option<&Self::Buffer>,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "mix_rows",
+            detail: "this backend cannot mix rows".to_string(),
+        })
+    }
+
+    /// Scales each of the first `rows` rows of `x` (`width` values) to the
+    /// root mean square of the same row of `target`:
+    /// `x · rms(target) / sqrt(max(mean(x²), floor))` (Gemma 3n's streams).
+    fn match_magnitude(
+        &self,
+        _x: &mut Self::Buffer,
+        _target: &Self::Buffer,
+        _rows: usize,
+        _width: usize,
+        _floor: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "match_magnitude",
+            detail: "this backend cannot match magnitudes".to_string(),
+        })
+    }
+
+    /// Gemma 3n's activation sparsity: the first `cols` values of each of
+    /// `rows` rows, `stride` apart, become `relu(x − (mean + std ·
+    /// multiplier))` with the row's mean and population standard deviation.
+    fn gaussian_topk(
+        &self,
+        _x: &mut Self::Buffer,
+        _rows: usize,
+        _cols: usize,
+        _stride: usize,
+        _multiplier: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "gaussian_topk",
+            detail: "this backend has no activation sparsity".to_string(),
+        })
+    }
+
+    /// `x[i] *= y[i]` for the first `n` values.
+    fn mul(&self, _x: &mut Self::Buffer, _y: &Self::Buffer, _n: usize) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "mul",
+            detail: "this backend has no elementwise product".to_string(),
+        })
+    }
+
+    /// `x[i] *= factor` for the first `n` values.
+    fn scale(&self, _x: &mut Self::Buffer, _n: usize, _factor: f32) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "scale",
+            detail: "this backend cannot scale a buffer".to_string(),
+        })
+    }
+
     /// The first `n` values through `act`.
     fn activate(
         &self,
@@ -1458,10 +1572,17 @@ pub fn check_rope_write_kv(
         ));
     }
     let rotary = prep.rotary(layout.head_dim);
-    if !rotary.is_multiple_of(2) || rotary > layout.head_dim {
+    if !rotary.is_multiple_of(2)
+        || rotary > layout.head_dim
+        || prep.pairs(layout.head_dim) > rotary / 2
+    {
         return Err(shape(
             op,
-            format!("rotary over {rotary} of a head of {}", layout.head_dim),
+            format!(
+                "rotary over {rotary} of a head of {}, {} pairs turning",
+                layout.head_dim,
+                prep.pairs(layout.head_dim)
+            ),
         ));
     }
     check_rows(op, slots, layout.width(), &[qkv])?;
@@ -1472,6 +1593,8 @@ pub fn check_rope_write_kv(
     match (prep.q_norm, prep.k_norm) {
         (None, None) => {}
         (Some(&qn), Some(&kn)) => check_rows(op, 1, layout.head_dim, &[qn, kn])?,
+        // Queries alone need no key norm.
+        (Some(&qn), None) if layout.n_kv_heads == 0 => check_rows(op, 1, layout.head_dim, &[qn])?,
         _ => {
             return Err(shape(
                 op,
@@ -1485,6 +1608,40 @@ pub fn check_rope_write_kv(
         layout.kv_dim(),
         &[k_cache, v_cache],
     )
+}
+
+/// `mix_rows`'s sources, base and output hold its rows, and its
+/// coefficients every row's.
+pub fn check_mix_rows(
+    srcs: &[usize],
+    coefs: usize,
+    mix: RowMix,
+    base: Option<usize>,
+    out: usize,
+) -> Result<(), BackendError> {
+    let op = "mix_rows";
+    if srcs.is_empty() || srcs.len() > MAX_MIX {
+        return Err(shape(
+            op,
+            format!("{} sources, 1 to {MAX_MIX} allowed", srcs.len()),
+        ));
+    }
+    if mix.at + srcs.len() > mix.stride {
+        return Err(shape(
+            op,
+            format!(
+                "coefficients {}..{} past a stride of {}",
+                mix.at,
+                mix.at + srcs.len(),
+                mix.stride
+            ),
+        ));
+    }
+    let mut all = srcs.to_vec();
+    all.extend(base);
+    all.push(out);
+    check_rows(op, mix.rows, mix.width, &all)?;
+    check_rows(op, mix.rows, mix.stride, &[coefs])
 }
 
 /// `gate_up` holds `rows` rows of `2 × ff` and `out` `rows` rows of `ff`.
@@ -2021,6 +2178,9 @@ mod tests {
             k_norm: kn,
             norm_eps: 1e-6,
             rotary_dim: 0,
+            rope_pairs: 0,
+            v_norm: false,
+            rope_factor: 0.0,
         };
         assert!(
             check_rope_write_kv(128, l, with(&64, Some(&8), Some(&8)), 2, 2, 6, 64, 96, 96).is_ok()

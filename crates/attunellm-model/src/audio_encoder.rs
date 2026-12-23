@@ -264,6 +264,9 @@ impl<B: Backend> LayerBuffers<B> {
                 k_norm: None,
                 norm_eps: 0.0,
                 rotary_dim: 0,
+                rope_pairs: 0,
+                v_norm: false,
+                rope_factor: 0.0,
             };
             b.rope_write_kv(
                 &self.qkv,

@@ -73,6 +73,35 @@ unsafe extern "C" {
         rows: i32,
         out: *mut f32,
     ) -> i32;
+    pub fn atl_mul(x: *mut f32, y: *const f32, n: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_mix_rows(
+        srcs: *const *const f32,
+        count: i32,
+        coefs: *const f32,
+        stride: i32,
+        at: i32,
+        add: f32,
+        base: *const f32,
+        rows: i32,
+        width: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub fn atl_match_magnitude(
+        x: *mut f32,
+        target: *const f32,
+        rows: i32,
+        width: i32,
+        floor: f32,
+    ) -> i32;
+    pub fn atl_gaussian_topk(
+        x: *mut f32,
+        rows: i32,
+        cols: i32,
+        stride: i32,
+        multiplier: f32,
+    ) -> i32;
+    pub fn atl_scale(x: *mut f32, n: i32, factor: f32) -> i32;
     pub fn atl_rms_norm(
         x: *const f32,
         weight: *const f32,
@@ -147,7 +176,10 @@ unsafe extern "C" {
         head_dim: i32,
         positions: *const u32,
         theta: f32,
+        factor: f32,
         rotary: i32,
+        pairs: i32,
+        v_norm: i32,
         slots: *const u32,
         rows: i32,
         q: *mut f32,

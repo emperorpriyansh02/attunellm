@@ -25,6 +25,17 @@ __global__ void gather_rows_h_kernel(const __half* table, int row_len, const uns
     }
 }
 
+// x[i] *= y[i], and x[i] *= factor.
+__global__ void mul_kernel(float* x, const float* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= y[i];
+}
+
+__global__ void scale_kernel(float* x, int n, float factor) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= factor;
+}
+
 // The inverse of gather: row i of src goes to row rows[i] of out.
 __global__ void scatter_rows_kernel(const float* src, int row_len, const unsigned int* rows,
                                     int count, float* out) {
@@ -88,8 +99,8 @@ __global__ void write_kv_kernel(const float* k, const float* v, int kv_dim,
 template <typename KV>
 __global__ void rope_write_kv_kernel(const float* qkv, const float* bias, int n_heads,
                                      int n_kv_heads, int head_dim, const unsigned int* positions,
-                                     float theta, const unsigned int* slots, int rows, float* q,
-                                     KV* k_cache, KV* v_cache) {
+                                     float theta, float factor, const unsigned int* slots, int rows,
+                                     float* q, KV* k_cache, KV* v_cache) {
     int half = head_dim / 2;
     int q_pairs = n_heads * half;
     int kv_pairs = n_kv_heads * half;
@@ -108,7 +119,8 @@ __global__ void rope_write_kv_kernel(const float* qkv, const float* bias, int n_
         bool is_q = j < q_pairs;
         int head = (is_q ? j : j - q_pairs) / half;
         int src = (is_q ? 0 : q_dim) + head * head_dim;
-        float inv_freq = 1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim));
+        float inv_freq =
+            1.0f / powf(theta, static_cast<float>(2 * i) / static_cast<float>(head_dim)) / factor;
         float sin_a, cos_a;
         sincosf(static_cast<float>(positions[r]) * inv_freq, &sin_a, &cos_a);
         float a = at(src + i);
@@ -145,8 +157,9 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
                                           const float* q_norm, const float* k_norm, float eps,
                                           int n_heads, int n_kv_heads,
                                           const unsigned int* positions, float theta,
-                                          int rotary, const unsigned int* slots, int rows,
-                                          float* q, KV* k_cache, KV* v_cache) {
+                                          float factor, int rotary, int pairs, int v_norm,
+                                          const unsigned int* slots, int rows, float* q,
+                                          KV* k_cache, KV* v_cache) {
     constexpr int HD = DPL * WARP;
     const int half = rotary / 2;
     const int apart = half / DPL;          // lanes between rotary partners
@@ -166,6 +179,15 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
     for (int i = 0; i < DPL; ++i) x[i] = row[off + i] + (bias != nullptr ? bias[off + i] : 0.0f);
     bool is_q = h < n_heads;
     bool is_v = h >= n_heads + n_kv_heads;
+    if (is_v && v_norm) {
+        // Gemma 4: an RMSNorm without weights over each value head.
+        float squares = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) squares += x[i] * x[i];
+        float scale = 1.0f / sqrtf(warp_sum_all(squares) / HD + eps);
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) x[i] *= scale;
+    }
     if (!is_v) {
         const float* weights = is_q ? q_norm : k_norm;
         float squares = 0.0f;
@@ -184,8 +206,9 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
 #pragma unroll
             for (int i = 0; i < DPL; ++i) {
                 int j = (lane * DPL + i) % half;
+                if (j >= pairs) continue;  // proportional rotary: this pair stays
                 float inv_freq =
-                    1.0f / powf(theta, static_cast<float>(2 * j) / static_cast<float>(rotary));
+                    1.0f / powf(theta, static_cast<float>(2 * j) / static_cast<float>(rotary)) / factor;
                 float sin_a, cos_a;
                 sincosf(pos * inv_freq, &sin_a, &cos_a);
                 x[i] = first ? x[i] * cos_a - partner[i] * sin_a : x[i] * cos_a + partner[i] * sin_a;
@@ -208,32 +231,37 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
 template <typename KV, int DPL>
 static void launch_rope_norm(int warps, const float* qkv, const float* bias, const float* q_norm,
                              const float* k_norm, float eps, int n_heads, int n_kv_heads,
-                             const unsigned int* positions, float theta, int rotary,
-                             const unsigned int* slots, int rows, float* q, KV* k_cache,
-                             KV* v_cache) {
+                             const unsigned int* positions, float theta, float factor,
+                             int rotary, int pairs, int v_norm, const unsigned int* slots,
+                             int rows, float* q, KV* k_cache, KV* v_cache) {
     int blocks = (warps * WARP + BLOCK - 1) / BLOCK;
     rope_norm_write_kv_kernel<KV, DPL><<<blocks, BLOCK, 0, g_stream>>>(
-        qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, positions, theta, rotary, slots,
-        rows, q, k_cache, v_cache);
+        qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, positions, theta, factor, rotary,
+        pairs, v_norm, slots, rows, q, k_cache, v_cache);
 }
 
 template <typename KV>
 static int rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                          const float* k_norm, float eps, int n_heads, int n_kv_heads,
-                         int head_dim, const unsigned int* positions, float theta, int rotary,
-                         const unsigned int* slots, int rows, float* q, KV* k_cache, KV* v_cache) {
-    // Partial rotary is built into the QK-norm kernel only, with rotary
-    // partners a whole number of lanes apart.
+                         int head_dim, const unsigned int* positions, float theta,
+                         float factor, int rotary, int pairs, int v_norm,
+                         const unsigned int* slots, int rows, float* q, KV* k_cache,
+                         KV* v_cache) {
+    // Partial rotary, proportional rotary and the value norm are built into
+    // the QK-norm kernel only, with rotary partners a whole number of lanes
+    // apart.
     int dpl = head_dim / WARP;
     if (rotary != head_dim &&
         (q_norm == nullptr || dpl == 0 || rotary % 2 != 0 || (rotary / 2) % dpl != 0))
+        return static_cast<int>(cudaErrorInvalidValue);
+    if (q_norm == nullptr && (pairs != rotary / 2 || v_norm))
         return static_cast<int>(cudaErrorInvalidValue);
     if (q_norm == nullptr) {
         int n = rows * (n_heads + 2 * n_kv_heads) * (head_dim / 2);
         if (n == 0) return 0;
         rope_write_kv_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(
-            qkv, bias, n_heads, n_kv_heads, head_dim, positions, theta, slots, rows, q, k_cache,
-            v_cache);
+            qkv, bias, n_heads, n_kv_heads, head_dim, positions, theta, factor, slots, rows, q,
+            k_cache, v_cache);
         return launch_status();
     }
     int warps = rows * (n_heads + 2 * n_kv_heads);
@@ -242,7 +270,8 @@ static int rope_write_kv(const float* qkv, const float* bias, const float* q_nor
 #define NORM_CASE(D)                                                                           \
     case D * WARP:                                                                             \
         launch_rope_norm<KV, D>(warps, qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads,     \
-                                positions, theta, rotary, slots, rows, q, k_cache, v_cache);   \
+                                positions, theta, factor, rotary, pairs, v_norm, slots, rows,  \
+                                q, k_cache, v_cache);                                          \
         break;
         NORM_CASE(1)
         NORM_CASE(2)
@@ -252,6 +281,7 @@ static int rope_write_kv(const float* qkv, const float* bias, const float* q_nor
         NORM_CASE(6)
         NORM_CASE(7)
         NORM_CASE(8)
+        NORM_CASE(16)  // Gemma 4's global heads of 512
 #undef NORM_CASE
         default:
             return static_cast<int>(cudaErrorInvalidValue);  // QK-norm needs heads of 32k values
@@ -334,6 +364,87 @@ int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, in
     return launch_status();
 }
 
+// Gemma 3n's AltUp: out[r] = base[r] + sum_j (coefs[r * stride + at + j] + add) * src_j[r].
+struct MixSources {
+    const float* p[4];
+};
+
+__global__ void mix_rows_kernel(MixSources srcs, int count, const float* coefs, int stride, int at,
+                                float add, const float* base, int rows, int width, float* out) {
+    size_t n = static_cast<size_t>(rows) * width;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        size_t r = i / width;
+        const float* c = coefs + r * stride + at;
+        float v = base != nullptr ? base[i] : 0.0f;
+        for (int j = 0; j < count; ++j) v += (c[j] + add) * srcs.p[j][i];
+        out[i] = v;
+    }
+}
+
+int atl_mix_rows(const float* const* srcs, int count, const float* coefs, int stride, int at,
+                 float add, const float* base, int rows, int width, float* out) {
+    if (count < 1 || count > 4) return static_cast<int>(cudaErrorInvalidValue);
+    int n = rows * width;
+    if (n == 0) return 0;
+    MixSources s{};
+    for (int j = 0; j < count; ++j) s.p[j] = srcs[j];
+    mix_rows_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(s, count, coefs, stride, at, add, base, rows,
+                                                           width, out);
+    return launch_status();
+}
+
+// One block per row: x *= rms(target) / sqrt(max(mean(x^2), floor)).
+__global__ void match_magnitude_kernel(float* x, const float* target, int width, float floor) {
+    float* xr = x + static_cast<size_t>(blockIdx.x) * width;
+    const float* tr = target + static_cast<size_t>(blockIdx.x) * width;
+    float sx = 0.0f, st_ = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        sx += xr[i] * xr[i];
+        st_ += tr[i] * tr[i];
+    }
+    sx = block_sum(sx);
+    st_ = block_sum(st_);
+    float scale = sqrtf(st_ / width) / sqrtf(fmaxf(sx / width, floor));
+    for (int i = threadIdx.x; i < width; i += blockDim.x) xr[i] *= scale;
+}
+
+int atl_match_magnitude(float* x, const float* target, int rows, int width, float floor) {
+    if (rows == 0) return 0;
+    match_magnitude_kernel<<<rows, BLOCK, 0, g_stream>>>(x, target, width, floor);
+    return launch_status();
+}
+
+// One block per row: relu(x - (mean + std * multiplier)) over its first cols values.
+__global__ void gaussian_topk_kernel(float* x, int cols, int stride, float multiplier) {
+    float* row = x + static_cast<size_t>(blockIdx.x) * stride;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) s += row[i];
+    float mean = block_sum(s) / cols;
+    float d = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) d += (row[i] - mean) * (row[i] - mean);
+    float cutoff = mean + sqrtf(block_sum(d) / cols) * multiplier;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) row[i] = fmaxf(row[i] - cutoff, 0.0f);
+}
+
+int atl_gaussian_topk(float* x, int rows, int cols, int stride, float multiplier) {
+    if (rows == 0) return 0;
+    gaussian_topk_kernel<<<rows, BLOCK, 0, g_stream>>>(x, cols, stride, multiplier);
+    return launch_status();
+}
+
+int atl_mul(float* x, const float* y, int n) {
+    if (n == 0) return 0;
+    mul_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, y, n);
+    return launch_status();
+}
+
+int atl_scale(float* x, int n, float factor) {
+    if (n == 0) return 0;
+    scale_kernel<<<(n + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n, factor);
+    return launch_status();
+}
+
 int atl_scatter_rows(const float* src, int row_len, const unsigned int* rows, int count,
                      float* out) {
     size_t n = static_cast<size_t>(count) * row_len;
@@ -389,15 +500,15 @@ int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out)
 
 int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
-                      const unsigned int* positions, float theta, int rotary,
-                      const unsigned int* slots, int rows, float* q, void* k_cache, void* v_cache,
-                      int kv_half) {
+                      const unsigned int* positions, float theta, float factor, int rotary,
+                      int pairs, int v_norm, const unsigned int* slots, int rows, float* q,
+                      void* k_cache, void* v_cache, int kv_half) {
     if (kv_half) {
         return rope_write_kv(qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, head_dim,
-                             positions, theta, rotary, slots, rows, q,
+                             positions, theta, factor, rotary, pairs, v_norm, slots, rows, q,
                              static_cast<__half*>(k_cache), static_cast<__half*>(v_cache));
     }
     return rope_write_kv(qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, head_dim, positions,
-                         theta, rotary, slots, rows, q, static_cast<float*>(k_cache),
-                         static_cast<float*>(v_cache));
+                         theta, factor, rotary, pairs, v_norm, slots, rows, q,
+                         static_cast<float*>(k_cache), static_cast<float*>(v_cache));
 }

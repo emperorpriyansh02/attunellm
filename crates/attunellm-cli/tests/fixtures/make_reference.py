@@ -89,6 +89,9 @@ def main():
     ap.add_argument("--chat", action="store_true", help="chat prompts through the chat template")
     ap.add_argument("--long-tokens", type=int, default=1200)
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
+    ap.add_argument("--text-only", action="store_true",
+                    help="a model with other towers (Gemma 3 4B, Gemma 4): its language model alone, "
+                         "read from model.language_model.* (what AttuneLLM runs; less memory)")
     ap.add_argument("--prompts-only", action="store_true",
                     help="write the prompts and their ids, without a model (tests/chat_template.rs)")
     ap.add_argument("--raw-tokenizer", action="store_true",
@@ -112,6 +115,19 @@ def main():
     dtype = getattr(torch, a.dtype)
     if a.prompts_only:
         model, first = None, a.device
+    elif a.text_only and vision:
+        from transformers import AutoConfig
+        top = AutoConfig.from_pretrained(a.model_dir)
+        text = top.text_config
+        text.tie_word_embeddings = getattr(top, "tie_word_embeddings", text.tie_word_embeddings)
+        model = AutoModelForCausalLM.from_pretrained(
+            a.model_dir, config=text, dtype=dtype, attn_implementation="eager",
+            key_mapping={r"^model\.language_model\.": "model.", r"^language_model\.model\.": "model."},
+            **({"device_map": "auto"} if a.device == "auto" else {}),
+        ).eval()
+        if a.device != "auto":
+            model = model.to(a.device)
+        first = next(model.parameters()).device
     elif a.device == "auto":
         model = Auto.from_pretrained(a.model_dir, dtype=dtype, attn_implementation="eager",
                                      device_map="auto").eval()
@@ -140,7 +156,9 @@ def main():
             item.update({"prompt": p, "prompt_ids": ids[0].tolist()})
             items.append(item)
             continue
-        out = model(ids, use_cache=True)
+        # Only the last position's logits: a 4,600-token prompt's whole logits
+        # over 256k tokens would take 4.4 GB.
+        out = model(ids, use_cache=True, logits_to_keep=1)
         cache = out.past_key_values
         new = []
         nxt = int(out.logits[0, -1].argmax())

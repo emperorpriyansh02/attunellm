@@ -68,10 +68,22 @@ impl<B: Backend> PagedKvCache<B> {
         pages: usize,
         dtype: Dtype,
     ) -> Result<Self, BackendError> {
-        let len = pages * page_size * kv_dim;
-        let mut keys = Vec::with_capacity(n_layers);
-        let mut values = Vec::with_capacity(n_layers);
-        for _ in 0..n_layers {
+        Self::with_layer_dims(backend, &vec![kv_dim; n_layers], page_size, pages, dtype)
+    }
+
+    /// The same with each layer's own values per token (Gemma 4's
+    /// full-attention layers have larger heads).
+    pub fn with_layer_dims(
+        backend: &B,
+        kv_dims: &[usize],
+        page_size: usize,
+        pages: usize,
+        dtype: Dtype,
+    ) -> Result<Self, BackendError> {
+        let mut keys = Vec::with_capacity(kv_dims.len());
+        let mut values = Vec::with_capacity(kv_dims.len());
+        for &kv_dim in kv_dims {
+            let len = pages * page_size * kv_dim;
             keys.push(backend.alloc_as(len, dtype)?);
             values.push(backend.alloc_as(len, dtype)?);
         }

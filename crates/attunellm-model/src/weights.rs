@@ -8,8 +8,10 @@
 //! over what holds a weight matrix (`M`): the same, or a `Matrix`, dense or
 //! as a quantized checkpoint stores it.
 
-use attunellm_core::{WeightSource, load_f32};
-use attunellm_quant::DequantRegistry;
+use std::sync::Arc;
+
+use attunellm_core::{WeightSource, f16_to_f32, f32_to_f16, load_f32};
+use attunellm_quant::{DequantRegistry, NumberFormat};
 
 use crate::config::{Architecture, LayerKind, LlamaConfig};
 use crate::error::ModelError;
@@ -22,6 +24,8 @@ pub type LoadedLayer = LayerWeights<Vec<f32>, Matrix>;
 #[derive(Clone)]
 pub struct AttentionWeights<T = Vec<f32>, M = T> {
     pub wq: M,
+    /// Empty in a layer that reads another layer's keys and values (Gemma
+    /// 3n's and 4's KV sharing).
     pub wk: M,
     pub wv: M,
     pub wo: M,
@@ -79,6 +83,51 @@ pub struct LayerWeights<T = Vec<f32>, M = T> {
     /// The norm on the feed-forward's output before it joins the residual
     /// (Gemma).
     pub post_mlp_norm: Option<T>,
+    /// Gemma 3n's and 4's per-layer input, added after the feed-forward.
+    pub ple: Option<LayerPle<T, M>>,
+    /// Gemma 4's scalar on the layer's output (one value).
+    pub scalar: Option<T>,
+    /// Gemma 3n's AltUp around the layer.
+    pub altup: Option<LayerAltUp<T>>,
+    /// Gemma 3n's LAuReL beside attention.
+    pub laurel: Option<Laurel<T, M>>,
+}
+
+/// Gemma 3n's and 4's per-layer input in one layer: `x += norm(proj(gelu(gate
+/// · x) · input))`, the input being the layer's slice of the per-layer
+/// inputs.
+#[derive(Clone)]
+pub struct LayerPle<T = Vec<f32>, M = T> {
+    /// `dim × hidden`.
+    pub gate: M,
+    /// `hidden × dim`.
+    pub proj: M,
+    /// The RMSNorm after the projection (`hidden`).
+    pub norm: T,
+}
+
+/// Gemma 3n's AltUp in one layer, over `k` streams.
+#[derive(Clone)]
+pub struct LayerAltUp<T = Vec<f32>> {
+    /// The router's RMSNorm (`hidden`) and projection (`k × hidden`).
+    pub router_norm: T,
+    pub router: T,
+    /// Prediction coefficients from the router's `k` outputs: `k² × k`.
+    pub prediction: T,
+    /// Correction coefficients: `k × k`.
+    pub correction: T,
+    /// The corrected stream 0's per-channel scale before the per-layer
+    /// input (`hidden`).
+    pub output_scale: T,
+}
+
+/// Gemma 3n's LAuReL: `x + norm(right · left · x)`.
+#[derive(Clone)]
+pub struct Laurel<T = Vec<f32>, M = T> {
+    /// `rank × hidden`, `hidden × rank`, and the norm (`hidden`).
+    pub left: M,
+    pub right: M,
+    pub norm: T,
 }
 
 impl<T, M> LayerWeights<T, M> {
@@ -121,6 +170,199 @@ impl<T, M> LayerWeights<T, M> {
             w_up: f(self.w_up)?,
             w_down: f(self.w_down)?,
             post_mlp_norm: self.post_mlp_norm,
+            ple: match self.ple {
+                Some(p) => Some(LayerPle {
+                    gate: f(p.gate)?,
+                    proj: f(p.proj)?,
+                    norm: p.norm,
+                }),
+                None => None,
+            },
+            scalar: self.scalar,
+            altup: self.altup,
+            laurel: match self.laurel {
+                Some(l) => Some(Laurel {
+                    left: f(l.left)?,
+                    right: f(l.right)?,
+                    norm: l.norm,
+                }),
+                None => None,
+            },
+        })
+    }
+}
+
+/// Gemma 3n's and 4's per-layer inputs, before the layers: for each layer,
+/// `(norm(projection_l · x / √hidden) + table_l[token] · √dim) / √2`.
+#[derive(Clone)]
+pub struct PleWeights<T = Vec<f32>> {
+    /// `(layers × dim) × hidden`: layer `l`'s projection is rows
+    /// `l·dim..(l+1)·dim`.
+    pub projection: T,
+    /// The RMSNorm over each layer's `dim` values.
+    pub norm: T,
+    /// The token tables, as stored.
+    pub tables: Arc<PleTables>,
+}
+
+/// Gemma 4's per-layer token tables: for each layer, `vocab` rows of `dim`
+/// values. Kept in half precision when the file holds halves or bfloat16
+/// (which becomes f16 exactly within f16's range): E4B's 2.8 billion
+/// values would take 11 GB of host memory as f32.
+pub struct PleTables {
+    pub vocab: usize,
+    pub dim: usize,
+    pub layers: Vec<TableData>,
+}
+
+/// One table's values.
+pub enum TableData {
+    F32(Vec<f32>),
+    /// f16 bits.
+    F16(Vec<u16>),
+}
+
+impl TableData {
+    pub fn len(&self) -> usize {
+        match self {
+            TableData::F32(v) => v.len(),
+            TableData::F16(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Value `i` as f32.
+    pub fn get(&self, i: usize) -> f32 {
+        match self {
+            TableData::F32(v) => v[i],
+            TableData::F16(v) => f16_to_f32(v[i]),
+        }
+    }
+
+    /// Rows `start..start + n` of `dim` values as f32, times `scale`, into `out`.
+    pub fn rows_into(&self, row: usize, dim: usize, scale: f32, out: &mut [f32]) {
+        let at = row * dim;
+        match self {
+            TableData::F32(v) => {
+                for (o, x) in out.iter_mut().zip(&v[at..at + dim]) {
+                    *o = x * scale;
+                }
+            }
+            TableData::F16(v) => {
+                for (o, &x) in out.iter_mut().zip(&v[at..at + dim]) {
+                    *o = f16_to_f32(x) * scale;
+                }
+            }
+        }
+    }
+
+    /// Every value as f32, times `scale` (for an upload).
+    pub fn to_f32(&self, scale: f32) -> Vec<f32> {
+        match self {
+            TableData::F32(v) => v.iter().map(|x| x * scale).collect(),
+            TableData::F16(v) => v.iter().map(|&x| f16_to_f32(x) * scale).collect(),
+        }
+    }
+}
+
+impl PleTables {
+    /// Every value in every table.
+    pub fn values(&self) -> usize {
+        self.layers.iter().map(TableData::len).sum()
+    }
+
+    /// Reads `[vocab, layers × dim]` and splits it into one table per layer:
+    /// straight from the file's bytes when they are f32, f16 or bf16; any
+    /// other format (a quantized file's) through the registry's decoder, as
+    /// every other tensor is read.
+    fn read(
+        source: &dyn WeightSource,
+        registry: &DequantRegistry,
+        name: &str,
+        vocab: usize,
+        layers: usize,
+        dim: usize,
+    ) -> Result<Self, ModelError> {
+        let info = source.tensor_info(name)?;
+        let width = layers * dim;
+        if info.shape != [vocab, width] {
+            return Err(ModelError::Shape {
+                name: name.to_string(),
+                expected: vec![vocab, width],
+                got: info.shape.clone(),
+            });
+        }
+        let format = info.format;
+        let bytes = source.tensor_bytes(name)?;
+        let size = match format {
+            NumberFormat::F32 => 4,
+            NumberFormat::F16 | NumberFormat::Bf16 => 2,
+            _ => {
+                let all = load_f32(source, registry, name)?;
+                let tables = (0..layers)
+                    .map(|l| {
+                        TableData::F16(
+                            all.chunks_exact(width)
+                                .flat_map(|row| &row[l * dim..(l + 1) * dim])
+                                .map(|&v| f32_to_f16(v))
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                return Ok(Self {
+                    vocab,
+                    dim,
+                    layers: tables,
+                });
+            }
+        };
+        if bytes.len() != vocab * width * size {
+            return Err(ModelError::Config(format!(
+                "{name}: {} bytes for {vocab} × {width} values",
+                bytes.len()
+            )));
+        }
+        let value = |i: usize| -> [u8; 4] {
+            let mut b = [0u8; 4];
+            b[..size].copy_from_slice(&bytes[i * size..(i + 1) * size]);
+            b
+        };
+        let tables = (0..layers)
+            .map(|l| {
+                let at = |v: usize, j: usize| v * width + l * dim + j;
+                match format {
+                    NumberFormat::F32 => TableData::F32(
+                        (0..vocab * dim)
+                            .map(|i| f32::from_le_bytes(value(at(i / dim, i % dim))))
+                            .collect(),
+                    ),
+                    NumberFormat::F16 => TableData::F16(
+                        (0..vocab * dim)
+                            .map(|i| {
+                                let b = value(at(i / dim, i % dim));
+                                u16::from_le_bytes([b[0], b[1]])
+                            })
+                            .collect(),
+                    ),
+                    _ => TableData::F16(
+                        (0..vocab * dim)
+                            .map(|i| {
+                                let b = value(at(i / dim, i % dim));
+                                let bits = u32::from(u16::from_le_bytes([b[0], b[1]])) << 16;
+                                f32_to_f16(f32::from_bits(bits))
+                            })
+                            .collect(),
+                    ),
+                }
+            })
+            .collect();
+        Ok(Self {
+            vocab,
+            dim,
+            layers: tables,
         })
     }
 }
@@ -131,6 +373,12 @@ pub struct LlamaWeights<T = Vec<f32>> {
     pub final_norm: T,
     /// `None` when the output layer shares the embedding table (tied).
     pub lm_head: Option<T>,
+    /// Gemma 3n's and 4's per-layer inputs.
+    pub ple: Option<PleWeights<T>>,
+    /// Gemma 3n: the projections of the embeddings into AltUp streams 1 to
+    /// k - 1, and of those streams back at the end (`hidden × hidden`).
+    pub altup_in: Vec<T>,
+    pub altup_out: Vec<T>,
 }
 
 /// Loads one tensor after checking its shape.
@@ -256,14 +504,14 @@ fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
 /// Layer `i`'s weights, by Hugging Face's names.
 fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, ModelError> {
     let d = c.hidden_size;
-    let ff = c.intermediate_size;
+    let ff = c.intermediate_of(i);
     let p = format!("layers.{i}");
     let kind = c
         .layer_kinds
         .get(i)
         .ok_or_else(|| ModelError::Config(format!("no layer {i}")))?;
     let mixer = match kind {
-        LayerKind::Attention => Mixer::Attention(attention(r, c, &p)?),
+        LayerKind::Attention => Mixer::Attention(attention(r, c, &p, i)?),
         LayerKind::Linear => Mixer::Linear(linear(r, c, &p)?),
     };
     // Gemma's post_attention_layernorm is the norm after attention;
@@ -287,7 +535,78 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
         w_up: r.matrix(&format!("{p}.mlp.up_proj"), [ff, d])?,
         w_down: r.matrix(&format!("{p}.mlp.down_proj"), [d, ff])?,
         post_mlp_norm,
+        ple: match c.per_layer_input {
+            Some(dim) => Some(LayerPle {
+                gate: r.matrix(&format!("{p}.per_layer_input_gate"), [dim, d])?,
+                proj: r.matrix(&format!("{p}.per_layer_projection"), [d, dim])?,
+                norm: r.norm(&format!("{p}.post_per_layer_input_norm.weight"), d)?,
+            }),
+            None => None,
+        },
+        scalar: optional(c.layer_scalars, || {
+            r.get(&format!("{p}.layer_scalar"), &[1])
+        })?,
+        altup: match c.altup {
+            Some(a) => {
+                let k = a.inputs;
+                let name = |t: &str| format!("{p}.altup.{t}");
+                Some(LayerAltUp {
+                    router_norm: r.norm(&name("router_norm.weight"), d)?,
+                    router: r.get(&name("modality_router.weight"), &[k, d])?,
+                    prediction: r.get(&name("prediction_coefs.weight"), &[k * k, k])?,
+                    correction: r.get(&name("correction_coefs.weight"), &[k, k])?,
+                    output_scale: r.get(&name("correct_output_scale"), &[d])?,
+                })
+            }
+            None => None,
+        },
+        laurel: match c.laurel_rank {
+            Some(rank) => Some(Laurel {
+                left: r.matrix(&format!("{p}.laurel.linear_left"), [rank, d])?,
+                right: r.matrix(&format!("{p}.laurel.linear_right"), [d, rank])?,
+                norm: r.norm(&format!("{p}.laurel.post_laurel_norm.weight"), d)?,
+            }),
+            None => None,
+        },
     })
+}
+
+/// Gemma 3n's and 4's per-layer inputs: the projection, its norm and the
+/// token tables (`None` for other models).
+fn load_ple(r: &Reader<'_>, c: &LlamaConfig) -> Result<Option<PleWeights>, ModelError> {
+    let Some(dim) = c.per_layer_input else {
+        return Ok(None);
+    };
+    let d = c.hidden_size;
+    Ok(Some(PleWeights {
+        projection: r.get("per_layer_model_projection.weight", &[c.n_layers * dim, d])?,
+        norm: r.norm("per_layer_projection_norm.weight", dim)?,
+        tables: Arc::new(PleTables::read(
+            r.source,
+            r.registry,
+            &format!("{}embed_tokens_per_layer.weight", r.prefix),
+            c.ple_vocab.unwrap_or(c.vocab_size),
+            c.n_layers,
+            dim,
+        )?),
+    }))
+}
+
+/// Gemma 3n's projections into its AltUp streams 1 to k - 1 and back.
+type AltUpProjections = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+
+fn load_altup(r: &Reader<'_>, c: &LlamaConfig) -> Result<AltUpProjections, ModelError> {
+    let d = c.hidden_size;
+    let streams = c.altup.map_or(0, |a| a.inputs.saturating_sub(1));
+    let read = |name: &str| {
+        (0..streams)
+            .map(|i| r.get(&format!("{name}.{i}.weight"), &[d, d]))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok((
+        read("altup_projections")?,
+        read("altup_unembed_projections")?,
+    ))
 }
 
 /// The output layer's own matrix (`None` when tied to the table).
@@ -327,11 +646,15 @@ impl LlamaWeights {
         let layers = (0..c.layer_kinds.len())
             .map(|i| load_layer(&r, c, i)?.map_matrices(|m| Ok(m.into_dense())))
             .collect::<Result<Vec<_>, ModelError>>()?;
+        let (altup_in, altup_out) = load_altup(&r, c)?;
         Ok(Self {
             embed: r.get("embed_tokens.weight", &[c.vocab_size, d])?,
             layers,
             final_norm: r.norm("norm.weight", d)?,
             lm_head: load_lm_head(&r, c)?.map(Matrix::into_dense),
+            ple: load_ple(&r, c)?,
+            altup_in,
+            altup_out,
         })
     }
 }
@@ -365,6 +688,14 @@ pub trait LlamaWeightSet {
     fn lm_head(&self) -> Result<Option<Matrix>, ModelError>;
     /// Every weight value, all tensors together: the model's size in values.
     fn values(&self) -> usize;
+    /// Gemma 3n's and 4's per-layer inputs.
+    fn ple(&self) -> Result<Option<PleWeights>, ModelError> {
+        Ok(None)
+    }
+    /// Gemma 3n's AltUp projections, into its streams and back.
+    fn altup(&self) -> Result<AltUpProjections, ModelError> {
+        Ok((Vec::new(), Vec::new()))
+    }
 }
 
 impl LlamaWeightSet for LlamaWeights {
@@ -389,6 +720,12 @@ impl LlamaWeightSet for LlamaWeights {
     }
     fn values(&self) -> usize {
         LlamaWeights::values(self)
+    }
+    fn ple(&self) -> Result<Option<PleWeights>, ModelError> {
+        Ok(self.ple.clone())
+    }
+    fn altup(&self) -> Result<AltUpProjections, ModelError> {
+        Ok((self.altup_in.clone(), self.altup_out.clone()))
     }
 }
 
@@ -452,14 +789,29 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
             .map(|t| t.n_values())
             .sum()
     }
+    fn ple(&self) -> Result<Option<PleWeights>, ModelError> {
+        load_ple(&self.reader, &self.config)
+    }
+    fn altup(&self) -> Result<AltUpProjections, ModelError> {
+        load_altup(&self.reader, &self.config)
+    }
 }
 
 fn attention(
     r: &Reader<'_>,
     c: &LlamaConfig,
     p: &str,
+    l: usize,
 ) -> Result<AttentionWeights<Vec<f32>, Matrix>, ModelError> {
-    let (d, q, kv, hd) = (c.hidden_size, c.q_dim(), c.kv_dim(), c.head_dim);
+    let (d, q, kv, hd) = (
+        c.hidden_size,
+        c.q_dim_of(l),
+        c.kv_dim_of(l),
+        c.head_dim_of(l),
+    );
+    // A layer that reads another's keys and values has none of its own
+    // (Gemma 4's files still hold unused ones).
+    let own_kv = c.kv_shared_from.get(l).is_none_or(Option::is_none);
     let name = |t: &str| format!("{p}.self_attn.{t}");
     let (wq, w_out_gate) = if c.attn_output_gate {
         // Split by rows: a quantized q_proj is dequantized first.
@@ -472,14 +824,22 @@ fn attention(
     let bias = c.attention_bias;
     Ok(AttentionWeights {
         wq,
-        wk: r.matrix(&name("k_proj"), [kv, d])?,
-        wv: r.matrix(&name("v_proj"), [kv, d])?,
+        wk: if own_kv {
+            r.matrix(&name("k_proj"), [kv, d])?
+        } else {
+            Matrix::Dense(Vec::new())
+        },
+        wv: if own_kv {
+            r.matrix(&name("v_proj"), [kv, d])?
+        } else {
+            Matrix::Dense(Vec::new())
+        },
         wo: r.matrix(&name("o_proj"), [d, q])?,
         bq: optional(bias, || r.get(&name("q_proj.bias"), &[q]))?,
         bk: optional(bias, || r.get(&name("k_proj.bias"), &[kv]))?,
         bv: optional(bias, || r.get(&name("v_proj.bias"), &[kv]))?,
         q_norm: optional(c.qk_norm, || r.norm(&name("q_norm.weight"), hd))?,
-        k_norm: optional(c.qk_norm, || r.norm(&name("k_norm.weight"), hd))?,
+        k_norm: optional(c.qk_norm && own_kv, || r.norm(&name("k_norm.weight"), hd))?,
         w_out_gate,
     })
 }
@@ -534,7 +894,7 @@ impl LlamaWeights {
             Ok::<(), ()>(())
         })
         .unwrap_or_else(|()| unreachable!());
-        total
+        total + self.ple.as_ref().map_or(0, |p| p.tables.values())
     }
 }
 
@@ -597,6 +957,36 @@ impl<T> LlamaWeights<T> {
                 Some(t) => Some(f(t, Norm)?),
                 None => None,
             };
+            let ple = match &l.ple {
+                Some(p) => Some(LayerPle {
+                    gate: f(&p.gate, Matrix)?,
+                    proj: f(&p.proj, Matrix)?,
+                    norm: f(&p.norm, Norm)?,
+                }),
+                None => None,
+            };
+            let scalar = match &l.scalar {
+                Some(t) => Some(f(t, Small)?),
+                None => None,
+            };
+            let altup = match &l.altup {
+                Some(a) => Some(LayerAltUp {
+                    router_norm: f(&a.router_norm, Norm)?,
+                    router: f(&a.router, Matrix)?,
+                    prediction: f(&a.prediction, Small)?,
+                    correction: f(&a.correction, Small)?,
+                    output_scale: f(&a.output_scale, Small)?,
+                }),
+                None => None,
+            };
+            let laurel = match &l.laurel {
+                Some(a) => Some(Laurel {
+                    left: f(&a.left, Matrix)?,
+                    right: f(&a.right, Matrix)?,
+                    norm: f(&a.norm, Norm)?,
+                }),
+                None => None,
+            };
             layers.push(LayerWeights {
                 attn_norm: f(&l.attn_norm, Norm)?,
                 mixer,
@@ -606,17 +996,42 @@ impl<T> LlamaWeights<T> {
                 w_up: f(&l.w_up, Matrix)?,
                 w_down: f(&l.w_down, Matrix)?,
                 post_mlp_norm,
+                ple,
+                scalar,
+                altup,
+                laurel,
             });
         }
         let lm_head = match &self.lm_head {
             Some(t) => Some(f(t, Matrix)?),
             None => None,
         };
+        let ple = match &self.ple {
+            Some(p) => Some(PleWeights {
+                projection: f(&p.projection, Matrix)?,
+                norm: f(&p.norm, Norm)?,
+                tables: Arc::clone(&p.tables),
+            }),
+            None => None,
+        };
+        let altup_in = self
+            .altup_in
+            .iter()
+            .map(|t| f(t, Matrix))
+            .collect::<Result<Vec<_>, _>>()?;
+        let altup_out = self
+            .altup_out
+            .iter()
+            .map(|t| f(t, Matrix))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(LlamaWeights {
             embed: f(&self.embed, Embedding)?,
             layers,
             final_norm: f(&self.final_norm, Norm)?,
             lm_head,
+            ple,
+            altup_in,
+            altup_out,
         })
     }
 }
@@ -647,6 +1062,10 @@ mod tests {
             w_up: t.clone(),
             w_down: t,
             post_mlp_norm: None,
+            ple: None,
+            scalar: None,
+            altup: None,
+            laurel: None,
         }
     }
 
@@ -671,6 +1090,10 @@ mod tests {
             w_up: t.clone(),
             w_down: t,
             post_mlp_norm: None,
+            ple: None,
+            scalar: None,
+            altup: None,
+            laurel: None,
         }
     }
 
@@ -681,6 +1104,9 @@ mod tests {
             layers: vec![layer(4.0), layer(5.0)],
             final_norm: vec![6.0],
             lm_head: None,
+            ple: None,
+            altup_in: Vec::new(),
+            altup_out: Vec::new(),
         };
         let sums = w.map(|t| Ok::<f32, ()>(t.iter().sum())).unwrap();
         assert_eq!(sums.embed, 6.0);
@@ -699,6 +1125,9 @@ mod tests {
             layers: vec![layer(1.0), layer(2.0), linear_layer(3.0)],
             final_norm: vec![1.0; 2],
             lm_head: None,
+            ple: None,
+            altup_in: Vec::new(),
+            altup_out: Vec::new(),
         };
         // An attention test layer has 14 one-value tensors, a linear one 14.
         assert_eq!(w.values(), 10 + 2 + 3 * 14);
@@ -711,6 +1140,9 @@ mod tests {
             layers: vec![layer(2.0), linear_layer(3.0)],
             final_norm: vec![3.0],
             lm_head: Some(vec![4.0]),
+            ple: None,
+            altup_in: Vec::new(),
+            altup_out: Vec::new(),
         };
         let kinds = w.map_kinds(|_, kind| Ok::<_, ()>(kind)).unwrap();
         assert_eq!(kinds.embed, TensorKind::Embedding);

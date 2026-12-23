@@ -1,6 +1,7 @@
 //! Gemma 1, 2 and 3 against Hugging Face transformers: the tiny random models
 //! of make_gemma_family_fixtures.py on the CPU in f32, with prompts longer
-//! than their sliding windows of 8: every position's logits, and 12 greedy
+//! than their sliding windows of 8 (and Gemma 3 with linear RoPE scaling):
+//! every position's logits, and 12 greedy
 //! tokens per prompt, prompts run together.
 
 use std::path::PathBuf;
@@ -13,10 +14,11 @@ use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
 const VOCAB: usize = 96;
-const MODELS: [&str; 4] = [
+const MODELS: [&str; 5] = [
     "tiny_gemma",
     "tiny_gemma2",
     "tiny_gemma3_long",
+    "tiny_gemma3_scaled",
     "tiny_gemma3_vlm",
 ];
 
@@ -65,6 +67,16 @@ fn reads_each_gemma_s_config() {
     assert_eq!((g2.layer_rules(0).window, g2.layer_rules(1).window), (8, 0));
     assert!(g2.sandwich_norms && !g2.qk_norm);
     assert_eq!(g2.rope_theta_local, None);
+
+    // transformers 4's layout, as unsloth's gemma-3-4b-it: linear RoPE
+    // scaling in the global layers only, and tied without saying so.
+    let scaled = config("tiny_gemma3_scaled");
+    assert_eq!(
+        (scaled.rope_factor_of(0), scaled.rope_factor_of(5)),
+        (0.0, 8.0)
+    );
+    assert_eq!((scaled.theta(0), scaled.theta(5)), (10_000.0, 1_000_000.0));
+    assert!(scaled.tie_word_embeddings);
 
     let vlm = config("tiny_gemma3_vlm");
     assert_eq!(vlm.architecture, Architecture::Gemma3);

@@ -56,6 +56,14 @@ int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, in
 // The same from an f16 table.
 int atl_gather_rows_h(const void* table, int row_len, const unsigned int* ids, int rows,
                       float* out);
+// x[i] *= y[i]; x[i] *= factor.
+int atl_mul(float* x, const float* y, int n);
+int atl_scale(float* x, int n, float factor);
+// Gemma 3n: AltUp's row mixing of up to 4 sources, magnitude matching, activation sparsity.
+int atl_mix_rows(const float* const* srcs, int count, const float* coefs, int stride, int at,
+                 float add, const float* base, int rows, int width, float* out);
+int atl_match_magnitude(float* x, const float* target, int rows, int width, float floor);
+int atl_gaussian_topk(float* x, int rows, int cols, int stride, float multiplier);
 int atl_rms_norm(const float* x, const float* weight, float eps, float* out, int n, int rows);
 int atl_matmul(const float* w, const float* x, float* out, int rows, int cols, int outs);
 // The same with half-precision weights (`w` holds outs × cols halves).
@@ -100,9 +108,9 @@ int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out)
 // cache slot slots[r], stored as half when kv_half.
 int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
-                      const unsigned int* positions, float theta, int rotary,
-                      const unsigned int* slots, int rows, float* q, void* k_cache, void* v_cache,
-                      int kv_half);
+                      const unsigned int* positions, float theta, float factor, int rotary,
+                      int pairs, int v_norm, const unsigned int* slots, int rows, float* q,
+                      void* k_cache, void* v_cache, int kv_half);
 // Qwen3.5's Gated DeltaNet (deltanet.cu). `spans` holds n_spans chunks of 4
 // values: first row, rows, state slot, 1 if the chunk starts its sequence.
 // Rows of `input` are in_width long: q|k|v (conv_dim), z (value_dim), b, a.

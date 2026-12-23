@@ -9,6 +9,10 @@ their sliding windows.
                        that the caps bite), query_pre_attn_scalar 20 on heads
                        of 32
   tiny_gemma3_long/    Gemma 3: a window of 8, five of six layers slide
+  tiny_gemma3_scaled/  Gemma 3 with linear RoPE scaling (factor 8) in its
+                       global layers, as gemma-3-4b and up; its config.json
+                       rewritten as transformers 4 wrote them (rope_scaling,
+                       rope_local_base_freq, no tie_word_embeddings: unsloth's)
   tiny_gemma3_vlm/     Gemma3ForConditionalGeneration (the layout of
                        gemma-3-4b): its language model beside a tiny vision
                        tower, under model.language_model.
@@ -59,6 +63,11 @@ models = {
                                                                 hidden_activation="gelu_pytorch_tanh",
                                                                 final_logit_softcapping=None,
                                                                 attn_logit_softcapping=None)), 3),
+    "tiny_gemma3_scaled": init(Gemma3ForCausalLM(Gemma3TextConfig(
+        **common, num_hidden_layers=6, num_key_value_heads=1, query_pre_attn_scalar=32, sliding_window=8,
+        hidden_activation="gelu_pytorch_tanh", final_logit_softcapping=None, attn_logit_softcapping=None,
+        rope_parameters={"full_attention": {"rope_type": "linear", "factor": 8.0, "rope_theta": 1_000_000.0},
+                         "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0}})), 5),
 }
 text = Gemma3TextConfig(**common, num_hidden_layers=2, num_key_value_heads=1, query_pre_attn_scalar=32,
                         sliding_window=8, hidden_activation="gelu_pytorch_tanh",
@@ -92,6 +101,15 @@ for name, model in models.items():
         greedy.append(ids[len(p):])
     meta[name] = {"greedy_12": greedy}
     print(name, greedy)
+    if name == "tiny_gemma3_scaled":
+        # As transformers 4 wrote it (unsloth's gemma-3-4b-it).
+        path = os.path.join(folder, "config.json")
+        cfg = json.load(open(path))
+        cfg.pop("rope_parameters")
+        cfg.pop("tie_word_embeddings")
+        cfg.update({"rope_theta": 1_000_000.0, "rope_local_base_freq": 10_000.0,
+                    "rope_scaling": {"factor": 8.0, "rope_type": "linear"}})
+        json.dump(cfg, open(path, "w"), indent=2)
 save_file(out, os.path.join(HERE, "tiny_gemma_family_ref.safetensors"))
 json.dump(meta, open(os.path.join(HERE, "tiny_gemma_family_ref.json"), "w"), indent=1)
 from safetensors import safe_open

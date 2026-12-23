@@ -17,10 +17,11 @@ use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
 
-const MODELS: [&str; 4] = [
+const MODELS: [&str; 5] = [
     "tiny_gemma",
     "tiny_gemma2",
     "tiny_gemma3_long",
+    "tiny_gemma3_scaled",
     "tiny_gemma3_vlm",
 ];
 
@@ -76,4 +77,43 @@ fn gemma_tokens_on_the_gpu_match_transformers_with_every_kernel_that_can_run_the
         );
         println!("{name}: transformers' tokens on the GPU, plans {ran:?}");
     }
+}
+
+/// Gemma 4 (make_gemma4_fixtures.py): transformers' greedy tokens in f32
+/// with every plan (its full-attention layers, heads of 64 here, on the
+/// step's kernel or the fallback that runs them), f16 against f16 on the
+/// CPU, and the per-layer token tables kept on the host.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn gemma4_tokens_on_the_gpu_match_transformers() {
+    let name = "tiny_gemma4";
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("tiny_gemma4_ref.json")).unwrap())
+            .unwrap();
+    let prompts: Vec<Vec<u32>> = serde_json::from_value(json["prompts"].clone()).unwrap();
+    let want: Vec<Vec<u32>> = serde_json::from_value(json["greedy_12"].clone()).unwrap();
+    for kernel in AttentionKernel::ALL {
+        let mut m = tiny(CudaBackend::new().unwrap(), name, Precision::default());
+        m.set_attention_plan(AttentionPlan::only(kernel));
+        assert_eq!(
+            generate_batch(&mut m, &prompts, 12, &[]).unwrap(),
+            want,
+            "{kernel:?}"
+        );
+    }
+    let half = Precision::all(Dtype::F16);
+    let on_cpu = generate_batch(&mut tiny(CpuBackend, name, half), &prompts, 12, &[]).unwrap();
+    let mut gpu = tiny(CudaBackend::new().unwrap(), name, half);
+    assert_eq!(
+        generate_batch(&mut gpu, &prompts, 12, &[]).unwrap(),
+        on_cpu,
+        "f16"
+    );
+    // SAFETY (of the test): GPU tests run one at a time.
+    unsafe { std::env::set_var(attunellm_model::PLE_ON_HOST, "1") };
+    let mut host = tiny(CudaBackend::new().unwrap(), name, half);
+    let got = generate_batch(&mut host, &prompts, 12, &[]).unwrap();
+    unsafe { std::env::remove_var(attunellm_model::PLE_ON_HOST) };
+    assert_eq!(got, on_cpu, "f16, tables on the host");
+    println!("{name}: transformers' tokens on the GPU with every plan; f16 as on the CPU");
 }
