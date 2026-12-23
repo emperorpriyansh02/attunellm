@@ -330,6 +330,8 @@ enum Kind {
 struct Job {
     id: usize,
     prompt_tokens: usize,
+    /// The prompt's last tokens: the text stream starts after them.
+    prompt_tail: Vec<u32>,
     spec: Generation,
     stop_ids: Vec<u32>,
     rx: UnboundedReceiver<FromEngine>,
@@ -361,16 +363,21 @@ fn start(st: &AppState, prompt: &str, spec: Generation, kind: Kind) -> Result<Jo
         )));
     }
     let id = st.next_id.fetch_add(1, Ordering::Relaxed);
-    let stop_ids = if spec.ignore_eos {
+    // End-of-sequence unless ignored, and the request's own stop tokens.
+    let mut stop_ids = if spec.ignore_eos {
         Vec::new()
     } else {
         st.served.stop.clone()
     };
+    stop_ids.extend(spec.stop_token_ids.iter().copied());
     let sampling = SamplingParams {
         temperature: spec.temperature,
         top_k: spec.top_k,
         top_p: spec.top_p,
+        min_p: spec.min_p,
         repetition_penalty: spec.repetition_penalty,
+        presence_penalty: spec.presence_penalty,
+        frequency_penalty: spec.frequency_penalty,
         seed: spec.seed.unwrap_or_else(|| random_seed(id)),
         stop_loops: false,
     };
@@ -383,6 +390,7 @@ fn start(st: &AppState, prompt: &str, spec: Generation, kind: Kind) -> Result<Jo
         media: None,
     };
     let prompt_tokens = request.prompt.len();
+    let prompt_tail = request.prompt[prompt_tokens.saturating_sub(8)..].to_vec();
     let (tx, rx) = unbounded_channel();
     st.engine
         .send(ToEngine::Submit(request, tx))
@@ -390,6 +398,7 @@ fn start(st: &AppState, prompt: &str, spec: Generation, kind: Kind) -> Result<Jo
     Ok(Job {
         id,
         prompt_tokens,
+        prompt_tail,
         spec,
         stop_ids,
         rx,
@@ -439,7 +448,11 @@ async fn drive(
     mut job: Job,
     mut on_piece: impl FnMut(Piece) -> bool,
 ) -> Result<(), ApiError> {
-    let mut text = TextStream::new(st.served.tokenizer.clone(), job.spec.stop.clone());
+    let mut text = TextStream::with_prompt(
+        st.served.tokenizer.clone(),
+        job.spec.stop.clone(),
+        &job.prompt_tail,
+    );
     let mut tokens = 0;
     let mut finish = Finish::Length;
     let bad = |e: attunellm_core::TokenizerError| ApiError::internal(e.to_string());

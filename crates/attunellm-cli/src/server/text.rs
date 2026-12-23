@@ -14,6 +14,11 @@ use std::sync::Arc;
 
 use attunellm_core::{TextTokenizer, TokenizerError};
 
+/// Prompt tokens that open a stream's window, as vLLM's detokenizer keeps
+/// 5 before the new ones (INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET), one
+/// more for a character split over the prompt's last bytes.
+const PROMPT_WINDOW: usize = 6;
+
 pub struct TextStream {
     tokenizer: Arc<dyn TextTokenizer + Send + Sync>,
     ids: Vec<u32>,
@@ -33,13 +38,26 @@ pub struct TextStream {
 impl TextStream {
     /// Empty stop strings are ignored.
     pub fn new(tokenizer: Arc<dyn TextTokenizer + Send + Sync>, stops: Vec<String>) -> Self {
+        Self::with_prompt(tokenizer, stops, &[])
+    }
+
+    /// A stream that continues `prompt`: its last tokens open the window, so
+    /// the first new token decodes as it does after them. SentencePiece
+    /// decoders strip the space of the first token they see, so a new word
+    /// (▁word) decoded alone would lose its space.
+    pub fn with_prompt(
+        tokenizer: Arc<dyn TextTokenizer + Send + Sync>,
+        stops: Vec<String>,
+        prompt: &[u32],
+    ) -> Self {
         let stops: Vec<String> = stops.into_iter().filter(|s| !s.is_empty()).collect();
         let hold = stops.iter().map(String::len).max().unwrap_or(0);
+        let tail = &prompt[prompt.len().saturating_sub(PROMPT_WINDOW)..];
         Self {
             tokenizer,
-            ids: Vec::new(),
+            ids: tail.to_vec(),
             prefix: 0,
-            read: 0,
+            read: tail.len(),
             text: String::new(),
             sent: 0,
             stops,
@@ -213,6 +231,228 @@ pub(crate) mod tests {
         let (pieces, rest) = feed(&mut s, "x€y");
         assert_eq!(pieces.concat() + &rest, "x");
         assert!(s.stopped());
+    }
+
+    /// vLLM's TRUTH strings (tests/tokenizers_/test_detokenize.py): plain
+    /// English, a long sentence, Chinese, Burmese (bytes that split inside
+    /// characters), special tokens next to text; and emoji, and runs of spaces.
+    const TRUTH: [&str; 7] = [
+        "Hello here, this is a simple test",
+        "vLLM is a high-throughput and memory-efficient inference and serving engine for LLMs. It is designed to be used in production environments, where inference and serving",
+        "我很感谢你的热情",
+        "ပုံပြင်လေးပြောပြပါ်",
+        "Some text with adjacent special tokens <|endoftext|><|im_end|>other text<|im_end|>",
+        "emoji 😀👍🏽 and flags 🇮🇳 mixed with text",
+        "spaces   between\twords\n\nand lines ",
+    ];
+
+    /// A tokenizer.json written to a fresh folder and loaded as the server
+    /// loads one.
+    fn load(name: &str, json: serde_json::Value) -> Arc<attunellm_tokenizer::HfTokenizer> {
+        let dir =
+            std::env::temp_dir().join(format!("attunellm-text-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, json.to_string()).unwrap();
+        Arc::new(attunellm_tokenizer::HfTokenizer::from_file(&path).unwrap())
+    }
+
+    fn special(id: u32, content: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "content": content, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": true})
+    }
+
+    /// GPT-2's byte-level BPE in small: the 256 byte symbols, a few merges
+    /// (so some tokens hold several characters) and two special tokens.
+    fn byte_level() -> Arc<attunellm_tokenizer::HfTokenizer> {
+        // GPT-2's bytes_to_unicode: printable bytes stand for themselves,
+        // the rest map to code points from 256 on.
+        let mut symbols = Vec::new();
+        let mut extra = 0;
+        for b in 0u32..256 {
+            let printable =
+                (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+            symbols.push(if printable {
+                char::from_u32(b).unwrap()
+            } else {
+                extra += 1;
+                char::from_u32(255 + extra).unwrap()
+            });
+        }
+        let mut vocab = serde_json::Map::new();
+        for (i, c) in symbols.iter().enumerate() {
+            vocab.insert(c.to_string(), i.into());
+        }
+        let merges = ["Ġ t", "h e", "Ġt he", "Ġ a", "i n", "e r", "Ġ s", "Ġ w"];
+        for (i, m) in merges.iter().enumerate() {
+            vocab.insert(m.replace(' ', ""), (256 + i).into());
+        }
+        let n = 256 + merges.len() as u32;
+        let byte_level = serde_json::json!({"type": "ByteLevel", "add_prefix_space": false,
+            "trim_offsets": true, "use_regex": true});
+        load(
+            "bytelevel",
+            serde_json::json!({
+                "version": "1.0", "truncation": null, "padding": null,
+                "added_tokens": [special(n, "<|endoftext|>"), special(n + 1, "<|im_end|>")],
+                "normalizer": null, "pre_tokenizer": byte_level, "post_processor": null,
+                "decoder": byte_level,
+                "model": {"type": "BPE", "dropout": null, "unk_token": null,
+                    "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                    "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                    "vocab": vocab, "merges": merges},
+            }),
+        )
+    }
+
+    /// Llama 2's and Mistral's SentencePiece in small: spaces as ▁, unknown
+    /// characters as byte tokens (<0xE6>…), and a decoder that strips the
+    /// first space of what it decodes.
+    fn sentencepiece() -> Arc<attunellm_tokenizer::HfTokenizer> {
+        let mut vocab = serde_json::Map::new();
+        for (i, t) in ["<unk>", "<s>", "</s>"].iter().enumerate() {
+            vocab.insert(t.to_string(), i.into());
+        }
+        for b in 0..256 {
+            vocab.insert(format!("<0x{b:02X}>"), (3 + b).into());
+        }
+        let mut next = 259;
+        for c in std::iter::once('▁').chain((33u8..=126).map(char::from)) {
+            vocab.insert(c.to_string(), next.into());
+            next += 1;
+        }
+        let merges = [
+            "▁ t", "h e", "▁t he", "▁ a", "i n", "e r", "▁ s", "▁ w", "▁ ▁",
+        ];
+        for m in merges {
+            vocab.insert(m.replace(' ', ""), next.into());
+            next += 1;
+        }
+        load(
+            "sentencepiece",
+            serde_json::json!({
+                "version": "1.0", "truncation": null, "padding": null,
+                "added_tokens": [special(0, "<unk>"), special(1, "<s>"), special(2, "</s>"),
+                    special(next, "<|endoftext|>"), special(next + 1, "<|im_end|>")],
+                "normalizer": {"type": "Sequence", "normalizers": [
+                    {"type": "Prepend", "prepend": "▁"},
+                    {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}]},
+                "pre_tokenizer": null, "post_processor": null,
+                "decoder": {"type": "Sequence", "decoders": [
+                    {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+                    {"type": "ByteFallback"}, {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+                "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>",
+                    "continuing_subword_prefix": null, "end_of_word_suffix": null,
+                    "fuse_unk": true, "byte_fallback": true, "ignore_merges": false,
+                    "vocab": vocab, "merges": merges},
+            }),
+        )
+    }
+
+    /// vLLM's test_decode_streaming: the text streamed for `ids[prompt..]`,
+    /// one token at a time after a prompt of `ids[..prompt]`, is what
+    /// decoding the whole and dropping the prompt's text gives.
+    fn check_streaming(
+        tok: Arc<attunellm_tokenizer::HfTokenizer>,
+        what: &str,
+        ids: &[u32],
+        prompt: usize,
+    ) -> bool {
+        let whole = tok.decode(ids).unwrap();
+        let before = tok.decode(&ids[..prompt]).unwrap();
+        if !whole.starts_with(&before) {
+            // The prompt ends inside a character (its text ends in U+FFFD):
+            // no prompt a person sends does.
+            return false;
+        }
+        let want = &whole[before.len()..];
+        let mut s = TextStream::with_prompt(tok.clone(), Vec::new(), &ids[..prompt]);
+        let mut got = String::new();
+        for &t in &ids[prompt..] {
+            got.push_str(&s.push(t).unwrap());
+        }
+        got.push_str(&s.finish().unwrap());
+        assert_eq!(got, want, "{what}, prompt of {prompt} tokens");
+        true
+    }
+
+    #[test]
+    fn streamed_text_is_the_whole_decode_for_every_tokenizer_and_prompt() {
+        for (name, tok) in [
+            ("byte-level", byte_level()),
+            ("sentencepiece", sentencepiece()),
+        ] {
+            for truth in TRUTH {
+                let ids = tok.encode_plain(truth).unwrap();
+                assert!(ids.len() > 2, "{name}: {truth}");
+                let half = tok
+                    .encode_plain(&truth[..truth.floor_char_boundary(truth.len() / 2)])
+                    .unwrap()
+                    .len();
+                let checked = [0, 1, half.min(ids.len() - 1), ids.len() - 1]
+                    .into_iter()
+                    .filter(|&prompt| {
+                        check_streaming(tok.clone(), &format!("{name}: {truth:?}"), &ids, prompt)
+                    })
+                    .count();
+                assert!(
+                    checked >= 2,
+                    "{name}: {truth:?}: only {checked} prompt cuts"
+                );
+            }
+        }
+    }
+
+    /// The case vLLM's test_sentencepiece_leading_space_preserved guards: a
+    /// SentencePiece word after the prompt starts with a space (▁word), and
+    /// decoding it alone would strip that space.
+    #[test]
+    fn a_new_word_after_the_prompt_keeps_its_space() {
+        let tok = sentencepiece();
+        let ids = tok.encode_plain("Say hello world").unwrap();
+        let prompt = tok.encode_plain("Say").unwrap().len();
+        let mut s = TextStream::with_prompt(tok.clone(), Vec::new(), &ids[..prompt]);
+        let mut got = String::new();
+        for &t in &ids[prompt..] {
+            got.push_str(&s.push(t).unwrap());
+        }
+        got.push_str(&s.finish().unwrap());
+        assert_eq!(got, " hello world");
+        // Without the prompt the first word loses its space: what the server
+        // streamed before it passed the prompt in.
+        let mut alone = TextStream::new(tok.clone(), Vec::new());
+        let mut lost = String::new();
+        for &t in &ids[prompt..] {
+            lost.push_str(&alone.push(t).unwrap());
+        }
+        lost.push_str(&alone.finish().unwrap());
+        assert_eq!(lost, "hello world");
+    }
+
+    /// Real tokenizers, on a machine that has them: a folder per tokenizer
+    /// (each with tokenizer.json), joined by `:` in ATTUNELLM_TOKENIZERS.
+    #[test]
+    #[ignore = "needs ATTUNELLM_TOKENIZERS: folders of real tokenizers"]
+    fn streamed_text_is_the_whole_decode_for_real_tokenizers() {
+        let dirs = std::env::var("ATTUNELLM_TOKENIZERS").expect("ATTUNELLM_TOKENIZERS");
+        for dir in dirs.split(':').filter(|d| !d.is_empty()) {
+            let tok = Arc::new(
+                attunellm_tokenizer::HfTokenizer::from_file(format!("{dir}/tokenizer.json"))
+                    .unwrap(),
+            );
+            for truth in TRUTH {
+                let ids = tok.encode_plain(truth).unwrap();
+                let half = tok
+                    .encode_plain(&truth[..truth.floor_char_boundary(truth.len() / 2)])
+                    .unwrap()
+                    .len();
+                for prompt in [0, 1, half.min(ids.len() - 1), ids.len() - 1] {
+                    check_streaming(tok.clone(), &format!("{dir}: {truth:?}"), &ids, prompt);
+                }
+            }
+            println!("{dir}: {} texts streamed as decoded", TRUTH.len());
+        }
     }
 
     #[test]
