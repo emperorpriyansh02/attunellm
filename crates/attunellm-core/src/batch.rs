@@ -170,6 +170,10 @@ pub(crate) mod tests {
         pub max_media: usize,
         /// Per step, each chunk with media: (position, prompt length, frames).
         pub media_steps: Vec<Vec<(usize, usize, usize)>>,
+        /// `step_logits` gives every token a score from 0 to 3 drawn from the
+        /// chunk's last token and position, so sampling has real choices and
+        /// a sequence's logits depend on nothing else in the batch.
+        pub spread: bool,
         out: Vec<u32>,
         logits: Vec<f32>,
     }
@@ -189,6 +193,7 @@ pub(crate) mod tests {
                 slot_ends: vec![None; max_batch],
                 max_media: usize::MAX,
                 media_steps: Vec::new(),
+                spread: false,
                 out: Vec::new(),
                 logits: Vec::new(),
             }
@@ -264,8 +269,22 @@ pub(crate) mod tests {
         }
         fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError> {
             self.run(chunks);
-            // Logits that all but certainly pick the token `step` would.
             self.logits.clear();
+            if self.spread {
+                for c in chunks {
+                    let (last, pos) = (c.tokens[c.tokens.len() - 1], c.pos + c.tokens.len());
+                    let mut state = (last as u64) << 32 | pos as u64;
+                    for _ in 0..self.vocab {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        self.logits
+                            .push((state >> 40) as f32 / (1u64 << 24) as f32 * 3.0);
+                    }
+                }
+                return Ok(&self.logits);
+            }
+            // Logits that all but certainly pick the token `step` would.
             for &t in &self.out {
                 let mut row = vec![0.0; self.vocab];
                 row[t as usize] = 100.0;

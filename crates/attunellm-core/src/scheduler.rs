@@ -493,7 +493,8 @@ impl Scheduler {
             } else if s.sampling.is_greedy() {
                 argmax(row)
             } else {
-                self.sampler.sample(row, &s.sampling, &s.tokens, &mut s.rng)
+                self.sampler
+                    .sample(row, &s.sampling, &s.tokens, s.prompt_len, &mut s.rng)
             };
             self.next.push(token);
         }
@@ -708,6 +709,47 @@ mod tests {
         let out = run_all(&mut s, &mut m, 2);
         assert_eq!(out[0].0, vec![4, 5, 6]);
         assert_eq!(out[1].0, vec![42, 43]);
+    }
+
+    /// vLLM's test_seed, through the scheduler: a seeded request draws the
+    /// same tokens alone and in a crowded batch where it is preempted and
+    /// computed again, and another seed draws others.
+    #[test]
+    fn a_seed_gives_the_same_tokens_whatever_else_is_in_the_batch() {
+        let sampled = |id: usize, seed: u64| Request {
+            sampling: SamplingParams {
+                temperature: 1.0,
+                top_p: 0.9,
+                presence_penalty: 0.3,
+                seed,
+                ..SamplingParams::default()
+            },
+            ..request(id, vec![5 + id as u32, 6], 12)
+        };
+        let alone = |seed: u64| {
+            let mut m = Counter::new(4, 16);
+            m.spread = true;
+            let mut s = Scheduler::new(config(&m, false, Policy::Fcfs));
+            s.submit(sampled(0, seed)).unwrap();
+            run_all(&mut s, &mut m, 1).remove(0).0
+        };
+        let by_itself = alone(77);
+        assert_eq!(by_itself.len(), 12);
+        assert_ne!(by_itself, alone(78));
+        // Few pages and slots: the others crowd it out and back in.
+        let mut m = Counter::new(3, 9);
+        m.spread = true;
+        let mut s = Scheduler::new(config(&m, false, Policy::Fcfs));
+        for id in 1..4 {
+            s.submit(sampled(id, 1000 + id as u64)).unwrap();
+        }
+        s.submit(sampled(0, 77)).unwrap();
+        for id in 4..7 {
+            s.submit(request(id, vec![id as u32; 5], 9)).unwrap();
+        }
+        let out = run_all(&mut s, &mut m, 7);
+        assert!(out.iter().any(|(_, p)| *p > 0), "nothing was preempted");
+        assert_eq!(out[0].0, by_itself);
     }
 
     fn with_media(id: usize, prompt: Vec<u32>, max_new: usize, frames: usize) -> Request {

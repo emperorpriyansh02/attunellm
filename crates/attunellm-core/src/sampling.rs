@@ -1,7 +1,8 @@
 //! Choosing the next token from the logits: greedy, or sampled with
-//! temperature, top-k, top-p and a repetition penalty, as Hugging Face's
-//! `generate` does. Each request has its own seeded random numbers, so a run
-//! can be repeated exactly.
+//! temperature, min-p, top-k and top-p, after Hugging Face's repetition
+//! penalty and OpenAI's presence and frequency penalties, in vLLM's order.
+//! Each request has its own seeded random numbers, so a run can be repeated
+//! exactly, whatever else is in the batch.
 
 use crate::generate::argmax;
 
@@ -15,8 +16,15 @@ pub struct SamplingParams {
     /// Keep the most likely tokens until their probabilities add up to
     /// `top_p`; 1 keeps all.
     pub top_p: f32,
+    /// Drop tokens less likely than `min_p` times the most likely one; 0 keeps all.
+    pub min_p: f32,
     /// Above 1, makes every token already in the sequence less likely; 1 is off.
     pub repetition_penalty: f32,
+    /// OpenAI's: subtracted from the score of every token among the new ones
+    /// (not the prompt); 0 is off, negative makes repeats more likely.
+    pub presence_penalty: f32,
+    /// OpenAI's: subtracted once for each time a token is among the new ones.
+    pub frequency_penalty: f32,
     /// The seed of this request's random numbers.
     pub seed: u64,
     /// End the request when its new tokens end in a loop (`loop_length`):
@@ -30,7 +38,10 @@ impl Default for SamplingParams {
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 0,
             stop_loops: false,
         }
@@ -76,7 +87,10 @@ impl SamplingParams {
     /// True when the plain argmax of the logits is the answer, so the model
     /// can pick the token itself (on the GPU) without sending the logits back.
     pub fn is_greedy(&self) -> bool {
-        self.temperature <= 0.0 && self.repetition_penalty == 1.0
+        self.temperature <= 0.0
+            && self.repetition_penalty == 1.0
+            && self.presence_penalty == 0.0
+            && self.frequency_penalty == 0.0
     }
 }
 
@@ -114,6 +128,10 @@ pub struct Sampler {
     candidates: Vec<(f32, u32)>,
     /// Which tokens the repetition penalty has already been applied to.
     penalized: Vec<bool>,
+    /// How often each token is among the new ones, and which were counted
+    /// (to clear them without a pass over the vocabulary).
+    counts: Vec<u32>,
+    counted: Vec<u32>,
 }
 
 impl Sampler {
@@ -121,49 +139,20 @@ impl Sampler {
         Self::default()
     }
 
-    /// The next token after `history` (the sequence so far), from its `logits`.
+    /// The next token after `history` (the prompt, then the `prompt_len`..
+    /// new tokens so far), from its `logits`.
     pub fn sample(
         &mut self,
         logits: &[f32],
         params: &SamplingParams,
         history: &[u32],
+        prompt_len: usize,
         rng: &mut Rng,
     ) -> u32 {
         if params.is_greedy() {
             return argmax(logits);
         }
-        // Every token, NaN counted as impossible.
-        self.candidates.clear();
-        self.candidates.extend(
-            logits
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| (if v.is_nan() { f32::NEG_INFINITY } else { v }, i as u32)),
-        );
-        self.penalize(history, params.repetition_penalty);
-        if params.temperature <= 0.0 {
-            return self.best();
-        }
-        let k = params.top_k;
-        if k > 0 && k < self.candidates.len() {
-            self.candidates
-                .select_nth_unstable_by(k - 1, most_likely_first);
-            self.candidates.truncate(k);
-        }
-        // Softmax of score / temperature; the scores become weights. No sort:
-        // the draw below works in any order.
-        let max = self
-            .candidates
-            .iter()
-            .fold(f32::NEG_INFINITY, |m, c| m.max(c.0));
-        let mut total = 0.0;
-        for c in &mut self.candidates {
-            c.0 = ((c.0 - max) / params.temperature).exp();
-            total += c.0;
-        }
-        if params.top_p < 1.0 {
-            total = self.keep_top_p(params.top_p * total);
-        }
+        let total = self.filter(logits, params, history, prompt_len);
         // Draw: walk the weights until they pass a random point in [0, total).
         let mut point = rng.next_f32() * total;
         for c in &self.candidates {
@@ -173,6 +162,78 @@ impl Sampler {
             point -= c.0;
         }
         self.candidates[self.candidates.len() - 1].1
+    }
+
+    /// What `sample` draws from: (weight, token) of every token it may
+    /// pick, weights not summing to 1; one token of weight 1 when greedy.
+    pub fn distribution(
+        &mut self,
+        logits: &[f32],
+        params: &SamplingParams,
+        history: &[u32],
+        prompt_len: usize,
+    ) -> &[(f32, u32)] {
+        self.filter(logits, params, history, prompt_len);
+        &self.candidates
+    }
+
+    /// Leaves in `candidates` the tokens that may be drawn with their
+    /// weights, and returns their total: penalties, then temperature
+    /// (0: the best token alone), min-p, top-k and top-p.
+    fn filter(
+        &mut self,
+        logits: &[f32],
+        params: &SamplingParams,
+        history: &[u32],
+        prompt_len: usize,
+    ) -> f32 {
+        // Every token, NaN counted as impossible.
+        self.candidates.clear();
+        self.candidates.extend(
+            logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (if v.is_nan() { f32::NEG_INFINITY } else { v }, i as u32)),
+        );
+        self.penalize(history, params.repetition_penalty);
+        self.penalize_new(
+            &history[prompt_len.min(history.len())..],
+            params.presence_penalty,
+            params.frequency_penalty,
+        );
+        if params.temperature <= 0.0 {
+            let best = self.best();
+            self.candidates.clear();
+            self.candidates.push((1.0, best));
+            return 1.0;
+        }
+        let k = params.top_k;
+        if k > 0 && k < self.candidates.len() {
+            self.candidates
+                .select_nth_unstable_by(k - 1, most_likely_first);
+            self.candidates.truncate(k);
+        }
+        // Softmax of score / temperature; the scores become weights, the best
+        // weighing 1. No sort: the draw works in any order.
+        let max = self
+            .candidates
+            .iter()
+            .fold(f32::NEG_INFINITY, |m, c| m.max(c.0));
+        let mut total = 0.0;
+        for c in &mut self.candidates {
+            c.0 = ((c.0 - max) / params.temperature).exp();
+            total += c.0;
+        }
+        // Min-p: against the best token's weight, 1. It and top-k each keep
+        // a run of the most likely tokens, so their order does not matter.
+        if params.min_p > 0.0 {
+            self.candidates.retain(|c| c.0 >= params.min_p);
+            total = self.candidates.iter().map(|c| c.0).sum();
+        }
+        if params.top_p < 1.0 {
+            total = self.keep_top_p(params.top_p * total);
+        }
+        total
     }
 
     /// Top-p: keeps the shortest run of most likely candidates whose weights
@@ -224,6 +285,32 @@ impl Sampler {
                 };
             }
         }
+    }
+
+    /// OpenAI's penalties over the new tokens: `presence` once for each
+    /// token among them, `frequency` for each time it is.
+    fn penalize_new(&mut self, new: &[u32], presence: f32, frequency: f32) {
+        if presence == 0.0 && frequency == 0.0 {
+            return;
+        }
+        let vocab = self.candidates.len();
+        if self.counts.len() < vocab {
+            self.counts.resize(vocab, 0);
+        }
+        for &t in new {
+            let t = t as usize;
+            if t < vocab {
+                if self.counts[t] == 0 {
+                    self.counted.push(t as u32);
+                }
+                self.counts[t] += 1;
+            }
+        }
+        for &t in &self.counted {
+            let n = std::mem::take(&mut self.counts[t as usize]);
+            self.candidates[t as usize].0 -= frequency * n as f32 + presence;
+        }
+        self.counted.clear();
     }
 
     /// The candidate with the highest score; on a tie the lower token id.
@@ -278,7 +365,7 @@ mod tests {
         assert!(p.is_greedy());
         let mut s = Sampler::new();
         assert_eq!(
-            s.sample(&[0.1, 2.0, 2.0, -1.0], &p, &[], &mut Rng::new(1)),
+            s.sample(&[0.1, 2.0, 2.0, -1.0], &p, &[], 0, &mut Rng::new(1)),
             1
         );
     }
@@ -290,7 +377,7 @@ mod tests {
             let mut s = Sampler::new();
             let mut rng = Rng::new(seed);
             (0..20)
-                .map(|_| s.sample(&logits, &sampled(1.0), &[], &mut rng))
+                .map(|_| s.sample(&logits, &sampled(1.0), &[], 0, &mut rng))
                 .collect::<Vec<_>>()
         };
         assert_eq!(draw(7), draw(7));
@@ -304,7 +391,7 @@ mod tests {
         let mut s = Sampler::new();
         let mut rng = Rng::new(42);
         let ones = (0..20_000)
-            .filter(|_| s.sample(&logits, &sampled(1.0), &[], &mut rng) == 1)
+            .filter(|_| s.sample(&logits, &sampled(1.0), &[], 0, &mut rng) == 1)
             .count();
         let share = ones as f64 / 20_000.0;
         assert!((share - 0.75).abs() < 0.01, "share of token 1: {share}");
@@ -324,8 +411,8 @@ mod tests {
                 top_p: 0.01,
                 ..sampled(5.0)
             };
-            assert_eq!(s.sample(&logits, &k1, &[], &mut rng), 2);
-            assert_eq!(s.sample(&logits, &p_tiny, &[], &mut rng), 2);
+            assert_eq!(s.sample(&logits, &k1, &[], 0, &mut rng), 2);
+            assert_eq!(s.sample(&logits, &p_tiny, &[], 0, &mut rng), 2);
         }
     }
 
@@ -339,7 +426,7 @@ mod tests {
             ..sampled(100.0)
         };
         for _ in 0..200 {
-            assert!(s.sample(&logits, &k2, &[], &mut rng) < 2);
+            assert!(s.sample(&logits, &k2, &[], 0, &mut rng) < 2);
         }
     }
 
@@ -354,8 +441,8 @@ mod tests {
         };
         assert!(!p.is_greedy());
         let mut s = Sampler::new();
-        assert_eq!(s.sample(&logits, &p, &[0, 0, 2], &mut Rng::new(1)), 1);
-        assert_eq!(s.sample(&[0.4, 0.9], &p, &[1, 1], &mut Rng::new(1)), 1); // 0.45 > 0.4
+        assert_eq!(s.sample(&logits, &p, &[0, 0, 2], 0, &mut Rng::new(1)), 1);
+        assert_eq!(s.sample(&[0.4, 0.9], &p, &[1, 1], 0, &mut Rng::new(1)), 1); // 0.45 > 0.4
     }
 
     #[test]
@@ -373,10 +460,229 @@ mod tests {
         let mut s = Sampler::new();
         let mut rng = Rng::new(4);
         let draws: Vec<u32> = (0..5_000)
-            .map(|_| s.sample(&logits, &p, &[], &mut rng))
+            .map(|_| s.sample(&logits, &p, &[], 0, &mut rng))
             .collect();
         assert!(draws.iter().all(|&t| t < 100));
         assert!(draws.iter().any(|&t| t >= 90));
+    }
+
+    /// The probabilities a request draws from, the slow and obvious way:
+    /// every token sorted (most likely first, the lower id on a tie), then
+    /// each step of vLLM's sampler in its order. Repetition over the whole
+    /// sequence, presence and frequency over the new tokens; temperature;
+    /// min-p against the most likely token; top-k; top-p over what is left.
+    /// Returns (token, probability) most likely first, and whether the
+    /// top-p cut was close enough to its target that rounding may move it.
+    fn reference(
+        logits: &[f32],
+        p: &SamplingParams,
+        history: &[u32],
+        prompt_len: usize,
+    ) -> (Vec<(u32, f64)>, bool) {
+        let mut scores: Vec<f64> = logits
+            .iter()
+            .map(|&v| {
+                if v.is_nan() {
+                    f64::NEG_INFINITY
+                } else {
+                    v as f64
+                }
+            })
+            .collect();
+        let mut seen = vec![false; scores.len()];
+        for &t in history {
+            let t = t as usize;
+            if t < scores.len() && !seen[t] {
+                seen[t] = true;
+                let r = p.repetition_penalty as f64;
+                scores[t] = if scores[t] > 0.0 {
+                    scores[t] / r
+                } else {
+                    scores[t] * r
+                };
+            }
+        }
+        let mut count = vec![0usize; scores.len()];
+        for &t in &history[prompt_len.min(history.len())..] {
+            if (t as usize) < scores.len() {
+                count[t as usize] += 1;
+            }
+        }
+        for (s, &c) in scores.iter_mut().zip(&count) {
+            if c > 0 {
+                *s -= p.frequency_penalty as f64 * c as f64 + p.presence_penalty as f64;
+            }
+        }
+        let mut order: Vec<u32> = (0..scores.len() as u32).collect();
+        order.sort_by(|&a, &b| {
+            scores[b as usize]
+                .total_cmp(&scores[a as usize])
+                .then(a.cmp(&b))
+        });
+        if p.temperature <= 0.0 {
+            return (vec![(order[0], 1.0)], false);
+        }
+        let max = scores[order[0] as usize];
+        let mut kept: Vec<(u32, f64)> = order
+            .iter()
+            .map(|&t| (t, ((scores[t as usize] - max) / p.temperature as f64).exp()))
+            .filter(|&(_, w)| w >= p.min_p as f64)
+            .collect();
+        if p.top_k > 0 {
+            kept.truncate(p.top_k);
+        }
+        let total: f64 = kept.iter().map(|k| k.1).sum();
+        let mut near = false;
+        if p.top_p < 1.0 {
+            let target = p.top_p as f64 * total;
+            let mut sum = 0.0;
+            let mut cut = kept.len();
+            for (i, k) in kept.iter().enumerate() {
+                sum += k.1;
+                if sum >= target {
+                    cut = i + 1;
+                    near = (sum - target).abs() < 1e-4 * total
+                        || (sum - k.1 - target).abs() < 1e-4 * total;
+                    break;
+                }
+            }
+            kept.truncate(cut);
+        }
+        let total: f64 = kept.iter().map(|k| k.1).sum();
+        (
+            kept.into_iter().map(|(t, w)| (t, w / total)).collect(),
+            near,
+        )
+    }
+
+    /// vLLM's test_topk_impl_equivalence, widened: thousands of seeded
+    /// cases (vocabularies of 1 to 3,000 with tied scores, NaN and -inf;
+    /// every option on and off) give exactly the reference's tokens and,
+    /// within rounding, its probabilities.
+    #[test]
+    fn the_distribution_is_the_references_for_every_option() {
+        let mut rng = Rng::new(2026);
+        let mut s = Sampler::new();
+        let mut near_cuts = 0;
+        for case in 0..3000 {
+            let vocab = 1 + (rng.next_u64() % 3000) as usize;
+            // Scores on a grid of 0.25 so ties are common.
+            let mut logits: Vec<f32> = (0..vocab)
+                .map(|_| (rng.next_u64() % 64) as f32 * 0.25 - 8.0)
+                .collect();
+            if vocab > 4 && case % 5 == 0 {
+                logits[1] = f32::NAN;
+                logits[3] = f32::NEG_INFINITY;
+            }
+            // Each option on half the time, at a random strength.
+            let mut pick = |off: f32, lo: f32, span: f32| {
+                if rng.next_u64().is_multiple_of(2) {
+                    off
+                } else {
+                    lo + rng.next_f32() * span
+                }
+            };
+            let temperature = pick(0.0, 0.05, 1.95);
+            let top_p = pick(1.0, 0.01, 0.98);
+            let min_p = pick(0.0, 0.0, 0.5);
+            let repetition_penalty = pick(1.0, 0.5, 1.5);
+            let presence_penalty = pick(0.0, -2.0, 4.0);
+            let frequency_penalty = pick(0.0, -2.0, 4.0);
+            let top_k = if rng.next_u64().is_multiple_of(2) {
+                0
+            } else {
+                1 + (rng.next_u64() % 50) as usize
+            };
+            let p = SamplingParams {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty,
+                presence_penalty,
+                frequency_penalty,
+                ..SamplingParams::default()
+            };
+            let len = (rng.next_u64() % 40) as usize;
+            let history: Vec<u32> = (0..len)
+                .map(|_| (rng.next_u64() % (vocab as u64 + 2)) as u32) // a few out of range
+                .collect();
+            let prompt_len = (rng.next_u64() % (len as u64 + 1)) as usize;
+            let (want, near) = reference(&logits, &p, &history, prompt_len);
+            if logits.iter().all(|v| !v.is_finite()) {
+                continue;
+            }
+            let got = s.distribution(&logits, &p, &history, prompt_len).to_vec();
+            if near {
+                near_cuts += 1;
+                // Only the last token of the top-p run may differ.
+                assert!(got.len().abs_diff(want.len()) <= 1, "case {case}: {p:?}");
+                continue;
+            }
+            let mut got_tokens: Vec<u32> = got.iter().map(|g| g.1).collect();
+            let mut want_tokens: Vec<u32> = want.iter().map(|w| w.0).collect();
+            got_tokens.sort_unstable();
+            want_tokens.sort_unstable();
+            assert_eq!(got_tokens, want_tokens, "case {case}: {p:?}, vocab {vocab}");
+            let total: f64 = got.iter().map(|g| g.0 as f64).sum();
+            for &(w, t) in &got {
+                let want_p = want.iter().find(|x| x.0 == t).unwrap().1;
+                let got_p = w as f64 / total;
+                assert!(
+                    (got_p - want_p).abs() < 1e-5,
+                    "case {case}: token {t} {got_p} vs {want_p}, {p:?}"
+                );
+            }
+        }
+        assert!(near_cuts < 30, "{near_cuts} cases at a top-p boundary");
+    }
+
+    #[test]
+    fn min_p_drops_tokens_below_its_share_of_the_best() {
+        // Probabilities 0.5, 0.3, 0.15, 0.05: min_p 0.2 keeps tokens at
+        // 0.1 and above (0.2 × 0.5), so token 3 is never drawn and token 2 is.
+        let logits: Vec<f32> = [0.5f32, 0.3, 0.15, 0.05].iter().map(|p| p.ln()).collect();
+        let p = SamplingParams {
+            min_p: 0.2,
+            ..sampled(1.0)
+        };
+        let mut s = Sampler::new();
+        let mut rng = Rng::new(8);
+        let draws: Vec<u32> = (0..4000)
+            .map(|_| s.sample(&logits, &p, &[], 0, &mut rng))
+            .collect();
+        assert!(!draws.contains(&3));
+        assert!(draws.contains(&2));
+    }
+
+    #[test]
+    fn presence_and_frequency_count_only_the_new_tokens() {
+        // Prompt [2]; new tokens [0, 0, 1]. Frequency 0.3 and presence 0.5:
+        // token 0 at 1 - 0.6 - 0.5 = -0.1, token 1 at 1 - 0.3 - 0.5 = 0.2,
+        // token 2 (only in the prompt) stays at 1 and wins, greedily.
+        let p = SamplingParams {
+            presence_penalty: 0.5,
+            frequency_penalty: 0.3,
+            ..SamplingParams::default()
+        };
+        assert!(!p.is_greedy());
+        let mut s = Sampler::new();
+        let history = [2, 0, 0, 1];
+        assert_eq!(
+            s.sample(&[1.0, 1.0, 1.0], &p, &history, 1, &mut Rng::new(1)),
+            2
+        );
+        let d = s.distribution(&[1.0, 1.0, 1.0], &p, &history, 1).to_vec();
+        assert_eq!(d.len(), 1);
+        // Negative penalties make repeats more likely: token 0 wins.
+        let p = SamplingParams {
+            frequency_penalty: -1.0,
+            ..SamplingParams::default()
+        };
+        assert_eq!(
+            s.sample(&[1.0, 1.0, 1.0], &p, &history, 1, &mut Rng::new(1)),
+            0
+        );
     }
 
     #[test]
@@ -385,7 +691,7 @@ mod tests {
         let mut s = Sampler::new();
         let mut rng = Rng::new(5);
         for _ in 0..100 {
-            assert_eq!(s.sample(&logits, &sampled(1.0), &[], &mut rng), 1);
+            assert_eq!(s.sample(&logits, &sampled(1.0), &[], 0, &mut rng), 1);
         }
     }
 }
