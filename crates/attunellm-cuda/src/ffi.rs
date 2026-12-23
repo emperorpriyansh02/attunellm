@@ -18,6 +18,7 @@ unsafe extern "C" {
     pub fn atl_upload(dst: *mut f32, host_src: *const f32, n: usize) -> i32;
     pub fn atl_download(host_dst: *mut f32, src: *const f32, n: usize) -> i32;
     pub fn atl_copy(dst: *mut f32, src: *const f32, n: usize) -> i32;
+    pub fn atl_copy_bytes(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub fn atl_alloc_indices(out: *mut *mut u32, n: usize) -> i32;
     pub fn atl_free_indices(p: *mut u32) -> i32;
     pub fn atl_upload_indices(dst: *mut u32, host_src: *const u32, n: usize) -> i32;

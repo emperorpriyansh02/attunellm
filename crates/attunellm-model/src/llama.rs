@@ -1262,6 +1262,19 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
         self.config.recurrent()
     }
 
+    fn copies_pages(&self) -> bool {
+        !self.config.recurrent()
+    }
+
+    fn copy_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
+        for &(from, to) in pairs {
+            self.cache
+                .copy_page(&self.backend, from, to)
+                .map_err(ModelError::from)?;
+        }
+        Ok(())
+    }
+
     fn attention_kernels(&self) -> Vec<AttentionKernel> {
         self.backend.attention_kernels()
     }

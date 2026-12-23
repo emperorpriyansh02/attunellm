@@ -84,6 +84,20 @@ pub trait BatchLanguageModel {
         false
     }
 
+    /// Whether `copy_pages` works: a sequence may then start from part of a
+    /// cached page, copied to a page of its own.
+    fn copies_pages(&self) -> bool {
+        false
+    }
+
+    /// For each `(from, to)`, every layer's keys and values of KV page
+    /// `from` copied to page `to`.
+    fn copy_pages(&mut self, _pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
+        Err(GenerateError::Model(
+            "this model cannot copy KV pages".to_string(),
+        ))
+    }
+
     /// The attention kernels the model's device offers.
     fn attention_kernels(&self) -> Vec<AttentionKernel> {
         vec![AttentionKernel::Reference]
@@ -170,6 +184,11 @@ pub(crate) mod tests {
         pub max_media: usize,
         /// Per step, each chunk with media: (position, prompt length, frames).
         pub media_steps: Vec<Vec<(usize, usize, usize)>>,
+        /// With a KV cache, each page slot's token: every chunk writes its
+        /// tokens there and predicts from every token before it (read back
+        /// through its pages), so a page holding the wrong tokens shows. The
+        /// model then copies pages.
+        pub kv: Option<Vec<u32>>,
         out: Vec<u32>,
         logits: Vec<f32>,
     }
@@ -189,6 +208,7 @@ pub(crate) mod tests {
                 slot_ends: vec![None; max_batch],
                 max_media: usize::MAX,
                 media_steps: Vec::new(),
+                kv: None,
                 out: Vec::new(),
                 logits: Vec::new(),
             }
@@ -230,6 +250,20 @@ pub(crate) mod tests {
                 self.slot_ends[c.slot] = Some(c.pos + c.tokens.len());
                 let last = c.pos + c.tokens.len() - 1;
                 assert!(c.pages.len() > last / 4, "pages do not cover {last}");
+                if let Some(kv) = &mut self.kv {
+                    let slot = |p: usize| c.pages[p / 4] as usize * 4 + p % 4;
+                    for (k, &t) in c.tokens.iter().enumerate() {
+                        kv[slot(c.pos + k)] = t;
+                    }
+                    let mut sum = 0u64;
+                    for p in 0..=last {
+                        let t = kv[slot(p)];
+                        assert_ne!(t, u32::MAX, "position {p} was never written");
+                        sum = (sum * 31 + u64::from(t)) % 1_000_003;
+                    }
+                    self.out.push((sum % self.vocab as u64) as u32);
+                    continue;
+                }
                 self.out
                     .push((c.tokens[c.tokens.len() - 1] + 1) % self.vocab as u32);
             }
@@ -257,6 +291,17 @@ pub(crate) mod tests {
         }
         fn max_media(&self) -> usize {
             self.max_media
+        }
+        fn copies_pages(&self) -> bool {
+            self.kv.is_some()
+        }
+        fn copy_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
+            let kv = self.kv.as_mut().expect("copies only with a KV cache");
+            for &(from, to) in pairs {
+                let (from, to) = (from as usize * 4, to as usize * 4);
+                kv.copy_within(from..from + 4, to);
+            }
+            Ok(())
         }
         fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
             self.run(chunks);

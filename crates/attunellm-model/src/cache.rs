@@ -43,6 +43,7 @@ pub struct PagedKvCache<B: Backend> {
     values: Vec<B::Buffer>,
     page_size: usize,
     pages: usize,
+    kv_dim: usize,
     dtype: Dtype,
 }
 
@@ -80,6 +81,7 @@ impl<B: Backend> PagedKvCache<B> {
             values,
             page_size,
             pages,
+            kv_dim,
             dtype,
         })
     }
@@ -105,6 +107,16 @@ impl<B: Backend> PagedKvCache<B> {
     /// One layer's key and value buffers.
     pub fn layer(&self, l: usize) -> (&B::Buffer, &B::Buffer) {
         (&self.keys[l], &self.values[l])
+    }
+
+    /// Every layer's keys and values of page `from` copied to page `to`.
+    pub fn copy_page(&mut self, backend: &B, from: u32, to: u32) -> Result<(), BackendError> {
+        let page = self.page_size * self.kv_dim;
+        let (from, to) = (from as usize * page, to as usize * page);
+        for buf in self.keys.iter_mut().chain(self.values.iter_mut()) {
+            backend.copy_within(buf, from, to, page)?;
+        }
+        Ok(())
     }
 
     /// One layer's key and value buffers, to write into.

@@ -253,7 +253,8 @@ fn cached_prefix_pages_on_the_gpu_give_the_cpu_tokens() {
             }
         }
     }
-    assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), vec![0, 8, 8]);
+    // Two whole pages and one token of a third, copied on the GPU.
+    assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), vec![0, 9, 9]);
     assert_eq!(got.into_iter().map(|g| g.0).collect::<Vec<_>>(), expected);
 }
 

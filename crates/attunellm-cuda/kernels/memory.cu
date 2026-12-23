@@ -74,6 +74,10 @@ int atl_copy(float* dst, const float* src, size_t n) {
     return cudaMemcpyAsync(dst, src, n * sizeof(float), cudaMemcpyDeviceToDevice, g_stream);
 }
 
+int atl_copy_bytes(void* dst, const void* src, size_t bytes) {
+    return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g_stream);
+}
+
 int atl_alloc_indices(unsigned int** out, size_t n) {
     return atl_alloc_bytes(reinterpret_cast<void**>(out), n * sizeof(unsigned int));
 }
