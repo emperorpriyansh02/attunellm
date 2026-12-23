@@ -226,13 +226,13 @@ int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols
 // f32 or f16 as it reads, weight-only (activations stay f32, or f16 for the
 // tensor cores).
 //
-// - Up to Q_ROWS rows: one warp per output reads its row of codes once for
-//   all rows, a 16-byte load (16 codes, 32 for uint4) a lane at a time, all
-//   in one block, the activations staged in shared memory as in the f16
-//   kernel.
-// - Up to Q_MMA_ROWS rows: tensor cores (WMMA 16×16×16), each block
-//   dequantizing a 64 × 64 tile of codes to f16 in shared memory as it goes:
-//   the codes are read from memory once per 64 rows.
+// - Up to Q_ROWS rows (decoding a few sequences): one warp per output reads
+//   its row of codes once for all rows, a 16-byte load (16 codes, 32 for
+//   uint4) a lane at a time, all in one block, f32 activations staged in
+//   shared memory as in the f16 kernel.
+// - Up to Q_MMA_ROWS rows (many sequences, short prompts): tensor cores
+//   (WMMA 16×16×16, matmul_k2_kernel): the codes are dequantized to f16 in
+//   shared memory as they are read, once per 16, 32 or 64 rows.
 // - More rows (a long prompt): the codes are dequantized to f16 a chunk of
 //   outputs at a time, then cuBLAS's GEMM as for f16 weights.
 
@@ -240,7 +240,7 @@ int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols
 
 enum { Q_I8 = 0, Q_U4 = 1, Q_U8 = 2, Q_F8 = 3 };
 
-constexpr int Q_ROWS = 16;
+constexpr int Q_ROWS = 4;
 constexpr int Q_MMA_ROWS = 256;
 // Values dequantized at a time for the cuBLAS path (32 MB of f16).
 constexpr size_t Q_CHUNK = 16u << 20;
@@ -396,134 +396,200 @@ static int launch_q(const QMat& m, const float* x, float* out, int rows, int col
     return launch_status();
 }
 
-// The tensor-core kernel: a block of 4 warps makes a 64 × 64 tile of `out`
-// (QM_BM rows × QM_BN outputs), each warp 32 × 32 of it.
-constexpr int QM_BM = 64;
-constexpr int QM_BN = 64;
-constexpr int QM_BK = 64;
-constexpr int QM_LD = QM_BK + 8;  // halves; rows stay 16-byte aligned, banks spread
-constexpr int QM_THREADS = 128;
-constexpr int QM_CLD = QM_BN + 4;  // floats, for the output tile
+// A tile policy's per-warp state (fetched codes), by policy and tile width.
+template <class Tile, int BN>
+struct TileState;
 
+// The tensor-core kernel: a block of K2_WARPS warps makes a (16·MT) × BN
+// tile of `out`, the warps splitting the inputs between them in chunks of
+// K2_BK and adding their tiles at the end. Each warp writes its chunk of
+// activations (rounded to f16 once, in half_scratch) and of weights
+// (dequantized to f16 by the tile policy) to shared memory of its own, and
+// fetches its next chunk while the tensor cores work on this one.
+constexpr int K2_WARPS = 4;
+constexpr int K2_BK = 32;
+constexpr int K2_LD = K2_BK + 8;  // halves: rows stay 16-byte aligned, banks spread
+
+// Separate-scale codes (int8, uint4, uint8, fp8): each lane fetches 16-byte
+// loads of codes with their block's scale and offset, then decodes them.
 template <int C>
-__global__ void __launch_bounds__(QM_THREADS)
-    matmul_q_mma_kernel(QMat m, const float* x, float* out, int rows, int cols, int outs,
-                        bool fast) {
+struct ScaledTile {
+    struct Params {
+        QMat m;
+        int cols;
+        int outs;
+    };
+    static constexpr int V = QVals<C>::N;
+    static constexpr int PER_OUT = K2_BK / V;  // loads a row of the chunk: 2, or 1 (uint4)
+    static constexpr int PER_WORD = V / 4;
+};
+
+template <int C, int BN>
+struct ScaledTileState {
+    using T = ScaledTile<C>;
+    static constexpr int LOADS = BN * T::PER_OUT / WARP;
+    const typename T::Params& p;
+    int4 raw[LOADS];
+    float scale[LOADS];
+    float off[LOADS];
+    __device__ explicit ScaledTileState(const typename T::Params& params) : p(params) {}
+    __device__ void fetch(int o0, int k0, int lane) {
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) {
+            int i = lane + WARP * j;
+            int n = i / T::PER_OUT;
+            int c = k0 + (i % T::PER_OUT) * T::V;
+            size_t o = static_cast<size_t>(o0) + n;
+            if (o < static_cast<size_t>(p.outs)) {
+                raw[j] = *reinterpret_cast<const int4*>(p.m.codes + (o * p.cols + c) * (C == Q_U4 ? 4 : 8) / 8);
+                size_t b = q_block(p.m, o, c, p.cols);
+                scale[j] = q_scale<C>(p.m, b);
+                off[j] = q_offset<C>(p.m, b);
+            } else {
+                raw[j] = make_int4(0, 0, 0, 0);
+                scale[j] = 0.0f;
+                off[j] = 0.0f;
+            }
+        }
+    }
+    __device__ void store(__half* ws, int lane) const {
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) {
+            int i = lane + WARP * j;
+            __half* dst = ws + (i / T::PER_OUT) * K2_LD + (i % T::PER_OUT) * T::V;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                unsigned int w = q_word(raw[j], k);
+#pragma unroll
+                for (int t = 0; t < T::PER_WORD; t += 2)
+                    *reinterpret_cast<__half2*>(dst + k * T::PER_WORD + t) =
+                        __floats2half2_rn((q_raw<C>(w, t) - off[j]) * scale[j],
+                                          (q_raw<C>(w, t + 1) - off[j]) * scale[j]);
+            }
+        }
+    }
+};
+
+template <int C, int BN>
+struct TileState<ScaledTile<C>, BN> : ScaledTileState<C, BN> {
+    __device__ explicit TileState(const typename ScaledTile<C>::Params& p) : ScaledTileState<C, BN>(p) {}
+};
+
+template <class Tile, int MT, int BN>
+__global__ void __launch_bounds__(K2_WARPS * WARP)
+    matmul_k2_kernel(typename Tile::Params p, const __half* xh, float* out, int rows, int cols,
+                     int outs) {
     using namespace nvcuda;
-    constexpr int V = QVals<C>::N;
-    constexpr int PER_WORD = V / 4;
-    // The two input tiles, then (reusing their memory) the output tile.
-    constexpr int TILE_BYTES = 2 * QM_BM * QM_LD * 2;
-    constexpr int OUT_BYTES = QM_BM * QM_CLD * 4;
-    __shared__ __align__(32) unsigned char smem[TILE_BYTES > OUT_BYTES ? TILE_BYTES : OUT_BYTES];
-    __half* xs = reinterpret_cast<__half*>(smem);
-    __half* ws = xs + QM_BM * QM_LD;
-    float* cs = reinterpret_cast<float*>(smem);
-    int r0 = blockIdx.y * QM_BM;
-    int o0 = blockIdx.x * QM_BN;
+    constexpr int BM = 16 * MT;
+    constexpr int A_HALVES = BM * K2_LD;
+    constexpr int WARP_HALVES = A_HALVES + BN * K2_LD;
+    constexpr int TILE_BYTES = K2_WARPS * WARP_HALVES * 2;
+    constexpr int RED_BYTES = BM * BN * 4;
+    __shared__ __align__(32) unsigned char smem[TILE_BYTES > RED_BYTES ? TILE_BYTES : RED_BYTES];
     int warp = threadIdx.x / WARP;
-    int wm = warp / 2;
-    int wn = warp % 2;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+    int lane = threadIdx.x % WARP;
+    __half* xs = reinterpret_cast<__half*>(smem) + warp * WARP_HALVES;
+    __half* ws = xs + A_HALVES;
+    int r0 = blockIdx.y * BM;
+    int o0 = blockIdx.x * BN;
+    TileState<Tile, BN> tile(p);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[MT][BN / 16];
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < MT; ++i)
 #pragma unroll
-        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
-    bool x4 = cols % 4 == 0;
-    for (int k0 = 0; k0 < cols; k0 += QM_BK) {
-        // Activations: 64 rows × 64 columns, to f16.
-        for (int i = threadIdx.x; i < QM_BM * QM_BK / 4; i += QM_THREADS) {
-            int r = i / (QM_BK / 4);
-            int c = (i % (QM_BK / 4)) * 4;
-            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (r0 + r < rows) {
-                const float* src = x + static_cast<size_t>(r0 + r) * cols + k0 + c;
-                if (x4 && k0 + c + 3 < cols) {
-                    v = *reinterpret_cast<const float4*>(src);
-                } else {
-                    v.x = k0 + c < cols ? src[0] : 0.0f;
-                    v.y = k0 + c + 1 < cols ? src[1] : 0.0f;
-                    v.z = k0 + c + 2 < cols ? src[2] : 0.0f;
-                    v.w = k0 + c + 3 < cols ? src[3] : 0.0f;
-                }
-            }
-            __half* dst = xs + r * QM_LD + c;
-            dst[0] = __float2half_rn(v.x);
-            dst[1] = __float2half_rn(v.y);
-            dst[2] = __float2half_rn(v.z);
-            dst[3] = __float2half_rn(v.w);
+        for (int j = 0; j < BN / 16; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+    // This chunk's activations: BM rows of K2_BK halves, MT·2 16-byte loads a lane.
+    int4 a[MT * 2];
+    auto fetch_a = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < MT * 2; ++j) {
+            int i = lane + WARP * j;
+            int r = r0 + i / 4;
+            a[j] = r < rows ? *reinterpret_cast<const int4*>(xh + static_cast<size_t>(r) * cols + k0 + 8 * (i % 4))
+                            : make_int4(0, 0, 0, 0);
         }
-        // Weights: 64 outputs × 64 columns of codes, dequantized to f16.
-        if (fast) {
-            for (int i = threadIdx.x; i < QM_BN * (QM_BK / V); i += QM_THREADS) {
-                int n = i / (QM_BK / V);
-                int c = (i % (QM_BK / V)) * V;
-                size_t o = static_cast<size_t>(o0) + n;
-                __half* dst = ws + n * QM_LD + c;
-                if (o < static_cast<size_t>(outs) && k0 + c < cols) {
-                    size_t first = o * cols + k0 + c;
-                    int4 raw = *reinterpret_cast<const int4*>(m.codes +
-                                                              first * (C == Q_U4 ? 4 : 8) / 8);
-                    size_t b = q_block(m, o, k0 + c, cols);
-                    float s = q_scale<C>(m, b);
-                    float off = q_offset<C>(m, b);
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        unsigned int w = q_word(raw, k);
-#pragma unroll
-                        for (int j = 0; j < PER_WORD; j += 2) {
-                            *reinterpret_cast<__half2*>(dst + k * PER_WORD + j) =
-                                __floats2half2_rn((q_raw<C>(w, j) - off) * s,
-                                                  (q_raw<C>(w, j + 1) - off) * s);
-                        }
-                    }
-                } else {
-#pragma unroll
-                    for (int j = 0; j < V; ++j) dst[j] = __float2half_rn(0.0f);
-                }
-            }
-        } else {
-            for (int i = threadIdx.x; i < QM_BN * QM_BK; i += QM_THREADS) {
-                int n = i / QM_BK;
-                int c = i % QM_BK;
-                size_t o = static_cast<size_t>(o0) + n;
-                float v = o < static_cast<size_t>(outs) && k0 + c < cols
-                              ? q_value<C>(m, o, k0 + c, cols)
-                              : 0.0f;
-                ws[n * QM_LD + c] = __float2half_rn(v);
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int kk = 0; kk < QM_BK; kk += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[2];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[2];
-#pragma unroll
-            for (int i = 0; i < 2; ++i)
-                wmma::load_matrix_sync(a[i], xs + (wm * 32 + i * 16) * QM_LD + kk, QM_LD);
-#pragma unroll
-            for (int j = 0; j < 2; ++j)
-                wmma::load_matrix_sync(b[j], ws + (wn * 32 + j * 16) * QM_LD + kk, QM_LD);
-#pragma unroll
-            for (int i = 0; i < 2; ++i)
-#pragma unroll
-                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
-        }
-        __syncthreads();
+    };
+    int chunks = cols / K2_BK;
+    if (warp < chunks) {
+        fetch_a(warp * K2_BK);
+        tile.fetch(o0, warp * K2_BK, lane);
     }
+    for (int c = warp; c < chunks; c += K2_WARPS) {
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < MT * 2; ++j) {
+            int i = lane + WARP * j;
+            *reinterpret_cast<int4*>(xs + (i / 4) * K2_LD + 8 * (i % 4)) = a[j];
+        }
+        tile.store(ws, lane);
+        __syncwarp();
+        int next = c + K2_WARPS;
+        if (next < chunks) {
+            fetch_a(next * K2_BK);
+            tile.fetch(o0, next * K2_BK, lane);
+        }
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
-            wmma::store_matrix_sync(cs + (wm * 32 + i * 16) * QM_CLD + wn * 32 + j * 16, acc[i][j],
-                                    QM_CLD, wmma::mem_row_major);
+        for (int kk = 0; kk < K2_BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[MT];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[BN / 16];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) wmma::load_matrix_sync(fa[i], xs + 16 * i * K2_LD + kk, K2_LD);
+#pragma unroll
+            for (int j = 0; j < BN / 16; ++j) wmma::load_matrix_sync(fb[j], ws + 16 * j * K2_LD + kk, K2_LD);
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < BN / 16; ++j) wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
+        }
+        __syncwarp();
+    }
+    // The warps' tiles added, one warp after another, in shared memory.
     __syncthreads();
-    for (int i = threadIdx.x; i < QM_BM * QM_BN; i += QM_THREADS) {
-        int r = i / QM_BN;
-        int n = i % QM_BN;
-        if (r0 + r < rows && o0 + n < outs)
-            out[static_cast<size_t>(r0 + r) * outs + o0 + n] = cs[r * QM_CLD + n];
+    float* red = reinterpret_cast<float*>(smem);
+    for (int w = 0; w < K2_WARPS; ++w) {
+        if (warp == w) {
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < BN / 16; ++j) {
+                    float* at = red + 16 * i * BN + 16 * j;
+                    if (w > 0) {
+                        wmma::fragment<wmma::accumulator, 16, 16, 16, float> sum;
+                        wmma::load_matrix_sync(sum, at, BN, wmma::mem_row_major);
+#pragma unroll
+                        for (int e = 0; e < sum.num_elements; ++e) acc[i][j].x[e] += sum.x[e];
+                    }
+                    wmma::store_matrix_sync(at, acc[i][j], BN, wmma::mem_row_major);
+                }
+        }
+        __syncthreads();
     }
+    for (int i = threadIdx.x; i < BM * BN; i += blockDim.x) {
+        int r = i / BN;
+        int n = i % BN;
+        if (r0 + r < rows && o0 + n < outs) out[static_cast<size_t>(r0 + r) * outs + o0 + n] = red[i];
+    }
+}
+
+// Activations to f16 once, then the kernel with the tile that fits `rows`.
+template <class Tile>
+static int launch_k2(typename Tile::Params p, const float* x, float* out, int rows, int cols, int outs) {
+    size_t n = static_cast<size_t>(rows) * cols;
+    int e = reserve_half_scratch(n);
+    if (e != 0) return e;
+    to_half_kernel<<<blocks_for(rows * cols), BLOCK, 0, g_stream>>>(x, half_scratch, n);
+    e = launch_status();
+    if (e != 0) return e;
+    if (rows <= 16) {
+        matmul_k2_kernel<Tile, 1, 64><<<dim3((outs + 63) / 64), K2_WARPS * WARP, 0, g_stream>>>(
+            p, half_scratch, out, rows, cols, outs);
+    } else if (rows <= 32) {
+        matmul_k2_kernel<Tile, 2, 64><<<dim3((outs + 63) / 64), K2_WARPS * WARP, 0, g_stream>>>(
+            p, half_scratch, out, rows, cols, outs);
+    } else {
+        matmul_k2_kernel<Tile, 4, 32><<<dim3((outs + 31) / 32, (rows + 63) / 64), K2_WARPS * WARP, 0,
+                                        g_stream>>>(p, half_scratch, out, rows, cols, outs);
+    }
+    return launch_status();
 }
 
 // Outputs [o0, o0 + n / cols) of the matrix, dequantized to f16.
@@ -545,15 +611,9 @@ static int matmul_q(const QMat& m, const float* x, float* out, int rows, int col
     bool fast = cols % V == 0 && m.group % V == 0;
     if (rows == 1) return launch_q<C, 1>(m, x, out, rows, cols, outs, fast);
     if (rows == 2) return launch_q<C, 2>(m, x, out, rows, cols, outs, fast);
-    if (rows <= 4) return launch_q<C, 4>(m, x, out, rows, cols, outs, fast);
-    if (rows <= 8) return launch_q<C, 8>(m, x, out, rows, cols, outs, fast);
     if (rows <= Q_ROWS) return launch_q<C, Q_ROWS>(m, x, out, rows, cols, outs, fast);
-    if (rows <= Q_MMA_ROWS) {
-        dim3 grid((outs + QM_BN - 1) / QM_BN, (rows + QM_BM - 1) / QM_BM);
-        matmul_q_mma_kernel<C><<<grid, QM_THREADS, 0, g_stream>>>(m, x, out, rows, cols, outs,
-                                                                  fast);
-        return launch_status();
-    }
+    if (rows <= Q_MMA_ROWS && fast && cols % K2_BK == 0)
+        return launch_k2<ScaledTile<C>>({m, cols, outs}, x, out, rows, cols, outs);
     if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
     size_t n = static_cast<size_t>(rows) * cols;
     int e = reserve_half_scratch(n);
@@ -771,85 +831,43 @@ static int launch_g(const unsigned char* codes, const float* x, float* out, int 
     return launch_status();
 }
 
-// The tensor-core kernel for blocks: as matmul_q_mma_kernel, decoding 8
-// values at a time into the f16 tile.
+// GGUF blocks: each lane decodes 8 values at a time straight into shared
+// memory (a chunk of K2_BK values never crosses a block).
 template <int T>
-__global__ void __launch_bounds__(QM_THREADS)
-    matmul_g_mma_kernel(const unsigned char* codes, const float* x, float* out, int rows, int cols,
-                        int outs) {
-    using namespace nvcuda;
-    constexpr int TILE_BYTES = 2 * QM_BM * QM_LD * 2;
-    constexpr int OUT_BYTES = QM_BM * QM_CLD * 4;
-    __shared__ __align__(32) unsigned char smem[TILE_BYTES > OUT_BYTES ? TILE_BYTES : OUT_BYTES];
-    __half* xs = reinterpret_cast<__half*>(smem);
-    __half* ws = xs + QM_BM * QM_LD;
-    float* cs = reinterpret_cast<float*>(smem);
-    int r0 = blockIdx.y * QM_BM;
-    int o0 = blockIdx.x * QM_BN;
-    int warp = threadIdx.x / WARP;
-    int wm = warp / 2;
-    int wn = warp % 2;
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+struct BlockTile {
+    struct Params {
+        const unsigned char* codes;
+        int cols;
+        int outs;
+    };
+};
+
+template <int T, int BN>
+struct TileState<BlockTile<T>, BN> {
+    const typename BlockTile<T>::Params& p;
+    int o0 = 0;
+    int k0 = 0;
+    __device__ explicit TileState(const typename BlockTile<T>::Params& params) : p(params) {}
+    __device__ void fetch(int o, int k, int) {
+        o0 = o;
+        k0 = k;
+    }
+    __device__ void store(__half* ws, int lane) const {
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
-#pragma unroll
-        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
-    for (int k0 = 0; k0 < cols; k0 += QM_BK) {
-        for (int i = threadIdx.x; i < QM_BM * QM_BK / 4; i += QM_THREADS) {
-            int r = i / (QM_BK / 4);
-            int c = (i % (QM_BK / 4)) * 4;
-            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (r0 + r < rows && k0 + c < cols)
-                v = *reinterpret_cast<const float4*>(x + static_cast<size_t>(r0 + r) * cols + k0 + c);
-            __half* dst = xs + r * QM_LD + c;
-            dst[0] = __float2half_rn(v.x);
-            dst[1] = __float2half_rn(v.y);
-            dst[2] = __float2half_rn(v.z);
-            dst[3] = __float2half_rn(v.w);
-        }
-        for (int i = threadIdx.x; i < QM_BN * QM_BK / 8; i += QM_THREADS) {
-            int n = i / (QM_BK / 8);
-            int c = (i % (QM_BK / 8)) * 8;
+        for (int j = 0; j < BN * (K2_BK / 8) / WARP; ++j) {
+            int i = lane + WARP * j;
+            int n = i / (K2_BK / 8);
+            int c = 8 * (i % (K2_BK / 8));
             size_t o = static_cast<size_t>(o0) + n;
             float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            if (o < static_cast<size_t>(outs) && k0 + c < cols) g_values8<T>(codes, o, k0 + c, cols, v);
-            __half* dst = ws + n * QM_LD + c;
+            if (o < static_cast<size_t>(p.outs)) g_values8<T>(p.codes, o, k0 + c, p.cols, v);
+            __half* dst = ws + n * K2_LD + c;
 #pragma unroll
             for (int k = 0; k < 8; k += 2)
                 *reinterpret_cast<__half2*>(dst + k) = __floats2half2_rn(v[k], v[k + 1]);
         }
-        __syncthreads();
-#pragma unroll
-        for (int kk = 0; kk < QM_BK; kk += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[2];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[2];
-#pragma unroll
-            for (int i = 0; i < 2; ++i)
-                wmma::load_matrix_sync(a[i], xs + (wm * 32 + i * 16) * QM_LD + kk, QM_LD);
-#pragma unroll
-            for (int j = 0; j < 2; ++j)
-                wmma::load_matrix_sync(b[j], ws + (wn * 32 + j * 16) * QM_LD + kk, QM_LD);
-#pragma unroll
-            for (int i = 0; i < 2; ++i)
-#pragma unroll
-                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
-        }
-        __syncthreads();
     }
-#pragma unroll
-    for (int i = 0; i < 2; ++i)
-#pragma unroll
-        for (int j = 0; j < 2; ++j)
-            wmma::store_matrix_sync(cs + (wm * 32 + i * 16) * QM_CLD + wn * 32 + j * 16, acc[i][j],
-                                    QM_CLD, wmma::mem_row_major);
-    __syncthreads();
-    for (int i = threadIdx.x; i < QM_BM * QM_BN; i += QM_THREADS) {
-        int r = i / QM_BN;
-        int n = i % QM_BN;
-        if (r0 + r < rows && o0 + n < outs)
-            out[static_cast<size_t>(r0 + r) * outs + o0 + n] = cs[r * QM_CLD + n];
-    }
-}
+};
 
 // Outputs [o0, o0 + n / cols) dequantized to f16, 8 values a thread.
 template <int T>
@@ -868,14 +886,9 @@ static int matmul_g(const unsigned char* codes, const float* x, float* out, int 
     if (cols % 8 != 0) return cudaErrorInvalidValue;  // GGUF rows are whole blocks
     if (rows == 1) return launch_g<T, 1>(codes, x, out, rows, cols, outs);
     if (rows == 2) return launch_g<T, 2>(codes, x, out, rows, cols, outs);
-    if (rows <= 4) return launch_g<T, 4>(codes, x, out, rows, cols, outs);
-    if (rows <= 8) return launch_g<T, 8>(codes, x, out, rows, cols, outs);
     if (rows <= Q_ROWS) return launch_g<T, Q_ROWS>(codes, x, out, rows, cols, outs);
-    if (rows <= Q_MMA_ROWS) {
-        dim3 grid((outs + QM_BN - 1) / QM_BN, (rows + QM_BM - 1) / QM_BM);
-        matmul_g_mma_kernel<T><<<grid, QM_THREADS, 0, g_stream>>>(codes, x, out, rows, cols, outs);
-        return launch_status();
-    }
+    if (rows <= Q_MMA_ROWS && cols % K2_BK == 0)
+        return launch_k2<BlockTile<T>>({codes, cols, outs}, x, out, rows, cols, outs);
     if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
     size_t n = static_cast<size_t>(rows) * cols;
     int e = reserve_half_scratch(n);
