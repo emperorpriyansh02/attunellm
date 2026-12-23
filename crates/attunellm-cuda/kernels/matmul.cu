@@ -751,7 +751,9 @@ static int matmul_q(const QMat& m, const float* x, float* out, int rows, int col
     constexpr int V = QVals<C>::N;
     // Whole 16-byte loads, each inside one block.
     bool fast = cols % V == 0 && m.group % V == 0;
-    if (fast && on16(x) && on16(m.codes)) {
+    // Not uint4: a lane's 16 bytes are 32 values, so a warp's reads of x spread
+    // over 32 cache lines, and one row took 1.8 times int8's time on a T4.
+    if (C != Q_U4 && fast && on16(x) && on16(m.codes)) {
         if (rows == 1) return launch_vq<C, 1>(m, x, out, rows, cols, outs);
         if (rows == 2) return launch_vq<C, 2>(m, x, out, rows, cols, outs);
         if (rows <= Q_ROWS) return launch_vq<C, Q_ROWS>(m, x, out, rows, cols, outs);
