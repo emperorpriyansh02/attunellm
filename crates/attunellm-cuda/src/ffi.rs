@@ -10,6 +10,7 @@ use attunellm_core::BackendError;
 unsafe extern "C" {
     pub fn atl_error_string(status: i32) -> *const c_char;
     pub fn atl_device_name(host_buf: *mut c_char, len: usize) -> i32;
+    pub fn atl_kernels_fit() -> i32;
     pub fn atl_init() -> i32;
 
     pub fn atl_alloc_bytes(out: *mut *mut c_void, bytes: usize) -> i32;
