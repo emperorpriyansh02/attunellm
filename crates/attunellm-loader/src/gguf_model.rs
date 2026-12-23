@@ -19,10 +19,12 @@ use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 4] = [
+const ARCHITECTURES: [(&str, &str, bool); 6] = [
     ("llama", "llama", true),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
+    ("gemma", "gemma", false),
+    ("gemma2", "gemma2", false),
     ("gemma3", "gemma3_text", false),
 ];
 
@@ -296,15 +298,33 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
             "factor": meta[&key("rope.scaling.factor")].as_f64().unwrap_or(1.0),
         });
     }
-    if arch == "gemma3" {
-        let head_dim = config["head_dim"].clone();
+    if arch.starts_with("gemma") {
         config["hidden_activation"] = "gelu_pytorch_tanh".into();
-        config["query_pre_attn_scalar"] = head_dim;
-        config["rope_local_base_freq"] = 10000.0.into();
-        config["sliding_window_pattern"] = 6.into();
-        config["sliding_window"] = meta[&key("attention.sliding_window")].clone();
         // The converter stored each norm with its 1 added.
         config["gguf_norms_offset"] = true.into();
+    }
+    if arch == "gemma2" || arch == "gemma3" {
+        // llama.cpp scales queries by the head size, except Gemma 2 27B's
+        // (46 layers) by hidden / heads, as its query_pre_attn_scalar says.
+        let head_dim = config["head_dim"].as_u64();
+        let hidden = config["hidden_size"].as_u64().unwrap_or(0);
+        let layers = config["num_hidden_layers"].as_u64().unwrap_or(0);
+        config["query_pre_attn_scalar"] = match (arch.as_str(), layers) {
+            ("gemma2", 46) => (hidden / heads as u64).into(),
+            _ => head_dim.map_or(Value::Null, Value::from),
+        };
+        config["sliding_window"] = meta[&key("attention.sliding_window")].clone();
+    }
+    if arch == "gemma2" {
+        for cap in ["attn_logit_softcapping", "final_logit_softcapping"] {
+            if let Some(v) = meta[&key(cap)].as_f64() {
+                config[cap] = v.into();
+            }
+        }
+    }
+    if arch == "gemma3" {
+        config["rope_local_base_freq"] = 10000.0.into();
+        config["sliding_window_pattern"] = 6.into();
     }
     let id = |k: &str| meta[format!("tokenizer.ggml.{k}")].as_u64();
     let token = |i: Option<u64>| -> Value {

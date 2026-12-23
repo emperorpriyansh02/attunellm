@@ -60,7 +60,7 @@ fn gguf_model(name: &str) -> (Llama<CpuBackend>, GgufWeights) {
 #[test]
 fn every_family_reads_from_gguf_as_its_decoded_checkpoint() {
     let tokens = [1u32, 5, 9, 13, 17, 21, 25, 29];
-    for name in ["llama", "qwen2", "qwen3", "gemma3"] {
+    for name in ["llama", "qwen2", "qwen3", "gemma", "gemma2", "gemma3"] {
         let (mut gguf, _) = gguf_model(name);
         let dir = fixture(&format!("{name}_ref"));
         let config =
