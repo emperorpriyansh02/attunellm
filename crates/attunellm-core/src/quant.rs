@@ -301,6 +301,49 @@ impl QuantMatrix {
         out
     }
 
+    /// GGUF's Q8_0 and Q4_0 as the separate-scale codes they are, for the
+    /// faster kernels: Q8_0 (32 int8 codes and an f16 scale a block) is int8
+    /// in groups of 32; Q4_0 (`(q − 8) · d`, values j and j + 16 in byte j) is
+    /// uint4 with zero 8, its nibbles put in uint4's order. The same values
+    /// exactly (a backend's faster form; the CPU keeps the blocks). `None`
+    /// for every other matrix.
+    pub fn as_scaled(&self) -> Option<QuantMatrix> {
+        let (code, block) = match self.code {
+            QuantCode::Blocks(NumberFormat::Q8_0) => (QuantCode::I8, 34),
+            QuantCode::Blocks(NumberFormat::Q4_0) => (QuantCode::U4, 18),
+            _ => return None,
+        };
+        let blocks = self.codes.len() / block;
+        let mut codes = Vec::with_capacity(if code == QuantCode::U4 { 16 } else { 32 } * blocks);
+        let mut scales = Vec::with_capacity(blocks);
+        for b in self.codes.chunks_exact(block) {
+            scales.push(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+            let q = &b[2..];
+            if code == QuantCode::I8 {
+                codes.extend(q);
+            } else {
+                // Value k is q[k] & 15 for k < 16, q[k - 16] >> 4 after.
+                let value = |k: usize| if k < 16 { q[k] & 15 } else { q[k - 16] >> 4 };
+                codes.extend((0..16).map(|i| value(2 * i) | (value(2 * i + 1) << 4)));
+            }
+        }
+        let zeros = if code == QuantCode::U4 {
+            vec![8; blocks]
+        } else {
+            Vec::new()
+        };
+        Some(QuantMatrix {
+            code,
+            rows: self.rows,
+            cols: self.cols,
+            group: 32,
+            block_rows: 1,
+            codes,
+            scales,
+            zeros,
+        })
+    }
+
     /// The matrices one above another (the model stacks q, k and v into
     /// one), or `None` when a block would span two of them.
     pub fn stack(parts: &[&QuantMatrix]) -> Option<QuantMatrix> {
@@ -369,6 +412,31 @@ mod tests {
         assert_eq!(round_to_i8(&data), m.dequantize());
         let zeros = QuantMatrix::int8(&[0.0; 4], 1, 4);
         assert_eq!(zeros.dequantize(), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn gguf_q8_0_and_q4_0_as_scaled_codes_keep_every_value() {
+        for (format, block) in [(NumberFormat::Q8_0, 34), (NumberFormat::Q4_0, 18)] {
+            let (rows, cols) = (3, 64);
+            let mut state = 7u32;
+            let mut codes: Vec<u8> = (0..rows * cols / 32 * block)
+                .map(|_| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (state >> 16) as u8
+                })
+                .collect();
+            for (b, chunk) in codes.chunks_exact_mut(block).enumerate() {
+                let d = f32_to_f16(0.01 * (b as f32 + 1.0) * if b % 2 == 0 { 1.0 } else { -1.0 });
+                chunk[..2].copy_from_slice(&d.to_le_bytes());
+            }
+            let m = QuantMatrix::block_format(format, rows, cols, codes);
+            let s = m.as_scaled().unwrap();
+            s.validate().unwrap();
+            assert_eq!(s.group, 32);
+            assert_eq!(s.dequantize(), m.dequantize(), "{format:?}");
+        }
+        let other = QuantMatrix::int8(&ramp(64), 1, 64);
+        assert!(other.as_scaled().is_none());
     }
 
     #[test]

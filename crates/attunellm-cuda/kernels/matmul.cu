@@ -664,29 +664,39 @@ static int matmul_q(const QMat& m, const float* x, float* out, int rows, int col
 
 template <int T>
 struct GgmlBlock;
-template <> struct GgmlBlock<2> { static constexpr int VALUES = 32, BYTES = 18; };
-template <> struct GgmlBlock<3> { static constexpr int VALUES = 32, BYTES = 20; };
-template <> struct GgmlBlock<6> { static constexpr int VALUES = 32, BYTES = 22; };
-template <> struct GgmlBlock<7> { static constexpr int VALUES = 32, BYTES = 24; };
-template <> struct GgmlBlock<8> { static constexpr int VALUES = 32, BYTES = 34; };
-template <> struct GgmlBlock<10> { static constexpr int VALUES = 256, BYTES = 84; };
-template <> struct GgmlBlock<11> { static constexpr int VALUES = 256, BYTES = 110; };
-template <> struct GgmlBlock<12> { static constexpr int VALUES = 256, BYTES = 144; };
-template <> struct GgmlBlock<13> { static constexpr int VALUES = 256, BYTES = 176; };
-template <> struct GgmlBlock<14> { static constexpr int VALUES = 256, BYTES = 210; };
+// VALUES a block, BYTES as GGUF stores it, STRIDE as the GPU does (Q6_K's
+// 210 padded to 224 at upload, buffer.rs, so its blocks start on 16 bytes;
+// Q8_0 and Q4_0 are uploaded as int8 and uint4 and never come here).
+template <> struct GgmlBlock<2> { static constexpr int VALUES = 32, BYTES = 18, STRIDE = 18; };
+template <> struct GgmlBlock<3> { static constexpr int VALUES = 32, BYTES = 20, STRIDE = 20; };
+template <> struct GgmlBlock<6> { static constexpr int VALUES = 32, BYTES = 22, STRIDE = 22; };
+template <> struct GgmlBlock<7> { static constexpr int VALUES = 32, BYTES = 24, STRIDE = 24; };
+template <> struct GgmlBlock<8> { static constexpr int VALUES = 32, BYTES = 34, STRIDE = 34; };
+template <> struct GgmlBlock<10> { static constexpr int VALUES = 256, BYTES = 84, STRIDE = 84; };
+template <> struct GgmlBlock<11> { static constexpr int VALUES = 256, BYTES = 110, STRIDE = 110; };
+template <> struct GgmlBlock<12> { static constexpr int VALUES = 256, BYTES = 144, STRIDE = 144; };
+template <> struct GgmlBlock<13> { static constexpr int VALUES = 256, BYTES = 176, STRIDE = 176; };
+template <> struct GgmlBlock<14> { static constexpr int VALUES = 256, BYTES = 210, STRIDE = 224; };
+
+// Byte k of an 8-byte load.
+__device__ __forceinline__ int g_byte(uint2 w, int k) {
+    return static_cast<int>(((k < 4 ? w.x : w.y) >> (8 * (k & 3))) & 0xFF);
+}
+
+// Byte k of a 16-byte load.
+__device__ __forceinline__ int g_byte16(int4 w, int k) {
+    unsigned int word = static_cast<unsigned int>(k < 4 ? w.x : k < 8 ? w.y : k < 12 ? w.z : w.w);
+    return static_cast<int>((word >> (8 * (k & 3))) & 0xFF);
+}
+
+// The f16 at bytes k, k + 1 of a 16-byte load (k even).
+__device__ __forceinline__ float g_half16(int4 w, int k) {
+    unsigned int word = static_cast<unsigned int>(k < 4 ? w.x : k < 8 ? w.y : k < 12 ? w.z : w.w);
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(word >> (8 * (k & 3)))));
+}
 
 __device__ __forceinline__ float g_half(const unsigned char* b, int at) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(b[at] | (b[at + 1] << 8))));
-}
-
-__device__ __forceinline__ void g_scale_min_k4(int j, const unsigned char* q, int& sc, int& m) {
-    if (j < 4) {
-        sc = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
-    }
 }
 
 // Values e0 .. e0 + 7 (e0 a multiple of 8) of block `b`.
@@ -742,31 +752,39 @@ __device__ __forceinline__ void g_decode8(const unsigned char* b, int e0, float*
 #pragma unroll
         for (int k = 0; k < 8; ++k)
             v[k] = dl * static_cast<float>(((q[k] >> (2 * j)) & 3) - ((hm[k] & bit) ? 0 : 4));
-    } else if (T == 12 || T == 13) {  // Q4_K, Q5_K
+    } else if (T == 12 || T == 13) {  // Q4_K, Q5_K: blocks on 16 bytes, 2 or 3 loads for 8 values
         int j = e0 / 64, hi = (e0 % 64) / 32, l0 = e0 % 32;
-        int sc, mn;
-        g_scale_min_k4(2 * j + hi, b + 4, sc, mn);
-        float d1 = g_half(b, 0) * static_cast<float>(sc);
-        float m1 = g_half(b, 2) * static_cast<float>(mn);
-        const unsigned char* q = b + (T == 13 ? 48 : 16) + 32 * j + l0;
-        const unsigned char* qh = b + 16 + l0;
-        int bit = 1 << (2 * j + hi);
+        int4 head = *reinterpret_cast<const int4*>(b);  // d, dmin, then 12 bytes of scales
+        int is = 2 * j + hi, sc, mn;
+        if (is < 4) {
+            sc = g_byte16(head, 4 + is) & 63;
+            mn = g_byte16(head, 8 + is) & 63;
+        } else {
+            sc = (g_byte16(head, 8 + is) & 0xF) | ((g_byte16(head, is) >> 6) << 4);
+            mn = (g_byte16(head, 8 + is) >> 4) | ((g_byte16(head, 4 + is) >> 6) << 4);
+        }
+        float d1 = g_half16(head, 0) * static_cast<float>(sc);
+        float m1 = g_half16(head, 2) * static_cast<float>(mn);
+        uint2 q = *reinterpret_cast<const uint2*>(b + (T == 13 ? 48 : 16) + 32 * j + l0);
+        uint2 qh = make_uint2(0, 0);
+        if (T == 13) qh = *reinterpret_cast<const uint2*>(b + 16 + l0);
+        int bit = 1 << is;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            int x = (q[k] >> (4 * hi)) & 15;
-            if (T == 13 && (qh[k] & bit)) x += 16;
+            int x = (g_byte(q, k) >> (4 * hi)) & 15;
+            if (T == 13 && (g_byte(qh, k) & bit)) x += 16;
             v[k] = d1 * static_cast<float>(x) - m1;
         }
-    } else if (T == 14) {  // Q6_K
+    } else if (T == 14) {  // Q6_K, at its 224-byte stride: two 8-byte loads for 8 values
         int n = e0 / 128, r = e0 % 128, quarter = r / 32, l0 = r % 32;
         float d = g_half(b, 208);
         float scale = d * static_cast<float>(static_cast<signed char>(b[192 + 8 * n + l0 / 16 + 2 * quarter]));
-        const unsigned char* ql = b + 64 * n + 32 * (quarter & 1) + l0;
-        const unsigned char* qh = b + 128 + 32 * n + l0;
+        uint2 ql = *reinterpret_cast<const uint2*>(b + 64 * n + 32 * (quarter & 1) + l0);
+        uint2 qh = *reinterpret_cast<const uint2*>(b + 128 + 32 * n + l0);
         int shift = 4 * (quarter >> 1);
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            int x = ((ql[k] >> shift) & 15) | (((qh[k] >> (2 * quarter)) & 3) << 4);
+            int x = ((g_byte(ql, k) >> shift) & 15) | (((g_byte(qh, k) >> (2 * quarter)) & 3) << 4);
             v[k] = scale * static_cast<float>(x - 32);
         }
     }
@@ -778,7 +796,7 @@ __device__ __forceinline__ void g_values8(const unsigned char* codes, size_t o, 
                                           float* v) {
     size_t i = o * cols + c;
     size_t block = i / GgmlBlock<T>::VALUES;
-    g_decode8<T>(codes + block * GgmlBlock<T>::BYTES, static_cast<int>(i % GgmlBlock<T>::VALUES), v);
+    g_decode8<T>(codes + block * GgmlBlock<T>::STRIDE, static_cast<int>(i % GgmlBlock<T>::VALUES), v);
 }
 
 // Up to Q_ROWS rows: a warp per output, each lane 8 values a step.

@@ -4,7 +4,9 @@
 
 use std::ffi::c_void;
 
-use attunellm_core::{BackendError, DeviceBuffer, DeviceIndices, Dtype, QuantCode, QuantMatrix};
+use attunellm_core::{
+    BackendError, DeviceBuffer, DeviceIndices, Dtype, NumberFormat, QuantCode, QuantMatrix,
+};
 
 use crate::ffi::{
     atl_alloc_bytes, atl_alloc_indices, atl_free, atl_free_indices, atl_upload_bytes, check,
@@ -72,9 +74,22 @@ impl CudaBuffer {
 
     /// `m` on the GPU as it is: codes, scales and zeros.
     pub(crate) fn upload_quant(m: &QuantMatrix) -> Result<Self, BackendError> {
+        if let Some(same) = m.as_scaled() {
+            return Self::upload_quant(&same);
+        }
         let pad = |b: &mut Vec<u8>| b.resize(b.len().div_ceil(16) * 16, 0);
         let mut bytes = Vec::with_capacity(m.codes.len() + 4 * m.scales.len() + m.zeros.len() + 48);
-        bytes.extend(&m.codes);
+        match m.code {
+            // Q6_K's 210-byte blocks padded to 224, so each starts on 16
+            // bytes and the kernels read it with 16- and 8-byte loads.
+            QuantCode::Blocks(NumberFormat::Q6_K) => {
+                for block in m.codes.chunks_exact(Q6_K_BYTES) {
+                    bytes.extend(block);
+                    bytes.resize(bytes.len() + Q6_K_STRIDE - Q6_K_BYTES, 0);
+                }
+            }
+            _ => bytes.extend(&m.codes),
+        }
         pad(&mut bytes);
         let scales_at = bytes.len();
         if m.code == QuantCode::F8E4M3 {
@@ -256,3 +271,8 @@ impl Drop for CudaGraph {
         }
     }
 }
+
+/// Q6_K's block, as GGUF stores it and as the GPU does (matmul.cu's
+/// `GgmlBlock<14>::STRIDE`).
+const Q6_K_BYTES: usize = 210;
+const Q6_K_STRIDE: usize = 224;
