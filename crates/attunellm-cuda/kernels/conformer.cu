@@ -60,13 +60,16 @@ __global__ void channel_norm_kernel(const float* x, int rows, int channels, cons
 // A grouped convolution over rows, `same` length, within each row's window.
 // A block of GC_THREADS computes GC_ROWS rows x GC_OUT output channels of one
 // group; the taps go by in chunks (4, 2 or 1: the largest whose tiles fit
-// 48 KB): the chunk's input rows of the group and its weights wait in shared
-// memory. Each thread keeps 4 rows x 4 outputs in registers, so 4 input and
+// the 63 KB of shared memory the kernel asks for, 64 KB a block on a T4 less
+// its row bounds): the chunk's input rows of the group and its weights wait
+// in shared memory. Each thread keeps 4 rows x 4 outputs in registers, so 4 input and
 // 4 weight loads feed 16 multiply-adds; its rows are 32 apart (a warp's
 // threads read rows n floats apart, not 4n), its outputs a warp's own
 // (the weights are broadcast). Inputs outside a row's window count as zeros.
-// Groups of up to 85 inputs fit (wav2vec2 base 48, large 64, MMS-1B 80).
-constexpr int GC_THREADS = 128, GC_ROWS = 128, GC_OUT = 16, GC_MAX_IN = 85;
+// Groups of up to 112 inputs fit (wav2vec2 base 48, large 64, MMS-1B 80, the
+// last with 4 taps a chunk).
+constexpr int GC_THREADS = 128, GC_ROWS = 128, GC_OUT = 16, GC_MAX_IN = 112;
+constexpr size_t GC_SMEM = 63 * 1024;
 constexpr int GC_TR = 4, GC_TO = 4;  // rows and outputs a thread
 
 __global__ void grouped_conv1d_kernel(const float* x, const float* w, const float* bias,
@@ -273,8 +276,17 @@ int atl_grouped_conv1d(const float* x, const float* w, const float* bias, const 
         return sizeof(float) * ((GC_ROWS + chunk - 1) * n + GC_OUT * n * chunk);
     };
     int chunk = 4;
-    while (chunk > 1 && bytes(chunk) > 48 * 1024) chunk /= 2;
-    if (bytes(chunk) > 48 * 1024) return static_cast<int>(cudaErrorInvalidValue);
+    while (chunk > 1 && bytes(chunk) > GC_SMEM) chunk /= 2;
+    if (bytes(chunk) > GC_SMEM) return static_cast<int>(cudaErrorInvalidValue);
+    // More than 48 KB of dynamic shared memory must be asked for, once.
+    static bool asked = false;
+    if (!asked) {
+        cudaError_t e = cudaFuncSetAttribute(grouped_conv1d_kernel,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             static_cast<int>(GC_SMEM));
+        if (e != cudaSuccess) return static_cast<int>(e);
+        asked = true;
+    }
     dim3 grid((rows + GC_ROWS - 1) / GC_ROWS, groups, (n + GC_OUT - 1) / GC_OUT);
     grouped_conv1d_kernel<<<grid, GC_THREADS, bytes(chunk), g_stream>>>(x, w, bias, bounds, rows,
                                                                        channels, groups, kernel,
