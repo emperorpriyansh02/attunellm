@@ -50,12 +50,14 @@ pub enum Policy {
     /// First come, first served.
     Fcfs,
     /// The request with the most tokens already in the prefix cache first,
-    /// among the first `LPM_WINDOW` waiting; on a tie, the earlier one.
+    /// among the first `LPM_WINDOW` waiting; on a tie, the earlier one. The
+    /// head of the queue goes next once `LPM_WINDOW` others went before it.
     #[default]
     LongestPrefix,
 }
 
-/// How far down the queue the longest-prefix policy looks.
+/// How far down the queue the longest-prefix policy looks, and how many
+/// requests it lets go before the one at the head.
 pub const LPM_WINDOW: usize = 128;
 
 /// The limits the scheduler plans within.
@@ -77,8 +79,9 @@ pub struct SchedulerConfig {
 }
 
 impl SchedulerConfig {
-    /// The model's own limits, with the prefix cache on and longest-prefix
-    /// first.
+    /// The model's own limits, longest-prefix first, with the prefix cache on
+    /// unless the model is recurrent (its state is not in the pages, so it
+    /// cannot start after cached ones).
     pub fn for_model(model: &dyn BatchLanguageModel) -> Self {
         Self {
             max_batch: model.max_batch(),
@@ -86,7 +89,7 @@ impl SchedulerConfig {
             page_size: model.page_size(),
             total_pages: model.total_pages(),
             max_context: model.max_context(),
-            prefix_cache: true,
+            prefix_cache: !model.recurrent(),
             policy: Policy::LongestPrefix,
             max_media: model.max_media(),
         }
@@ -126,6 +129,9 @@ struct Sequence {
     cached: usize,
     /// Prompt tokens found in the cache when the request first joined.
     cached_tokens: Option<usize>,
+    /// How many requests were admitted before this one while it waited at the
+    /// head of the queue.
+    passed_over: usize,
     preemptions: usize,
     /// The model's state slot while the sequence runs.
     slot: Option<usize>,
@@ -223,6 +229,12 @@ impl Scheduler {
         self.cache.stats()
     }
 
+    /// Pages a new sequence could take now: free ones, and cached ones no
+    /// running sequence uses. All of them when nothing runs.
+    pub fn free_pages(&self) -> usize {
+        self.cache.available()
+    }
+
     /// Nothing waiting and nothing running.
     pub fn is_idle(&self) -> bool {
         self.waiting.is_empty() && self.running.is_empty()
@@ -272,6 +284,7 @@ impl Scheduler {
             pages: SeqPages::new(),
             cached: 0,
             cached_tokens: None,
+            passed_over: 0,
             preemptions: 0,
             slot: None,
         });
@@ -374,6 +387,9 @@ impl Scheduler {
                 self.waiting.insert(k, s);
                 break;
             }
+            if k > 0 {
+                self.waiting[0].passed_over += 1;
+            }
             budget -= n;
             // Fewer than max_batch run, so a slot is free.
             s.slot = self.free_slots.pop();
@@ -386,6 +402,7 @@ impl Scheduler {
     fn next_waiting(&self) -> Option<usize> {
         match self.config.policy {
             Policy::Fcfs => (!self.waiting.is_empty()).then_some(0),
+            Policy::LongestPrefix if self.waiting.front()?.passed_over >= LPM_WINDOW => Some(0),
             Policy::LongestPrefix => self
                 .waiting
                 .iter()
