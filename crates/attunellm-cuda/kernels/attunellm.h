@@ -38,6 +38,7 @@ int atl_free(float* p);
 int atl_upload(float* dst, const float* host_src, size_t n);
 int atl_download(float* host_dst, const float* src, size_t n);
 int atl_copy(float* dst, const float* src, size_t n);
+int atl_copy_bytes(void* dst, const void* src, size_t bytes);
 int atl_alloc_indices(unsigned int** out, size_t n);  // n zeroed indices
 int atl_free_indices(unsigned int* p);
 int atl_upload_indices(unsigned int* dst, const unsigned int* host_src, size_t n);

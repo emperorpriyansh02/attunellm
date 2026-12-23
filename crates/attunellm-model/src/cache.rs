@@ -43,6 +43,8 @@ pub struct PagedKvCache<B: Backend> {
     values: Vec<B::Buffer>,
     page_size: usize,
     pages: usize,
+    /// Each layer's values per token.
+    kv_dims: Vec<usize>,
     dtype: Dtype,
 }
 
@@ -92,6 +94,7 @@ impl<B: Backend> PagedKvCache<B> {
             values,
             page_size,
             pages,
+            kv_dims: kv_dims.to_vec(),
             dtype,
         })
     }
@@ -119,6 +122,22 @@ impl<B: Backend> PagedKvCache<B> {
         (&self.keys[l], &self.values[l])
     }
 
+    /// Every layer's keys and values of page `from` copied to page `to`.
+    pub fn copy_page(&mut self, backend: &B, from: u32, to: u32) -> Result<(), BackendError> {
+        for ((keys, values), kv_dim) in self
+            .keys
+            .iter_mut()
+            .zip(&mut self.values)
+            .zip(&self.kv_dims)
+        {
+            let page = self.page_size * kv_dim;
+            for buffer in [keys, values] {
+                backend.copy_within(buffer, from as usize * page, to as usize * page, page)?;
+            }
+        }
+        Ok(())
+    }
+
     /// One layer's key and value buffers, to write into.
     pub fn layer_mut(&mut self, l: usize) -> (&mut B::Buffer, &mut B::Buffer) {
         (&mut self.keys[l], &mut self.values[l])
@@ -129,6 +148,34 @@ impl<B: Backend> PagedKvCache<B> {
 mod tests {
     use super::*;
     use attunellm_cpu::CpuBackend;
+
+    #[test]
+    fn a_page_copy_moves_each_layers_own_page() {
+        // Layers of 2 and 3 values a token (as Gemma 4's differ), 4 pages of
+        // 2 tokens: page 1 goes to page 3 in both, nothing else moves.
+        let dims = [2, 3];
+        let mut c = PagedKvCache::with_layer_dims(&CpuBackend, &dims, 2, 4, Dtype::F32).unwrap();
+        let mut want = Vec::new();
+        for (l, dim) in dims.into_iter().enumerate() {
+            let page = 2 * dim;
+            let (k, v) = c.layer_mut(l);
+            for (i, x) in k.iter_mut().enumerate() {
+                *x = i as f32;
+            }
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = 100.0 + i as f32;
+            }
+            for mut buffer in [k.clone(), v.clone()] {
+                buffer.copy_within(page..2 * page, 3 * page);
+                want.push(buffer);
+            }
+        }
+        c.copy_page(&CpuBackend, 1, 3).unwrap();
+        for l in 0..2 {
+            let (k, v) = c.layer(l);
+            assert_eq!((k, v), (&want[2 * l], &want[2 * l + 1]), "layer {l}");
+        }
+    }
 
     #[test]
     fn every_layer_gets_room_for_every_page() {

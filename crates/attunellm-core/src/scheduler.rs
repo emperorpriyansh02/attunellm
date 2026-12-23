@@ -87,6 +87,10 @@ pub struct SchedulerConfig {
     pub policy: Policy,
     /// The most new sequences with media (each runs an encoder) per step.
     pub max_media: usize,
+    /// A joining sequence may also take the first tokens of a cached page
+    /// that its tokens only partly match, by copying that page to one of its
+    /// own (the model copies pages, and has no state besides them).
+    pub page_copies: bool,
 }
 
 impl SchedulerConfig {
@@ -103,6 +107,7 @@ impl SchedulerConfig {
             prefix_cache: !model.recurrent(),
             policy: Policy::LongestPrefix,
             max_media: model.max_media(),
+            page_copies: model.copies_pages() && !model.recurrent(),
         }
     }
 }
@@ -150,6 +155,9 @@ struct Sequence {
     preemptions: usize,
     /// The model's state slot while the sequence runs.
     slot: Option<usize>,
+    /// A cached page to copy into one of its own before its next step:
+    /// `(cached page, own page)`. It holds a reference to the cached one.
+    copy_from: Option<(u32, u32)>,
     /// Input besides the prompt (audio), given to the model with the first chunk.
     media: Option<Arc<Media>>,
 }
@@ -187,6 +195,9 @@ impl Sequence {
     /// reference) and its state slot, and forgets what was computed, to
     /// start again later.
     fn release(&mut self, cache: &mut PrefixCache, slots: &mut Vec<usize>) {
+        if let Some((from, _)) = self.copy_from.take() {
+            cache.release(from);
+        }
         self.pages.release(cache);
         slots.extend(self.slot.take());
         self.computed = 0;
@@ -309,6 +320,7 @@ impl Scheduler {
             passed_over: 0,
             preemptions: 0,
             slot: None,
+            copy_from: None,
         });
         Ok(())
     }
@@ -494,6 +506,23 @@ impl Scheduler {
         }
         s.cached = s.pages.pages().len();
         s.computed = s.cached * ps;
+        // Then part of a page: the cached page after these whose tokens
+        // start as the next ones do, copied to a page of its own (a shared
+        // system prompt seldom ends on a page boundary).
+        if self.config.page_copies && s.media.is_none() {
+            let rest = &s.tokens[s.computed..s.tokens.len() - 1];
+            let after = s.pages.pages().last().copied();
+            if let Some((from, k)) = self.cache.lookup_partial(after, rest) {
+                match self.cache.alloc() {
+                    Some(to) => {
+                        s.pages.adopt(to);
+                        s.copy_from = Some((from, to));
+                        s.computed += k;
+                    }
+                    None => self.cache.release(from),
+                }
+            }
+        }
         s.cached_tokens.get_or_insert(s.computed);
     }
 
@@ -536,6 +565,20 @@ impl Scheduler {
     /// The logits come back only if a request that finishes its chunk
     /// samples.
     fn run(&mut self, model: &mut dyn BatchLanguageModel) -> Result<(), GenerateError> {
+        let copies: Vec<(u32, u32)> = self
+            .plan
+            .iter()
+            .filter_map(|&(i, _)| self.running[i].copy_from)
+            .collect();
+        if !copies.is_empty() {
+            model.copy_pages(&copies)?;
+            for k in 0..self.plan.len() {
+                let i = self.plan[k].0;
+                if let Some((from, _)) = self.running[i].copy_from.take() {
+                    self.cache.release(from);
+                }
+            }
+        }
         let running = &self.running;
         let chunks: Vec<SeqChunk<'_>> = self
             .plan
@@ -716,6 +759,36 @@ mod tests {
             policy,
             ..SchedulerConfig::for_model(m)
         }
+    }
+
+    #[test]
+    fn a_shared_start_ending_inside_a_page_is_copied_not_computed() {
+        // Prompts share 6 tokens: one page of 4 and half the next. One at a
+        // time, the later ones take the first page and copy the second's
+        // first 2 tokens; their tokens must be those computed from scratch.
+        let shared = [7, 3, 9, 1, 4, 8];
+        let prompts: Vec<Vec<u32>> = [vec![2], vec![5, 6], vec![9, 9, 9]]
+            .into_iter()
+            .map(|tail| shared.iter().copied().chain(tail).collect())
+            .collect();
+        let run = |prefix_cache: bool| {
+            let mut m = Counter::new(1, 16);
+            m.kv = Some(vec![u32::MAX; 16 * 4]);
+            let mut s = Scheduler::new(config(&m, prefix_cache, Policy::Fcfs));
+            assert!(s.config().page_copies);
+            for (id, prompt) in prompts.iter().enumerate() {
+                s.submit(request(id, prompt.clone(), 5)).unwrap();
+            }
+            let out = run_all_cached(&mut s, &mut m, 3);
+            assert_eq!(s.cache.available(), 16, "every page given back");
+            out
+        };
+        let (cached, computed) = (run(true), run(false));
+        let tokens =
+            |o: &[(Vec<u32>, usize, usize)]| o.iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+        assert_eq!(tokens(&cached), tokens(&computed));
+        let hits: Vec<usize> = cached.iter().map(|r| r.2).collect();
+        assert_eq!(hits, vec![0, 6, 6]);
     }
 
     #[test]

@@ -9,9 +9,9 @@ use std::ffi::{CStr, c_char};
 
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_bounds, check_channel_norm, check_conv1d, check_copy,
-    check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d, check_gated_rms_norm,
-    check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d, check_indices,
-    check_layer_norm, check_lstm_cell, check_matmul, check_paged_attention,
+    check_copy_within, check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d,
+    check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
+    check_indices, check_layer_norm, check_lstm_cell, check_matmul, check_paged_attention,
     check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
     check_sigmoid_mul, check_swiglu, check_write_kv,
 };
@@ -386,6 +386,31 @@ impl Backend for CudaBackend {
         let from = src.as_ptr().wrapping_add(src_at);
         // SAFETY: check_copy proved both ranges lie inside their buffers.
         check(unsafe { ffi::atl_copy(to, from, len) })
+    }
+
+    fn copy_within(
+        &self,
+        buf: &mut CudaBuffer,
+        src_at: usize,
+        dst_at: usize,
+        len: usize,
+    ) -> Result<(), BackendError> {
+        check_copy_within(buf.len(), src_at, dst_at, len)?;
+        if buf.quant().is_some() {
+            return Err(BackendError::Shape {
+                op: "copy_within",
+                detail: "a quantized buffer is copied whole".to_string(),
+            });
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let size = buf.dtype().bytes();
+        let from = buf.raw_at(src_at * size);
+        let to = buf.raw_at(dst_at * size).cast_mut();
+        // SAFETY: check_copy_within proved both ranges lie inside the buffer
+        // and do not overlap.
+        check(unsafe { ffi::atl_copy_bytes(to, from, len * size) })
     }
 
     fn gather_rows(

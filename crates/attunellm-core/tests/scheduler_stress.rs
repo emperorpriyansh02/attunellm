@@ -40,6 +40,8 @@ struct PageModel {
     pages: usize,
     max_context: usize,
     recurrent: bool,
+    /// Whether it copies pages, so that a sequence may start inside one.
+    copies: bool,
     /// Each page's tokens, as written.
     store: Vec<[Option<u32>; PAGE]>,
     /// A recurrent model's state per slot: (length, digest so far).
@@ -59,6 +61,7 @@ impl PageModel {
             pages,
             max_context,
             recurrent: false,
+            copies: false,
             store: vec![[None; PAGE]; pages],
             slots: vec![None; max_batch],
             out: Vec::new(),
@@ -181,6 +184,15 @@ impl BatchLanguageModel for PageModel {
     }
     fn recurrent(&self) -> bool {
         self.recurrent
+    }
+    fn copies_pages(&self) -> bool {
+        self.copies
+    }
+    fn copy_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
+        for &(from, to) in pairs {
+            self.store[to as usize] = self.store[from as usize];
+        }
+        Ok(())
     }
     fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
         self.run(chunks);
@@ -345,25 +357,29 @@ fn every_answer_is_the_models_own_through_chunks_and_batches() {
 #[test]
 fn a_repeated_prompt_finds_its_full_pages_and_computes_the_rest() {
     // vLLM test_prefix_caching: the second request with the same 11-token
-    // prompt finds its 2 full pages (8 tokens); the third, which shares only
-    // the first page, finds 4.
-    let mut m = PageModel::new(2, 16, 32, 64);
-    let mut s = Scheduler::new(config(&m, true, Policy::Fcfs));
-    let prompt: Vec<u32> = (100..111).collect();
-    s.submit(greedy(0, prompt.clone(), 3)).unwrap();
-    let first = run(&mut s, &mut m, 1, &[], 100)[0].clone().unwrap();
-    s.submit(greedy(0, prompt.clone(), 3)).unwrap();
-    let second = run(&mut s, &mut m, 1, &[], 100)[0].clone().unwrap();
-    assert_eq!(first.2, 0);
-    assert_eq!(second.2, 8);
-    assert_eq!(first.0, second.0, "a cached prefix changed the answer");
-    let mut other = prompt[..4].to_vec();
-    other.extend([900, 901, 902, 903, 904]);
-    s.submit(greedy(0, other.clone(), 2)).unwrap();
-    let third = run(&mut s, &mut m, 1, &[], 100)[0].clone().unwrap();
-    assert_eq!(third.2, 4);
-    assert_eq!(third.0, alone(&greedy(0, other, 2), 64));
-    every_page_comes_back(&mut s, &mut m);
+    // prompt finds its 2 full pages (8 tokens), and with page copies all but
+    // the last token (10); the third, which shares only the first page,
+    // finds 4.
+    for (copies, cached) in [(false, 8), (true, 10)] {
+        let mut m = PageModel::new(2, 16, 32, 64);
+        m.copies = copies;
+        let mut s = Scheduler::new(config(&m, true, Policy::Fcfs));
+        let prompt: Vec<u32> = (100..111).collect();
+        s.submit(greedy(0, prompt.clone(), 3)).unwrap();
+        let first = run(&mut s, &mut m, 1, &[], 100)[0].clone().unwrap();
+        s.submit(greedy(0, prompt.clone(), 3)).unwrap();
+        let second = run(&mut s, &mut m, 1, &[], 100)[0].clone().unwrap();
+        assert_eq!(first.2, 0);
+        assert_eq!(second.2, cached);
+        assert_eq!(first.0, second.0, "a cached prefix changed the answer");
+        let mut other = prompt[..4].to_vec();
+        other.extend([900, 901, 902, 903, 904]);
+        s.submit(greedy(0, other.clone(), 2)).unwrap();
+        let third = run(&mut s, &mut m, 1, &[], 100)[0].clone().unwrap();
+        assert_eq!(third.2, 4);
+        assert_eq!(third.0, alone(&greedy(0, other, 2), 64));
+        every_page_comes_back(&mut s, &mut m);
+    }
 }
 
 #[test]
@@ -549,6 +565,7 @@ fn random_traffic_gives_every_request_its_own_answer() {
         let max_tokens = rng.range(max_batch.max(4), 24);
         let mut m = PageModel::new(max_batch, max_tokens, pages, max_context);
         m.recurrent = rng.chance(20);
+        m.copies = !m.recurrent && case % 2 == 0;
         let policy = if rng.chance(50) {
             Policy::Fcfs
         } else {
@@ -616,10 +633,11 @@ fn random_traffic_gives_every_request_its_own_answer() {
                         &want,
                         "case {case}, request {id} ({} prompt tokens, {} cached, {p} preemptions; \
                          {max_batch} slots, {max_tokens} tokens, {pages} pages, cache {cache}, \
-                         {policy:?}, recurrent {})",
+                         {policy:?}, recurrent {}, copies {})",
                         r.prompt.len(),
                         cached,
-                        m.recurrent
+                        m.recurrent,
+                        m.copies
                     );
                     preempted += p;
                     hits += cached;

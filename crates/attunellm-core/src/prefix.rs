@@ -13,6 +13,7 @@
 //! children is never evicted first: a sequence using a child also uses its
 //! parent, so leaves always go first.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::kv::{PagePool, PageSource};
@@ -143,6 +144,43 @@ impl PrefixCache {
         pages
     }
 
+    /// The cached page after `after` (`None`: a first page) whose tokens
+    /// start with the longest run of `tokens`, shorter than a page, and that
+    /// run's length: a sequence can copy that page and start that many
+    /// tokens further on. Takes a reference to the page, which the caller
+    /// gives back through `release` once it has copied it.
+    pub fn lookup_partial(&mut self, after: Option<u32>, tokens: &[u32]) -> Option<(u32, usize)> {
+        if !self.enabled {
+            return None;
+        }
+        let parent = match after {
+            None => ROOT,
+            Some(p) => self.owner[p as usize]?,
+        };
+        let limit = tokens.len().min(self.page_size - 1);
+        let (child, len) = self.nodes[parent]
+            .children
+            .iter()
+            .map(|(key, &child)| {
+                let len = key
+                    .iter()
+                    .zip(&tokens[..limit])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                (child, len)
+            })
+            .max_by_key(|&(child, len)| (len, Reverse(child)))?;
+        if len == 0 {
+            return None;
+        }
+        self.clock += 1;
+        let n = &mut self.nodes[child];
+        n.refs += 1;
+        n.last_used = self.clock;
+        self.stats.hit_tokens += len;
+        Some((n.page, len))
+    }
+
     /// Caches a full page that a sequence has just computed: `tokens` are the
     /// page's tokens and `after` the cached page before it (`None` for a
     /// sequence's first page). Returns the page the sequence should use from
@@ -263,6 +301,33 @@ impl PageSource for PrefixCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_lookup_finds_the_page_with_the_longest_shared_start() {
+        let mut c = PrefixCache::new(6, 4, true);
+        let a = cache_sequence(&mut c, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let b = cache_sequence(&mut c, &[1, 2, 3, 4, 5, 6, 9, 9]);
+        // After page a[0]: a[1] shares 3 tokens with [5, 6, 7, 0], b[1] two.
+        assert_eq!(c.lookup_partial(Some(a[0]), &[5, 6, 7, 0]), Some((a[1], 3)));
+        assert_eq!(c.lookup_partial(Some(a[0]), &[5, 6, 9]), Some((b[1], 3)));
+        // At most a page less one token, nothing for no shared start.
+        assert_eq!(c.lookup_partial(Some(a[0]), &[5, 6, 7, 8]), Some((a[1], 3)));
+        assert_eq!(c.lookup_partial(Some(a[0]), &[4]), None);
+        assert_eq!(c.lookup_partial(None, &[1, 2]), Some((a[0], 2)));
+        // The page found is held until released.
+        let mut c2 = PrefixCache::new(2, 2, true);
+        let d = cache_sequence(&mut c2, &[1, 2]);
+        c2.release(d[0]);
+        let (held, 1) = c2.lookup_partial(None, &[1, 5]).unwrap() else {
+            panic!("one shared token")
+        };
+        assert_eq!(held, d[0]);
+        // One free page, and the held one cannot be evicted.
+        assert!(c2.alloc().is_some());
+        assert!(c2.alloc().is_none());
+        c2.release(held);
+        assert!(c2.alloc().is_some());
+    }
 
     /// Caches `tokens` page by page as a sequence would: takes a page for
     /// each, inserts it, and returns the pages it ends up holding.

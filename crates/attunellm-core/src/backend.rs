@@ -847,6 +847,22 @@ pub trait Backend {
         len: usize,
     ) -> Result<(), BackendError>;
 
+    /// Copies `len` values of `buf` from `src_at` to `dst_at`, two ranges
+    /// that do not overlap, in the buffer's own storage (a KV page copied to
+    /// another page).
+    fn copy_within(
+        &self,
+        _buf: &mut Self::Buffer,
+        _src_at: usize,
+        _dst_at: usize,
+        _len: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "copy_within",
+            detail: "this backend cannot copy within a buffer".to_string(),
+        })
+    }
+
     /// Row `r` of `out` = row `ids[r]` of `table`, for every id in use.
     fn gather_rows(
         &self,
@@ -1504,6 +1520,25 @@ pub fn check_copy(
         return Err(shape(
             "copy",
             format!("{len} values from {src_at} of {src} into {dst_at} of {dst}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Both ranges of `len` lie inside a buffer of `total` values and do not
+/// overlap.
+pub fn check_copy_within(
+    total: usize,
+    src_at: usize,
+    dst_at: usize,
+    len: usize,
+) -> Result<(), BackendError> {
+    let fits = |at: usize| at.checked_add(len).is_some_and(|end| end <= total);
+    let apart = src_at + len <= dst_at || dst_at + len <= src_at;
+    if !fits(src_at) || !fits(dst_at) || !apart {
+        return Err(shape(
+            "copy_within",
+            format!("{len} values from {src_at} to {dst_at} of {total}"),
         ));
     }
     Ok(())

@@ -413,8 +413,10 @@ fn cached_prefix_pages_give_the_same_tokens_as_computing_them() {
             }
         }
     }
+    // Two whole pages, then the token 32 from the first's third page,
+    // copied (its next token differs).
     let cached: Vec<usize> = got.iter().map(|g| g.1).collect();
-    assert_eq!(cached, vec![0, 8, 8]);
+    assert_eq!(cached, vec![0, 9, 9]);
     let tokens: Vec<Vec<u32>> = got.into_iter().map(|g| g.0).collect();
     assert_eq!(tokens, expected);
 }

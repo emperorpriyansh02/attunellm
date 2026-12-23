@@ -1761,3 +1761,30 @@ fn the_conformer_ops_match_the_cpu() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn copy_within_moves_a_page_in_f32_and_f16() {
+    // A KV page copy: 6 values from 2 to 9, as on the CPU, in either storage.
+    let g = gpu();
+    let v: Vec<f32> = (0..16).map(|i| i as f32).collect();
+    let mut want = v.clone();
+    CpuBackend.copy_within(&mut want, 2, 9, 6).unwrap();
+    for dtype in [Dtype::F32, Dtype::F16] {
+        let mut b = g.upload_as(&v, dtype).unwrap();
+        g.copy_within(&mut b, 2, 9, 6).unwrap();
+        // Halves have no download of their own: as a 16 x 1 matrix times 1.
+        let got = match dtype {
+            Dtype::F16 => {
+                let mut out = g.alloc(16).unwrap();
+                g.matmul(&b, &up(&g, &[1.0]), 1, 1, &mut out).unwrap();
+                down(&g, &out, 16)
+            }
+            _ => down(&g, &b, 16),
+        };
+        assert_eq!(got, want, "{dtype:?}");
+        // Overlapping or outside ranges are refused.
+        assert!(g.copy_within(&mut b, 2, 5, 6).is_err());
+        assert!(g.copy_within(&mut b, 2, 11, 6).is_err());
+    }
+}
