@@ -1018,6 +1018,43 @@ fn the_conformer_ops_match_the_cpu() {
     )
     .unwrap();
     assert_close("grouped_conv1d", &down(&g, &got, rows * ch), &want, TOL);
+    // As MMS's positional convolution: 80 inputs a group, kernel 128, rows in
+    // several tiles and two windows (the tiled kernel's chunks and edges).
+    let (rows, ch, groups, k) = (150, 160, 2, 128);
+    let mut bounds = vec![];
+    for (first, end) in [(0u32, 70u32), (70, 150)] {
+        for _ in first..end {
+            bounds.extend([first, end]);
+        }
+    }
+    let (gb, cb) = indices(&g, &bounds, rows as u32 + 1);
+    let (x, wt, bs) = (
+        data(rows * ch, 44),
+        data(ch * (ch / groups) * k, 45),
+        data(ch, 46),
+    );
+    let mut want = vec![0.0; rows * ch];
+    c.grouped_conv1d(&x, &wt, &bs, rows, ch, groups, k, &cb, &mut want)
+        .unwrap();
+    let mut got = g.alloc(rows * ch).unwrap();
+    g.grouped_conv1d(
+        &up(&g, &x),
+        &up(&g, &wt),
+        &up(&g, &bs),
+        rows,
+        ch,
+        groups,
+        k,
+        &gb,
+        &mut got,
+    )
+    .unwrap();
+    assert_close(
+        "grouped_conv1d n 80",
+        &down(&g, &got, rows * ch),
+        &want,
+        TOL,
+    );
     // An LSTM cell step: 5 rows of 48 units.
     let (rows, hidden) = (5, 48);
     let (gates, c0, h0) = (
