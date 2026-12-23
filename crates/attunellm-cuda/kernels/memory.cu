@@ -30,6 +30,15 @@ int atl_device_name(char* host_buf, size_t len) {
     return 0;
 }
 
+// An empty kernel: asking for its attributes tells whether the library holds
+// code this GPU runs (machine code for it, or PTX it can compile).
+__global__ void probe_kernel() {}
+
+int atl_kernels_fit(void) {
+    cudaFuncAttributes attributes;
+    return cudaFuncGetAttributes(&attributes, probe_kernel);
+}
+
 // Copies run on g_stream, in order with the kernels. A copy to the host waits
 // for the stream, so the values are there when it returns.
 static int to_device(void* dst, const void* src, size_t bytes) {
