@@ -234,6 +234,58 @@ impl<B: Backend> LayerBuffers<B> {
         Ok((rows, attn))
     }
 
+    /// Attention alone, for a model whose layers are its own (wav2vec2):
+    /// `qkv` holds each row's queries, keys and values before their biases
+    /// (`bias`); every row attends to every row of its window (as
+    /// `set_windows` set them) and `out` gets each row's heads.
+    pub fn attend(
+        &mut self,
+        b: &B,
+        qkv: &B::Buffer,
+        bias: &B::Buffer,
+        attn: &PagedAttention,
+        out: &mut B::Buffer,
+    ) -> Result<(), ModelError> {
+        let layout = QkvLayout {
+            n_heads: attn.n_heads,
+            n_kv_heads: attn.n_heads,
+            head_dim: attn.head_dim,
+        };
+        // Position 0 turns by nothing: the call adds the biases and writes
+        // the keys and values.
+        let prep = QkvPrep {
+            bias: Some(bias),
+            q_norm: None,
+            k_norm: None,
+            norm_eps: 0.0,
+            rotary_dim: 0,
+        };
+        b.rope_write_kv(
+            qkv,
+            layout,
+            prep,
+            &self.zeros,
+            10_000.0,
+            &self.slots,
+            &mut self.q,
+            &mut self.k_cache,
+            &mut self.v_cache,
+            self.shape.kv_dtype,
+        )?;
+        b.paged_attention(
+            &self.q,
+            &self.k_cache,
+            &self.v_cache,
+            attn,
+            &self.table,
+            &self.lens,
+            &self.tiles,
+            &mut self.scores,
+            out,
+        )?;
+        Ok(())
+    }
+
     /// Every layer over `rows` rows of `h`, then `last` (the final
     /// LayerNorm) into `xb`.
     pub fn run(

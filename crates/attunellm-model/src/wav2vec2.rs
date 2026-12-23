@@ -18,13 +18,18 @@
 //! within its own bounds; the convolutions run clip by clip.
 
 use attunellm_core::{
-    Activation, Backend, ClipModel, Conv1d, Media, Precision, RelPosAttention, WeightSource,
+    Activation, AttentionKernel, AttentionPlan, Backend, ClipModel, Conv1d, Media, PagedAttention,
+    Precision, WeightSource,
 };
 use attunellm_quant::DequantRegistry;
 use serde_json::Value;
 
+use crate::audio_encoder::{LayerBuffers, PAGE};
 use crate::error::ModelError;
 use crate::fastconformer::ctc_greedy;
+
+/// Clips in one call (each its own attention window).
+const MAX_CLIPS: usize = 64;
 use crate::weights::tensor;
 
 /// A `Wav2Vec2ForCTC` model's settings.
@@ -396,9 +401,9 @@ struct Buffers<B: Backend> {
     qkv: B::Buffer,
     attn: B::Buffer,
     wide: B::Buffer,
-    /// Zeros: attention with no position terms.
-    no_positions: B::Buffer,
-    no_bias: B::Buffer,
+    /// Attention over each clip's rows: the keys and values in a cache that
+    /// lives for one call, run by the encoders' attention kernels.
+    enc: LayerBuffers<B>,
     logits: B::Buffer,
     bounds: B::Indices,
     ids: B::Indices,
@@ -416,6 +421,7 @@ pub struct Wav2Vec2<B: Backend> {
     layers: Vec<Wav2Vec2Layer<B::Buffer>>,
     lm_head: (B::Buffer, B::Buffer),
     buffers: Buffers<B>,
+    prefill: AttentionKernel,
     max_samples: usize,
     max_rows: usize,
 }
@@ -493,6 +499,21 @@ impl<B: Backend> Wav2Vec2<B> {
             .unwrap_or(1);
         let h = c.hidden;
         let width = c.adapter.unwrap_or(0).max(c.ffn).max(h);
+        let per_clip = c.rows(max_samples).max(1);
+        // Tensor-core attention where the backend has it for this shape.
+        let prefill = AttentionPlan::default_for(
+            &b.attention_kernels(),
+            &PagedAttention {
+                n_heads: c.heads,
+                n_kv_heads: c.heads,
+                head_dim: c.head_dim(),
+                page_size: PAGE,
+                max_pages: per_clip.div_ceil(PAGE),
+                kernel: AttentionKernel::Reference,
+                kv_dtype: precision.kv_cache,
+            },
+        )
+        .prefill;
         let buffers = Buffers {
             samples: b.alloc(max_samples)?,
             cols: b.alloc(unfolded)?,
@@ -503,8 +524,16 @@ impl<B: Backend> Wav2Vec2<B> {
             qkv: b.alloc(max_rows * 3 * h)?,
             attn: b.alloc(max_rows * h)?,
             wide: b.alloc(max_rows * width)?,
-            no_positions: b.alloc((2 * max_rows - 1) * h)?,
-            no_bias: b.alloc(h)?,
+            enc: LayerBuffers::new(
+                b,
+                max_rows,
+                MAX_CLIPS,
+                per_clip,
+                h,
+                c.heads,
+                1,
+                precision.kv_cache,
+            )?,
             logits: b.alloc(max_rows * c.vocab)?,
             bounds: b.alloc_indices(2 * max_rows)?,
             ids: b.alloc_indices(max_rows)?,
@@ -518,6 +547,7 @@ impl<B: Backend> Wav2Vec2<B> {
             layers,
             lm_head: lin(&w.lm_head)?,
             buffers,
+            prefill,
             max_samples,
             max_rows,
             backend,
@@ -632,13 +662,7 @@ impl<B: Backend> Wav2Vec2<B> {
         let (b, s) = (&self.backend, &mut self.buffers);
         b.write_indices(&bounds, total as u32 + 1, &mut s.bounds)?;
         let (h, ff, rows) = (c.hidden, c.ffn, total);
-        let longest = counts.iter().copied().max().unwrap_or(1);
-        let shape = RelPosAttention {
-            rows,
-            heads: c.heads,
-            head_dim: c.head_dim(),
-            positions: 2 * longest - 1,
-        };
+        let (_, attn) = s.enc.set_windows(b, &counts, self.prefill)?;
         // Positions: the grouped convolution, GELU, added.
         b.grouped_conv1d(
             &s.x,
@@ -672,16 +696,7 @@ impl<B: Backend> Wav2Vec2<B> {
                 &s.x
             };
             b.matmul(&l.wqkv, input, rows, h, &mut s.qkv)?;
-            b.bias_add(&mut s.qkv, &l.bqkv, rows)?;
-            b.rel_pos_attention(
-                &s.qkv,
-                &s.no_positions,
-                &s.no_bias,
-                &s.no_bias,
-                shape,
-                &s.bounds,
-                &mut s.attn,
-            )?;
+            s.enc.attend(b, &s.qkv, &l.bqkv, &attn, &mut s.attn)?;
             b.matmul(&l.wo, &s.attn, rows, h, &mut s.h)?;
             b.bias_add(&mut s.h, &l.bo, rows)?;
             if c.stable {
@@ -749,6 +764,10 @@ impl<B: Backend> ClipModel for Wav2Vec2<B> {
 
     fn max_rows(&self) -> usize {
         self.max_rows
+    }
+
+    fn max_clips(&self) -> usize {
+        MAX_CLIPS
     }
 
     fn rows(&self, frames: usize) -> usize {
