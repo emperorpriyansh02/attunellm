@@ -15,7 +15,7 @@ use attunellm_core::backend::{
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
     Dtype, HostIndices, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix,
-    RelPosAttention, round_to_f16, round_to_i8,
+    RelPosAttention, RowMix, check_mix_rows, round_to_f16, round_to_i8,
 };
 
 use crate::activation::gelu;
@@ -24,7 +24,7 @@ use crate::conformer;
 use crate::conv;
 use crate::deltanet;
 use crate::norm::{layer_norm, rms_norm};
-use crate::rope::{query_scale, rope_table};
+use crate::rope::{frequencies, query_scale, rope_table};
 use crate::{add_in_place, silu_mul};
 
 /// The CPU, running the reference kernels on host memory.
@@ -218,6 +218,9 @@ impl Backend for CpuBackend {
             inv_freq: lens.3.as_ref(),
             rope_scale: prep.rope_scale,
             query_scale: prep.query_scale,
+            rope_pairs: prep.rope_pairs,
+            v_norm: prep.v_norm,
+            rope_factor: prep.rope_factor,
         };
         check_rope_write_kv(
             qkv.len(),
@@ -231,14 +234,13 @@ impl Backend for CpuBackend {
             v_cache.len(),
         )?;
         let (qd, kvd, hd) = (layout.q_dim(), layout.kv_dim(), layout.head_dim);
-        let rotary = prep.rotary(hd);
+        let (rotary, pairs) = (prep.rotary(hd), prep.pairs(hd));
         // RoPE's frequencies: YaRN's table, or theta's.
         let freqs: Vec<f32> = match prep.inv_freq {
             Some(f) => f.clone(),
-            None => (0..rotary / 2)
-                .map(|i| 1.0 / theta.powf((2 * i) as f32 / rotary as f32))
-                .collect(),
+            None => frequencies(rotary, pairs, theta, prep.factor()),
         };
+        let ones = vec![1.0; if prep.v_norm { hd } else { 0 }];
         let mut biased = vec![0.0; layout.width()];
         let mut normed = vec![0.0; hd];
         // RMSNorm of every head of `x` with weights `w`, in place.
@@ -271,6 +273,7 @@ impl Backend for CpuBackend {
                 qr,
                 layout.n_heads,
                 hd,
+                rotary,
                 pos as usize,
                 &freqs,
                 prep.rope_scale,
@@ -287,12 +290,16 @@ impl Backend for CpuBackend {
                 k,
                 layout.n_kv_heads,
                 hd,
+                rotary,
                 pos as usize,
                 &freqs,
                 prep.rope_scale,
             );
             let v = &mut v_cache[at];
             v.copy_from_slice(&row[qd + kvd..qd + 2 * kvd]);
+            if prep.v_norm {
+                norm_heads(v, Some(&ones));
+            }
             if cache_dtype == Dtype::F16 {
                 for x in k.iter_mut().chain(v.iter_mut()) {
                     *x = round_to_f16(*x);
@@ -453,6 +460,95 @@ impl Backend for CpuBackend {
         if cap > 0.0 {
             x[..n].iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
         }
+        Ok(())
+    }
+
+    fn mix_rows(
+        &self,
+        srcs: &[&Vec<f32>],
+        coefs: &Vec<f32>,
+        mix: RowMix,
+        base: Option<&Vec<f32>>,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let mut lens = [0; attunellm_core::MAX_MIX];
+        for (l, s) in lens.iter_mut().zip(srcs) {
+            *l = s.len();
+        }
+        let lens = &lens[..srcs.len().min(attunellm_core::MAX_MIX)];
+        if srcs.len() > attunellm_core::MAX_MIX {
+            return check_mix_rows(&[0; attunellm_core::MAX_MIX + 1], 0, mix, None, 0);
+        }
+        check_mix_rows(lens, coefs.len(), mix, base.map(Vec::len), out.len())?;
+        let w = mix.width;
+        for r in 0..mix.rows {
+            let c = &coefs[r * mix.stride + mix.at..][..srcs.len()];
+            for i in 0..w {
+                let mut v = base.map_or(0.0, |b| b[r * w + i]);
+                for (s, &cj) in srcs.iter().zip(c) {
+                    v += (cj + mix.add) * s[r * w + i];
+                }
+                out[r * w + i] = v;
+            }
+        }
+        Ok(())
+    }
+
+    fn match_magnitude(
+        &self,
+        x: &mut Vec<f32>,
+        target: &Vec<f32>,
+        rows: usize,
+        width: usize,
+        floor: f32,
+    ) -> Result<(), BackendError> {
+        check_rows("match_magnitude", rows, width, &[x.len(), target.len()])?;
+        let mean_square = |v: &[f32]| v.iter().map(|a| a * a).sum::<f32>() / width as f32;
+        for (xr, tr) in x
+            .chunks_exact_mut(width)
+            .zip(target.chunks_exact(width))
+            .take(rows)
+        {
+            let scale = mean_square(tr).sqrt() / mean_square(xr).max(floor).sqrt();
+            xr.iter_mut().for_each(|a| *a *= scale);
+        }
+        Ok(())
+    }
+
+    fn gaussian_topk(
+        &self,
+        x: &mut Vec<f32>,
+        rows: usize,
+        cols: usize,
+        stride: usize,
+        multiplier: f32,
+    ) -> Result<(), BackendError> {
+        if cols > stride || cols == 0 {
+            return Err(BackendError::Shape {
+                op: "gaussian_topk",
+                detail: format!("{cols} values in rows of {stride}"),
+            });
+        }
+        check_rows("gaussian_topk", rows, stride, &[x.len()])?;
+        for row in x.chunks_exact_mut(stride).take(rows) {
+            let v = &mut row[..cols];
+            let mean = v.iter().sum::<f32>() / cols as f32;
+            let var = v.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / cols as f32;
+            let cutoff = mean + var.sqrt() * multiplier;
+            v.iter_mut().for_each(|a| *a = (*a - cutoff).max(0.0));
+        }
+        Ok(())
+    }
+
+    fn mul(&self, x: &mut Vec<f32>, y: &Vec<f32>, n: usize) -> Result<(), BackendError> {
+        check_rows("mul", 1, n, &[x.len(), y.len()])?;
+        x[..n].iter_mut().zip(&y[..n]).for_each(|(a, b)| *a *= b);
+        Ok(())
+    }
+
+    fn scale(&self, x: &mut Vec<f32>, n: usize, factor: f32) -> Result<(), BackendError> {
+        check_rows("scale", 1, n, &[x.len()])?;
+        x[..n].iter_mut().for_each(|a| *a *= factor);
         Ok(())
     }
 
@@ -851,6 +947,47 @@ mod tests {
             .unwrap();
         let r = round_to_f16(third);
         assert_eq!((kc, vc), (vec![0.0, 0.0, r, r], vec![0.0, 0.0, -r, -r]));
+    }
+
+    /// Gemma 3n's ops by hand: two rows of two values.
+    #[test]
+    fn mix_rows_match_magnitude_and_gaussian_topk() {
+        use attunellm_core::RowMix;
+        let b = CpuBackend;
+        let (s0, s1) = (vec![1.0, 2.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]);
+        // Row 0's coefficients at 1 and 2 of [9, 0.5, 2, 9], row 1's [9, 1, -1, 9]; plus 1.
+        let coefs = vec![9.0, 0.5, 2.0, 9.0, 9.0, 1.0, -1.0, 9.0];
+        let mix = RowMix {
+            rows: 2,
+            width: 2,
+            stride: 4,
+            at: 1,
+            add: 1.0,
+        };
+        let mut out = vec![0.0; 4];
+        b.mix_rows(&[&s0, &s1], &coefs, mix, Some(&s1), &mut out)
+            .unwrap();
+        // 10 + 1.5·1 + 3·10, 20 + 1.5·2 + 3·20; 30 + 2·3 + 0·30, 40 + 2·4 + 0·40.
+        assert_eq!(out, [41.5, 83.0, 36.0, 48.0]);
+        assert!(
+            b.mix_rows(&[&s0, &s1], &coefs, RowMix { at: 3, ..mix }, None, &mut out)
+                .is_err()
+        );
+
+        let mut x = vec![3.0, 4.0, 0.0, 0.0];
+        let target = vec![1.0, 1.0, 2.0, 2.0];
+        b.match_magnitude(&mut x, &target, 2, 2, 1e-5).unwrap();
+        // Row 0: rms 3.54 to 1; row 1: zero stays zero.
+        let r = (12.5f32).sqrt();
+        assert!((x[0] - 3.0 / r).abs() < 1e-6 && (x[1] - 4.0 / r).abs() < 1e-6);
+        assert_eq!(&x[2..], [0.0, 0.0]);
+
+        // Rows of 4, the first 3 values: mean 2, std sqrt(2/3).
+        let mut g = vec![1.0, 2.0, 3.0, 7.0, 1.0, 2.0, 3.0, 7.0];
+        b.gaussian_topk(&mut g, 2, 3, 4, 1.0).unwrap();
+        let cut = 2.0 + (2.0f32 / 3.0).sqrt();
+        assert_eq!(&g[..2], [0.0, 0.0]);
+        assert!((g[2] - (3.0 - cut)).abs() < 1e-6 && g[3] == 7.0);
     }
 
     #[test]

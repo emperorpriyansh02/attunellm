@@ -25,19 +25,21 @@
 //!   the same device buffers before the replay.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
     EmbedSpec, EmbeddingModel, GenerateError, LanguageModel, PagedAttention, Pooling, Precision,
-    QkvLayout, QkvPrep, SPAN, SeqChunk, WeightSource, attention_tiles, pool,
+    QkvLayout, QkvPrep, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, pool,
 };
 use attunellm_quant::DequantRegistry;
 
 use crate::cache::{KvLayout, PagedKvCache};
+use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation};
 use crate::error::ModelError;
 use crate::matrix::{table_dtype, upload_matrix};
-use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer};
+use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
 /// stacked: gate and up in one.
@@ -50,14 +52,67 @@ struct DeviceLayer<T> {
     w_gate_up: T,
     w_down: T,
     post_mlp_norm: Option<T>,
+    /// Gemma 4's per-layer input: gate, projection and the norm after it.
+    ple: Option<DeviceLayerPle<T>>,
+    /// Gemma 4's scalar on the layer's output.
+    scalar: Option<f32>,
+    /// Gemma 3n's AltUp router and coefficients, LAuReL, and its
+    /// activation sparsity's multiplier of the standard deviation.
+    altup: Option<DeviceAltUp<T>>,
+    laurel: Option<DeviceLaurel<T>>,
+    sparsity: Option<f32>,
+}
+
+struct DeviceAltUp<T> {
+    router_norm: T,
+    /// The router, scaled by 1 / hidden as transformers scales its input.
+    router: T,
+    prediction: T,
+    correction: T,
+}
+
+struct DeviceLaurel<T> {
+    left: T,
+    right: T,
+    norm: T,
+}
+
+struct DeviceLayerPle<T> {
+    gate: T,
+    proj: T,
+    norm: T,
+}
+
+/// Gemma 4's per-layer inputs on the device: for layer `l`,
+/// `norm(projections[l] · x) + table_l[token]`, with the scales of
+/// transformers' `(norm(W x / √hidden) + table[token] · √dim) / √2` folded
+/// into the weights.
+struct DevicePle<T> {
+    projections: Vec<T>,
+    norm: T,
+    tables: PleStore<T>,
+}
+
+/// Where the per-layer token tables are looked up.
+enum PleStore<T> {
+    /// On the device, one table per layer (scaled).
+    Device(Vec<T>),
+    /// On the host, each step's rows written to the device in `prepare`:
+    /// E4B's tables (5.6 GB in f16) and the rest do not fit a 16 GB GPU
+    /// together.
+    Host(Arc<PleTables>),
 }
 
 /// A layer's token mixer on the device.
 enum DeviceMixer<T> {
     /// Softmax attention: Q, K and V in one matrix (`QkvLayout` rows).
     Attention {
-        /// The KV cache layer it writes and reads.
+        /// The KV cache layer it writes and reads (another layer's, which
+        /// it only reads, under Gemma 4's KV sharing).
         cache_layer: usize,
+        /// Its heads; without key and value heads when it reads another
+        /// layer's keys and values.
+        layout: QkvLayout,
         wqkv: T,
         wo: T,
         /// Qwen2's q, k and v biases, stacked like `wqkv`'s rows.
@@ -99,8 +154,27 @@ struct DeviceWeights<T> {
     layers: Vec<DeviceLayer<T>>,
     final_norm: T,
     /// The output layer; `None` when it is the embedding table itself (tied,
-    /// and stored as `f32` like the table).
+    /// and stored as `f32` like the table, or as the weights are for Gemma).
     output: Option<T>,
+    /// Gemma's scale of the rows looked up from a table it shares with the
+    /// output layer.
+    embed_scale: Option<f32>,
+    ple: Option<DevicePle<T>>,
+    /// Gemma 3n: the embeddings into AltUp streams 1 to k - 1, and back.
+    altup_in: Vec<T>,
+    altup_out: Vec<T>,
+}
+
+/// Gemma 3n's AltUp scratch: the streams, their predictions, the router's
+/// outputs and the coefficients, LAuReL's, and a row of (1, -1) per row.
+struct AltUpScratch<T> {
+    streams: Vec<T>,
+    preds: Vec<T>,
+    modal: T,
+    coefs: T,
+    laurel_rank: T,
+    laurel: T,
+    plus_minus: T,
 }
 
 /// Matrices in PyTorch's `[out, in]` layout, stacked along `out`: one matmul
@@ -150,6 +224,9 @@ struct HostSteps {
     slot_used: Vec<bool>,
     next: Vec<u32>,
     logits: Vec<f32>,
+    /// One layer's per-layer token rows, looked up on the host.
+    ple: Vec<f32>,
+    ple_ids: Vec<u32>,
 }
 
 /// The one sequence of the single-sequence API.
@@ -206,6 +283,15 @@ pub struct Llama<B: Backend> {
     inv_freq: Option<B::Buffer>,
     /// Gated DeltaNet scratch (Qwen3.5).
     linear: Option<LinearScratch<B::Buffer>>,
+    /// Gemma 4: each layer's per-layer inputs for this step, and scratch
+    /// of one per-layer input per row.
+    ple_in: Vec<B::Buffer>,
+    ple_tmp: Option<B::Buffer>,
+    ple_gate: Option<B::Buffer>,
+    /// The step's ids into a per-layer table shorter than the vocabulary
+    /// (Gemma 3n's: other ids read row 0).
+    ple_ids: Option<B::Indices>,
+    altup: Option<AltUpScratch<B::Buffer>>,
     /// Per linear layer, every slot's convolution state and recurrent state.
     conv_states: Vec<B::Buffer>,
     rec_states: Vec<B::Buffer>,
@@ -291,20 +377,49 @@ impl<B: Backend> Llama<B> {
             .min(config.context_limit())
             .min(layout.pages * layout.page_size);
         let max_pages = max_context.div_ceil(layout.page_size);
+        let mut layout = layout;
+        if row_limited(&config, layout.page_size, max_pages, precision.kv_cache) {
+            // Some layer's heads (Gemma 4's 512) have only kernels whose
+            // scratch grows with the rows: steps of at most SCRATCH_ROWS.
+            layout.max_batch = layout.max_batch.min(SCRATCH_ROWS);
+            layout.max_tokens = layout.max_tokens.min(SCRATCH_ROWS);
+        }
         let c = &config;
         let b = &backend;
         let (n, rows) = (layout.max_batch, layout.max_tokens);
         let wd = precision.weights;
         let mut layers = Vec::with_capacity(weights.layer_count());
-        let (mut n_attention, mut n_linear) = (0, 0);
+        let mut n_linear = 0;
+        // The KV cache layers: one per attention layer with its own keys
+        // and values, each its own size.
+        let mut kv_dims = Vec::new();
+        let mut cache_of = vec![0; weights.layer_count()];
         for i in 0..weights.layer_count() {
             let l = weights.layer(i)?;
             let mixer = match &l.mixer {
                 Mixer::Attention(a) => {
-                    n_attention += 1;
+                    let own = c.kv_shared_from.get(i).copied().flatten();
+                    cache_of[i] = match own {
+                        Some(from) => cache_of[from],
+                        None => {
+                            kv_dims.push(c.kv_dim_of(i));
+                            kv_dims.len() - 1
+                        }
+                    };
                     DeviceMixer::Attention {
-                        cache_layer: n_attention - 1,
-                        wqkv: upload_matrix(b, &[&a.wq, &a.wk, &a.wv], wd)?,
+                        cache_layer: cache_of[i],
+                        layout: QkvLayout {
+                            n_heads: c.n_heads,
+                            n_kv_heads: if own.is_some() { 0 } else { c.n_kv_heads },
+                            head_dim: c.head_dim_of(i),
+                        },
+                        // A layer that reads another's keys and values
+                        // projects queries alone.
+                        wqkv: if own.is_some() {
+                            upload_matrix(b, &[&a.wq], wd)?
+                        } else {
+                            upload_matrix(b, &[&a.wq, &a.wk, &a.wv], wd)?
+                        },
                         wo: upload_matrix(b, &[&a.wo], wd)?,
                         bqkv: match (&a.bq, &a.bk, &a.bv) {
                             (Some(q), Some(k), Some(v)) => Some(b.upload(&stack(&[q, k, v]))?),
@@ -340,8 +455,61 @@ impl<B: Backend> Llama<B> {
                 w_gate_up: upload_matrix(b, &[&l.w_gate, &l.w_up], wd)?,
                 w_down: upload_matrix(b, &[&l.w_down], wd)?,
                 post_mlp_norm: l.post_mlp_norm.as_ref().map(|w| b.upload(w)).transpose()?,
+                ple: match &l.ple {
+                    Some(p) => Some(DeviceLayerPle {
+                        // Gemma 3n scales the corrected stream per channel
+                        // before this gate: the scale goes into its columns.
+                        gate: match (&l.altup, c.altup) {
+                            (Some(a), Some(cfg)) if cfg.correct_scale => {
+                                let d = c.hidden_size;
+                                let folded: Vec<f32> = p
+                                    .gate
+                                    .clone()
+                                    .into_dense()
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, w)| w * a.output_scale[i % d])
+                                    .collect();
+                                b.upload_as(&folded, wd)?
+                            }
+                            _ => upload_matrix(b, &[&p.gate], wd)?,
+                        },
+                        proj: upload_matrix(b, &[&p.proj], wd)?,
+                        norm: b.upload(&p.norm)?,
+                    }),
+                    None => None,
+                },
+                scalar: l.scalar.as_ref().and_then(|s| s.first().copied()),
+                altup: match &l.altup {
+                    Some(a) => {
+                        let inv = 1.0 / c.hidden_size as f32;
+                        let router: Vec<f32> = a.router.iter().map(|v| v * inv).collect();
+                        Some(DeviceAltUp {
+                            router_norm: b.upload(&a.router_norm)?,
+                            router: b.upload(&router)?,
+                            prediction: b.upload(&a.prediction)?,
+                            correction: b.upload(&a.correction)?,
+                        })
+                    }
+                    None => None,
+                },
+                laurel: match &l.laurel {
+                    Some(a) => Some(DeviceLaurel {
+                        left: upload_matrix(b, &[&a.left], wd)?,
+                        right: upload_matrix(b, &[&a.right], wd)?,
+                        norm: b.upload(&a.norm)?,
+                    }),
+                    None => None,
+                },
+                sparsity: c
+                    .activation_sparsity
+                    .get(i)
+                    .copied()
+                    .filter(|&p| p > 0.0)
+                    .map(|p| normal_quantile(f64::from(p)) as f32),
             });
         }
+        let n_attention = kv_dims.len();
         let net = match (c.delta_net, n_linear) {
             (_, 0) => None,
             (Some(net), _) => Some(net),
@@ -355,9 +523,16 @@ impl<B: Backend> Llama<B> {
         // or int8 weights it gets a copy stored so. The table, read a row per
         // token, is stored f16 then (an 8B model's is 2.5 GB in f32).
         // Gemma scales the table when it looks tokens up, not when the tied
-        // output layer reads it: the two then differ.
-        let output = match weights.lm_head()? {
+        // output layer reads it: when the output reads the table as the
+        // lookups do (f32 or f16 weights), one table serves both and a step
+        // scales the rows it looks up (in f32, as a scaled copy would: the
+        // same values).
+        let lm_head = weights.lm_head()?;
+        let tied_scaled = c.embed_scale.is_some() && lm_head.is_none();
+        let shared = tied_scaled && table_dtype(wd) == wd;
+        let output = match lm_head {
             Some(head) => Some(upload_matrix(b, &[&head], wd)?),
+            None if shared => None,
             None if wd != Dtype::F32 || c.embed_scale.is_some() => {
                 Some(b.upload_as(&weights.embed()?, wd)?)
             }
@@ -365,31 +540,77 @@ impl<B: Backend> Llama<B> {
         };
         let embed = {
             let table = weights.embed()?;
-            let scaled = c
-                .embed_scale
-                .map(|scale| table.iter().map(|v| v * scale).collect::<Vec<f32>>());
+            let scaled = match (c.embed_scale, tied_scaled) {
+                (Some(scale), false) => Some(table.iter().map(|v| v * scale).collect::<Vec<f32>>()),
+                _ => None,
+            };
             let table: &[f32] = scaled.as_deref().unwrap_or(&table);
             b.upload_as(table, table_dtype(wd))?
         };
+        let ple = match (weights.ple()?, c.per_layer_input) {
+            (Some(p), Some(dim)) => Some(upload_ple(b, &p, c, dim, wd)?),
+            _ => None,
+        };
+        let (altup_in, altup_out) = weights.altup()?;
         let weights = DeviceWeights {
             embed,
+            embed_scale: c.embed_scale.filter(|_| tied_scaled),
+            altup_in: altup_in
+                .iter()
+                .map(|w| b.upload_as(w, wd))
+                .collect::<Result<Vec<_>, _>>()?,
+            altup_out: altup_out
+                .iter()
+                .map(|w| b.upload_as(w, wd))
+                .collect::<Result<Vec<_>, _>>()?,
             layers,
             final_norm: b.upload(&weights.final_norm()?)?,
             output,
+            ple,
         };
         let x = b.alloc(rows * c.hidden_size)?;
         let xb = b.alloc(rows * c.hidden_size)?;
-        let qkv = b.alloc(rows * (c.q_dim() + 2 * c.kv_dim()))?;
-        let q = b.alloc(rows * c.q_dim())?;
-        let att = b.alloc(rows * c.q_dim())?;
+        let qkv = b.alloc(rows * (c.max_q_dim() + 2 * c.max_kv_dim()))?;
+        let q = b.alloc(rows * c.max_q_dim())?;
+        let att = b.alloc(rows * c.max_q_dim())?;
         let scores = b.alloc(attention_scratch(
             &config,
             layout.page_size,
             max_pages,
             rows,
         ))?;
-        let gate_up = b.alloc(rows * 2 * c.intermediate_size)?;
-        let ffn = b.alloc(rows * c.intermediate_size)?;
+        let gate_up = b.alloc(rows * 2 * c.max_intermediate())?;
+        let ffn = b.alloc(rows * c.max_intermediate())?;
+        let (ple_in, ple_tmp, ple_gate) = match c.per_layer_input {
+            Some(dim) => (
+                (0..c.n_layers)
+                    .map(|_| b.alloc(rows * dim))
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(b.alloc(rows * dim)?),
+                Some(b.alloc(rows * dim)?),
+            ),
+            None => (Vec::new(), None, None),
+        };
+        let altup = match c.altup {
+            Some(a) => {
+                let k = a.inputs;
+                let per_row: Vec<f32> = (0..rows).flat_map(|_| [1.0, -1.0]).collect();
+                Some(AltUpScratch {
+                    streams: (0..k)
+                        .map(|_| b.alloc(rows * c.hidden_size))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    preds: (0..k)
+                        .map(|_| b.alloc(rows * c.hidden_size))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    modal: b.alloc(rows * k)?,
+                    coefs: b.alloc(rows * k * k)?,
+                    laurel_rank: b.alloc(rows * c.laurel_rank.unwrap_or(1))?,
+                    laurel: b.alloc(rows * c.hidden_size)?,
+                    plus_minus: b.upload(&per_row)?,
+                })
+            }
+            None => None,
+        };
         let proj = b.alloc(rows * c.hidden_size)?;
         let post = if c.sandwich_norms {
             Some(b.alloc(rows * c.hidden_size)?)
@@ -440,21 +661,21 @@ impl<B: Backend> Llama<B> {
         };
         // The cache last, in what memory is left: the attention layers only.
         let page_bytes =
-            2 * n_attention * layout.page_size * c.kv_dim() * precision.kv_cache.bytes();
+            2 * layout.page_size * kv_dims.iter().sum::<usize>() * precision.kv_cache.bytes();
         let pages = pages_that_fit(layout.pages, page_bytes, b.free_memory());
         if pages == 0 {
             return Err(ModelError::Batch(format!(
                 "no room on the device for even one KV page of {page_bytes} bytes"
             )));
         }
-        let cache = PagedKvCache::new_as(
+        let cache = PagedKvCache::with_layer_dims(
             b,
-            n_attention,
-            c.kv_dim(),
+            &kv_dims,
             layout.page_size,
             pages,
             precision.kv_cache,
         )?;
+        debug_assert!(n_attention == kv_dims.len());
         // A smaller cache may hold fewer tokens than one sequence wanted.
         let max_context = max_context.min(pages * layout.page_size);
         let max_pages = max_context.div_ceil(layout.page_size);
@@ -474,6 +695,15 @@ impl<B: Backend> Llama<B> {
             gate,
             inv_freq,
             linear,
+            ple_in,
+            ple_tmp,
+            ple_gate,
+            ple_ids: if c.ple_vocab.is_some() {
+                Some(b.alloc_indices(rows)?)
+            } else {
+                None
+            },
+            altup,
             conv_states,
             rec_states,
             last,
@@ -493,6 +723,7 @@ impl<B: Backend> Llama<B> {
                 logits: vec![0.0; n * c.vocab_size],
                 next: vec![0; n],
                 slot_used: vec![false; slots],
+                ple: vec![0.0; rows * c.per_layer_input.unwrap_or(0)],
                 ..HostSteps::default()
             },
             solo: Solo {
@@ -661,6 +892,37 @@ impl<B: Backend> Llama<B> {
         b.write_indices(&h.tiles, rows as u32 + 1, &mut self.tiles)?;
         let span_limit = self.max_tokens.max(self.max_batch) as u32 + 1;
         b.write_indices(&h.spans, span_limit, &mut self.spans)?;
+        // Gemma 3n's ids into its per-layer table: past it, row 0.
+        if let (Some(rows_in), Some(ple_ids)) = (self.config.ple_vocab, &mut self.ple_ids) {
+            h.ple_ids.clear();
+            h.ple_ids.extend(
+                h.ids
+                    .iter()
+                    .map(|&id| if (id as usize) < rows_in { id } else { 0 }),
+            );
+            b.write_indices(&h.ple_ids, rows_in as u32, ple_ids)?;
+        }
+        // Gemma 4's per-layer token rows, when its tables stay on the host.
+        if let Some(DevicePle {
+            tables: PleStore::Host(tables),
+            ..
+        }) = &self.weights.ple
+        {
+            let dim = tables.dim;
+            let scale = (dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+            let out = &mut h.ple[..rows * dim];
+            let ids = if self.config.ple_vocab.is_some() {
+                &h.ple_ids
+            } else {
+                &h.ids
+            };
+            for (table, dst) in tables.layers.iter().zip(&mut self.ple_in) {
+                for (row, &id) in out.chunks_exact_mut(dim).zip(ids) {
+                    table.rows_into(id as usize, dim, scale, row);
+                }
+                b.write(out, dst)?;
+            }
+        }
         Ok((rows, attn))
     }
 
@@ -763,34 +1025,86 @@ impl<B: Backend> Llama<B> {
         inject: Option<Injection<'_, B>>,
     ) -> Result<(), ModelError> {
         let c = &self.config;
-        let (d, ff, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
+        let d = c.hidden_size;
         let eps = c.rms_norm_eps;
-        let q_dim = c.q_dim();
-        let layout = QkvLayout {
-            n_heads: c.n_heads,
-            n_kv_heads: c.n_kv_heads,
-            head_dim: hd,
-        };
         let kv_dtype = self.precision.kv_cache;
         let net: Option<DeltaNet> = c.delta_net;
-        // 0 asks rope_write_kv to turn the whole head.
-        let rotary_dim = if c.rotary_dim == hd { 0 } else { c.rotary_dim };
 
         let b = &self.backend;
         let layers = &self.weights.layers;
         b.gather_rows(&self.weights.embed, d, &self.ids, &mut self.x)?;
+        if let Some(scale) = self.weights.embed_scale {
+            b.scale(&mut self.x, n * d, scale)?;
+        }
         if let Some(i) = inject {
             b.scatter_rows(i.rows, d, i.at, &mut self.x)?;
         }
-        if let Some(first) = layers.first() {
+        // Gemma 4's per-layer inputs, from the embeddings and the tokens.
+        if let (Some(ple), Some(dim), Some(tmp), Some(normed)) = (
+            &self.weights.ple,
+            c.per_layer_input,
+            &mut self.ple_tmp,
+            &mut self.ple_gate,
+        ) {
+            for (l, input) in self.ple_in.iter_mut().enumerate() {
+                if let PleStore::Device(tables) = &ple.tables {
+                    let ids = self.ple_ids.as_ref().unwrap_or(&self.ids);
+                    b.gather_rows(&tables[l], dim, ids, input)?;
+                }
+                b.matmul(&ple.projections[l], &self.x, n, d, tmp)?;
+                b.rms_norm(tmp, &ple.norm, eps, n, normed)?;
+                b.add_in_place(input, normed, n * dim)?;
+            }
+        }
+        let max_room = self.scores.len();
+        // Gemma 3n: stream 0 is the embeddings, the others projections of
+        // them at the same magnitude.
+        if let Some(alt) = &mut self.altup {
+            b.copy(&self.x, 0, &mut alt.streams[0], 0, n * d)?;
+            for (w, stream) in self.weights.altup_in.iter().zip(&mut alt.streams[1..]) {
+                b.matmul(w, &self.x, n, d, stream)?;
+                b.match_magnitude(stream, &self.x, n, d, MAGNITUDE_FLOOR)?;
+            }
+        } else if let Some(first) = layers.first() {
             b.rms_norm(&self.x, &first.attn_norm, eps, n, &mut self.xb)?;
         }
         for (l, layer) in layers.iter().enumerate() {
+            // Gemma 3n: predict every stream, then run the layer on stream
+            // 0's prediction, with LAuReL beside it.
+            if let (Some(alt), Some(a)) = (&mut self.altup, &layer.altup) {
+                let k = alt.streams.len();
+                b.rms_norm(&alt.streams[0], &a.router_norm, eps, n, &mut self.xb)?;
+                b.matmul(&a.router, &self.xb, n, d, &mut alt.modal)?;
+                b.softcap(&mut alt.modal, n * k, 1.0)?; // tanh
+                b.matmul(&a.prediction, &alt.modal, n, k, &mut alt.coefs)?;
+                // The k streams, without allocating (k <= MAX_MIX).
+                let all: [&B::Buffer; attunellm_core::MAX_MIX] =
+                    std::array::from_fn(|i| &alt.streams[i.min(k - 1)]);
+                let sources = &all[..k];
+                for (j, pred) in alt.preds.iter_mut().enumerate() {
+                    let mix = RowMix {
+                        rows: n,
+                        width: d,
+                        stride: k * k,
+                        at: j * k,
+                        add: 0.0,
+                    };
+                    b.mix_rows(sources, &alt.coefs, mix, Some(&alt.streams[j]), pred)?;
+                }
+                b.rms_norm(&alt.preds[0], &layer.attn_norm, eps, n, &mut self.xb)?;
+                if let (Some(lr), Some(rank)) = (&layer.laurel, c.laurel_rank) {
+                    b.matmul(&lr.left, &self.xb, n, d, &mut alt.laurel_rank)?;
+                    b.matmul(&lr.right, &alt.laurel_rank, n, rank, &mut self.proj)?;
+                    b.rms_norm(&self.proj, &lr.norm, eps, n, &mut alt.laurel)?;
+                    b.add_in_place(&mut alt.laurel, &self.xb, n * d)?;
+                }
+            }
             // The token mixer; `xb` holds the normed input. Its output goes
             // to `proj`.
             match &layer.mixer {
                 DeviceMixer::Attention {
                     cache_layer,
+                    layout,
                     wqkv,
                     wo,
                     bqkv,
@@ -798,6 +1112,9 @@ impl<B: Backend> Llama<B> {
                     k_norm,
                     w_out_gate,
                 } => {
+                    let layout = *layout;
+                    let q_dim = layout.q_dim();
+                    let (rotary_dim, rope_pairs) = c.rotary_of(l);
                     // Q, K and V in one matmul; then rotary on Q and K and the
                     // cache write in one kernel.
                     b.matmul(wqkv, &self.xb, n, d, &mut self.qkv)?;
@@ -814,6 +1131,9 @@ impl<B: Backend> Llama<B> {
                         inv_freq: self.inv_freq.as_ref(),
                         rope_scale: c.yarn.as_ref().map_or(1.0, |y| y.attention_factor),
                         query_scale: c.query_scale,
+                        rope_pairs,
+                        v_norm: c.v_norm && layout.n_kv_heads > 0,
+                        rope_factor: c.rope_factor_of(l),
                     };
                     b.rope_write_kv(
                         &self.qkv,
@@ -828,11 +1148,9 @@ impl<B: Backend> Llama<B> {
                         kv_dtype,
                     )?;
                     let (k_cache, v_cache) = self.cache.layer(*cache_layer);
-                    // This layer's window (none unless it slides).
-                    let layer_attn = PagedAttention {
-                        rules: c.layer_rules(l),
-                        ..*attn
-                    };
+                    // This layer's heads and window, on the step's kernel if
+                    // it runs them.
+                    let layer_attn = fit_layer(c, attn, l, n, max_room)?;
                     b.paged_attention(
                         &self.q,
                         k_cache,
@@ -894,10 +1212,26 @@ impl<B: Backend> Llama<B> {
                 }
                 _ => &self.proj,
             };
-            // x += attention; xb = norm(x), in one kernel.
-            b.add_rms_norm(&mut self.x, out, &layer.mlp_norm, eps, n, &mut self.xb)?;
+            if let Some(alt) = &self.altup {
+                // Gemma 3n: x = (prediction + attention + LAuReL) / √2.
+                b.copy(&alt.preds[0], 0, &mut self.x, 0, n * d)?;
+                b.add_in_place(&mut self.x, out, n * d)?;
+                if layer.laurel.is_some() {
+                    b.add_in_place(&mut self.x, &alt.laurel, n * d)?;
+                    b.scale(&mut self.x, n * d, std::f32::consts::FRAC_1_SQRT_2)?;
+                }
+                b.rms_norm(&self.x, &layer.mlp_norm, eps, n, &mut self.xb)?;
+            } else {
+                // x += attention; xb = norm(x), in one kernel.
+                b.add_rms_norm(&mut self.x, out, &layer.mlp_norm, eps, n, &mut self.xb)?;
+            }
             // Feed-forward block: SwiGLU, or GeGLU (Gemma).
+            let ff = c.intermediate_of(l);
             b.matmul(&layer.w_gate_up, &self.xb, n, d, &mut self.gate_up)?;
+            if let Some(multiplier) = layer.sparsity {
+                // Gemma 3n: each row's gate cut at mean + multiplier · std.
+                b.gaussian_topk(&mut self.gate_up, n, ff, 2 * ff, multiplier)?;
+            }
             match c.mlp_activation {
                 MlpActivation::Silu => b.swiglu(&self.gate_up, ff, n, &mut self.ffn)?,
                 MlpActivation::GeluTanh => b.geglu(&self.gate_up, ff, n, &mut self.ffn)?,
@@ -910,13 +1244,107 @@ impl<B: Backend> Llama<B> {
                 }
                 _ => &self.proj,
             };
-            // x += feed-forward, normed for the next layer when there is one.
-            match layers.get(l + 1) {
-                Some(next) => {
-                    b.add_rms_norm(&mut self.x, out, &next.attn_norm, eps, n, &mut self.xb)?
+            // Gemma 3n: correct every stream from stream 0's result, and add
+            // the per-layer input to streams 1 to k - 1.
+            if let (Some(alt), Some(a)) = (&mut self.altup, &layer.altup) {
+                let k = alt.streams.len();
+                b.add_in_place(&mut self.x, out, n * d)?;
+                b.rms_norm(&self.x, &a.router_norm, eps, n, &mut self.xb)?;
+                b.matmul(&a.router, &self.xb, n, d, &mut alt.modal)?;
+                b.softcap(&mut alt.modal, n * k, 1.0)?;
+                b.matmul(&a.correction, &alt.modal, n, k, &mut alt.coefs)?;
+                // The innovation, x - prediction 0, in `laurel`'s place.
+                let diff = RowMix {
+                    rows: n,
+                    width: d,
+                    stride: 2,
+                    at: 0,
+                    add: 0.0,
+                };
+                b.mix_rows(
+                    &[&self.x, &alt.preds[0]],
+                    &alt.plus_minus,
+                    diff,
+                    None,
+                    &mut alt.laurel,
+                )?;
+                for (j, stream) in alt.streams.iter_mut().enumerate() {
+                    let mix = RowMix {
+                        rows: n,
+                        width: d,
+                        stride: k,
+                        at: j,
+                        add: 1.0,
+                    };
+                    b.mix_rows(&[&alt.laurel], &alt.coefs, mix, Some(&alt.preds[j]), stream)?;
                 }
-                None => b.add_in_place(&mut self.x, out, n * d)?,
+                if let (Some(p), Some(dim), Some(g), Some(post)) = (
+                    &layer.ple,
+                    c.per_layer_input,
+                    &mut self.ple_gate,
+                    &mut self.post,
+                ) {
+                    b.matmul(&p.gate, &alt.streams[0], n, d, g)?;
+                    b.gelu(g, n * dim, true)?;
+                    b.mul(g, &self.ple_in[l], n * dim)?;
+                    b.matmul(&p.proj, g, n, dim, &mut self.proj)?;
+                    b.rms_norm(&self.proj, &p.norm, eps, n, post)?;
+                    for stream in &mut alt.streams[1..] {
+                        b.add_in_place(stream, post, n * d)?;
+                    }
+                }
+                continue;
             }
+            // x += feed-forward, normed for the next layer when there is one.
+            if layer.ple.is_none() && layer.scalar.is_none() {
+                match layers.get(l + 1) {
+                    Some(next) => {
+                        b.add_rms_norm(&mut self.x, out, &next.attn_norm, eps, n, &mut self.xb)?
+                    }
+                    None => b.add_in_place(&mut self.x, out, n * d)?,
+                }
+                continue;
+            }
+            b.add_in_place(&mut self.x, out, n * d)?;
+            // Gemma 4: x += norm(proj(gelu(gate · x) · per-layer input)),
+            // then x *= the layer's scalar.
+            if let (Some(p), Some(dim), Some(g), Some(post)) = (
+                &layer.ple,
+                c.per_layer_input,
+                &mut self.ple_gate,
+                &mut self.post,
+            ) {
+                b.matmul(&p.gate, &self.x, n, d, g)?;
+                b.gelu(g, n * dim, true)?;
+                b.mul(g, &self.ple_in[l], n * dim)?;
+                b.matmul(&p.proj, g, n, dim, &mut self.proj)?;
+                b.rms_norm(&self.proj, &p.norm, eps, n, post)?;
+                b.add_in_place(&mut self.x, post, n * d)?;
+            }
+            if let Some(s) = layer.scalar {
+                b.scale(&mut self.x, n * d, s)?;
+            }
+            if let Some(next) = layers.get(l + 1) {
+                b.rms_norm(&self.x, &next.attn_norm, eps, n, &mut self.xb)?;
+            }
+        }
+        // Gemma 3n: streams 1 to k - 1 projected back at stream 0's
+        // magnitude, and the mean of all k in `x`.
+        if let Some(alt) = &mut self.altup {
+            let k = alt.streams.len();
+            b.copy(&alt.streams[0], 0, &mut self.x, 0, n * d)?;
+            for ((w, stream), back) in self
+                .weights
+                .altup_out
+                .iter()
+                .zip(&alt.streams[1..])
+                .zip(&mut alt.preds[1..])
+            {
+                b.matmul(w, stream, n, d, back)?;
+                b.match_magnitude(back, &alt.streams[0], n, d, MAGNITUDE_FLOOR)?;
+                b.add_in_place(&mut self.x, back, n * d)?;
+            }
+            b.scale(&mut self.x, n * d, 1.0 / k as f32)?;
         }
         Ok(())
     }
@@ -1118,16 +1546,200 @@ const FALLBACKS: [AttentionKernel; 4] = [
     AttentionKernel::Reference,
 ];
 
+/// The kernels a layer whose heads the step's kernel cannot run falls back
+/// to, in order (Gemma 4's full-attention layers, heads of 512). None takes
+/// tiles, which the step wrote for its own kernel.
+const LAYER_FALLBACKS: [AttentionKernel; 5] = [
+    AttentionKernel::BatchDecode,
+    AttentionKernel::FlashDecode,
+    AttentionKernel::SplitKv,
+    AttentionKernel::Grouped,
+    AttentionKernel::Reference,
+];
+
+/// The kernels whose scratch does not grow with a step's rows.
+const ROW_FREE: [AttentionKernel; 5] = [
+    AttentionKernel::Tiled,
+    AttentionKernel::BatchDecode,
+    AttentionKernel::FlashDecode,
+    AttentionKernel::TensorDecode,
+    AttentionKernel::TensorPrefill,
+];
+
+/// Layer `l`'s attention in a step of `rows` rows that runs `step`: its own
+/// heads and window, on the step's kernel if that runs them within `room`
+/// scratch values, else on the first of `LAYER_FALLBACKS` that does.
+fn fit_layer(
+    c: &LlamaConfig,
+    step: &PagedAttention,
+    l: usize,
+    rows: usize,
+    room: usize,
+) -> Result<PagedAttention, ModelError> {
+    let shape = |kernel| PagedAttention {
+        head_dim: c.head_dim_of(l),
+        rules: c.layer_rules(l),
+        kernel,
+        ..*step
+    };
+    std::iter::once(step.kernel)
+        .chain(LAYER_FALLBACKS)
+        .map(shape)
+        .find(|p| p.supported() && p.scratch(rows).is_some_and(|need| need <= room))
+        .ok_or_else(|| {
+            ModelError::Batch(format!(
+                "no attention kernel runs layer {l} in a step of {rows} rows within {room} scratch values"
+            ))
+        })
+}
+
+/// Whether some attention layer has only kernels whose scratch grows with
+/// the rows, so that steps must stay within `SCRATCH_ROWS` rows.
+fn row_limited(c: &LlamaConfig, page_size: usize, max_pages: usize, kv_dtype: Dtype) -> bool {
+    (0..c.n_layers)
+        .filter(|&l| c.layer_kinds.get(l) == Some(&LayerKind::Attention))
+        .any(|l| {
+            !ROW_FREE.into_iter().any(|kernel| {
+                PagedAttention {
+                    n_heads: c.n_heads,
+                    n_kv_heads: c.n_kv_heads,
+                    head_dim: c.head_dim_of(l),
+                    page_size,
+                    max_pages,
+                    kernel,
+                    kv_dtype,
+                    rules: c.layer_rules(l),
+                }
+                .supported()
+            })
+        })
+}
+
+/// Gemma 4's per-layer inputs on the device: each layer's rows of the
+/// projection (times hidden^-1/2), the norm (times 2^-1/2) and the token
+/// tables (times √dim · 2^-1/2), the tables kept on the host when they and
+/// a margin do not fit in what is free.
+fn upload_ple<B: Backend>(
+    b: &B,
+    p: &PleWeights,
+    c: &LlamaConfig,
+    dim: usize,
+    wd: Dtype,
+) -> Result<DevicePle<B::Buffer>, ModelError> {
+    let d = c.hidden_size;
+    let proj_scale = 1.0 / (d as f32).sqrt();
+    let projections = p
+        .projection
+        .chunks_exact(dim * d)
+        .map(|rows| {
+            let scaled: Vec<f32> = rows.iter().map(|v| v * proj_scale).collect();
+            b.upload_as(&scaled, wd)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let norm: Vec<f32> = p.norm.iter().map(|v| v * half).collect();
+    let table_scale = (dim as f32).sqrt() * half;
+    // Looked up a row at a time: f32, or f16 with f16 or int8 weights.
+    let td = table_dtype(wd);
+    let bytes = p.tables.values() * td.bytes();
+    let fits = match std::env::var(PLE_ON_HOST).as_deref() {
+        Ok("1") => false,
+        Ok("0") => true,
+        _ => b
+            .free_memory()
+            .is_none_or(|free| bytes + PLE_MARGIN <= free),
+    };
+    let tables = if fits {
+        PleStore::Device(
+            p.tables
+                .layers
+                .iter()
+                .map(|t| b.upload_as(&t.to_f32(table_scale), td))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    } else {
+        PleStore::Host(Arc::clone(&p.tables))
+    };
+    Ok(DevicePle {
+        projections,
+        norm: b.upload(&norm)?,
+        tables,
+    })
+}
+
+/// Gemma 3n's floor on a stream's mean square when its magnitude is matched
+/// (transformers' `clamp(min=1e-5)`).
+const MAGNITUDE_FLOOR: f32 = 1e-5;
+
+/// The standard normal distribution's quantile at `p` (0 < p < 1): Peter
+/// Acklam's rational approximation, relative error below 1.2e-9 (Gemma 3n's
+/// activation sparsity of 0.95 cuts at 1.6448536).
+fn normal_quantile(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969683028665376e1,
+        2.209460984245205e2,
+        -2.759285104469687e2,
+        1.38357751867269e2,
+        -3.066479806614716e1,
+        2.506628277459239,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e1,
+        1.615858368580409e2,
+        -1.556989798598866e2,
+        6.680131188771972e1,
+        -1.328068155288572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-3,
+        -3.223964580411365e-1,
+        -2.400758277161838,
+        -2.549732539343734,
+        4.374664141464968,
+        2.938163982698783,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-3,
+        3.224671290700398e-1,
+        2.445134137142996,
+        3.754408661907416,
+    ];
+    let tail = |q: f64| {
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    };
+    if p < 0.02425 {
+        tail((-2.0 * p.ln()).sqrt())
+    } else if p > 1.0 - 0.02425 {
+        -tail((-2.0 * (1.0 - p).ln()).sqrt())
+    } else {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    }
+}
+
+/// What Gemma 4's per-layer token tables leave free on the device for the
+/// KV cache and scratch when they go there.
+const PLE_MARGIN: usize = 3 << 30;
+
+/// Set to 1 to keep Gemma 4's per-layer token tables on the host whatever
+/// fits, or 0 to put them on the device; otherwise they go where they fit.
+pub const PLE_ON_HOST: &str = "ATTUNELLM_PLE_ON_HOST";
+
 /// Scratch values for steps of up to `rows` rows: every kernel's need, with
 /// the row-hungry ones counted for at most `SCRATCH_ROWS` rows.
 fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: usize) -> usize {
+    let head_dims = [c.head_dim, c.max_head_dim()];
     AttentionKernel::ALL
         .into_iter()
-        .filter_map(|kernel| {
+        .flat_map(|kernel| head_dims.map(|d| (kernel, d)))
+        .filter_map(|(kernel, head_dim)| {
             let p = PagedAttention {
                 n_heads: c.n_heads,
                 n_kv_heads: c.n_kv_heads,
-                head_dim: c.head_dim,
+                head_dim,
                 page_size,
                 max_pages,
                 kernel,
@@ -1301,6 +1913,14 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_quantiles() {
+        // scipy.stats.norm.ppf: 0.95, 0.5, 0.01.
+        assert!((normal_quantile(0.95) - 1.644_853_626_951_472).abs() < 1e-8);
+        assert!(normal_quantile(0.5).abs() < 1e-12);
+        assert!((normal_quantile(0.01) + 2.326_347_874_040_841).abs() < 1e-8);
+    }
 
     #[test]
     fn the_cache_takes_what_is_asked_or_what_fits() {

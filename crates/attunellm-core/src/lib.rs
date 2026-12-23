@@ -26,8 +26,8 @@ pub mod weights;
 pub use attunellm_quant::NumberFormat;
 pub use backend::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
-    DeviceIndices, HostIndices, PagedAttention, QkvLayout, QkvPrep, RelPosAttention, SPAN,
-    ScoreRules, attention_tiles,
+    DeviceIndices, HostIndices, MAX_MIX, PagedAttention, QkvLayout, QkvPrep, RelPosAttention,
+    RowMix, SPAN, ScoreRules, attention_tiles, check_mix_rows,
 };
 pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};

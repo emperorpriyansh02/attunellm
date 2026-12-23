@@ -29,7 +29,7 @@ pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeight
 pub use error::ModelError;
 pub use fastconformer::{FastConformer, FastConformerConfig, FastConformerWeights, ctc_greedy};
 pub use hima::{HIMA_LANGUAGES, HimaConfig, HimaWeights};
-pub use llama::{Injection, Llama, SCRATCH_ROWS};
+pub use llama::{Injection, Llama, PLE_ON_HOST, SCRATCH_ROWS};
 pub use matrix::{CheckpointQuant, Matrix, load_matrix, table_dtype, upload_matrix};
 pub use qwen3_asr::{
     AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,

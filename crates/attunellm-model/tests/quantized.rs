@@ -1,6 +1,6 @@
 //! Quantized weights in every model family, on the CPU: the same loader and
 //! upload path (`load_matrix`, `upload_matrix`, `Backend::upload_quant`)
-//! serves decoders (Llama, Qwen2, Qwen3, Qwen3.5, Gemma 3), encoders (BERT,
+//! serves decoders (Llama, Qwen2, Qwen3, Qwen3.5, Gemma 1 to 4 and 3n), encoders (BERT,
 //! XLM-R, NomicBERT) and speech (Whisper). Each family's tiny fixture runs
 //! in f32 and with int8 weights; the two must stay close.
 
@@ -34,7 +34,9 @@ fn relative(got: &[f32], want: &[f32]) -> f32 {
         / scale
 }
 
-const DECODERS: [&str; 7] = [
+/// Gemma 1, 2, 3 (with a window and with linear scaling), 4 and 3n too:
+/// their per-layer inputs, AltUp and shared keys and values read lazily.
+const DECODERS: [&str; 13] = [
     "llama",
     "qwen2",
     "qwen3",
@@ -42,6 +44,12 @@ const DECODERS: [&str; 7] = [
     "gemma3",
     "mistral",
     "ministral3",
+    "gemma",
+    "gemma2",
+    "gemma3_long",
+    "gemma3_scaled",
+    "gemma4",
+    "gemma3n",
 ];
 
 fn decoder(name: &str, precision: Precision, lazy: bool) -> Llama<CpuBackend> {
@@ -84,12 +92,21 @@ fn every_decoder_runs_with_int8_weights_close_to_f32() {
             worst = worst.max(relative(got, &want));
             same += usize::from(argmax(got) == argmax(&want));
         }
-        assert!(same >= 6, "{name}: the same top token at {same} of 8");
         println!(
-            "{name}: int8 logits within {:.1}% of f32's largest",
+            "{name}: int8 logits within {:.1}% of f32's largest, the same top token at {same} of 8",
             worst * 100.0
         );
-        assert!(worst < 0.15, "{name}: {worst}");
+        // Gemma 4's and 3n's random fixtures are the most sensitive: their
+        // per-layer inputs multiply a gate by the input and 3n mixes four
+        // streams, so f16 already moves their logits 0.6-1.1% (Gemma 3's
+        // 0.1%); int8 stays about 40 times f16's, as for Qwen3.5.
+        let sensitive = matches!(name, "gemma4" | "gemma3n");
+        let (min_same, max_worst) = if sensitive { (4, 0.6) } else { (6, 0.15) };
+        assert!(
+            same >= min_same,
+            "{name}: the same top token at {same} of 8"
+        );
+        assert!(worst < max_worst, "{name}: {worst}");
     }
 }
 

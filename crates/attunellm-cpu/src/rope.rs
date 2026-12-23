@@ -27,30 +27,59 @@ pub fn rope_partial(
         rotary.is_multiple_of(2) && rotary <= head_dim,
         "rope: rotary must be even and fit the head"
     );
-    let freqs: Vec<f32> = (0..rotary / 2)
-        .map(|i| 1.0 / theta.powf((2 * i) as f32 / rotary as f32))
-        .collect();
-    rope_table(x, n_heads, head_dim, pos, &freqs, 1.0);
+    rope_pairs(x, n_heads, head_dim, rotary, rotary / 2, pos, theta, 1.0);
 }
 
-/// `rope_partial` with its inverse frequencies given (`rotary / 2` of them:
-/// YaRN's), the rotated values then multiplied by `scale` (YaRN's attention
-/// factor, which transformers puts on cos and sin).
+/// `rope_partial` turning only the first `pairs` of its `rotary / 2` pairs
+/// (Gemma 4's proportional rotary: a quarter of a whole head's pairs, at
+/// frequencies over the whole head); the others are left alone. Every
+/// frequency is divided by `factor` (linear scaling; 1 for none).
+#[allow(clippy::too_many_arguments)]
+pub fn rope_pairs(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rotary: usize,
+    pairs: usize,
+    pos: usize,
+    theta: f32,
+    factor: f32,
+) {
+    let freqs = frequencies(rotary, pairs, theta, factor);
+    rope_table(x, n_heads, head_dim, rotary, pos, &freqs, 1.0);
+}
+
+/// The inverse frequencies of the first `pairs` pairs of `rotary` values:
+/// `theta^(-2i / rotary) / factor`.
+pub fn frequencies(rotary: usize, pairs: usize, theta: f32, factor: f32) -> Vec<f32> {
+    (0..pairs)
+        .map(|i| 1.0 / theta.powf((2 * i) as f32 / rotary as f32) / factor)
+        .collect()
+}
+
+/// Turns the first `inv_freq.len()` pairs of each head's first `rotary`
+/// values, value `i` with value `i + rotary / 2`, at the frequencies given
+/// (YaRN's, say), the turned values then multiplied by `scale` (YaRN's
+/// attention factor, which transformers puts on cos and sin).
 pub fn rope_table(
     x: &mut [f32],
     n_heads: usize,
     head_dim: usize,
+    rotary: usize,
     pos: usize,
     inv_freq: &[f32],
     scale: f32,
 ) {
-    let half = inv_freq.len();
     assert_eq!(
         x.len(),
         n_heads * head_dim,
         "rope: x is not n_heads * head_dim"
     );
-    assert!(2 * half <= head_dim, "rope: rotary must fit the head");
+    let half = rotary / 2;
+    assert!(
+        rotary.is_multiple_of(2) && rotary <= head_dim && inv_freq.len() <= half,
+        "rope: rotary must be even and fit the head"
+    );
     for head in x.chunks_exact_mut(head_dim) {
         for (i, &f) in inv_freq.iter().enumerate() {
             let (sin, cos) = (pos as f32 * f).sin_cos();
@@ -95,9 +124,9 @@ mod tests {
         let freqs: Vec<f32> = (0..4)
             .map(|i| 1.0 / 500f32.powf(2.0 * i as f32 / 8.0))
             .collect();
-        rope_table(&mut b, 1, 8, 5, &freqs, 1.0);
+        rope_table(&mut b, 1, 8, 8, 5, &freqs, 1.0);
         assert_eq!(a, b);
-        rope_table(&mut b, 1, 8, 0, &freqs, 2.0);
+        rope_table(&mut b, 1, 8, 8, 0, &freqs, 2.0);
         assert_eq!(b, a.map(|v| v * 2.0));
     }
 

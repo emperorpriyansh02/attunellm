@@ -1041,20 +1041,29 @@ fn swiglu_matches_the_cpu() {
 fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
     // Qwen2 shapes (bias, head of 64) and Qwen3 shapes (QK-norm, heads of 128
-    // and of 64), each with and without the norm where the head allows; and
-    // Qwen3.5's, rotary over a quarter of the head (0: the whole head).
-    // Then Ministral 3's: YaRN's table of frequencies, its scale on cos and
-    // sin, and Llama 4's query scale (an original length of 16, so that the
-    // positions 31 and 1000 are scaled), without and with QK-norm.
-    for (heads, kv_heads, head_dim, bias, norm, rotary, yarn) in [
-        (14, 2, 64, true, false, 0, false),
-        (16, 8, 128, false, true, 0, false),
-        (4, 2, 64, true, true, 0, false),
-        (3, 1, 32, false, true, 0, false),
-        (8, 2, 256, false, true, 64, false),
-        (4, 2, 32, false, true, 8, false),
-        (32, 8, 128, false, false, 0, true),
-        (4, 2, 64, false, true, 0, true),
+    // and of 64), each with and without the norm where the head allows;
+    // Qwen3.5's, rotary over a quarter of the head (0: the whole head);
+    // Ministral 3's: YaRN's table of frequencies, its scale on cos and sin,
+    // and Llama 4's query scale (an original length of 16, so that the
+    // positions 31 and 1000 are scaled), without and with QK-norm; and
+    // Gemma 4's: heads of 256 and 512 with the value norm, the global ones
+    // turning 64 of their 256 pairs, and a layer of queries alone (it reads
+    // another layer's keys and values); linear RoPE scaling (Gemma 3 4B's
+    // global layers: 8) with and without the norm.
+    for (heads, kv_heads, head_dim, bias, norm, rotary, yarn, pairs, v_norm, factor) in [
+        (14, 2, 64, true, false, 0, false, 0, false, 0.0),
+        (16, 8, 128, false, true, 0, false, 0, false, 0.0),
+        (4, 2, 64, true, true, 0, false, 0, false, 0.0),
+        (3, 1, 32, false, true, 0, false, 0, false, 0.0),
+        (8, 2, 256, false, true, 64, false, 0, false, 0.0),
+        (4, 2, 32, false, true, 8, false, 0, false, 0.0),
+        (32, 8, 128, false, false, 0, true, 0, false, 0.0),
+        (4, 2, 64, false, true, 0, true, 0, false, 0.0),
+        (8, 1, 256, false, true, 0, false, 0, true, 0.0),
+        (8, 2, 512, false, true, 0, false, 64, true, 0.0),
+        (8, 0, 512, false, true, 0, false, 64, true, 0.0),
+        (8, 4, 256, false, true, 0, false, 0, false, 8.0),
+        (14, 2, 64, true, false, 0, false, 0, false, 8.0),
     ] {
         let l = QkvLayout {
             n_heads: heads,
@@ -1068,7 +1077,7 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
         let (positions, slots) = ([0u32, 9, 1000, 31], [5u32, 0, 2, 7]);
         let (gp, cp) = indices(&g, &positions, 4096);
         let (gs, cs) = indices(&g, &slots, 8);
-        let cache = 8 * l.kv_dim();
+        let cache = (8 * l.kv_dim()).max(1);
         let (gb, gqn, gkn) = (up(&g, &b), up(&g, &qn), up(&g, &kn));
         let freqs: Vec<f32> = (0..head_dim / 2)
             .map(|i| 1.0 / (1.0 + i as f32 * 37.0))
@@ -1082,22 +1091,28 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
         let gprep = QkvPrep {
             bias: bias.then_some(&gb),
             q_norm: norm.then_some(&gqn),
-            k_norm: norm.then_some(&gkn),
+            k_norm: (norm && kv_heads > 0).then_some(&gkn),
             norm_eps: 1e-6,
             rotary_dim: rotary,
             inv_freq: yarn.then_some(&gfreqs),
             rope_scale: scale,
             query_scale,
+            rope_pairs: pairs,
+            v_norm,
+            rope_factor: factor,
         };
         let cprep = QkvPrep {
             bias: bias.then_some(&b),
             q_norm: norm.then_some(&qn),
-            k_norm: norm.then_some(&kn),
+            k_norm: (norm && kv_heads > 0).then_some(&kn),
             norm_eps: 1e-6,
             rotary_dim: rotary,
             inv_freq: yarn.then_some(&freqs),
             rope_scale: scale,
             query_scale,
+            rope_pairs: pairs,
+            v_norm,
+            rope_factor: factor,
         };
         let mut gq = g.alloc(rows * l.q_dim()).unwrap();
         let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
@@ -1130,7 +1145,8 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
         )
         .unwrap();
         let what = format!(
-            "{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}, rotary {rotary}, yarn {yarn}"
+            "{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}, rotary {rotary}, \
+             yarn {yarn}, pairs {pairs}, value norm {v_norm}, factor {factor}"
         );
         assert_close(
             &format!("{what}: q"),
@@ -1269,7 +1285,7 @@ fn the_score_rules_match_the_cpu() {
         let (gt, ct) = indices(&g, &table, pages as u32);
         let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
         let none = c.alloc_indices(0).unwrap();
-        for dtype in Dtype::ALL {
+        for dtype in [Dtype::F32, Dtype::F16] {
             let stored = |x: &[f32]| -> Vec<f32> {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
@@ -1341,13 +1357,77 @@ fn the_score_rules_match_the_cpu() {
             }
         }
     }
-    // Soft-capping logits.
-    let x = data(1000, 74);
+    // Soft-capping logits; Gemma 4's products, scalars and half tables.
+    let (x, y) = (data(1000, 74), data(1000, 75));
     let mut want = x.clone();
     c.softcap(&mut want, 1000, 0.5).unwrap();
     let mut gx = up(&g, &x);
     g.softcap(&mut gx, 1000, 0.5).unwrap();
     assert_close("softcap", &down(&g, &gx, 1000), &want, TOL);
+    let mut want = x.clone();
+    c.mul(&mut want, &y, 999).unwrap();
+    c.scale(&mut want, 998, 0.37).unwrap();
+    let mut gx = up(&g, &x);
+    g.mul(&mut gx, &up(&g, &y), 999).unwrap();
+    g.scale(&mut gx, 998, 0.37).unwrap();
+    assert_close("mul, scale", &down(&g, &gx, 1000), &want, TOL);
+    let table: Vec<f32> = data(40 * 25, 76).iter().map(|&v| round_to_f16(v)).collect();
+    let ids = [3u32, 39, 0, 3];
+    let (gi, ci) = indices(&g, &ids, 40);
+    let mut want = vec![0.0; 4 * 25];
+    c.gather_rows(&table, 25, &ci, &mut want).unwrap();
+    let mut got = g.alloc(4 * 25).unwrap();
+    g.gather_rows(&g.upload_as(&table, Dtype::F16).unwrap(), 25, &gi, &mut got)
+        .unwrap();
+    assert_close("gather from halves", &down(&g, &got, 100), &want, 0.0);
+    // Gemma 3n: AltUp's mixing (4 sources, with and without a base),
+    // magnitude matching and activation sparsity.
+    let (rows, width) = (37, 300);
+    let srcs: Vec<Vec<f32>> = (0..4).map(|i| data(rows * width, 80 + i)).collect();
+    let coefs = data(rows * 16, 84);
+    let base = data(rows * width, 85);
+    let (gs, gc, gb): (Vec<CudaBuffer>, _, _) = (
+        srcs.iter().map(|s| up(&g, s)).collect(),
+        up(&g, &coefs),
+        up(&g, &base),
+    );
+    for (count, at, add, with_base) in [(4, 4, 0.0, true), (1, 2, 1.0, false), (2, 14, 0.5, true)] {
+        let mix = attunellm_core::RowMix {
+            rows,
+            width,
+            stride: 16,
+            at,
+            add,
+        };
+        let csrc: Vec<&Vec<f32>> = srcs.iter().take(count).collect();
+        let gsrc: Vec<&CudaBuffer> = gs.iter().take(count).collect();
+        let mut want = vec![0.0; rows * width];
+        c.mix_rows(&csrc, &coefs, mix, with_base.then_some(&base), &mut want)
+            .unwrap();
+        let mut got = g.alloc(rows * width).unwrap();
+        g.mix_rows(&gsrc, &gc, mix, with_base.then_some(&gb), &mut got)
+            .unwrap();
+        assert_close(
+            &format!("mix_rows {count} at {at}"),
+            &down(&g, &got, rows * width),
+            &want,
+            TOL,
+        );
+    }
+    let mut want = srcs[0].clone();
+    c.match_magnitude(&mut want, &srcs[1], rows, width, 1e-5)
+        .unwrap();
+    let mut got = up(&g, &srcs[0]);
+    g.match_magnitude(&mut got, &gs[1], rows, width, 1e-5)
+        .unwrap();
+    assert_close("match_magnitude", &down(&g, &got, rows * width), &want, TOL);
+    let mut want = srcs[2].clone();
+    c.gaussian_topk(&mut want, rows, 250, width, 1.6448536)
+        .unwrap();
+    let mut got = up(&g, &srcs[2]);
+    g.gaussian_topk(&mut got, rows, 250, width, 1.6448536)
+        .unwrap();
+    assert_close("gaussian_topk", &down(&g, &got, rows * width), &want, TOL);
 }
 
 /// Encoder windows (an audio encoder's, an embedding model's): every row of

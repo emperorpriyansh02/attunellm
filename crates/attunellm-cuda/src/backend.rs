@@ -17,8 +17,8 @@ use attunellm_core::backend::{
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix,
-    RelPosAttention, SPAN, f32_to_f16,
+    DeviceIndices, Dtype, MAX_MIX, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode,
+    QuantMatrix, RelPosAttention, RowMix, SPAN, check_mix_rows, f32_to_f16,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
@@ -645,6 +645,9 @@ impl Backend for CudaBackend {
             inv_freq: lens.3.as_ref(),
             rope_scale: prep.rope_scale,
             query_scale: prep.query_scale,
+            rope_pairs: prep.rope_pairs,
+            v_norm: prep.v_norm,
+            rope_factor: prep.rope_factor,
         };
         let rows = slots.count();
         check_rope_write_kv(
@@ -664,15 +667,21 @@ impl Backend for CudaBackend {
             int(op, layout.n_kv_heads)?,
             int(op, layout.head_dim)?,
         );
-        if prep.q_norm.is_some()
-            && !(layout.head_dim.is_multiple_of(32) && (32..=256).contains(&layout.head_dim))
-        {
+        let norm_head = |d: usize| d.is_multiple_of(32) && ((32..=256).contains(&d) || d == 512);
+        if prep.q_norm.is_some() && !norm_head(layout.head_dim) {
             return Err(BackendError::Shape {
                 op,
                 detail: format!(
-                    "QK-norm needs a head of 32 to 256 values in steps of 32, not {}",
+                    "QK-norm needs a head of 32 to 256 values in steps of 32, or 512, not {}",
                     layout.head_dim
                 ),
+            });
+        }
+        let rotary_all = prep.pairs(layout.head_dim) == prep.rotary(layout.head_dim) / 2;
+        if prep.q_norm.is_none() && (prep.v_norm || !rotary_all) {
+            return Err(BackendError::Shape {
+                op,
+                detail: "a value norm or proportional rotary needs QK-norm".to_string(),
             });
         }
         let ptr = |b: Option<&CudaBuffer>| b.map_or(std::ptr::null(), |b| b.as_ptr());
@@ -682,6 +691,7 @@ impl Backend for CudaBackend {
         let (q_beta, q_original) = prep.query_scale.unwrap_or((0.0, 1.0));
         let r = int(op, rows)?;
         let rotary = int(op, prep.rotary(layout.head_dim))?;
+        let pairs = int(op, prep.pairs(layout.head_dim))?;
         let bytes = rows
             * (layout.width() * 4 + layout.q_dim() * 4 + 2 * layout.kv_dim() * cache_dtype.bytes());
         // SAFETY: `qkv` holds `rows` rows of the layout and `q` rows of
@@ -703,7 +713,10 @@ impl Backend for CudaBackend {
                     prep.rope_scale,
                     q_beta,
                     q_original,
+                    prep.factor(),
                     rotary,
+                    pairs,
+                    i32::from(prep.v_norm),
                     slots.as_ptr(),
                     r,
                     q.as_mut_ptr(),
@@ -916,6 +929,126 @@ impl Backend for CudaBackend {
         // SAFETY: `x` holds at least `n` floats (checked above).
         self.timed(op, [n, 0, 0], n * 8, || {
             check(unsafe { ffi::atl_gelu(x.as_mut_ptr(), n32, i32::from(tanh)) })
+        })
+    }
+
+    fn mix_rows(
+        &self,
+        srcs: &[&CudaBuffer],
+        coefs: &CudaBuffer,
+        mix: RowMix,
+        base: Option<&CudaBuffer>,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "mix_rows";
+        if srcs.len() > MAX_MIX {
+            return check_mix_rows(&[0; MAX_MIX + 1], 0, mix, None, 0);
+        }
+        // No allocation: at most MAX_MIX sources.
+        let mut lens = [0; MAX_MIX];
+        let mut ptrs = [std::ptr::null(); MAX_MIX];
+        for ((l, p), s) in lens.iter_mut().zip(&mut ptrs).zip(srcs) {
+            f32s(op, &[s])?;
+            *l = s.len();
+            *p = s.as_ptr();
+        }
+        check_mix_rows(
+            &lens[..srcs.len()],
+            coefs.len(),
+            mix,
+            base.map(|b| b.len()),
+            out.len(),
+        )?;
+        f32s(op, &[coefs, out])?;
+        if let Some(b) = base {
+            f32s(op, &[b])?;
+        }
+        let (rows, width) = (int(op, mix.rows)?, int(op, mix.width)?);
+        int(op, mix.rows * mix.width)?;
+        let (stride, at) = (int(op, mix.stride)?, int(op, mix.at)?);
+        let base = base.map_or(std::ptr::null(), |b| b.as_ptr());
+        let bytes = mix.rows * mix.width * 4 * (srcs.len() + 2);
+        // SAFETY: every source, the base and `out` hold `rows` rows of `width`
+        // floats and `coefs` `rows` rows of `stride` (checked above).
+        self.timed(op, [mix.rows, mix.width, srcs.len()], bytes, || {
+            check(unsafe {
+                ffi::atl_mix_rows(
+                    ptrs.as_ptr(),
+                    srcs.len() as i32,
+                    coefs.as_ptr(),
+                    stride,
+                    at,
+                    mix.add,
+                    base,
+                    rows,
+                    width,
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn match_magnitude(
+        &self,
+        x: &mut CudaBuffer,
+        target: &CudaBuffer,
+        rows: usize,
+        width: usize,
+        floor: f32,
+    ) -> Result<(), BackendError> {
+        let op = "match_magnitude";
+        check_rows(op, rows, width, &[x.len(), target.len()])?;
+        f32s(op, &[x, target])?;
+        let (r, w) = (int(op, rows)?, int(op, width)?);
+        // SAFETY: both hold `rows` rows of `width` floats (checked above).
+        self.timed(op, [rows, width, 0], rows * width * 12, || {
+            check(unsafe { ffi::atl_match_magnitude(x.as_mut_ptr(), target.as_ptr(), r, w, floor) })
+        })
+    }
+
+    fn gaussian_topk(
+        &self,
+        x: &mut CudaBuffer,
+        rows: usize,
+        cols: usize,
+        stride: usize,
+        multiplier: f32,
+    ) -> Result<(), BackendError> {
+        let op = "gaussian_topk";
+        if cols > stride || cols == 0 {
+            return Err(BackendError::Shape {
+                op,
+                detail: format!("{cols} values in rows of {stride}"),
+            });
+        }
+        check_rows(op, rows, stride, &[x.len()])?;
+        f32s(op, &[x])?;
+        let (r, c, s) = (int(op, rows)?, int(op, cols)?, int(op, stride)?);
+        // SAFETY: `x` holds `rows` rows of `stride` floats (checked above).
+        self.timed(op, [rows, cols, 0], rows * cols * 12, || {
+            check(unsafe { ffi::atl_gaussian_topk(x.as_mut_ptr(), r, c, s, multiplier) })
+        })
+    }
+
+    fn mul(&self, x: &mut CudaBuffer, y: &CudaBuffer, n: usize) -> Result<(), BackendError> {
+        let op = "mul";
+        check_rows(op, 1, n, &[x.len(), y.len()])?;
+        f32s(op, &[x, y])?;
+        let n32 = int(op, n)?;
+        // SAFETY: `x` and `y` hold at least `n` floats (checked above).
+        self.timed(op, [n, 0, 0], n * 12, || {
+            check(unsafe { ffi::atl_mul(x.as_mut_ptr(), y.as_ptr(), n32) })
+        })
+    }
+
+    fn scale(&self, x: &mut CudaBuffer, n: usize, factor: f32) -> Result<(), BackendError> {
+        let op = "scale";
+        check_rows(op, 1, n, &[x.len()])?;
+        f32s(op, &[x])?;
+        let n32 = int(op, n)?;
+        // SAFETY: `x` holds at least `n` floats (checked above).
+        self.timed(op, [n, 0, 0], n * 8, || {
+            check(unsafe { ffi::atl_scale(x.as_mut_ptr(), n32, factor) })
         })
     }
 

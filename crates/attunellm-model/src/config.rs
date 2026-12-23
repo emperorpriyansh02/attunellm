@@ -16,6 +16,8 @@
 //! | `gemma` | Gemma 1 (2B, 7B) | embeddings scaled by √hidden; GELU (tanh) gates the feed-forward; every RMSNorm scales by `1 + w`; head of 256 (2B: one KV head) |
 //! | `gemma2` | Gemma 2 (2B, 9B) | Gemma 1's, plus a norm after attention and after the feed-forward as well as before each; every other layer attends within a sliding window; attention scores and the final logits soft-capped (`cap · tanh(x / cap)`); queries scaled by `query_pre_attn_scalar^-1/2` |
 //! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer; 4B's language model) | Gemma 2's norms, plus QK-norm; five of every six layers slide, with their own RoPE theta; no soft-capping |
+//! | `gemma3n_text` | Gemma 3n E2B and E4B (their language model) | Gemma 4's plain norms, value norm, unscaled q·k, KV sharing and per-layer inputs (from a table that may have fewer rows than the vocabulary: other ids read row 0), plus AltUp (four streams of the hidden state, predicted and corrected around each layer, the per-layer inputs added to streams 1-3), LAuReL (a low-rank residual beside attention), activation sparsity in the first layers' feed-forwards, and feed-forward widths per layer; heads of one size, plain rotary |
+//! | `gemma4_text` | Gemma 4 E2B and E4B (their language model) | Gemma 3's layout with plain RMSNorm weights (`x̂ · w`); the full-attention layers have heads of their own size (512) and proportional rotary (a quarter of the pairs turn, at frequencies over the whole head); an RMSNorm without weights on each value head; `q · k` unscaled; the last layers reuse the keys and values of the last earlier layer of their type, with feed-forwards twice as wide (E2B); per-layer inputs (a token table and a projection of the embeddings, added to each layer's output through a gate); each layer's output multiplied by a scalar; final soft-capping |
 //!
 //! Sliding windows, soft-capped scores and a query scale of a model's own
 //! are `ScoreRules` of the attention kernels (only some kernels have them;
@@ -49,6 +51,19 @@ pub enum Architecture {
     Gemma3,
     Mistral,
     Ministral3,
+    Gemma3n,
+    Gemma4,
+}
+
+/// Gemma 3n's AltUp: `inputs` streams of the hidden state; stream 0 goes
+/// through each layer, the others follow it through learned predictions
+/// and corrections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltUp {
+    pub inputs: usize,
+    /// Whether the corrected stream 0 is scaled per channel
+    /// (`correct_output_scale`) before it feeds the per-layer input.
+    pub correct_scale: bool,
 }
 
 impl Architecture {
@@ -63,6 +78,8 @@ impl Architecture {
             Architecture::Gemma3 => "gemma3",
             Architecture::Mistral => "mistral",
             Architecture::Ministral3 => "ministral3",
+            Architecture::Gemma3n => "gemma3n",
+            Architecture::Gemma4 => "gemma4",
         }
     }
 }
@@ -202,8 +219,48 @@ pub struct LlamaConfig {
     /// The final logits soft-capped the same way (Gemma 2).
     pub final_softcap: Option<f32>,
     /// The scale of `q · k` when it is not `head_dim^-1/2`
-    /// (`query_pre_attn_scalar^-1/2`).
+    /// (`query_pre_attn_scalar^-1/2`; Gemma 4: 1).
     pub attn_scale: Option<f32>,
+    /// The heads of the full-attention layers when their size differs
+    /// (Gemma 4: 512).
+    pub global_head_dim: Option<usize>,
+    /// Gemma 4's proportional rotary on the full-attention layers: how many
+    /// of a head's pairs turn (a quarter), at frequencies over the whole head.
+    pub global_rope_pairs: Option<usize>,
+    /// An RMSNorm without weights over each value head (Gemma 4).
+    pub v_norm: bool,
+    /// Linear RoPE scaling (every frequency divided by this) in the
+    /// full-attention layers: Gemma 3 4B's 8; every layer of a model
+    /// without sliding ones.
+    pub global_rope_factor: Option<f32>,
+    /// Per layer, the layer whose keys and values it reads instead of
+    /// computing its own (Gemma 4's KV sharing), `n_layers` of them.
+    pub kv_shared_from: Vec<Option<usize>>,
+    /// Per layer, the feed-forward's width (`intermediate_size`, but twice
+    /// that in Gemma 4 E2B's layers that share keys and values).
+    pub layer_intermediate: Vec<usize>,
+    /// Gemma 4's per-layer inputs: their width in each layer.
+    pub per_layer_input: Option<usize>,
+    /// Each layer's output multiplied by a scalar of its own (Gemma 4).
+    pub layer_scalars: bool,
+    /// Gemma 3n's AltUp streams.
+    pub altup: Option<AltUp>,
+    /// Gemma 3n's LAuReL: the rank of its low-rank residual.
+    pub laurel_rank: Option<usize>,
+    /// Per layer, Gemma 3n's activation sparsity: the share of each row's
+    /// gate values cut (0: none), `n_layers` of them.
+    pub activation_sparsity: Vec<f32>,
+    /// Rows of the per-layer token table when fewer than the vocabulary
+    /// (Gemma 3n: ids past it read row 0).
+    pub ple_vocab: Option<usize>,
+}
+
+/// `intermediate_size`: one width, or one per layer (Gemma 3n).
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+enum Widths {
+    One(usize),
+    PerLayer(Vec<usize>),
 }
 
 /// The JSON file as written, before checks. Unknown keys are ignored.
@@ -212,7 +269,7 @@ struct RawConfig {
     model_type: String,
     vocab_size: usize,
     hidden_size: usize,
-    intermediate_size: usize,
+    intermediate_size: Widths,
     num_hidden_layers: usize,
     num_attention_heads: usize,
     num_key_value_heads: Option<usize>,
@@ -221,8 +278,7 @@ struct RawConfig {
     max_position_embeddings: usize,
     hidden_act: Option<String>,
     hidden_activation: Option<String>,
-    #[serde(default)]
-    tie_word_embeddings: bool,
+    tie_word_embeddings: Option<bool>,
     attention_bias: Option<bool>,
     #[serde(default)]
     use_sliding_window: bool,
@@ -250,6 +306,24 @@ struct RawConfig {
     linear_value_head_dim: Option<usize>,
     linear_num_key_heads: Option<usize>,
     linear_num_value_heads: Option<usize>,
+    global_head_dim: Option<usize>,
+    per_layer_config: Option<serde_json::Value>,
+    num_global_key_value_heads: Option<usize>,
+    num_kv_shared_layers: Option<usize>,
+    #[serde(default)]
+    use_double_wide_mlp: bool,
+    hidden_size_per_layer_input: Option<usize>,
+    vocab_size_per_layer_input: Option<usize>,
+    #[serde(default)]
+    attention_k_eq_v: bool,
+    #[serde(default)]
+    enable_moe_block: bool,
+    use_bidirectional_attention: Option<serde_json::Value>,
+    altup_num_inputs: Option<usize>,
+    altup_active_idx: Option<usize>,
+    altup_correct_scale: Option<bool>,
+    laurel_rank: Option<usize>,
+    activation_sparsity_pattern: Option<Vec<f32>>,
 }
 
 #[derive(Deserialize)]
@@ -319,7 +393,7 @@ impl LlamaConfig {
         }
         let mut raw: RawConfig = serde_json::from_value(json).map_err(config)?;
         if let Some(tie) = tie_on_top {
-            raw.tie_word_embeddings = tie;
+            raw.tie_word_embeddings = Some(tie);
         }
         let architecture = match raw.model_type.as_str() {
             "llama" => Architecture::Llama,
@@ -331,15 +405,95 @@ impl LlamaConfig {
             "gemma3_text" => Architecture::Gemma3,
             "mistral" | "ministral" => Architecture::Mistral,
             "ministral3" => Architecture::Ministral3,
+            "gemma4_text" => Architecture::Gemma4,
+            "gemma3n_text" => Architecture::Gemma3n,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
             }
         };
         let gemma = matches!(
             architecture,
-            Architecture::Gemma | Architecture::Gemma2 | Architecture::Gemma3
+            Architecture::Gemma
+                | Architecture::Gemma2
+                | Architecture::Gemma3
+                | Architecture::Gemma3n
+                | Architecture::Gemma4
         );
         let gemma3 = architecture == Architecture::Gemma3;
+        let gemma3n = architecture == Architecture::Gemma3n;
+        let gemma4 = architecture == Architecture::Gemma4;
+        // What Gemma 3n shares with Gemma 4: plain norms, the value norm,
+        // unscaled q·k, KV sharing, per-layer inputs.
+        let gemma_late = gemma3n || gemma4;
+        let n = raw.num_hidden_layers;
+        let layer_intermediate = match &raw.intermediate_size {
+            Widths::One(w) => vec![*w; n],
+            Widths::PerLayer(w) if w.len() == n => w.clone(),
+            Widths::PerLayer(w) => {
+                return Err(ModelError::Config(format!(
+                    "{} feed-forward widths for {n} layers",
+                    w.len()
+                )));
+            }
+        };
+        let intermediate_size = layer_intermediate.iter().copied().max().unwrap_or(0);
+        let activation_sparsity = match (&raw.activation_sparsity_pattern, gemma3n) {
+            (Some(p), true) if p.len() == n => p.clone(),
+            (Some(p), true) => {
+                return Err(ModelError::Config(format!(
+                    "{} sparsity values for {n} layers",
+                    p.len()
+                )));
+            }
+            _ => vec![0.0; n],
+        };
+        if activation_sparsity
+            .iter()
+            .any(|&s| !(0.0..1.0).contains(&s))
+        {
+            return Err(ModelError::Config(format!(
+                "activation sparsity {activation_sparsity:?}"
+            )));
+        }
+        let altup = match (gemma3n, raw.altup_num_inputs) {
+            (true, Some(k)) if (1..=attunellm_core::MAX_MIX).contains(&k) => {
+                if raw.altup_active_idx.unwrap_or(0) != 0 {
+                    return Err(ModelError::Unsupported(
+                        "an AltUp stream other than 0 through the layers".to_string(),
+                    ));
+                }
+                Some(AltUp {
+                    inputs: k,
+                    correct_scale: raw.altup_correct_scale.unwrap_or(true),
+                })
+            }
+            (true, Some(k)) => {
+                return Err(ModelError::Unsupported(format!("{k} AltUp streams")));
+            }
+            _ => None,
+        };
+        if gemma4 {
+            let refuse = |what: &str| Err(ModelError::Unsupported(format!("Gemma 4 {what}")));
+            if raw.enable_moe_block {
+                return refuse("mixture-of-experts blocks (26B-A4B)");
+            }
+            if raw.attention_k_eq_v || raw.num_global_key_value_heads.is_some() {
+                return refuse("keys used as values (31B)");
+            }
+            if raw
+                .use_bidirectional_attention
+                .as_ref()
+                .is_some_and(|v| !v.is_null())
+            {
+                return refuse("bidirectional attention");
+            }
+            if raw
+                .vocab_size_per_layer_input
+                .is_some_and(|v| v != raw.vocab_size)
+            {
+                return refuse("per-layer inputs over a vocabulary of their own");
+            }
+        }
         let activation = raw
             .hidden_activation
             .clone()
@@ -383,8 +537,13 @@ impl LlamaConfig {
         let mut sliding_layers = vec![window_everywhere; raw.num_hidden_layers];
         // As transformers fills them in for a Gemma 3 config without them.
         let derived: Vec<String>;
-        let sliding_by_default =
-            matches!(architecture, Architecture::Gemma2 | Architecture::Gemma3);
+        let sliding_by_default = matches!(
+            architecture,
+            Architecture::Gemma2
+                | Architecture::Gemma3
+                | Architecture::Gemma3n
+                | Architecture::Gemma4
+        );
         let layer_types = match (&raw.layer_types, sliding_by_default) {
             (None, true) => {
                 // Gemma 2: every other layer slides; Gemma 3: five of six.
@@ -453,24 +612,46 @@ impl LlamaConfig {
             ));
         }
         // transformers 4 keeps scaling apart (`rope_scaling`) from theta at
-        // the top; transformers 5 nests both in `rope_parameters`.
+        // the top; transformers 5 nests both in `rope_parameters`. Linear
+        // scaling there is for the global layers (Gemma 3 4B's).
+        let mut global_rope_factor = None;
         let mut rope_parameters = raw.rope_parameters.clone();
         if let Some(scaling) = raw.rope_scaling.as_ref().filter(|v| !v.is_null()) {
-            if rope_parameters.is_some() {
-                return Err(ModelError::Config(
-                    "both rope_scaling and rope_parameters".to_string(),
-                ));
+            let kind = scaling.get("rope_type").or(scaling.get("type"));
+            if kind.and_then(|t| t.as_str()) == Some("linear") {
+                match scaling["factor"].as_f64() {
+                    Some(f) if f > 0.0 => global_rope_factor = Some(f as f32),
+                    _ => {
+                        return Err(ModelError::Unsupported(format!("RoPE scaling {scaling}")));
+                    }
+                }
+            } else {
+                if rope_parameters.is_some() {
+                    return Err(ModelError::Config(
+                        "both rope_scaling and rope_parameters".to_string(),
+                    ));
+                }
+                let mut merged = scaling.clone();
+                if let Some(theta) = raw.rope_theta {
+                    merged["rope_theta"] = theta.into();
+                }
+                rope_parameters = Some(merged);
             }
-            let mut merged = scaling.clone();
-            if let Some(theta) = raw.rope_theta {
-                merged["rope_theta"] = theta.into();
-            }
-            rope_parameters = Some(merged);
         }
         let rope = |v: &serde_json::Value| -> Result<RopeParameters, ModelError> {
             let p: RopeParameters = serde_json::from_value(v.clone()).map_err(config)?;
             match p.rope_type() {
-                "default" | "yarn" => Ok(p),
+                "yarn" => Ok(p),
+                "linear" if !p.factor.is_some_and(|f| f > 0.0) => Err(ModelError::Config(
+                    "linear RoPE scaling without a factor".to_string(),
+                )),
+                "linear" => Ok(p),
+                kind if kind == "default" || (kind == "proportional" && gemma4) => {
+                    if p.factor.is_some_and(|f| f != 1.0) {
+                        return Err(ModelError::Unsupported("RoPE scaling".to_string()));
+                    }
+                    Ok(p)
+                }
                 other => Err(ModelError::Unsupported(format!("RoPE type `{other}`"))),
             }
         };
@@ -483,28 +664,47 @@ impl LlamaConfig {
         let mut query_scale = None;
         // transformers 5 nests RoPE per layer type when the types differ
         // (Gemma 3); the sliding layers' theta is its own.
+        // Gemma 4's global layers' proportional rotary: the share of their
+        // pairs that turn.
+        let mut global_rotary_factor = None;
         let (rope_theta, rotary_factor, rope_theta_local) = match &rope_parameters {
             Some(v) if v.get("full_attention").is_some() => {
                 let full = rope(&v["full_attention"])?;
                 let local = match v.get("sliding_attention") {
-                    Some(l) => Some(theta_of(&rope(l)?)?),
+                    Some(l) => {
+                        let l = rope(l)?;
+                        if l.partial_rotary_factor.is_some_and(|f| f != 1.0)
+                            || l.rope_type() != "default"
+                        {
+                            return Err(ModelError::Unsupported(
+                                "partial rotary or RoPE scaling in the sliding layers".to_string(),
+                            ));
+                        }
+                        Some(theta_of(&l)?)
+                    }
                     None => None,
                 };
                 if full.rope_type() != "default" {
-                    return Err(ModelError::Unsupported(
-                        "RoPE scaling per layer type".to_string(),
-                    ));
+                    global_rope_factor = full.factor;
                 }
-                (
-                    theta_of(&full)?,
-                    full.partial_rotary_factor.unwrap_or(1.0),
-                    local,
-                )
+                if full.rope_type() == "proportional" {
+                    global_rotary_factor = Some(full.partial_rotary_factor.unwrap_or(1.0));
+                    (theta_of(&full)?, 1.0, local)
+                } else {
+                    (
+                        theta_of(&full)?,
+                        full.partial_rotary_factor.unwrap_or(1.0),
+                        local,
+                    )
+                }
             }
             // Qwen3.5's mrope sections matter for images only: text has
             // the same position on every axis, which is plain rotary.
             Some(v) => {
                 let p = rope(v)?;
+                if p.rope_type() == "linear" {
+                    global_rope_factor = p.factor;
+                }
                 if p.rope_type() == "yarn" {
                     yarn = Some(p.yarn(raw.max_position_embeddings)?);
                 }
@@ -523,7 +723,7 @@ impl LlamaConfig {
             }
             // Unset, Gemma 3's bases are transformers' defaults: 1e6 for the
             // global layers, 1e4 for the sliding ones.
-            None if gemma3 => (
+            None if gemma3 || gemma_late => (
                 raw.rope_theta.unwrap_or(1_000_000.0),
                 1.0,
                 Some(raw.rope_local_base_freq.unwrap_or(10_000.0)),
@@ -534,6 +734,13 @@ impl LlamaConfig {
                 raw.rope_local_base_freq,
             ),
         };
+        // Linear scaling leaves the sliding layers alone (Gemma 3's rule); a
+        // model that slides everywhere would lose it unseen.
+        if window_everywhere && global_rope_factor.is_some() {
+            return Err(ModelError::Unsupported(
+                "linear RoPE scaling with a sliding window on every layer".to_string(),
+            ));
+        }
         let n_heads = raw.num_attention_heads;
         let n_kv_heads = raw.num_key_value_heads.unwrap_or(n_heads);
         if n_heads == 0 || n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
@@ -548,8 +755,9 @@ impl LlamaConfig {
             )));
         }
         // Gemma scales queries by query_pre_attn_scalar^-1/2: the kernels'
-        // own head_dim^-1/2 unless the two differ.
+        // own head_dim^-1/2 unless the two differ. Gemma 4 does not scale.
         let attn_scale = match raw.query_pre_attn_scalar {
+            _ if gemma_late => Some(1.0),
             Some(q) if q <= 0.0 => {
                 return Err(ModelError::Config(format!("query_pre_attn_scalar {q}")));
             }
@@ -583,13 +791,63 @@ impl LlamaConfig {
         } else {
             None
         };
+        let gemma4_parts = if gemma4 {
+            gemma4_layers(
+                &raw,
+                &sliding_layers,
+                head_dim,
+                global_rotary_factor,
+                &layer_intermediate,
+            )?
+        } else {
+            Gemma4Layers {
+                global_head_dim: None,
+                global_rope_pairs: None,
+                kv_shared_from: if gemma3n {
+                    kv_sharing(raw.num_kv_shared_layers.unwrap_or(0), &sliding_layers)?
+                } else {
+                    vec![None; n]
+                },
+                layer_intermediate: layer_intermediate.clone(),
+            }
+        };
+        let ple_vocab = match raw.vocab_size_per_layer_input {
+            Some(v) if gemma3n && v < raw.vocab_size && v > 0 => Some(v),
+            Some(v) if gemma3n && v > raw.vocab_size => {
+                return Err(ModelError::Config(format!(
+                    "a per-layer table of {v} rows for {} tokens",
+                    raw.vocab_size
+                )));
+            }
+            _ => None,
+        };
         Ok(Self {
+            global_head_dim: gemma4_parts.global_head_dim,
+            global_rope_pairs: gemma4_parts.global_rope_pairs,
+            v_norm: gemma_late,
+            global_rope_factor,
+            kv_shared_from: gemma4_parts.kv_shared_from,
+            layer_intermediate: gemma4_parts.layer_intermediate,
+            per_layer_input: if gemma_late {
+                raw.hidden_size_per_layer_input.filter(|&p| p > 0)
+            } else {
+                None
+            },
+            layer_scalars: gemma4,
+            altup,
+            laurel_rank: raw.laurel_rank.filter(|&r| gemma3n && r > 0),
+            activation_sparsity,
+            ple_vocab,
             architecture,
             quant,
             attention_bias,
             qk_norm: matches!(
                 architecture,
-                Architecture::Qwen3 | Architecture::Qwen35 | Architecture::Gemma3
+                Architecture::Qwen3
+                    | Architecture::Qwen35
+                    | Architecture::Gemma3
+                    | Architecture::Gemma3n
+                    | Architecture::Gemma4
             ),
             attn_softcap: cap(raw.attn_logit_softcapping),
             final_softcap: cap(raw.final_logit_softcapping),
@@ -598,18 +856,24 @@ impl LlamaConfig {
             rotary_dim,
             attn_output_gate: hybrid,
             delta_net,
-            zero_centered_norms: (hybrid || gemma) && !raw.gguf_norms_offset,
+            // Gemma 4's norms scale by their weights as stored; GGUF files
+            // already hold Gemma's 1 + w.
+            zero_centered_norms: (hybrid || (gemma && !gemma_late)) && !raw.gguf_norms_offset,
             mlp_activation,
             sliding_window,
             sliding_layers,
-            rope_theta_local: if gemma3 { rope_theta_local } else { None },
+            rope_theta_local: if gemma3 || gemma_late {
+                rope_theta_local
+            } else {
+                None
+            },
             embed_scale: gemma.then(|| (raw.hidden_size as f32).sqrt()),
             sandwich_norms: gemma && architecture != Architecture::Gemma,
             yarn,
             query_scale,
             vocab_size: raw.vocab_size,
             hidden_size: raw.hidden_size,
-            intermediate_size: raw.intermediate_size,
+            intermediate_size,
             n_layers: raw.num_hidden_layers,
             n_heads,
             n_kv_heads,
@@ -617,7 +881,8 @@ impl LlamaConfig {
             rms_norm_eps: raw.rms_norm_eps,
             rope_theta,
             max_position_embeddings: raw.max_position_embeddings,
-            tie_word_embeddings: raw.tie_word_embeddings,
+            // Gemma's configs leave it out: transformers' default is tied.
+            tie_word_embeddings: raw.tie_word_embeddings.unwrap_or(gemma),
         })
     }
 
@@ -668,6 +933,78 @@ impl LlamaConfig {
         self.n_heads * self.head_dim
     }
 
+    /// Whether layer `l` attends to every position (not within a window).
+    pub fn is_global(&self, l: usize) -> bool {
+        !self.sliding_layers.get(l).copied().unwrap_or(false)
+    }
+
+    /// Layer `l`'s head size: Gemma 4's full-attention layers have their own.
+    pub fn head_dim_of(&self, l: usize) -> usize {
+        match self.global_head_dim {
+            Some(g) if self.is_global(l) => g,
+            _ => self.head_dim,
+        }
+    }
+
+    /// Layer `l`'s query values per token.
+    pub fn q_dim_of(&self, l: usize) -> usize {
+        self.n_heads * self.head_dim_of(l)
+    }
+
+    /// Layer `l`'s key (or value) values per token.
+    pub fn kv_dim_of(&self, l: usize) -> usize {
+        self.n_kv_heads * self.head_dim_of(l)
+    }
+
+    /// The largest head, queries, keys and feed-forward of any layer: the
+    /// sizes of a step's scratch.
+    pub fn max_head_dim(&self) -> usize {
+        self.head_dim.max(self.global_head_dim.unwrap_or(0))
+    }
+
+    pub fn max_q_dim(&self) -> usize {
+        self.n_heads * self.max_head_dim()
+    }
+
+    pub fn max_kv_dim(&self) -> usize {
+        self.n_kv_heads * self.max_head_dim()
+    }
+
+    pub fn max_intermediate(&self) -> usize {
+        self.layer_intermediate
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.intermediate_size)
+    }
+
+    /// Layer `l`'s feed-forward width.
+    pub fn intermediate_of(&self, l: usize) -> usize {
+        self.layer_intermediate
+            .get(l)
+            .copied()
+            .unwrap_or(self.intermediate_size)
+    }
+
+    /// Layer `l`'s linear RoPE scaling: the divisor of its frequencies (0:
+    /// none).
+    pub fn rope_factor_of(&self, l: usize) -> f32 {
+        match self.global_rope_factor {
+            Some(f) if self.is_global(l) => f,
+            _ => 0.0,
+        }
+    }
+
+    /// Layer `l`'s rotary: the leading values of each head it turns (0: the
+    /// whole head) and how many of their pairs turn (0: all).
+    pub fn rotary_of(&self, l: usize) -> (usize, usize) {
+        match self.global_rope_pairs {
+            Some(pairs) if self.is_global(l) => (0, pairs),
+            _ if self.rotary_dim == self.head_dim_of(l) => (0, 0),
+            _ => (self.rotary_dim, 0),
+        }
+    }
+
     /// Layers with softmax attention: the ones with a KV cache.
     pub fn attention_layers(&self) -> usize {
         self.layer_kinds
@@ -680,6 +1017,111 @@ impl LlamaConfig {
     pub fn recurrent(&self) -> bool {
         self.delta_net.is_some()
     }
+}
+
+/// Gemma 4's per-layer shapes, from its config.
+struct Gemma4Layers {
+    global_head_dim: Option<usize>,
+    global_rope_pairs: Option<usize>,
+    kv_shared_from: Vec<Option<usize>>,
+    layer_intermediate: Vec<usize>,
+}
+
+/// As transformers' Gemma4TextConfig works them out: the full-attention
+/// layers' heads (`per_layer_config`'s, else `global_head_dim`, 512 by
+/// default), their proportional rotary's turning pairs
+/// (`int(factor · head_dim / 2)`), which layers reuse which layer's keys and
+/// values (from `num_hidden_layers - num_kv_shared_layers` on, each the last
+/// earlier unshared layer of its type), and the feed-forwards doubled in
+/// those layers (`use_double_wide_mlp`).
+fn gemma4_layers(
+    raw: &RawConfig,
+    sliding: &[bool],
+    head_dim: usize,
+    rotary_factor: Option<f32>,
+    widths: &[usize],
+) -> Result<Gemma4Layers, ModelError> {
+    let n = raw.num_hidden_layers;
+    let mut global = None;
+    match &raw.per_layer_config {
+        Some(serde_json::Value::Object(layers)) => {
+            for (key, layer) in layers {
+                let l: usize = key
+                    .parse()
+                    .map_err(|_| ModelError::Config(format!("per_layer_config key {key}")))?;
+                if sliding.get(l).copied().unwrap_or(true) {
+                    return Err(ModelError::Unsupported(format!(
+                        "per_layer_config for layer {l}, not a full-attention layer"
+                    )));
+                }
+                if layer
+                    .get("num_key_value_heads")
+                    .is_some_and(|v| v.as_u64() != raw.num_key_value_heads.map(|h| h as u64))
+                {
+                    return Err(ModelError::Unsupported(
+                        "key/value heads of the full-attention layers' own".to_string(),
+                    ));
+                }
+                let d = layer["head_dim"].as_u64().map(|d| d as usize);
+                match (global, d) {
+                    (_, None) => {}
+                    (None, Some(d)) => global = Some(d),
+                    (Some(g), Some(d)) if g == d => {}
+                    _ => {
+                        return Err(ModelError::Unsupported(
+                            "full-attention layers with heads of different sizes".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        _ => global = Some(raw.global_head_dim.unwrap_or(512)),
+    }
+    let global = global.filter(|&g| g != head_dim);
+    if global.is_some_and(|g| g == 0 || !g.is_multiple_of(2)) {
+        return Err(ModelError::Config(format!("global head_dim {global:?}")));
+    }
+    let full_dim = global.unwrap_or(head_dim);
+    let global_rope_pairs = rotary_factor.map(|f| (f * full_dim as f32 / 2.0) as usize);
+    let kv_shared_from = kv_sharing(raw.num_kv_shared_layers.unwrap_or(0), sliding)?;
+    let layer_intermediate = (0..n)
+        .map(|l| {
+            if raw.use_double_wide_mlp && kv_shared_from[l].is_some() {
+                2 * widths[l]
+            } else {
+                widths[l]
+            }
+        })
+        .collect();
+    Ok(Gemma4Layers {
+        global_head_dim: global,
+        global_rope_pairs,
+        kv_shared_from,
+        layer_intermediate,
+    })
+}
+
+/// Gemma 3n's and 4's KV sharing, as transformers works it out: from layer
+/// `n - shared` on, each layer reads the keys and values of the last
+/// earlier unshared layer of its type (sliding or full).
+fn kv_sharing(shared: usize, sliding: &[bool]) -> Result<Vec<Option<usize>>, ModelError> {
+    let n = sliding.len();
+    if shared >= n && shared > 0 {
+        return Err(ModelError::Unsupported(
+            "every layer sharing keys and values".to_string(),
+        ));
+    }
+    let first_shared = n - shared;
+    let mut from = vec![None; n];
+    for (l, f) in from.iter_mut().enumerate().skip(first_shared) {
+        let source = (0..first_shared).rev().find(|&s| sliding[s] == sliding[l]);
+        *f = Some(source.ok_or_else(|| {
+            ModelError::Config(format!(
+                "layer {l} shares keys and values with no earlier layer of its type"
+            ))
+        })?);
+    }
+    Ok(from)
 }
 
 #[cfg(test)]
@@ -793,11 +1235,17 @@ mod tests {
 
     #[test]
     fn other_rope_scalings_are_refused() {
-        let linear = serde_json::json!({"rope_scaling": {"type": "linear", "factor": 2.0}});
-        assert!(matches!(
-            mistral("mistral", linear),
-            Err(ModelError::Unsupported(_))
-        ));
+        let scaled = |extra: serde_json::Value| mistral("mistral", extra);
+        for kind in ["llama3", "dynamic", "longrope"] {
+            let c = scaled(serde_json::json!({"rope_scaling": {"type": kind, "factor": 2.0}}));
+            assert!(matches!(c, Err(ModelError::Unsupported(_))), "{kind}");
+        }
+        // Linear scaling applies to layers that do not slide.
+        let linear = serde_json::json!({"type": "linear", "factor": 2.0});
+        let c = scaled(serde_json::json!({"rope_scaling": linear, "sliding_window": null}));
+        assert_eq!(c.unwrap().rope_factor_of(0), 2.0);
+        let c = scaled(serde_json::json!({"rope_scaling": linear, "sliding_window": 16}));
+        assert!(matches!(c, Err(ModelError::Unsupported(_))));
     }
 
     /// SmolLM2-135M's config.json, as on the Hugging Face Hub (transformers 4.x layout).
@@ -963,15 +1411,20 @@ mod tests {
     }
 
     #[test]
-    fn refuses_rope_scaling() {
-        let text = SMOLLM2.replace(
-            r#""rope_scaling": null"#,
-            r#""rope_scaling": {"type": "linear"}"#,
-        );
+    fn refuses_rope_scaling_but_linear() {
+        let with = |scaling: &str| {
+            LlamaConfig::from_json(&SMOLLM2.replace(r#""rope_scaling": null"#, scaling))
+        };
         assert!(matches!(
-            LlamaConfig::from_json(&text),
+            with(r#""rope_scaling": {"type": "linear"}"#),
             Err(ModelError::Unsupported(_))
         ));
+        assert!(matches!(
+            with(r#""rope_scaling": {"rope_type": "llama3", "factor": 8.0}"#),
+            Err(ModelError::Unsupported(_))
+        ));
+        let linear = with(r#""rope_scaling": {"rope_type": "linear", "factor": 4.0}"#).unwrap();
+        assert_eq!(linear.rope_factor_of(0), 4.0);
     }
 
     #[test]

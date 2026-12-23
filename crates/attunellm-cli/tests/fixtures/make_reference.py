@@ -86,6 +86,9 @@ def main():
     ap.add_argument("--gpu-memory", default=None,
                     help="with --device auto, the most weights per GPU (e.g. 10GiB), the rest on the CPU: "
                          "room for eager attention over a long prompt")
+    ap.add_argument("--text-only", action="store_true",
+                    help="a model with other towers (Gemma 3 4B, Gemma 4): its language model alone, "
+                         "read from model.language_model.* (what AttuneLLM runs; less memory)")
     ap.add_argument("--raw-tokenizer", action="store_true",
                     help="read tokenizer.json as-is (for hand-made test tokenizers), not the "
                          "tokenizer class transformers picks for the model type")
@@ -121,7 +124,20 @@ def main():
     else:
         Auto = AutoModelForCausalLM
     dtype = getattr(torch, a.dtype)
-    if a.device == "auto":
+    if a.text_only and vision:
+        from transformers import AutoConfig
+        top = AutoConfig.from_pretrained(a.model_dir)
+        text = top.text_config
+        text.tie_word_embeddings = getattr(top, "tie_word_embeddings", text.tie_word_embeddings)
+        model = AutoModelForCausalLM.from_pretrained(
+            a.model_dir, config=text, dtype=dtype, attn_implementation=a.attn,
+            key_mapping={r"^model\.language_model\.": "model.", r"^language_model\.model\.": "model."},
+            **({"device_map": "auto"} if a.device == "auto" else {}),
+        ).eval()
+        if a.device != "auto":
+            model = model.to(a.device)
+        first = next(model.parameters()).device
+    elif a.device == "auto":
         limits = None
         if a.gpu_memory:
             limits = {i: a.gpu_memory for i in range(torch.cuda.device_count())}
@@ -137,7 +153,9 @@ def main():
     start = time.time()
     for item in prompts:
         ids = torch.tensor([item["prompt_ids"]], device=first)
-        out = model(ids, use_cache=True)
+        # Only the last position's logits: a 4,600-token prompt's whole logits
+        # over 256k tokens would take 4.4 GB.
+        out = model(ids, use_cache=True, logits_to_keep=1)
         cache = out.past_key_values
         new = []
         nxt = int(out.logits[0, -1].argmax())
