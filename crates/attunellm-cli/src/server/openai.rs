@@ -3,8 +3,8 @@
 //! rather than ignored: a client that asks for `n: 3` and gets one answer
 //! has been misled.
 //!
-//! Extensions that vLLM and SGLang also accept: `top_k`, `ignore_eos`,
-//! `repetition_penalty`.
+//! Extensions that vLLM and SGLang also accept: `top_k`, `min_p`,
+//! `ignore_eos`, `repetition_penalty`, `stop_token_ids`.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -39,6 +39,7 @@ pub struct Common {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<i64>,
+    pub min_p: Option<f32>,
     pub seed: Option<u64>,
     pub stop: Option<OneOrMany>,
     #[serde(default)]
@@ -47,6 +48,7 @@ pub struct Common {
     #[serde(default)]
     pub ignore_eos: bool,
     pub repetition_penalty: Option<f32>,
+    pub stop_token_ids: Option<Vec<u32>>,
     pub n: Option<usize>,
     pub logprobs: Option<Value>,
     pub top_logprobs: Option<Value>,
@@ -98,9 +100,15 @@ pub struct Generation {
     pub top_p: f32,
     /// 0 keeps every token.
     pub top_k: usize,
+    /// 0 keeps every token.
+    pub min_p: f32,
     pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
+    /// Tokens that end the request besides end-of-sequence (kept out of the text).
+    pub stop_token_ids: Vec<u32>,
     pub stream: bool,
     pub include_usage: bool,
     pub ignore_eos: bool,
@@ -130,13 +138,6 @@ impl Common {
         }
         if self.echo == Some(true) {
             return refuse("echo is not supported");
-        }
-        if self.presence_penalty.unwrap_or(0.0) != 0.0
-            || self.frequency_penalty.unwrap_or(0.0) != 0.0
-        {
-            return refuse(
-                "presence and frequency penalties are not supported; use repetition_penalty",
-            );
         }
         if self
             .logit_bias
@@ -172,6 +173,16 @@ impl Common {
         if !(repetition_penalty > 0.0 && repetition_penalty.is_finite()) {
             return refuse("repetition_penalty must be above 0");
         }
+        let min_p = self.min_p.unwrap_or(0.0);
+        if !(0.0..=1.0).contains(&min_p) {
+            return refuse("min_p must be between 0 and 1");
+        }
+        // OpenAI's range for both.
+        let presence_penalty = self.presence_penalty.unwrap_or(0.0);
+        let frequency_penalty = self.frequency_penalty.unwrap_or(0.0);
+        if !(-2.0..=2.0).contains(&presence_penalty) || !(-2.0..=2.0).contains(&frequency_penalty) {
+            return refuse("presence_penalty and frequency_penalty must be between -2 and 2");
+        }
         let max_tokens = self.max_completion_tokens.or(self.max_tokens);
         if max_tokens == Some(0) {
             return refuse("max_tokens must be at least 1");
@@ -186,9 +197,13 @@ impl Common {
             temperature,
             top_p,
             top_k,
+            min_p,
             repetition_penalty,
+            presence_penalty,
+            frequency_penalty,
             seed: self.seed,
             stop,
+            stop_token_ids: self.stop_token_ids.clone().unwrap_or_default(),
             stream: self.stream,
             include_usage: self.stream_options.unwrap_or_default().include_usage,
             ignore_eos: self.ignore_eos,
@@ -283,17 +298,40 @@ mod tests {
     }
 
     #[test]
+    fn penalties_min_p_and_stop_token_ids_are_read() {
+        let c = completion(
+            r#"{"prompt": "x", "presence_penalty": 0.5, "frequency_penalty": -2, "min_p": 0.05,
+                "stop_token_ids": [13, 7]}"#,
+        );
+        let g = c.common.check("m").unwrap();
+        assert_eq!(
+            (g.presence_penalty, g.frequency_penalty, g.min_p),
+            (0.5, -2.0, 0.05)
+        );
+        assert_eq!(g.stop_token_ids, [13, 7]);
+        let d = completion(r#"{"prompt": "x"}"#).common.check("m").unwrap();
+        assert_eq!(
+            (d.presence_penalty, d.frequency_penalty, d.min_p),
+            (0.0, 0.0, 0.0)
+        );
+        assert!(d.stop_token_ids.is_empty());
+    }
+
+    #[test]
     fn what_the_engine_cannot_do_is_refused() {
         for body in [
             r#"{"prompt": "x", "n": 2}"#,
             r#"{"prompt": "x", "logprobs": 3}"#,
             r#"{"prompt": "x", "echo": true}"#,
-            r#"{"prompt": "x", "presence_penalty": 0.5}"#,
             r#"{"prompt": "x", "logit_bias": {"5": 10}}"#,
             r#"{"prompt": "x", "temperature": 3}"#,
             r#"{"prompt": "x", "top_p": 0}"#,
             r#"{"prompt": "x", "max_tokens": 0}"#,
             r#"{"prompt": "x", "model": "other"}"#,
+            r#"{"prompt": "x", "presence_penalty": 2.5}"#,
+            r#"{"prompt": "x", "frequency_penalty": -2.01}"#,
+            r#"{"prompt": "x", "min_p": 1.5}"#,
+            r#"{"prompt": "x", "min_p": -0.1}"#,
         ] {
             assert!(completion(body).common.check("m").is_err(), "{body}");
         }
