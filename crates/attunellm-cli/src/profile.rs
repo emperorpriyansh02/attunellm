@@ -18,7 +18,7 @@ use attunellm_cuda::{CudaBackend, OpTime};
 use attunellm_model::{Llama, LlamaConfig, LlamaWeights, ModelError};
 use attunellm_quant::DequantRegistry;
 
-use crate::{EngineError, F16_TUNE_TOLERANCE, Limits, PrecisionChoice, read};
+use crate::{EngineError, Limits, PrecisionChoice, read, tune_tolerance};
 
 /// One op, as often as it runs in a step.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,11 +84,7 @@ pub fn profile_decode(
         decode_batch: batch,
         context,
         prefill_tokens: limits.max_tokens.min(256),
-        tolerance: if precision.weights == Dtype::F16 {
-            F16_TUNE_TOLERANCE
-        } else {
-            TuneSpec::default().tolerance
-        },
+        tolerance: tune_tolerance(precision),
         ..TuneSpec::default()
     };
     let plan = tune_attention(&mut model, &spec)?.plan;

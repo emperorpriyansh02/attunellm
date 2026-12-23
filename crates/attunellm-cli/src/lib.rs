@@ -149,13 +149,26 @@ pub const PROBE_TEXTS: [&str; 4] = [
 /// New tokens the `f32` model adds to each probe text.
 pub const PROBE_TOKENS: usize = 32;
 
-/// The attention tuner's tolerance with f16 weights. Prompt chunks round
+/// The attention tuner's tolerance with f16 in the model. Prompt chunks round
 /// their activations to half before the tensor cores multiply them, so two
 /// attention kernels whose outputs differ in the 7th digit can round to
 /// neighbouring halves, about 1e-3 apart, and the layers after carry that
 /// on: on a T4 every kernel landed within 9e-3 of the reference on SmolLM2.
 /// A wrong kernel differs by about 1.
 pub const F16_TUNE_TOLERANCE: f32 = 5e-2;
+
+/// The attention tuner's tolerance for a model stored as `precision`: the
+/// f16 one unless weights and cache are both f32. Int8 weights come with an
+/// f16 cache and tensor-core kernels that round to half; held to the f32
+/// tolerance, every int8 model was left with the reference kernel, the
+/// slowest, for all its steps.
+pub fn tune_tolerance(precision: Precision) -> f32 {
+    if precision == Precision::all(Dtype::F32) {
+        TuneSpec::default().tolerance
+    } else {
+        F16_TUNE_TOLERANCE
+    }
+}
 
 /// How the attention kernels are chosen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -624,19 +637,14 @@ impl Engine {
 
     /// The tuner's shapes for these limits: the batch (at most 32) at a
     /// context of 512 or half the limit, and a full step of prompt tokens.
-    /// With f16 weights the tolerance is `F16_TUNE_TOLERANCE`.
+    /// The tolerance is `tune_tolerance`'s.
     pub fn tune_spec(&self) -> TuneSpec {
         let l = &self.limits;
-        let tolerance = if self.precision().weights == Dtype::F16 {
-            F16_TUNE_TOLERANCE
-        } else {
-            TuneSpec::default().tolerance
-        };
         TuneSpec {
             decode_batch: l.max_batch.min(32),
             context: (l.max_context / 2).min(512),
             prefill_tokens: l.max_tokens.min(256),
-            tolerance,
+            tolerance: tune_tolerance(self.precision()),
             ..TuneSpec::default()
         }
     }
@@ -916,6 +924,27 @@ impl server::LiveEngine for Engine {
 mod tests {
     use super::*;
     use attunellm_loader::WeightFile;
+
+    #[test]
+    fn every_precision_with_f16_in_it_gets_the_f16_tolerance() {
+        let f32_only = TuneSpec::default().tolerance;
+        assert_eq!(tune_tolerance(Precision::all(Dtype::F32)), f32_only);
+        for precision in [
+            Precision::all(Dtype::F16),
+            Precision::int8(),
+            Precision {
+                weights: Dtype::F32,
+                kv_cache: Dtype::F16,
+            },
+        ] {
+            assert_eq!(
+                tune_tolerance(precision),
+                F16_TUNE_TOLERANCE,
+                "{}",
+                precision.name()
+            );
+        }
+    }
 
     #[test]
     fn reads_one_or_many_stop_tokens() {
