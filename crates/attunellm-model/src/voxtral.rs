@@ -7,7 +7,7 @@
 //! tokens, in one prompt.
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, GenerateError, Media,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, GenerateError, KernelCheck, Media,
     PagedAttention, Precision, SeqChunk, WeightSource,
 };
 use attunellm_quant::DequantRegistry;
@@ -425,6 +425,22 @@ impl<B: Backend> BatchLanguageModel for Voxtral<B> {
         BatchLanguageModel::attention_kernels(&self.llm)
     }
 
+    fn default_attention_plan(&self) -> AttentionPlan {
+        BatchLanguageModel::default_attention_plan(&self.llm)
+    }
+
+    fn attention_window(&self) -> Option<usize> {
+        BatchLanguageModel::attention_window(&self.llm)
+    }
+
+    fn compare_attention(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        kernels: &[AttentionKernel],
+    ) -> Result<Option<Vec<KernelCheck>>, GenerateError> {
+        BatchLanguageModel::compare_attention(&mut self.llm, chunks, kernels)
+    }
+
     fn set_attention_plan(&mut self, plan: AttentionPlan) {
         self.plan = plan.prefill;
         self.llm.set_attention_plan(plan);
@@ -432,10 +448,6 @@ impl<B: Backend> BatchLanguageModel for Voxtral<B> {
 
     fn attention_plan(&self) -> AttentionPlan {
         self.llm.attention_plan()
-    }
-
-    fn default_attention_plan(&self) -> AttentionPlan {
-        self.llm.default_attention_plan()
     }
 
     fn precision(&self) -> Precision {

@@ -21,7 +21,7 @@ use attunellm_cli::{
     AttentionChoice, BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec,
     PrecisionChoice,
 };
-use attunellm_core::{Percentiles, Policy, SamplingParams};
+use attunellm_core::{KernelCheck, Percentiles, Policy, SamplingParams};
 use attunellm_model::{Task, WhisperLayout};
 
 const USAGE: &str = "\
@@ -581,19 +581,26 @@ fn tune(a: &Args) -> Result<(), EngineError> {
         r.prefill_tokens
     );
     println!(
-        "{:>12} {:>12} {:>12} {:>12} {:>12}  status",
-        "kernel", "max diff", "decode ms", "decode 1 ms", "prefill ms"
+        "{:>14} {:>12} {:>12} {:>12} {:>12} {:>12}  status",
+        "kernel", "decode diff", "prompt diff", "decode ms", "decode 1 ms", "prefill ms"
     );
     let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.3}"));
+    let diff = |c: &KernelCheck| c.diff.map_or("-".to_string(), |d| format!("{d:.2e}"));
     for k in &r.results {
         println!(
-            "{:>12} {:>12} {:>12} {:>12} {:>12}  {}",
+            "{:>14} {:>12} {:>12} {:>12} {:>12} {:>12}  {}",
             k.kernel.name(),
-            k.max_diff.map_or("-".to_string(), |d| format!("{d:.2e}")),
+            diff(&k.decode),
+            diff(&k.prefill),
             ms(k.decode_ms),
             ms(k.decode_one_ms),
             ms(k.prefill_ms),
-            k.error.as_deref().unwrap_or("ok")
+            match (&k.decode.error, &k.prefill.error) {
+                (None, None) => "ok".to_string(),
+                (Some(e), None) => format!("not for decoding: {e}"),
+                (None, Some(e)) => format!("not for prompts: {e}"),
+                (Some(e), Some(_)) => e.clone(),
+            }
         );
     }
     println!("chosen: {}", r.plan.describe());
