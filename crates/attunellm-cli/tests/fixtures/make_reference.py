@@ -3,7 +3,7 @@ float32, for tests/reference_model.rs.
 
     python make_reference.py MODEL_DIR OUT.json [--device cpu|cuda|auto] [--new 32]
         [--chat [--long N]] [--prompts-only] [--dtype float32|float16|bfloat16]
-        [--gpu-memory 10GiB]
+        [--gpu-memory 10GiB] [--attn eager|sdpa]
 
 Each prompt is tokenized as transformers does, then extended one token at a
 time by the most likely next token (a plain loop over the model with its
@@ -80,6 +80,9 @@ def main():
     ap.add_argument("--long", type=int, default=0, help="with --chat, add a chat over this many tokens")
     ap.add_argument("--prompts-only", action="store_true", help="write the prompts without running the model")
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
+    ap.add_argument("--attn", default="eager", choices=["eager", "sdpa"],
+                    help="sdpa: attention without the whole score matrix, for a prompt too long for "
+                         "eager attention's memory (Mistral 7B v0.1's 5,000-token chat)")
     ap.add_argument("--gpu-memory", default=None,
                     help="with --device auto, the most weights per GPU (e.g. 10GiB), the rest on the CPU: "
                          "room for eager attention over a long prompt")
@@ -123,12 +126,12 @@ def main():
         if a.gpu_memory:
             limits = {i: a.gpu_memory for i in range(torch.cuda.device_count())}
             limits["cpu"] = "200GiB"
-        model = Auto.from_pretrained(a.model_dir, dtype=dtype, attn_implementation="eager",
+        model = Auto.from_pretrained(a.model_dir, dtype=dtype, attn_implementation=a.attn,
                                      device_map="auto", max_memory=limits).eval()
         first = next(model.parameters()).device
     else:
         model = Auto.from_pretrained(a.model_dir, dtype=dtype,
-                                     attn_implementation="eager").to(a.device).eval()
+                                     attn_implementation=a.attn).to(a.device).eval()
         first = a.device
     items = []
     start = time.time()
@@ -146,7 +149,7 @@ def main():
         items.append(dict(item, generated_ids=new, text=tok.decode(new)))
         print(repr(item["prompt"][-80:]), len(item["prompt_ids"]), "->", repr(tok.decode(new)), flush=True)
     ref = {"model": a.name or os.path.basename(os.path.normpath(a.model_dir)), "dtype": a.dtype,
-           "chat": a.chat,
+           "chat": a.chat, "attention": a.attn,
            "device": a.device, "max_new_tokens": a.new, "seconds": round(time.time() - start, 1),
            "versions": {"torch": torch.__version__, "transformers": transformers.__version__},
            "items": items}
