@@ -9,6 +9,8 @@
 !crates/*/tests/fixtures/*.safetensors
 !crates/*/tests/fixtures/*/*.safetensors
 !crates/*/tests/fixtures/*.gguf
+!crates/*/tests/fixtures/*/*.gguf
+!crates/*/tests/fixtures/*/*/*.safetensors
 
 # Claude Code: local skills and personal settings stay out of git
 .claude/skills/
