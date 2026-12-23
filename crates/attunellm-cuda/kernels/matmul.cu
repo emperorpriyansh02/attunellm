@@ -158,10 +158,66 @@ __global__ void matmul_w16_kernel(const __half* w, const float* x, float* out, i
     }
 }
 
+// The usual case of the above (cols a multiple of 8, x on 16 bytes): no
+// shared memory and no barriers. Each lane keeps two 16-byte loads of
+// weights in flight and reads x through the cache, so no warp waits at a
+// barrier for the slowest of its block.
+template <int R>
+__global__ void __launch_bounds__(BLOCK)
+    matvec_w16_kernel(const __half* __restrict__ w, const float* __restrict__ x, float* out, int rows,
+                      int cols, int outs) {
+    constexpr int AHEAD = 2;
+    int lane = threadIdx.x % WARP;
+    int o = blockIdx.x * OUTS_PER_BLOCK + threadIdx.x / WARP;
+    if (o >= outs) return;  // the whole warp leaves together
+    const uint4* w8 = reinterpret_cast<const uint4*>(w + static_cast<size_t>(o) * cols);
+    int chunks = cols / 8;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int c0 = lane; c0 < chunks; c0 += AHEAD * WARP) {
+        uint4 raw[AHEAD];
+#pragma unroll
+        for (int u = 0; u < AHEAD; ++u)
+            if (c0 + u * WARP < chunks) raw[u] = __ldg(w8 + c0 + u * WARP);
+#pragma unroll
+        for (int u = 0; u < AHEAD; ++u) {
+            int c8 = c0 + u * WARP;
+            if (c8 >= chunks) break;
+            const __half2* h = reinterpret_cast<const __half2*>(&raw[u]);
+            float2 w01 = __half22float2(h[0]);
+            float2 w23 = __half22float2(h[1]);
+            float2 w45 = __half22float2(h[2]);
+            float2 w67 = __half22float2(h[3]);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                // Rows past `rows` (R rounds up) read row 0 again; never written.
+                const float4* xr = reinterpret_cast<const float4*>(
+                                       x + static_cast<size_t>(r < rows ? r : 0) * cols) +
+                                   2 * c8;
+                float4 a = __ldg(xr);
+                float4 b = __ldg(xr + 1);
+                acc[r] += w01.x * a.x + w01.y * a.y + w23.x * a.z + w23.y * a.w + w45.x * b.x +
+                          w45.y * b.y + w67.x * b.z + w67.y * b.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float sum = warp_sum(acc[r]);
+        if (lane == 0 && r < rows) out[static_cast<size_t>(r) * outs + o] = sum;
+    }
+}
+
 template <int R>
 static int launch_w16(const __half* w, const float* x, float* out, int rows, int cols, int outs) {
     int blocks = (outs + OUTS_PER_BLOCK - 1) / OUTS_PER_BLOCK;
-    matmul_w16_kernel<R><<<blocks, BLOCK, 0, g_stream>>>(w, x, out, rows, cols, outs);
+    if (cols % 8 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(w) % 16 == 0) {
+        matvec_w16_kernel<R><<<blocks, BLOCK, 0, g_stream>>>(w, x, out, rows, cols, outs);
+    } else {
+        matmul_w16_kernel<R><<<blocks, BLOCK, 0, g_stream>>>(w, x, out, rows, cols, outs);
+    }
     return launch_status();
 }
 
@@ -396,6 +452,92 @@ static int launch_q(const QMat& m, const float* x, float* out, int rows, int col
     return launch_status();
 }
 
+// Decoding a few sequences, the usual case (16-byte loads fit, x on 16
+// bytes): a warp per output as above, but no shared memory and no barriers.
+// Each lane keeps two 16-byte loads of codes in flight and reads x through
+// the cache, so a warp is never held at a barrier waiting for the slowest
+// of its block; a block's scale index is worked out from the output's first
+// block, not by a 64-bit division per load.
+template <int C, int R>
+__global__ void __launch_bounds__(BLOCK)
+    matvec_q_kernel(QMat m, const float* __restrict__ x, float* out, int rows, int cols, int outs) {
+    constexpr int V = QVals<C>::N;
+    constexpr int PER_WORD = V / 4;
+    constexpr int AHEAD = 2;
+    int lane = threadIdx.x % WARP;
+    int o = blockIdx.x * OUTS_PER_BLOCK + threadIdx.x / WARP;
+    if (o >= outs) return;  // the whole warp leaves together
+    const int4* w4 =
+        reinterpret_cast<const int4*>(m.codes + static_cast<size_t>(o) * cols * (C == Q_U4 ? 4 : 8) / 8);
+    // Block (o, c) is first + c / group, unless a row's groups run on into
+    // the next row (block_rows 1, cols not a multiple of group).
+    bool whole = m.block_rows > 1 || cols % m.group == 0;
+    size_t first = m.block_rows > 1 ? static_cast<size_t>(o / m.block_rows) * m.block_cols
+                                    : static_cast<size_t>(o) * (cols / m.group);
+    int chunks = cols / V;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int v0 = lane; v0 < chunks; v0 += AHEAD * WARP) {
+        int4 raw[AHEAD];
+        float s[AHEAD], off[AHEAD];
+#pragma unroll
+        for (int u = 0; u < AHEAD; ++u) {
+            int v = v0 + u * WARP;
+            if (v < chunks) {
+                raw[u] = __ldg(w4 + v);
+                size_t c = static_cast<size_t>(v) * V;
+                size_t b = whole ? first + c / m.group : q_block(m, o, c, cols);
+                s[u] = q_scale<C>(m, b);
+                off[u] = q_offset<C>(m, b);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < AHEAD; ++u) {
+            int v = v0 + u * WARP;
+            if (v >= chunks) break;
+            float part[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) part[r] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                unsigned int w = q_word(raw[u], k);
+                float wv[PER_WORD];
+#pragma unroll
+                for (int j = 0; j < PER_WORD; ++j) wv[j] = q_raw<C>(w, j) - off[u];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    // Rows past `rows` (R rounds up) read row 0 again; never written.
+                    const float4* xr = reinterpret_cast<const float4*>(
+                        x + static_cast<size_t>(r < rows ? r : 0) * cols + v * V + k * PER_WORD);
+#pragma unroll
+                    for (int t = 0; t < PER_WORD / 4; ++t) {
+                        float4 a = __ldg(xr + t);
+                        part[r] += wv[4 * t] * a.x + wv[4 * t + 1] * a.y + wv[4 * t + 2] * a.z +
+                                   wv[4 * t + 3] * a.w;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] += part[r] * s[u];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float sum = warp_sum(acc[r]);
+        if (lane == 0 && r < rows) out[static_cast<size_t>(r) * outs + o] = sum;
+    }
+}
+
+template <int C, int R>
+static int launch_vq(const QMat& m, const float* x, float* out, int rows, int cols, int outs) {
+    int blocks = (outs + OUTS_PER_BLOCK - 1) / OUTS_PER_BLOCK;
+    matvec_q_kernel<C, R><<<blocks, BLOCK, 0, g_stream>>>(m, x, out, rows, cols, outs);
+    return launch_status();
+}
+
+static bool on16(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
+
 // A tile policy's per-warp state (fetched codes), by policy and tile width.
 template <class Tile, int BN>
 struct TileState;
@@ -609,6 +751,11 @@ static int matmul_q(const QMat& m, const float* x, float* out, int rows, int col
     constexpr int V = QVals<C>::N;
     // Whole 16-byte loads, each inside one block.
     bool fast = cols % V == 0 && m.group % V == 0;
+    if (fast && on16(x) && on16(m.codes)) {
+        if (rows == 1) return launch_vq<C, 1>(m, x, out, rows, cols, outs);
+        if (rows == 2) return launch_vq<C, 2>(m, x, out, rows, cols, outs);
+        if (rows <= Q_ROWS) return launch_vq<C, Q_ROWS>(m, x, out, rows, cols, outs);
+    }
     if (rows == 1) return launch_q<C, 1>(m, x, out, rows, cols, outs, fast);
     if (rows == 2) return launch_q<C, 2>(m, x, out, rows, cols, outs, fast);
     if (rows <= Q_ROWS) return launch_q<C, Q_ROWS>(m, x, out, rows, cols, outs, fast);
@@ -849,6 +996,189 @@ static int launch_g(const unsigned char* codes, const float* x, float* out, int 
     return launch_status();
 }
 
+// Decoding a few sequences with Q4_K, Q5_K or Q6_K weights (most of a
+// Q4_K_M or Q5_K_M file): a warp per output, each lane a "unit" of a block
+// at a time, read in whole 16-byte loads, two units in flight, x through
+// the cache, no shared memory or barriers. A Q4_K or Q5_K unit is 16 bytes
+// of codes, 32 values in two sub-blocks (8 units a block); a Q6_K unit is
+// 16 of each 32 low and high codes, 64 values in four sub-blocks (4 units
+// a block). The scale and min multiply each sub-block's sums once:
+// d sc Σ q x − dmin m Σ x, not d sc q − dmin m for every value.
+template <int T>
+struct GUnits;
+template <> struct GUnits<12> { static constexpr int N = 8; };
+template <> struct GUnits<13> { static constexpr int N = 8; };
+template <> struct GUnits<14> { static constexpr int N = 4; };
+
+struct GFetch {
+    int4 a, b, c, d;
+    float dd;
+};
+
+template <int T>
+__device__ __forceinline__ GFetch g_fetch(const unsigned char* blk, int k) {
+    const int4* p = reinterpret_cast<const int4*>(blk);
+    GFetch f;
+    if (T == 12) {  // head (d, dmin, scales) at 0; qs at 16 + 32 j + 16 h
+        f.a = __ldg(p);
+        f.b = __ldg(p + 1 + k);
+    } else if (T == 13) {  // head at 0; qh at 16 + 16 h; qs at 48 + 32 j + 16 h
+        f.a = __ldg(p);
+        f.b = __ldg(p + 3 + k);
+        f.c = __ldg(p + 1 + k % 2);
+    } else {  // Q6_K at 224 bytes: ql at 64 n + 16 h and + 32; qh at 128 + 32 n + 16 h; scales at 192; d at 208
+        int n = k / 2, h = k % 2;
+        f.a = __ldg(p + 4 * n + h);
+        f.b = __ldg(p + 4 * n + 2 + h);
+        f.c = __ldg(p + 8 + 2 * n + h);
+        f.d = __ldg(p + 12);
+        f.dd = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(blk + 208))));
+    }
+    return f;
+}
+
+// Sub-block `is`'s 6-bit scale and min of a Q4_K or Q5_K head.
+__device__ __forceinline__ void g_scale_min(int4 head, int is, float* sc, float* mn) {
+    int s, m;
+    if (is < 4) {
+        s = g_byte16(head, 4 + is) & 63;
+        m = g_byte16(head, 8 + is) & 63;
+    } else {
+        s = (g_byte16(head, 8 + is) & 0xF) | ((g_byte16(head, is) >> 6) << 4);
+        m = (g_byte16(head, 8 + is) >> 4) | ((g_byte16(head, 4 + is) >> 6) << 4);
+    }
+    *sc = static_cast<float>(s);
+    *mn = static_cast<float>(m);
+}
+
+// A small integer as a float: 2^23 + n's mantissa.
+__device__ __forceinline__ float g_int(unsigned int n) {
+    return __uint_as_float(0x4B000000u | n) - 8388608.0f;
+}
+
+template <int T, int R>
+__device__ __forceinline__ void g_unit(const GFetch& f, int k, const float* x, int rows, int cols,
+                                       float* acc) {
+    if (T == 12 || T == 13) {
+        int j = k / 2, h = k % 2;
+        float sa, ma, sb, mb;
+        g_scale_min(f.a, 2 * j, &sa, &ma);
+        g_scale_min(f.a, 2 * j + 1, &sb, &mb);
+        float d = g_half16(f.a, 0), dmin = g_half16(f.a, 2);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4* xa = reinterpret_cast<const float4*>(
+                x + static_cast<size_t>(r < rows ? r : 0) * cols + 64 * j + 16 * h);
+            const float4* xb = xa + 8;  // 32 values on
+            float qa = 0.0f, xs_a = 0.0f, qb = 0.0f, xs_b = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                unsigned int q = q_word(f.b, w);
+                unsigned int hb = T == 13 ? q_word(f.c, w) : 0u;
+                float4 a = __ldg(xa + w);
+                float4 b = __ldg(xb + w);
+                float av[4] = {a.x, a.y, a.z, a.w};
+                float bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    unsigned int lo = (q >> (8 * i)) & 15u;
+                    unsigned int hi = (q >> (8 * i + 4)) & 15u;
+                    if (T == 13) {
+                        lo |= ((hb >> (8 * i + 2 * j)) & 1u) << 4;
+                        hi |= ((hb >> (8 * i + 2 * j + 1)) & 1u) << 4;
+                    }
+                    qa += g_int(lo) * av[i];
+                    qb += g_int(hi) * bv[i];
+                    xs_a += av[i];
+                    xs_b += bv[i];
+                }
+            }
+            acc[r] += d * (sa * qa + sb * qb) - dmin * (ma * xs_a + mb * xs_b);
+        }
+    } else {  // Q6_K
+        int n = k / 2, h = k % 2;
+        float s1 = static_cast<float>(static_cast<signed char>(g_byte16(f.d, 8 * n + h)));
+        float s2 = static_cast<float>(static_cast<signed char>(g_byte16(f.d, 8 * n + h + 2)));
+        float s3 = static_cast<float>(static_cast<signed char>(g_byte16(f.d, 8 * n + h + 4)));
+        float s4 = static_cast<float>(static_cast<signed char>(g_byte16(f.d, 8 * n + h + 6)));
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4* x1 = reinterpret_cast<const float4*>(
+                x + static_cast<size_t>(r < rows ? r : 0) * cols + 128 * n + 16 * h);
+            float q1 = 0.0f, q2 = 0.0f, q3 = 0.0f, q4 = 0.0f;
+            float t1 = 0.0f, t2 = 0.0f, t3 = 0.0f, t4 = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                unsigned int la = q_word(f.a, w), lb = q_word(f.b, w), hb = q_word(f.c, w);
+                float4 a1 = __ldg(x1 + w), a2 = __ldg(x1 + 8 + w), a3 = __ldg(x1 + 16 + w),
+                       a4 = __ldg(x1 + 24 + w);
+                float v1[4] = {a1.x, a1.y, a1.z, a1.w};
+                float v2[4] = {a2.x, a2.y, a2.z, a2.w};
+                float v3[4] = {a3.x, a3.y, a3.z, a3.w};
+                float v4[4] = {a4.x, a4.y, a4.z, a4.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    unsigned int hh = hb >> (8 * i);
+                    q1 += g_int(((la >> (8 * i)) & 15u) | ((hh & 3u) << 4)) * v1[i];
+                    q2 += g_int(((lb >> (8 * i)) & 15u) | (((hh >> 2) & 3u) << 4)) * v2[i];
+                    q3 += g_int(((la >> (8 * i + 4)) & 15u) | (((hh >> 4) & 3u) << 4)) * v3[i];
+                    q4 += g_int(((lb >> (8 * i + 4)) & 15u) | (((hh >> 6) & 3u) << 4)) * v4[i];
+                    t1 += v1[i];
+                    t2 += v2[i];
+                    t3 += v3[i];
+                    t4 += v4[i];
+                }
+            }
+            acc[r] += f.dd * (s1 * (q1 - 32.0f * t1) + s2 * (q2 - 32.0f * t2) +
+                              s3 * (q3 - 32.0f * t3) + s4 * (q4 - 32.0f * t4));
+        }
+    }
+}
+
+template <int T, int R>
+__global__ void __launch_bounds__(BLOCK)
+    matvec_g_kernel(const unsigned char* __restrict__ codes, const float* __restrict__ x, float* out,
+                    int rows, int cols, int outs) {
+    constexpr int U = GUnits<T>::N;
+    // A Q6_K unit is already five loads (80 bytes); Q4_K and Q5_K two or three.
+    constexpr int AHEAD = T == 14 ? 1 : 2;
+    int lane = threadIdx.x % WARP;
+    int o = blockIdx.x * OUTS_PER_BLOCK + threadIdx.x / WARP;
+    if (o >= outs) return;  // the whole warp leaves together
+    int blocks = cols / GgmlBlock<T>::VALUES;
+    const unsigned char* row = codes + static_cast<size_t>(o) * blocks * GgmlBlock<T>::STRIDE;
+    int units = blocks * U;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int u0 = lane; u0 < units; u0 += AHEAD * WARP) {
+        GFetch f[AHEAD];
+#pragma unroll
+        for (int a = 0; a < AHEAD; ++a) {
+            int u = u0 + a * WARP;
+            if (u < units) f[a] = g_fetch<T>(row + static_cast<size_t>(u / U) * GgmlBlock<T>::STRIDE, u % U);
+        }
+#pragma unroll
+        for (int a = 0; a < AHEAD; ++a) {
+            int u = u0 + a * WARP;
+            if (u >= units) break;
+            g_unit<T, R>(f[a], u % U, x + (u / U) * GgmlBlock<T>::VALUES, rows, cols, acc);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float sum = warp_sum(acc[r]);
+        if (lane == 0 && r < rows) out[static_cast<size_t>(r) * outs + o] = sum;
+    }
+}
+
+template <int T, int R>
+static int launch_vg(const unsigned char* codes, const float* x, float* out, int rows, int cols, int outs) {
+    int blocks = (outs + OUTS_PER_BLOCK - 1) / OUTS_PER_BLOCK;
+    matvec_g_kernel<T, R><<<blocks, BLOCK, 0, g_stream>>>(codes, x, out, rows, cols, outs);
+    return launch_status();
+}
+
 // GGUF blocks: each lane decodes 8 values at a time straight into shared
 // memory (a chunk of K2_BK values never crosses a block).
 template <int T>
@@ -902,6 +1232,14 @@ __global__ void dequant_g_kernel(const unsigned char* codes, size_t o0, int cols
 template <int T>
 static int matmul_g(const unsigned char* codes, const float* x, float* out, int rows, int cols, int outs) {
     if (cols % 8 != 0) return cudaErrorInvalidValue;  // GGUF rows are whole blocks
+    // Q4_K, Q5_K, Q6_K: the unit kernel (VT only names a kernel that exists).
+    constexpr bool UNITS = T == 12 || T == 13 || T == 14;
+    constexpr int VT = UNITS ? T : 12;
+    if (UNITS && cols % 256 == 0 && on16(x) && on16(codes)) {
+        if (rows == 1) return launch_vg<VT, 1>(codes, x, out, rows, cols, outs);
+        if (rows == 2) return launch_vg<VT, 2>(codes, x, out, rows, cols, outs);
+        if (rows <= Q_ROWS) return launch_vg<VT, Q_ROWS>(codes, x, out, rows, cols, outs);
+    }
     if (rows == 1) return launch_g<T, 1>(codes, x, out, rows, cols, outs);
     if (rows == 2) return launch_g<T, 2>(codes, x, out, rows, cols, outs);
     if (rows <= Q_ROWS) return launch_g<T, Q_ROWS>(codes, x, out, rows, cols, outs);
