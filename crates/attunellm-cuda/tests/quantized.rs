@@ -239,8 +239,9 @@ fn checkpoints() -> Vec<(&'static str, &'static str)> {
     all
 }
 
-fn checkpoint<B: Backend>(backend: B, family: &str, format: &str) -> Llama<B> {
-    let dir = fixture(&format!("tiny_quant/{family}_{format}"));
+/// A fixture folder's model with what is not quantized in f16.
+fn f16_model<B: Backend>(backend: B, folder: &str) -> Llama<B> {
+    let dir = fixture(folder);
     let config =
         LlamaConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
@@ -263,11 +264,9 @@ fn checkpoint<B: Backend>(backend: B, family: &str, format: &str) -> Llama<B> {
 fn every_family_runs_every_checkpoint_format_as_on_the_cpu() {
     let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 90).collect();
     let pages: Vec<u32> = (16..26).collect();
-    for (family, format) in checkpoints() {
-        let (mut g, mut c) = (
-            checkpoint(gpu(), family, format),
-            checkpoint(CpuBackend, family, format),
-        );
+    // The GPU's distance from the CPU: one token a step, and a whole prompt.
+    let distances = |folder: &str| {
+        let (mut g, mut c) = (f16_model(gpu(), folder), f16_model(CpuBackend, folder));
         let mut worst = 0.0f32;
         for (pos, &t) in prompt[..8].iter().enumerate() {
             let want = c.forward(t, pos).unwrap().to_vec();
@@ -282,13 +281,25 @@ fn every_family_runs_every_checkpoint_format_as_on_the_cpu() {
             prompt_len: prompt.len(),
         }];
         let want = c.step_logits(&chunk).unwrap().to_vec();
-        let long = relative(g.step_logits(&chunk).unwrap(), &want);
-        println!(
-            "{family} {format}: one token a step within {worst:.2e}, a 40-token prompt within {long:.2e}"
+        (worst, relative(g.step_logits(&chunk).unwrap(), &want))
+    };
+    let mut misses = Vec::new();
+    for (family, format) in checkpoints() {
+        // The family's own f16 model, nothing quantized, as the control: past
+        // 4 rows the GPU rounds activations to f16 for the tensor cores and
+        // the CPU does not, and some fixtures magnify that more than others.
+        let (_, plain) = distances(&format!("tiny_{family}"));
+        let (worst, long) = distances(&format!("tiny_quant/{family}_{format}"));
+        let what = format!(
+            "quantized {family} {format}: one token a step within {worst:.2e}, a 40-token prompt \
+             within {long:.2e} (its f16 model {plain:.2e})"
         );
-        assert!(worst < 2e-3, "{family} {format}: {worst}");
-        assert!(long < 2e-2, "{family} {format}: {long}");
+        println!("{what}");
+        if worst >= 2e-3 || long >= 2e-2 {
+            misses.push(what);
+        }
     }
+    assert!(misses.is_empty(), "missed:\n{}", misses.join("\n"));
 }
 
 fn gguf<B: Backend>(backend: B, name: &str) -> Llama<B> {
