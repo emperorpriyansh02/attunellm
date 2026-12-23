@@ -21,6 +21,8 @@ const PROMPT_WINDOW: usize = 6;
 
 pub struct TextStream {
     tokenizer: Arc<dyn TextTokenizer + Send + Sync>,
+    /// Leave special tokens out of the text.
+    skip_special: bool,
     ids: Vec<u32>,
     /// `ids[prefix..read]` is the window decoded last time.
     prefix: usize,
@@ -55,6 +57,7 @@ impl TextStream {
         let tail = &prompt[prompt.len().saturating_sub(PROMPT_WINDOW)..];
         Self {
             tokenizer,
+            skip_special: false,
             ids: tail.to_vec(),
             prefix: 0,
             read: tail.len(),
@@ -64,6 +67,17 @@ impl TextStream {
             hold,
             stopped: false,
         }
+    }
+
+    /// The same stream, with special tokens (`<|im_end|>`) left out of the
+    /// text or, as at first, kept.
+    pub fn skip_special(mut self, skip: bool) -> Self {
+        self.skip_special = skip;
+        self
+    }
+
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        decode(self.tokenizer.as_ref(), ids, self.skip_special)
     }
 
     /// True once a stop string has appeared: nothing more comes out.
@@ -78,9 +92,13 @@ impl TextStream {
             return Ok(String::new());
         }
         self.ids.push(token);
-        let before = self.tokenizer.decode(&self.ids[self.prefix..self.read])?;
-        let after = self.tokenizer.decode(&self.ids[self.prefix..])?;
-        if after.len() > before.len()
+        let before = self.decode(&self.ids[self.prefix..self.read])?;
+        let after = self.decode(&self.ids[self.prefix..])?;
+        if self.skip_special && after == before && !before.is_empty() {
+            // A special token left out: drop it, or a model that repeats one
+            // for ever would make the window longer with each.
+            self.ids.pop();
+        } else if after.len() > before.len()
             && after.is_char_boundary(before.len())
             && after.starts_with(&before)
             && !after.ends_with('\u{FFFD}')
@@ -96,8 +114,8 @@ impl TextStream {
     pub fn finish(&mut self) -> Result<String, TokenizerError> {
         if !self.stopped && self.read < self.ids.len() {
             // Tokens that never made a whole character: take what they make.
-            let before = self.tokenizer.decode(&self.ids[self.prefix..self.read])?;
-            let after = self.tokenizer.decode(&self.ids[self.prefix..])?;
+            let before = self.decode(&self.ids[self.prefix..self.read])?;
+            let after = self.decode(&self.ids[self.prefix..])?;
             if after.len() > before.len() && after.is_char_boundary(before.len()) {
                 self.text.push_str(&after[before.len()..]);
             }
@@ -139,6 +157,30 @@ impl TextStream {
         self.sent = end;
         out
     }
+}
+
+fn decode(
+    tokenizer: &dyn TextTokenizer,
+    ids: &[u32],
+    skip_special: bool,
+) -> Result<String, TokenizerError> {
+    if skip_special {
+        tokenizer.decode_text(ids)
+    } else {
+        tokenizer.decode(ids)
+    }
+}
+
+/// One token's text as it reads inside a sentence, for log-probabilities.
+/// Decoded alone, a SentencePiece word loses its space (`▁true` and `true`
+/// would both read "true"), so this is what a second copy of it adds.
+pub fn token_text(tokenizer: &dyn TextTokenizer, id: u32) -> Result<String, TokenizerError> {
+    let one = tokenizer.decode(&[id])?;
+    let two = tokenizer.decode(&[id, id])?;
+    Ok(match two.strip_prefix(one.as_str()) {
+        Some(added) if !added.is_empty() => added.to_string(),
+        _ => one,
+    })
 }
 
 /// The length of the longest end of `text` that is the start of `stop`
@@ -249,12 +291,20 @@ pub(crate) mod tests {
     /// A tokenizer.json written to a fresh folder and loaded as the server
     /// loads one.
     fn load(name: &str, json: serde_json::Value) -> Arc<attunellm_tokenizer::HfTokenizer> {
-        let dir =
-            std::env::temp_dir().join(format!("attunellm-text-{name}-{}", std::process::id()));
+        // A folder per call: tests run side by side, and one must not read
+        // a file another is writing.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "attunellm-text-{name}-{}-{call}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tokenizer.json");
         std::fs::write(&path, json.to_string()).unwrap();
-        Arc::new(attunellm_tokenizer::HfTokenizer::from_file(&path).unwrap())
+        let tokenizer = attunellm_tokenizer::HfTokenizer::from_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        Arc::new(tokenizer)
     }
 
     fn special(id: u32, content: &str) -> serde_json::Value {
@@ -428,6 +478,53 @@ pub(crate) mod tests {
         }
         lost.push_str(&alone.finish().unwrap());
         assert_eq!(lost, "hello world");
+    }
+
+    /// vLLM's test_sentencepiece_leading_space_preserved and
+    /// test_whitespace_run_tokens_stay_distinct: tokens that differ only by
+    /// their space keep different texts, or they would collide as keys.
+    #[test]
+    fn a_tokens_own_text_keeps_its_space() {
+        for tok in [byte_level(), sentencepiece()] {
+            let ids = tok.encode_plain("x the").unwrap();
+            let the = *ids.last().unwrap();
+            assert_eq!(token_text(tok.as_ref(), the).unwrap(), " the");
+            let end = tok.token_id("<|im_end|>").unwrap();
+            assert_eq!(token_text(tok.as_ref(), end).unwrap(), "<|im_end|>");
+        }
+        let tok = sentencepiece();
+        let text = |t: &str| token_text(tok.as_ref(), tok.token_id(t).unwrap()).unwrap();
+        assert_eq!(
+            (text("▁"), text("▁▁"), text("he")),
+            (" ".into(), "  ".into(), "he".into())
+        );
+        // A lone byte of a character reads as the replacement character.
+        assert_eq!(text("<0xE2>"), "\u{FFFD}");
+    }
+
+    /// vLLM's skip_special_tokens=True: the text is the whole decode without
+    /// them, and a run of them does not make the window grow.
+    #[test]
+    fn special_tokens_are_left_out_when_asked() {
+        for tok in [byte_level(), sentencepiece()] {
+            let end = tok.token_id("<|im_end|>").unwrap();
+            let prompt = tok.encode_plain("Say").unwrap();
+            let mut new = tok.encode_plain("x hello").unwrap()[prompt.len().min(1)..].to_vec();
+            new.splice(1..1, [end; 50]);
+            new.extend([end; 50]);
+            let mut s =
+                TextStream::with_prompt(tok.clone(), Vec::new(), &prompt).skip_special(true);
+            let mut got = String::new();
+            for &t in &new {
+                got.push_str(&s.push(t).unwrap());
+                assert!(s.ids.len() < 25, "the window holds {} tokens", s.ids.len());
+            }
+            got.push_str(&s.finish().unwrap());
+            let all = [prompt.clone(), new.clone()].concat();
+            let whole = tok.decode_text(&all).unwrap();
+            assert_eq!(got, whole[tok.decode_text(&prompt).unwrap().len()..]);
+            assert!(got.ends_with("hello") && !got.contains('<'), "{got:?}");
+        }
     }
 
     /// Real tokenizers, on a machine that has them: a folder per tokenizer

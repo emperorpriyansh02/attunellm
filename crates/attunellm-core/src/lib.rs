@@ -37,7 +37,9 @@ pub use kv::{PagePool, PageSource, SeqPages};
 pub use live::{Command, LiveIo, serve_live};
 pub use precision::{MIN_AGREEMENT, PrecisionCheck, compare_logits, logits_along};
 pub use prefix::{CacheStats, PrefixCache};
-pub use sampling::{Rng, Sampler, SamplingParams, cut_loop, loop_length};
+pub use sampling::{
+    Rng, Sampler, SamplingParams, TokenLogprobs, cut_loop, loop_length, token_logprobs,
+};
 pub use scheduler::{Event, LPM_WINDOW, Policy, Request, Scheduler, SchedulerConfig};
 pub use serve::{
     Arrival, Clock, LoadReport, Percentiles, RequestStats, SystemClock, percentile,

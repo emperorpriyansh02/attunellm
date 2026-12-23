@@ -146,7 +146,7 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                Event::Token { id, token } if *id == want => Some(*token),
+                Event::Token { id, token, .. } if *id == want => Some(*token),
                 _ => None,
             })
             .collect()

@@ -374,7 +374,7 @@ fn options(a: &Args) -> GenOptions {
     GenOptions {
         max_new: a.max_new,
         ignore_eos: a.ignore_eos,
-        sampling: a.sampling,
+        sampling: a.sampling.clone(),
     }
 }
 
@@ -769,7 +769,7 @@ fn transcribe(a: &Args) -> Result<(), EngineError> {
             })?;
             let samples = front.load_audio(&bytes)?;
             let language = a.language.as_deref();
-            for r in front.requests(&samples, language, a.task, a.sampling, || 0)? {
+            for r in front.requests(&samples, language, a.task, a.sampling.clone(), || 0)? {
                 println!("{}", serde_json::to_string(&r.prompt).unwrap_or_default());
             }
         }
@@ -810,11 +810,18 @@ fn transcribe(a: &Args) -> Result<(), EngineError> {
             &inputs[..1],
             language,
             a.task,
-            a.sampling,
+            a.sampling.clone(),
         )?;
     }
     let start = std::time::Instant::now();
-    let texts = transcribe(&mut model, &front, &inputs, language, a.task, a.sampling)?;
+    let texts = transcribe(
+        &mut model,
+        &front,
+        &inputs,
+        language,
+        a.task,
+        a.sampling.clone(),
+    )?;
     let wall = start.elapsed().as_secs_f64();
     let seconds: f64 = inputs.iter().map(|s| front.seconds(s)).sum();
     for (name, text) in names.iter().zip(&texts) {

@@ -40,6 +40,10 @@ impl LiveEngine for SpeechEngine {
     fn facts(&self) -> EngineFacts {
         EngineFacts {
             max_context: self.model.max_context(),
+            vocab_size: match &self.model {
+                SpeechModel::Generative(m) => m.vocab_size(),
+                _ => 0, // speech requests hold no token ids
+            },
             stop: Vec::new(),
             description: self.description.clone(),
         }
@@ -186,7 +190,7 @@ async fn answer(st: Arc<SpeechState>, form: Multipart, task: Task) -> Result<Res
         let mut tokens = Vec::new();
         loop {
             match rx.recv().await {
-                Some(FromEngine::Token(t)) => tokens.push(t),
+                Some(FromEngine::Token(t, _)) => tokens.push(t),
                 Some(FromEngine::Done) => break,
                 Some(FromEngine::Error(e)) => return Err(ApiError::internal(e)),
                 None => return Err(ApiError::internal("the engine has stopped")),

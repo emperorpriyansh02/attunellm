@@ -105,7 +105,12 @@ pub fn serve_clip_live(model: &mut dyn ClipModel, io: &mut dyn LiveIo) {
                 for (r, tokens) in batch.iter().zip(pieces) {
                     let mut listening = true;
                     for &token in &tokens {
-                        listening = listening && io.emit(&Event::Token { id: r.id, token });
+                        listening = listening
+                            && io.emit(&Event::Token {
+                                id: r.id,
+                                token,
+                                logprobs: None,
+                            });
                     }
                     io.emit(&Event::Finished {
                         id: r.id,

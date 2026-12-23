@@ -209,7 +209,7 @@ impl Limits {
 
 /// How to generate: the most new tokens, whether to stop at end-of-sequence,
 /// and how to pick each token.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GenOptions {
     pub max_new: usize,
     /// Always generate `max_new` tokens (for benchmarks).
@@ -638,7 +638,7 @@ impl Engine {
                     stop: stop.clone(),
                     sampling: SamplingParams {
                         seed: options.sampling.seed.wrapping_add(id as u64),
-                        ..options.sampling
+                        ..options.sampling.clone()
                     },
                     media: None,
                 },
@@ -742,6 +742,7 @@ impl server::LiveEngine for Engine {
     fn facts(&self) -> server::EngineFacts {
         server::EngineFacts {
             max_context: BatchLanguageModel::max_context(self.model.as_ref()),
+            vocab_size: BatchLanguageModel::vocab_size(self.model.as_ref()),
             stop: self.stop.clone(),
             description: self.description(),
         }
