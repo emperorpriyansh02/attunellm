@@ -700,17 +700,26 @@ fn rope_write_kv_case(
     let norms = (rng.data(head_dim, 1.0), rng.data(head_dim, 1.0));
     let (gbias, gqn, gkn) = (up(g, &bias), up(g, &norms.0), up(g, &norms.1));
     let gqkv = up(g, &qkv);
-    // (bias, query/key norms, rotary values): plain, Qwen2, Qwen3, a part turned.
+    // (bias, query/key norms, rotary values): plain, Qwen2, Qwen3, a part
+    // turned without norms and with them (Qwen3.5).
     for (with_bias, with_norms, rotary_dim) in [
         (false, false, 0),
         (true, false, 0),
         (false, true, 0),
         (false, false, 32),
+        (false, true, 32),
     ] {
+        // What the kernels are built for: norms need heads of whole warps
+        // (32 values), and turning a part of a head needs the norms.
+        let built = if with_norms {
+            head_dim.is_multiple_of(32)
+        } else {
+            rotary_dim == 0
+        };
         let cache = n_slots * l.kv_dim();
         let mut gq = g.alloc(rows * l.q_dim()).unwrap();
         let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
-        g.rope_write_kv(
+        let on_gpu = g.rope_write_kv(
             &gqkv,
             l,
             prep(
@@ -726,8 +735,16 @@ fn rope_write_kv_case(
             &mut gk,
             &mut gv,
             Dtype::F32,
-        )
-        .unwrap();
+        );
+        if !built {
+            sweep.check_eq(
+                || format!("rope_write_kv refuses heads of {head_dim}, norms {with_norms}, rotary {rotary_dim}"),
+                on_gpu.is_err(),
+                true,
+            );
+            continue;
+        }
+        on_gpu.unwrap();
         let mut cq = vec![0.0; rows * l.q_dim()];
         let (mut ck, mut cv) = (vec![0.0; cache], vec![0.0; cache]);
         c.rope_write_kv(
@@ -761,13 +778,26 @@ fn rope_write_kv_case(
 
 // ---------------------------------------------------------------- matmul
 
+/// `x` (rows of `cols`) times `w` (outputs of `cols`), summed in f64. The CPU
+/// backend sums in f32, and over 4,864 products its own rounding passes
+/// 1e-4 (1.25e-4 measured): too coarse to judge the GPU by.
+fn exact_matmul(w: &[f32], x: &[f32], cols: usize, out: &mut [f32]) {
+    let outs = w.len() / cols;
+    for (xr, or) in x.chunks_exact(cols).zip(out.chunks_exact_mut(outs)) {
+        for (wr, o) in w.chunks_exact(cols).zip(or) {
+            let sum: f64 = wr.iter().zip(xr).map(|(&a, &b)| a as f64 * b as f64).sum();
+            *o = sum as f32;
+        }
+    }
+}
+
 /// Rows from one (decode) to 256 (a prompt chunk), through every kernel
 /// boundary (the matvec up to 4 rows, split-K, cuBLAS); outputs and inputs
 /// odd, in eights and in model sizes.
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn matmul_sweep_matches_the_cpu() {
-    let (g, c) = (gpu(), CpuBackend);
+    let g = gpu();
     let mut sweep = Sweep::new("matmul");
     let mut rng = Rng(19);
     for (outs, cols) in [(1, 8), (13, 7), (769, 768), (896, 4864), (2560, 1024)] {
@@ -780,7 +810,7 @@ fn matmul_sweep_matches_the_cpu() {
             let mut out = g.alloc(rows * outs).unwrap();
             let mut want = vec![0.0; rows * outs];
             g.matmul(&gw32, &gx, rows, cols, &mut out).unwrap();
-            c.matmul(&w, &x, rows, cols, &mut want).unwrap();
+            exact_matmul(&w, &x, cols, &mut want);
             sweep.check(
                 || format!("f32 matmul {rows} rows, {outs}x{cols}"),
                 &down(&g, &out, rows * outs),
@@ -789,7 +819,7 @@ fn matmul_sweep_matches_the_cpu() {
             );
 
             g.matmul(&gw16, &gx, rows, cols, &mut out).unwrap();
-            c.matmul(&rounded, &x, rows, cols, &mut want).unwrap();
+            exact_matmul(&rounded, &x, cols, &mut want);
             // Past 4 rows the activations are rounded to half for the tensor
             // cores too (kernels.rs: f16_weights_match_the_cpu_with_rounded_weights).
             let tolerance = if rows <= 4 { TOL } else { 2e-2 };
