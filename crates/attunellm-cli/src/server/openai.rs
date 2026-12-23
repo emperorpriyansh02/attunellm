@@ -4,7 +4,10 @@
 //! has been misled.
 //!
 //! Extensions that vLLM and SGLang also accept: `top_k`, `min_p`,
-//! `ignore_eos`, `repetition_penalty`, `stop_token_ids`.
+//! `ignore_eos`, `repetition_penalty`, `stop_token_ids`,
+//! `skip_special_tokens`.
+
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,7 +18,39 @@ use super::chat::Message;
 #[derive(Clone, Debug, PartialEq)]
 pub struct BadRequest(pub String);
 
-/// `prompt`, `stop` and content parts can each be one string or a list.
+/// Which endpoint a request came through: it decides how some fields read
+/// and the response's shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Completion,
+    Chat,
+}
+
+/// The most log-probabilities per token, as vLLM's default (OpenAI's chat
+/// endpoint also stops at 20).
+pub const MAX_LOGPROBS: usize = 20;
+
+/// The most answers per prompt, as OpenAI's limit.
+pub const MAX_N: usize = 128;
+
+/// A completion's `prompt`: text or token ids, one or several.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Prompts {
+    Text(String),
+    Texts(Vec<String>),
+    Ids(Vec<u32>),
+    IdLists(Vec<Vec<u32>>),
+}
+
+/// One prompt, as text or as token ids.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Prompt {
+    Text(String),
+    Ids(Vec<u32>),
+}
+
+/// `stop` can be one string or a list.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum OneOrMany {
@@ -25,8 +60,9 @@ pub enum OneOrMany {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct StreamOptions {
-    #[serde(default)]
-    pub include_usage: bool,
+    pub include_usage: Option<bool>,
+    /// vLLM's and SGLang's: usage in every chunk.
+    pub continuous_usage_stats: Option<bool>,
 }
 
 /// What both endpoints share.
@@ -60,11 +96,15 @@ pub struct Common {
     pub suffix: Option<String>,
     pub tools: Option<Value>,
     pub response_format: Option<Value>,
+    pub skip_special_tokens: Option<bool>,
+    /// Every other field, so that none is ignored unseen.
+    #[serde(flatten)]
+    pub other: HashMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CompletionBody {
-    pub prompt: OneOrMany,
+    pub prompt: Prompts,
     #[serde(flatten)]
     pub common: Common,
 }
@@ -112,6 +152,154 @@ pub struct Generation {
     pub stream: bool,
     pub include_usage: bool,
     pub ignore_eos: bool,
+    /// Answers per prompt.
+    pub n: usize,
+    /// (token, value), values from -100 to 100.
+    pub logit_bias: Vec<(u32, f32)>,
+    /// Log-probabilities of the new tokens, with this many alternatives.
+    pub logprobs: Option<usize>,
+    /// The prompt's text before the answer's.
+    pub echo: bool,
+    pub skip_special_tokens: bool,
+}
+
+/// Fields that change nothing in an answer: read, and left alone.
+const HARMLESS: [&str; 9] = [
+    "user",
+    "metadata",
+    "store",
+    "service_tier",
+    "request_id",
+    "safety_identifier",
+    "prompt_cache_key",
+    "parallel_tool_calls",
+    "spaces_between_special_tokens",
+];
+
+/// OpenAI's, vLLM's and SGLang's options this engine does not have, which a
+/// client may still send switched off.
+const UNSUPPORTED: [&str; 37] = [
+    "add_generation_prompt",
+    "add_special_tokens",
+    "allowed_token_ids",
+    "bad_words",
+    "chat_template",
+    "chat_template_kwargs",
+    "continue_final_message",
+    "documents",
+    "ebnf",
+    "function_call",
+    "functions",
+    "guided_choice",
+    "guided_grammar",
+    "guided_json",
+    "guided_regex",
+    "include_stop_str_in_output",
+    "json_schema",
+    "kv_transfer_params",
+    "length_penalty",
+    "logits_processors",
+    "lora_path",
+    "min_new_tokens",
+    "min_tokens",
+    "no_stop_trim",
+    "priority",
+    "prompt_logprobs",
+    "reasoning_effort",
+    "regex",
+    "return_token_ids",
+    "return_tokens_as_token_ids",
+    "separate_reasoning",
+    "stop_regex",
+    "stream_reasoning",
+    "structured_outputs",
+    "tool_choice",
+    "truncate_prompt_tokens",
+    "use_beam_search",
+];
+
+/// Whether a field this engine does not have asks for nothing: null, or one
+/// of `UNSUPPORTED` at its "off" value. Any other name is refused whatever
+/// its value: it may be a misspelt one (`temprature: 0`).
+fn is_off(name: &str, v: &Value) -> bool {
+    if v.is_null() {
+        return true;
+    }
+    UNSUPPORTED.contains(&name)
+        && match (name, v) {
+            // For these `false` is a choice, not "off".
+            (
+                "add_special_tokens"
+                | "add_generation_prompt"
+                | "separate_reasoning"
+                | "stream_reasoning",
+                v,
+            ) => *v == true,
+            ("tool_choice", v) => v == "none",
+            ("length_penalty", v) => v.as_f64() == Some(1.0),
+            // 0 asks for the prompt's log-probabilities.
+            ("prompt_logprobs", _) => false,
+            (_, Value::Bool(b)) => !b,
+            (_, Value::Number(n)) => n.as_f64() == Some(0.0),
+            (_, Value::String(s)) => s.is_empty(),
+            (_, Value::Array(a)) => a.is_empty(),
+            (_, Value::Object(o)) => o.is_empty(),
+            (_, Value::Null) => true,
+        }
+}
+
+/// `logprobs` and `top_logprobs`: a count for completions, a switch and a
+/// count for chat.
+fn logprobs(c: &Common, kind: Kind) -> Result<Option<usize>, BadRequest> {
+    let count = |name: &str, v: &Value| match v.as_u64() {
+        Some(k) if k <= MAX_LOGPROBS as u64 => Ok(k as usize),
+        _ => refuse(format!(
+            "{name} must be an integer from 0 to {MAX_LOGPROBS}"
+        )),
+    };
+    let top = c.top_logprobs.as_ref().filter(|v| !v.is_null());
+    let on = c.logprobs.as_ref().filter(|v| !v.is_null() && **v != false);
+    match kind {
+        Kind::Completion => match (on, top) {
+            (_, Some(_)) => {
+                refuse("top_logprobs belongs to chat; for completions give logprobs a number")
+            }
+            (Some(v), None) => count("logprobs", v).map(Some),
+            (None, None) => Ok(None),
+        },
+        Kind::Chat => match (on, top) {
+            (Some(Value::Bool(true)), Some(v)) => count("top_logprobs", v).map(Some),
+            (Some(Value::Bool(true)), None) => Ok(Some(0)),
+            (Some(_), _) => {
+                refuse("logprobs must be true or false; give the count in top_logprobs")
+            }
+            (None, Some(v)) if v.as_u64() == Some(0) => Ok(None),
+            (None, Some(_)) => refuse("top_logprobs needs logprobs to be true"),
+            (None, None) => Ok(None),
+        },
+    }
+}
+
+/// OpenAI's map from token id (as a string) to a value from -100 to 100.
+fn logit_bias(v: Option<&Value>) -> Result<Vec<(u32, f32)>, BadRequest> {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(map) = v.as_object() else {
+        return refuse("logit_bias must map token ids to values");
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (id, value) in map {
+        let Ok(token) = id.parse::<u32>() else {
+            return refuse(format!("logit_bias: {id:?} is not a token id"));
+        };
+        match value.as_f64() {
+            Some(b) if (-100.0..=100.0).contains(&b) => out.push((token, b as f32)),
+            _ => return refuse("logit_bias values must be numbers from -100 to 100"),
+        }
+    }
+    out.sort_unstable_by_key(|b| b.0);
+    Ok(out)
 }
 
 fn refuse<T>(message: impl Into<String>) -> Result<T, BadRequest> {
@@ -119,32 +307,42 @@ fn refuse<T>(message: impl Into<String>) -> Result<T, BadRequest> {
 }
 
 impl Common {
-    /// Checks every field and keeps what the engine uses. `served` is the
-    /// model name this server answers to.
-    pub fn check(&self, served: &str) -> Result<Generation, BadRequest> {
-        if let Some(m) = &self.model
-            && m != served
-        {
-            return refuse(format!(
-                "model `{m}` is not served here; this server serves `{served}`"
-            ));
+    /// Checks every field and keeps what the engine uses. The server checks
+    /// `model` itself: a wrong one is "not found", not a bad request.
+    pub fn check(&self, kind: Kind) -> Result<Generation, BadRequest> {
+        // Sorted, so the same request always gets the same message.
+        let mut unknown: Vec<&String> = self
+            .other
+            .iter()
+            .filter(|(name, v)| !HARMLESS.contains(&name.as_str()) && !is_off(name, v))
+            .map(|(name, _)| name)
+            .collect();
+        unknown.sort_unstable();
+        if let Some(name) = unknown.first() {
+            return refuse(format!("`{name}` is not supported"));
         }
-        if self.n.unwrap_or(1) != 1 || self.best_of.unwrap_or(1) != 1 {
-            return refuse("only n = 1 (and best_of = 1) is supported");
+        let n = self.n.unwrap_or(1);
+        if !(1..=MAX_N).contains(&n) {
+            return refuse(format!("n must be from 1 to {MAX_N}"));
         }
-        let unset = |v: &Option<Value>| v.as_ref().is_none_or(|v| v.is_null() || *v == false);
-        if !unset(&self.logprobs) || !unset(&self.top_logprobs) {
-            return refuse("logprobs are not supported");
+        if self.best_of.is_some_and(|b| b != n) {
+            return refuse("best_of is supported only when it equals n");
         }
-        if self.echo == Some(true) {
-            return refuse("echo is not supported");
+        let logprobs = logprobs(self, kind)?;
+        let logit_bias = logit_bias(self.logit_bias.as_ref())?;
+        let echo = self.echo == Some(true);
+        if echo && kind == Kind::Chat {
+            return refuse("echo is not supported for chat");
         }
-        if self
-            .logit_bias
-            .as_ref()
-            .is_some_and(|b| !b.is_null() && b.as_object().is_none_or(|o| !o.is_empty()))
-        {
-            return refuse("logit_bias is not supported");
+        if echo && logprobs.is_some() {
+            return refuse("echo with logprobs is not supported: the prompt has no logprobs here");
+        }
+        let options = self.stream_options.unwrap_or_default();
+        if self.stream_options.is_some() && !self.stream {
+            return refuse("stream_options needs stream to be true");
+        }
+        if options.continuous_usage_stats == Some(true) {
+            return refuse("continuous_usage_stats is not supported");
         }
         if self.suffix.as_ref().is_some_and(|s| !s.is_empty()) {
             return refuse("suffix is not supported");
@@ -205,20 +403,30 @@ impl Common {
             stop,
             stop_token_ids: self.stop_token_ids.clone().unwrap_or_default(),
             stream: self.stream,
-            include_usage: self.stream_options.unwrap_or_default().include_usage,
+            include_usage: options.include_usage == Some(true),
             ignore_eos: self.ignore_eos,
+            n,
+            logit_bias,
+            logprobs,
+            echo,
+            skip_special_tokens: self.skip_special_tokens.unwrap_or(true),
         })
     }
 }
 
 impl CompletionBody {
-    /// The one prompt: a string, or a list of one string.
-    pub fn prompt(&self) -> Result<&str, BadRequest> {
-        match &self.prompt {
-            OneOrMany::One(p) => Ok(p),
-            OneOrMany::Many(list) if list.len() == 1 => Ok(&list[0]),
-            OneOrMany::Many(_) => refuse("only one prompt per request is supported"),
+    /// Every prompt, in order; at least one.
+    pub fn prompts(&self) -> Result<Vec<Prompt>, BadRequest> {
+        let prompts: Vec<Prompt> = match &self.prompt {
+            Prompts::Text(t) => vec![Prompt::Text(t.clone())],
+            Prompts::Texts(list) => list.iter().cloned().map(Prompt::Text).collect(),
+            Prompts::Ids(ids) => vec![Prompt::Ids(ids.clone())],
+            Prompts::IdLists(lists) => lists.iter().cloned().map(Prompt::Ids).collect(),
+        };
+        if prompts.is_empty() {
+            return refuse("prompt must not be empty");
         }
+        Ok(prompts)
     }
 }
 
@@ -272,8 +480,8 @@ mod tests {
     #[test]
     fn defaults_follow_openai() {
         let c = completion(r#"{"model": "m", "prompt": "hi"}"#);
-        assert_eq!(c.prompt().unwrap(), "hi");
-        let g = c.common.check("m").unwrap();
+        assert_eq!(c.prompts().unwrap(), [Prompt::Text("hi".into())]);
+        let g = c.common.check(Kind::Completion).unwrap();
         assert_eq!(g.max_tokens, None);
         assert_eq!((g.temperature, g.top_p, g.top_k), (1.0, 1.0, 0));
         assert!(!g.stream && !g.ignore_eos && g.stop.is_empty());
@@ -286,14 +494,14 @@ mod tests {
                 "ignore_eos": true, "stream": true, "stream_options": {"include_usage": true},
                 "seed": 7, "repetition_penalty": 1.1, "logprobs": null, "n": 1}"#,
         );
-        let g = c.common.check("m").unwrap();
-        assert_eq!(c.prompt().unwrap(), "hi");
+        let g = c.common.check(Kind::Completion).unwrap();
+        assert_eq!(c.prompts().unwrap(), [Prompt::Text("hi".into())]);
         assert_eq!((g.max_tokens, g.temperature, g.top_k), (Some(5), 0.0, 0));
         assert_eq!(g.stop, ["\n"]);
         assert!(g.ignore_eos && g.stream && g.include_usage);
         assert_eq!((g.seed, g.repetition_penalty), (Some(7), 1.1));
         let many = completion(r#"{"prompt": "x", "stop": ["a", "b"], "top_k": 40}"#);
-        let g = many.common.check("m").unwrap();
+        let g = many.common.check(Kind::Completion).unwrap();
         assert_eq!((g.stop.len(), g.top_k), (2, 40));
     }
 
@@ -303,13 +511,25 @@ mod tests {
             r#"{"prompt": "x", "presence_penalty": 0.5, "frequency_penalty": -2, "min_p": 0.05,
                 "stop_token_ids": [13, 7]}"#,
         );
-        let g = c.common.check("m").unwrap();
+        let g = c.common.check(Kind::Completion).unwrap();
         assert_eq!(
             (g.presence_penalty, g.frequency_penalty, g.min_p),
             (0.5, -2.0, 0.05)
         );
         assert_eq!(g.stop_token_ids, [13, 7]);
-        let d = completion(r#"{"prompt": "x"}"#).common.check("m").unwrap();
+        let b = completion(
+            r#"{"prompt": "x", "n": 3, "logit_bias": {"7": -100, "5": 1.5}, "echo": true,
+            "skip_special_tokens": false}"#,
+        )
+        .common
+        .check(Kind::Completion)
+        .unwrap();
+        assert_eq!((b.n, b.logit_bias), (3, vec![(5, 1.5), (7, -100.0)]));
+        assert!(b.echo && !b.skip_special_tokens);
+        let d = completion(r#"{"prompt": "x"}"#)
+            .common
+            .check(Kind::Completion)
+            .unwrap();
         assert_eq!(
             (d.presence_penalty, d.frequency_penalty, d.min_p),
             (0.0, 0.0, 0.0)
@@ -320,25 +540,102 @@ mod tests {
     #[test]
     fn what_the_engine_cannot_do_is_refused() {
         for body in [
-            r#"{"prompt": "x", "n": 2}"#,
-            r#"{"prompt": "x", "logprobs": 3}"#,
-            r#"{"prompt": "x", "echo": true}"#,
-            r#"{"prompt": "x", "logit_bias": {"5": 10}}"#,
             r#"{"prompt": "x", "temperature": 3}"#,
             r#"{"prompt": "x", "top_p": 0}"#,
             r#"{"prompt": "x", "max_tokens": 0}"#,
-            r#"{"prompt": "x", "model": "other"}"#,
             r#"{"prompt": "x", "presence_penalty": 2.5}"#,
             r#"{"prompt": "x", "frequency_penalty": -2.01}"#,
             r#"{"prompt": "x", "min_p": 1.5}"#,
             r#"{"prompt": "x", "min_p": -0.1}"#,
+            r#"{"prompt": "x", "n": 0}"#,
+            r#"{"prompt": "x", "n": 129}"#,
+            r#"{"prompt": "x", "n": 2, "best_of": 3}"#,
+            r#"{"prompt": "x", "logprobs": 21}"#,
+            r#"{"prompt": "x", "logprobs": -1}"#,
+            r#"{"prompt": "x", "logprobs": true}"#,
+            r#"{"prompt": "x", "top_logprobs": 2}"#,
+            r#"{"prompt": "x", "echo": true, "logprobs": 0}"#,
+            r#"{"prompt": "x", "logit_bias": {"5": 101}}"#,
+            r#"{"prompt": "x", "logit_bias": {"five": 1}}"#,
+            r#"{"prompt": "x", "logit_bias": [5]}"#,
+            r#"{"prompt": "x", "stream_options": {"include_usage": true}}"#,
+            r#"{"prompt": "x", "stream": true, "stream_options": {"continuous_usage_stats": true}}"#,
+            r#"{"prompt": "x", "min_tokens": 5}"#,
+            r#"{"prompt": "x", "guided_json": {"type": "object"}}"#,
+            r#"{"prompt": "x", "use_beam_search": true}"#,
+            r#"{"prompt": "x", "add_special_tokens": false}"#,
+            r#"{"prompt": "x", "temprature": 0.5}"#,
+            r#"{"prompt": "x", "temprature": 0}"#,
+            r#"{"prompt": "x", "prompt_logprobs": 0}"#,
         ] {
-            assert!(completion(body).common.check("m").is_err(), "{body}");
+            assert!(
+                completion(body).common.check(Kind::Completion).is_err(),
+                "{body}"
+            );
         }
-        assert!(completion(r#"{"prompt": ["a", "b"]}"#).prompt().is_err());
         // Explicit "nothing" values are fine.
         let ok = r#"{"prompt": "x", "logprobs": false, "logit_bias": {}, "presence_penalty": 0}"#;
-        assert!(completion(ok).common.check("m").is_ok());
+        assert!(completion(ok).common.check(Kind::Completion).is_ok());
+    }
+
+    #[test]
+    fn fields_that_change_nothing_or_ask_for_nothing_are_fine() {
+        let c = completion(
+            r#"{"prompt": "x", "user": "me", "metadata": {"a": "b"}, "store": true, "min_tokens": 0,
+                "guided_json": null, "use_beam_search": false, "length_penalty": 1.0,
+                "add_special_tokens": true, "tool_choice": "none", "best_of": 1}"#,
+        );
+        assert!(c.common.check(Kind::Completion).is_ok());
+    }
+
+    #[test]
+    fn prompts_can_be_texts_or_token_ids() {
+        let prompts = |json: &str| completion(json).prompts();
+        let text = |t: &str| Prompt::Text(t.into());
+        assert_eq!(
+            prompts(r#"{"prompt": ["a", "b"]}"#).unwrap(),
+            [text("a"), text("b")]
+        );
+        assert_eq!(
+            prompts(r#"{"prompt": [5, 6]}"#).unwrap(),
+            [Prompt::Ids(vec![5, 6])]
+        );
+        assert_eq!(
+            prompts(r#"{"prompt": [[5], [6, 7]]}"#).unwrap(),
+            [Prompt::Ids(vec![5]), Prompt::Ids(vec![6, 7])]
+        );
+        assert!(prompts(r#"{"prompt": []}"#).is_err());
+        for bad in [
+            r#"{"prompt": [-1]}"#,
+            r#"{"prompt": ["a", 5]}"#,
+            r#"{"prompt": 7}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CompletionBody>(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn logprobs_read_as_each_endpoint_has_them() {
+        let of = |json: &str, kind| completion(json).common.check(kind).map(|g| g.logprobs);
+        let c = Kind::Completion;
+        assert_eq!(of(r#"{"prompt": "x", "logprobs": 0}"#, c), Ok(Some(0)));
+        assert_eq!(of(r#"{"prompt": "x", "logprobs": 20}"#, c), Ok(Some(20)));
+        let chat = |fields: &str| of(&format!(r#"{{"prompt": "x", {fields}}}"#), Kind::Chat);
+        assert_eq!(chat(r#""logprobs": true"#), Ok(Some(0)));
+        assert_eq!(chat(r#""logprobs": true, "top_logprobs": 5"#), Ok(Some(5)));
+        assert_eq!(chat(r#""logprobs": false, "top_logprobs": 0"#), Ok(None));
+        for bad in [
+            r#""top_logprobs": 5"#,
+            r#""logprobs": false, "top_logprobs": 5"#,
+            r#""logprobs": true, "top_logprobs": 21"#,
+            r#""logprobs": 5"#,
+            r#""echo": true"#,
+        ] {
+            assert!(chat(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -351,7 +648,7 @@ mod tests {
         .unwrap();
         let m = c.messages().unwrap();
         assert_eq!(m[1].content, "Hi there");
-        assert_eq!(c.common.check("m").unwrap().max_tokens, Some(9));
+        assert_eq!(c.common.check(Kind::Chat).unwrap().max_tokens, Some(9));
         let image: ChatBody = serde_json::from_str(
             r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]}"#,
         )

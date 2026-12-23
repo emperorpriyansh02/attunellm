@@ -27,7 +27,7 @@ use crate::generate::{GenerateError, argmax};
 use crate::kv::{PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
 use crate::sampling::loop_length;
-use crate::sampling::{Rng, Sampler, SamplingParams};
+use crate::sampling::{Rng, Sampler, SamplingParams, TokenLogprobs, token_logprobs};
 
 /// One request for text.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,8 +99,12 @@ impl SchedulerConfig {
 /// What happened to a request in a step.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The request has a new token.
-    Token { id: usize, token: u32 },
+    /// The request has a new token, with its log-probabilities if asked for.
+    Token {
+        id: usize,
+        token: u32,
+        logprobs: Option<TokenLogprobs>,
+    },
     /// The request is done: every new token, how often it was preempted, and
     /// how many of its prompt tokens came from the prefix cache.
     Finished {
@@ -191,6 +195,8 @@ pub struct Scheduler {
     /// State slots no running sequence holds, the lowest last.
     free_slots: Vec<usize>,
     next: Vec<u32>,
+    /// Beside `next` when a step read the logits; else empty.
+    next_logprobs: Vec<Option<TokenLogprobs>>,
     sampler: Sampler,
     events: Vec<Event>,
 }
@@ -204,6 +210,7 @@ impl Scheduler {
             plan: Vec::with_capacity(config.max_batch),
             free_slots: (0..config.max_batch).rev().collect(),
             next: Vec::with_capacity(config.max_batch),
+            next_logprobs: Vec::new(),
             sampler: Sampler::new(),
             events: Vec::new(),
             config,
@@ -494,9 +501,10 @@ impl Scheduler {
             .collect();
         let samples = self.plan.iter().any(|&(i, n)| {
             let s = &running[i];
-            n == s.remaining() && !s.sampling.is_greedy()
+            n == s.remaining() && s.sampling.needs_logits()
         });
         self.next.clear();
+        self.next_logprobs.clear();
         if !samples {
             self.next.extend_from_slice(model.step(&chunks)?);
             return Ok(());
@@ -514,6 +522,10 @@ impl Scheduler {
                     .sample(row, &s.sampling, &s.tokens, s.prompt_len, &mut s.rng)
             };
             self.next.push(token);
+            self.next_logprobs.push(match s.sampling.logprobs {
+                Some(top) if n == s.remaining() => Some(token_logprobs(row, token, top)),
+                _ => None,
+            });
         }
         Ok(())
     }
@@ -527,7 +539,11 @@ impl Scheduler {
             s.computed += n;
             if s.computed == s.tokens.len() {
                 s.tokens.push(token);
-                self.events.push(Event::Token { id: s.id, token });
+                self.events.push(Event::Token {
+                    id: s.id,
+                    token,
+                    logprobs: self.next_logprobs.get_mut(k).and_then(Option::take),
+                });
             }
             self.cache_full_pages(i);
         }
@@ -562,6 +578,47 @@ mod tests {
             stop: Vec::new(),
             sampling: SamplingParams::default(),
             media: None,
+        }
+    }
+
+    fn token_event(id: usize, token: u32) -> Event {
+        Event::Token {
+            id,
+            token,
+            logprobs: None,
+        }
+    }
+
+    /// A greedy request may ask for log-probabilities: its tokens stay the
+    /// model's own, each comes with them, and its neighbours' come without.
+    #[test]
+    fn log_probabilities_come_with_the_tokens_of_the_request_that_asked() {
+        let mut m = Counter::new(2, 16);
+        let mut s = Scheduler::new(config(&m, false, Policy::Fcfs));
+        let mut asks = request(0, (0..10).collect(), 3); // its prompt takes 2 steps
+        asks.sampling.logprobs = Some(2);
+        s.submit(asks).unwrap();
+        s.submit(request(1, vec![40], 3)).unwrap();
+        let mut seen = [Vec::new(), Vec::new()];
+        while !s.is_idle() {
+            for e in s.step(&mut m).unwrap() {
+                if let Event::Token {
+                    id,
+                    token,
+                    logprobs,
+                } = e
+                {
+                    seen[*id].push((*token, logprobs.clone()));
+                }
+            }
+        }
+        let tokens = |i: usize| seen[i].iter().map(|t| t.0).collect::<Vec<_>>();
+        assert_eq!((tokens(0), tokens(1)), (vec![10, 11, 12], vec![41, 42, 43]));
+        assert!(seen[1].iter().all(|t| t.1.is_none()));
+        for (token, l) in &seen[0] {
+            let l = l.as_ref().unwrap();
+            assert_eq!((l.top.len(), l.top[0].0), (2, *token));
+            assert!(l.logprob > -1e-3 && l.top[1].1 < -90.0); // 100 against 0
         }
     }
 
@@ -674,11 +731,11 @@ mod tests {
         s.step(&mut m).unwrap();
         s.submit(request(1, (0..20).collect(), 2)).unwrap();
         let first = s.step(&mut m).unwrap().to_vec();
-        assert_eq!(first, vec![Event::Token { id: 0, token: 7 }]);
+        assert_eq!(first, vec![token_event(0, 7)]);
         assert_eq!(m.biggest_step, 8);
         s.step(&mut m).unwrap(); // 7 more prompt tokens: 14 of 20
         let third = s.step(&mut m).unwrap().to_vec(); // the last 6, then a token
-        assert!(third.contains(&Event::Token { id: 1, token: 20 }));
+        assert!(third.contains(&token_event(1, 20)));
     }
 
     #[test]

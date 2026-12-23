@@ -11,7 +11,7 @@ use attunellm_cli::server::chat::{ChatTemplate, Message};
 use attunellm_cli::server::{self, EngineFacts, EngineThread, LiveEngine, Served};
 use attunellm_core::{
     BatchLanguageModel, LiveIo, SchedulerConfig, TextTokenizer, TokenizerError, generate,
-    serve_live,
+    logits_along, serve_live,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -80,6 +80,7 @@ impl LiveEngine for Tiny {
     fn facts(&self) -> EngineFacts {
         EngineFacts {
             max_context: BatchLanguageModel::max_context(&self.0),
+            vocab_size: BatchLanguageModel::vocab_size(&self.0),
             stop: Vec::new(),
             description: "tiny".into(),
         }
@@ -349,10 +350,14 @@ fn bad_requests_get_openai_errors() {
     let long = "x".repeat(60);
     for body in [
         greedy(&long, 10), // 70 tokens > 64
-        json!({"model": "tiny", "prompt": "a", "n": 2}),
-        json!({"model": "other", "prompt": "a"}),
-        json!({"model": "tiny", "prompt": "é"}), // not in the vocabulary
-        json!({"model": "tiny"}),                // no prompt
+        json!({"model": "tiny", "prompt": "a", "n": 0}),
+        json!({"model": "tiny", "prompt": [1, 96]}), // the vocabulary ends at 95
+        json!({"model": "tiny", "prompt": [[1], []]}),
+        json!({"model": "tiny", "prompt": "a", "logit_bias": {"96": 1}}),
+        json!({"model": "tiny", "prompt": "a", "max_tokens": u64::MAX}),
+        json!({"model": "tiny", "prompt": "a", "temprature": 0}), // a misspelt field
+        json!({"model": "tiny", "prompt": "é"}),                  // not in the vocabulary
+        json!({"model": "tiny"}),                                 // no prompt
     ] {
         let (status, err) = post(s.port, "/v1/completions", body.clone());
         assert_eq!(status, 400, "{body}");
@@ -397,4 +402,339 @@ fn a_client_that_leaves_frees_its_place() {
     let (status, body) = post(s.port, "/v1/completions", greedy("stay", 5));
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["text"], want);
+}
+
+// ---------------------------------------------------------------- after vLLM's
+// tests/entrypoints/openai (test_completion.py, test_chat.py) and SGLang's
+// test_openai_server.py, both Apache-2.0: the same promises, each checked
+// against the model called directly.
+
+/// The model's log-probabilities after `ids`, and the greedy token.
+fn scores(ids: &[u32]) -> (Vec<f64>, usize) {
+    let mut m = tiny(1);
+    let rows = logits_along(&mut m, ids).unwrap();
+    let row = &rows[rows.len() - m.vocab_size()..];
+    let sum: f64 = row.iter().map(|&v| (v as f64).exp()).sum();
+    let all: Vec<f64> = row.iter().map(|&v| v as f64 - sum.ln()).collect();
+    let best = (0..all.len())
+        .rev()
+        .max_by(|&a, &b| all[a].total_cmp(&all[b]));
+    (all, best.unwrap())
+}
+
+fn char_of(id: usize) -> String {
+    Ascii.decode(&[id as u32]).unwrap()
+}
+
+fn close(a: &Value, b: f64) {
+    let a = a.as_f64().unwrap();
+    assert!((a - b).abs() < 1e-4, "{a} {b}");
+}
+
+#[test]
+fn completion_logprobs_are_the_models_own() {
+    let s = start(Vec::new(), 4);
+    let mut body = greedy("Hello", 6);
+    let (_, plain) = post(s.port, "/v1/completions", body.clone());
+    assert_eq!(plain["choices"][0]["logprobs"], Value::Null);
+    for top in [0, 1, 5] {
+        body["logprobs"] = json!(top);
+        let (status, got) = post(s.port, "/v1/completions", body.clone());
+        assert_eq!(status, 200, "{got}");
+        let c = &got["choices"][0];
+        assert_eq!(
+            c["text"], plain["choices"][0]["text"],
+            "asking changed the text"
+        );
+        let l = &c["logprobs"];
+        let mut ids = Ascii.encode("Hello").unwrap();
+        for i in 0..6 {
+            let (all, best) = scores(&ids);
+            assert_eq!(l["tokens"][i], char_of(best));
+            assert_eq!(l["text_offset"][i], i);
+            close(&l["token_logprobs"][i], all[best]);
+            // The `top` most likely; with 0, still the picked token.
+            let tops = l["top_logprobs"][i].as_object().unwrap();
+            assert_eq!(tops.len(), top.max(1));
+            let mut order: Vec<usize> = (0..all.len()).collect();
+            order.sort_by(|&a, &b| all[b].total_cmp(&all[a]));
+            for &t in &order[..top.max(1)] {
+                close(&tops[&char_of(t)], all[t]);
+            }
+            ids.push(best as u32);
+        }
+        assert_eq!(l["tokens"].as_array().unwrap().len(), 6);
+    }
+}
+
+#[test]
+fn chat_logprobs_have_openais_layout() {
+    let s = start(Vec::new(), 4);
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4,
+        "temperature": 0, "logprobs": true, "top_logprobs": 3});
+    let (status, got) = post(s.port, "/v1/chat/completions", body.clone());
+    assert_eq!(status, 200, "{got}");
+    let content = got["choices"][0]["logprobs"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 4);
+    let text: String = content
+        .iter()
+        .map(|e| e["token"].as_str().unwrap())
+        .collect();
+    assert_eq!(got["choices"][0]["message"]["content"], text);
+    let (all, best) = scores(&Ascii.encode("u:hi\na:").unwrap());
+    close(&content[0]["logprob"], all[best]);
+    for e in content {
+        assert_eq!(e["bytes"], json!(e["token"].as_str().unwrap().as_bytes()));
+        let top = e["top_logprobs"].as_array().unwrap();
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0]["token"], e["token"]); // greedy picks the most likely
+        assert!(top[1]["logprob"].as_f64() <= top[0]["logprob"].as_f64());
+    }
+    // Without a count: the picked tokens alone.
+    let mut bare = body;
+    bare.as_object_mut().unwrap().remove("top_logprobs");
+    let (_, got) = post(s.port, "/v1/chat/completions", bare);
+    assert_eq!(
+        got["choices"][0]["logprobs"]["content"][0]["top_logprobs"],
+        json!([])
+    );
+}
+
+/// One streamed answer: its text, its logprobs' tokens, its finish reason.
+type Joined = (String, Vec<String>, String);
+
+/// Joins a stream's chunks by choice, with the usage objects seen.
+fn join(body: &str, chat: bool) -> (Vec<Joined>, Vec<Value>) {
+    let events = events(body);
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    let (mut out, mut usages): (Vec<Joined>, _) = (Vec::new(), Vec::new());
+    let mut head = None;
+    for e in &events[..events.len() - 1] {
+        let v: Value = serde_json::from_str(e).unwrap();
+        assert!(v.get("error").is_none(), "{v}");
+        let same = (v["id"].clone(), v["created"].clone(), v["model"].clone());
+        assert_eq!(*head.get_or_insert(same.clone()), same);
+        if v["choices"].as_array().unwrap().is_empty() {
+            usages.push(v["usage"].clone());
+            continue;
+        }
+        assert!(usages.is_empty(), "text after the usage");
+        let c = &v["choices"][0];
+        let i = c["index"].as_u64().unwrap() as usize;
+        out.resize(out.len().max(i + 1), Default::default());
+        assert_eq!(out[i].2, "", "a chunk after choice {i} finished");
+        let (text, tokens) = if chat {
+            (
+                &c["delta"]["content"],
+                c["logprobs"]["content"].as_array().cloned(),
+            )
+        } else {
+            (&c["text"], c["logprobs"]["tokens"].as_array().cloned())
+        };
+        out[i].0.push_str(text.as_str().unwrap_or(""));
+        for t in tokens.unwrap_or_default() {
+            let t = if chat { &t["token"] } else { &t };
+            out[i].1.push(t.as_str().unwrap().to_string());
+        }
+        if let Some(f) = c["finish_reason"].as_str() {
+            out[i].2 = f.to_string();
+        }
+    }
+    (out, usages)
+}
+
+#[test]
+fn a_stream_brings_every_logprob_once_and_the_offsets_run_on() {
+    let s = start(Vec::new(), 4);
+    let mut body = greedy("Hello", 6);
+    body["logprobs"] = json!(2);
+    let (_, whole) = post(s.port, "/v1/completions", body.clone());
+    body["stream"] = json!(true);
+    let (_, raw) = http(s.port, "POST", "/v1/completions", &body.to_string());
+    let mut got =
+        json!({"tokens": [], "token_logprobs": [], "top_logprobs": [], "text_offset": []});
+    for e in events(&raw) {
+        let Ok(v) = serde_json::from_str::<Value>(&e) else {
+            continue;
+        };
+        for (name, list) in got.as_object_mut().unwrap() {
+            if let Some(more) = v["choices"][0]["logprobs"][name].as_array() {
+                list.as_array_mut().unwrap().extend(more.iter().cloned());
+            }
+        }
+    }
+    assert_eq!(got, whole["choices"][0]["logprobs"]);
+    // Text held back for a stop string still brings its tokens' values.
+    let text = whole["choices"][0]["text"].as_str().unwrap();
+    body["stop"] = json!([format!("{}~~", &text[4..])]); // begins like the end; never completes
+    let (_, raw) = http(s.port, "POST", "/v1/completions", &body.to_string());
+    let (choices, _) = join(&raw, false);
+    assert_eq!(choices[0].0, text);
+    assert_eq!(choices[0].1.concat(), text);
+}
+
+#[test]
+fn several_prompts_and_answers_come_back_in_order() {
+    // vLLM test_batch_completions and test_parallel_no_streaming.
+    let s = start(Vec::new(), 3); // fewer places than answers
+    let ids = Ascii.encode("two").unwrap();
+    let texts = [expected("one", 5).1, expected("two", 5).1];
+    for prompt in [
+        json!(["one", "two"]),
+        json!([Ascii.encode("one").unwrap(), ids.clone()]),
+    ] {
+        let mut body = greedy("", 5);
+        body["prompt"] = prompt;
+        body["n"] = json!(2);
+        let (status, got) = post(s.port, "/v1/completions", body.clone());
+        assert_eq!(status, 200, "{got}");
+        let choices = got["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 4);
+        for (i, c) in choices.iter().enumerate() {
+            assert_eq!((&c["index"], &c["text"]), (&json!(i), &json!(texts[i / 2])));
+        }
+        // Each prompt counts once, every answer counts.
+        assert_eq!(
+            got["usage"],
+            json!({"prompt_tokens": 6, "completion_tokens": 20, "total_tokens": 26})
+        );
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        let (_, raw) = http(s.port, "POST", "/v1/completions", &body.to_string());
+        let (streamed, usages) = join(&raw, false);
+        assert_eq!(streamed.len(), 4);
+        for (i, c) in streamed.iter().enumerate() {
+            assert_eq!(
+                (c.0.as_str(), c.2.as_str()),
+                (texts[i / 2].as_str(), "length")
+            );
+        }
+        assert_eq!(usages, [got["usage"].clone()]);
+    }
+    // One list of ids is one prompt.
+    let mut body = greedy("", 5);
+    body["prompt"] = json!(ids);
+    let (_, got) = post(s.port, "/v1/completions", body);
+    assert_eq!(got["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(got["choices"][0]["text"], texts[1]);
+}
+
+#[test]
+fn n_seeded_answers_differ_and_repeat() {
+    let s = start(Vec::new(), 4);
+    let mut body = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 12,
+        "temperature": 1.5, "seed": 5, "n": 3});
+    let texts = |v: &Value| -> Vec<String> {
+        let c = v["choices"].as_array().unwrap().iter();
+        c.map(|c| c["message"]["content"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, a) = post(s.port, "/v1/chat/completions", body.clone());
+    let (_, b) = post(s.port, "/v1/chat/completions", body.clone());
+    let a = texts(&a);
+    assert_eq!(a, texts(&b), "the same seed gave other answers");
+    assert!(a[0] != a[1] && a[1] != a[2] && a[0] != a[2], "{a:?}");
+    // The stream draws the same, and answer i is what seed 5 + i gives alone.
+    body["stream"] = json!(true);
+    let (_, raw) = http(s.port, "POST", "/v1/chat/completions", &body.to_string());
+    let streamed: Vec<String> = join(&raw, true).0.into_iter().map(|c| c.0).collect();
+    assert_eq!(streamed, a);
+    body["stream"] = json!(false);
+    body["n"] = json!(1);
+    body["seed"] = json!(7);
+    let (_, one) = post(s.port, "/v1/chat/completions", body);
+    assert_eq!(texts(&one), a[2..]);
+}
+
+#[test]
+fn logit_bias_forces_and_bans_tokens() {
+    let s = start(Vec::new(), 4);
+    let mut body = greedy("Hello", 5);
+    body["logit_bias"] = json!({"40": 100}); // token 40 is 'H'
+    let (_, got) = post(s.port, "/v1/completions", body.clone());
+    assert_eq!(got["choices"][0]["text"], "HHHHH");
+    let (ids, text) = expected("Hello", 1);
+    body["logit_bias"] = json!({ids[0].to_string(): -100});
+    let (_, got) = post(s.port, "/v1/completions", body.clone());
+    assert!(!got["choices"][0]["text"].as_str().unwrap().contains(&text));
+    // The log-probabilities stay the model's: the bias is not in them.
+    body["logit_bias"] = json!({"40": 100});
+    body["logprobs"] = json!(0);
+    let (_, got) = post(s.port, "/v1/completions", body);
+    let (all, _) = scores(&Ascii.encode("Hello").unwrap());
+    close(&got["choices"][0]["logprobs"]["token_logprobs"][0], all[40]);
+}
+
+#[test]
+fn echo_puts_the_prompt_before_the_answer() {
+    let s = start(Vec::new(), 4);
+    let want = format!("Hello{}", expected("Hello", 5).1);
+    for prompt in [json!("Hello"), json!(Ascii.encode("Hello").unwrap())] {
+        let mut body = greedy("", 5);
+        body["prompt"] = prompt;
+        body["echo"] = json!(true);
+        body["stop"] = json!("ell"); // in the prompt: no reason to stop
+        let (_, got) = post(s.port, "/v1/completions", body.clone());
+        assert_eq!(got["choices"][0]["text"], want);
+        assert_eq!(got["usage"]["completion_tokens"], 5);
+        body["stream"] = json!(true);
+        let (_, raw) = http(s.port, "POST", "/v1/completions", &body.to_string());
+        assert_eq!(join(&raw, false).0[0].0, want);
+    }
+}
+
+#[test]
+fn a_wrong_model_is_not_found_and_one_bad_prompt_refuses_all() {
+    let s = start(Vec::new(), 2);
+    for (path, body) in [
+        ("/v1/completions", json!({"model": "other", "prompt": "a"})),
+        (
+            "/v1/chat/completions",
+            json!({"model": "other", "messages": []}),
+        ),
+    ] {
+        let (status, err) = post(s.port, path, body);
+        assert_eq!(
+            (status, &err["error"]["type"]),
+            (404, &json!("NotFoundError"))
+        );
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("`other` does not exist")
+        );
+    }
+    let mut body = greedy("", 5);
+    body["prompt"] = json!(["fine", "x".repeat(70)]);
+    body["stream"] = json!(true); // still a plain 400, before any chunk
+    let (status, err) = post(s.port, "/v1/completions", body);
+    assert_eq!(
+        (status, &err["error"]["type"]),
+        (400, &json!("BadRequestError"))
+    );
+}
+
+#[test]
+fn a_client_that_leaves_frees_every_answers_place() {
+    // Six long answers on one place: if any kept running, the next request
+    // would wait for it.
+    let s = start(Vec::new(), 1);
+    let mut body = greedy("leave", 50);
+    body["stream"] = json!(true);
+    body["n"] = json!(6);
+    let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    let text = body.to_string();
+    write!(
+        c,
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+        text.len()
+    )
+    .unwrap();
+    let mut first = [0u8; 64];
+    let _ = c.read(&mut first).unwrap();
+    drop(c);
+    let (status, body) = post(s.port, "/v1/completions", greedy("stay", 5));
+    assert_eq!(status, 200);
+    assert_eq!(body["choices"][0]["text"], expected("stay", 5).1);
 }

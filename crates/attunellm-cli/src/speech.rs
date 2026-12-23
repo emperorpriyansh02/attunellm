@@ -635,7 +635,7 @@ impl SpeechFront {
                                 prompt: Vec::new(),
                                 max_new: 0,
                                 stop: Vec::new(),
-                                sampling,
+                                sampling: sampling.clone(),
                                 media: Some(Arc::new(Media {
                                     features: f,
                                     frames,
@@ -663,7 +663,7 @@ impl SpeechFront {
                         prompt: Vec::new(),
                         max_new: 0,
                         stop: Vec::new(),
-                        sampling,
+                        sampling: sampling.clone(),
                         media: Some(Arc::new(Media {
                             features: f,
                             frames,
@@ -715,7 +715,7 @@ impl SpeechFront {
                         max_new: VOXTRAL_CONTEXT.saturating_sub(prompt.len()).max(1),
                         prompt,
                         stop: vec![tokens.eos],
-                        sampling,
+                        sampling: sampling.clone(),
                         media: Some(Arc::new(Media {
                             features,
                             frames,
@@ -738,7 +738,7 @@ impl SpeechFront {
                         prompt: prompt.clone(),
                         max_new,
                         stop: vec![generation.eos],
-                        sampling,
+                        sampling: sampling.clone(),
                         media: Some(Arc::new(Media {
                             features: self.mel.features(w),
                             frames: self.mel.frames(),
@@ -780,7 +780,7 @@ impl SpeechFront {
                             stop: vec![config.row_of(config.eos)],
                             sampling: SamplingParams {
                                 stop_loops: true,
-                                ..sampling
+                                ..sampling.clone()
                             },
                             media: Some(Arc::new(Media {
                                 features,
@@ -818,7 +818,7 @@ impl SpeechFront {
                             prompt,
                             max_new: *max_new,
                             stop: eos.clone(),
-                            sampling,
+                            sampling: sampling.clone(),
                             media: Some(Arc::new(Media {
                                 features,
                                 frames,
@@ -1414,7 +1414,7 @@ pub fn transcribe(
             let mut requests = Vec::new();
             for (k, samples) in audios.iter().enumerate() {
                 let mut next = requests.len();
-                for r in front.requests(samples, language, task, sampling, || {
+                for r in front.requests(samples, language, task, sampling.clone(), || {
                     next += 1;
                     next - 1
                 })? {
@@ -1439,7 +1439,7 @@ pub fn transcribe(
     let mut limits = Vec::new();
     for (k, samples) in audios.iter().enumerate() {
         let mut next = owner.len();
-        let requests = front.requests(samples, language, task, sampling, || {
+        let requests = front.requests(samples, language, task, sampling.clone(), || {
             next += 1;
             next - 1
         })?;

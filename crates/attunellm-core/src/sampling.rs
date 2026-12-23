@@ -7,7 +7,7 @@
 use crate::generate::argmax;
 
 /// How one request picks its tokens. The default is greedy decoding.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SamplingParams {
     /// 0 is greedy; higher spreads the choice over more tokens.
     pub temperature: f32,
@@ -25,6 +25,12 @@ pub struct SamplingParams {
     pub presence_penalty: f32,
     /// OpenAI's: subtracted once for each time a token is among the new ones.
     pub frequency_penalty: f32,
+    /// OpenAI's: (token, value) added to that token's score before anything
+    /// else; tokens outside the vocabulary are ignored.
+    pub logit_bias: Vec<(u32, f32)>,
+    /// Report each new token's log-probability, and this many of the most
+    /// likely tokens'; None reports nothing.
+    pub logprobs: Option<usize>,
     /// The seed of this request's random numbers.
     pub seed: u64,
     /// End the request when its new tokens end in a loop (`loop_length`):
@@ -42,6 +48,8 @@ impl Default for SamplingParams {
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
+            logit_bias: Vec::new(),
+            logprobs: None,
             seed: 0,
             stop_loops: false,
         }
@@ -91,6 +99,56 @@ impl SamplingParams {
             && self.repetition_penalty == 1.0
             && self.presence_penalty == 0.0
             && self.frequency_penalty == 0.0
+            && self.logit_bias.is_empty()
+    }
+
+    /// True when picking the token takes the logits themselves.
+    pub fn needs_logits(&self) -> bool {
+        !self.is_greedy() || self.logprobs.is_some()
+    }
+}
+
+/// A new token's log-probability and the most likely tokens at its place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprobs {
+    pub logprob: f32,
+    /// (token, log-probability), most likely first; the lower id on a tie.
+    pub top: Vec<(u32, f32)>,
+}
+
+/// The log-probabilities the model itself gave: the softmax of its logits
+/// before any penalty, bias or temperature, as vLLM reports them. NaN counts
+/// as impossible.
+pub fn token_logprobs(logits: &[f32], token: u32, top: usize) -> TokenLogprobs {
+    let clean = |v: f32| if v.is_nan() { f32::NEG_INFINITY } else { v };
+    let max = logits
+        .iter()
+        .fold(f32::NEG_INFINITY, |m, &v| m.max(clean(v)));
+    // In f64: the sum runs over the whole vocabulary.
+    let sum: f64 = logits
+        .iter()
+        .map(|&v| ((clean(v) - max) as f64).exp())
+        .sum();
+    let of = |v: f32| ((clean(v) - max) as f64 - sum.ln()) as f32;
+    let k = top.min(logits.len());
+    let mut best = Vec::new();
+    if k > 0 {
+        best = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (clean(v), i as u32))
+            .collect();
+        if k < best.len() {
+            best.select_nth_unstable_by(k - 1, most_likely_first);
+            best.truncate(k);
+        }
+        best.sort_unstable_by(most_likely_first);
+    }
+    TokenLogprobs {
+        logprob: logits
+            .get(token as usize)
+            .map_or(f32::NEG_INFINITY, |&v| of(v)),
+        top: best.into_iter().map(|(v, t)| (t, of(v))).collect(),
     }
 }
 
@@ -195,6 +253,11 @@ impl Sampler {
                 .enumerate()
                 .map(|(i, &v)| (if v.is_nan() { f32::NEG_INFINITY } else { v }, i as u32)),
         );
+        for &(t, bias) in &params.logit_bias {
+            if let Some(c) = self.candidates.get_mut(t as usize) {
+                c.0 += bias;
+            }
+        }
         self.penalize(history, params.repetition_penalty);
         self.penalize_new(
             &history[prompt_len.min(history.len())..],
@@ -489,6 +552,11 @@ mod tests {
                 }
             })
             .collect();
+        for &(t, bias) in &p.logit_bias {
+            if let Some(s) = scores.get_mut(t as usize) {
+                *s += bias as f64;
+            }
+        }
         let mut seen = vec![false; scores.len()];
         for &t in history {
             let t = t as usize;
@@ -593,7 +661,15 @@ mod tests {
             } else {
                 1 + (rng.next_u64() % 50) as usize
             };
+            // Up to 3 biased tokens, on the scores' grid so ties stay ties.
+            let logit_bias = (0..rng.next_u64() % 4)
+                .map(|_| {
+                    let t = (rng.next_u64() % (vocab as u64 + 1)) as u32;
+                    (t, (rng.next_u64() % 33) as f32 * 0.25 - 4.0)
+                })
+                .collect();
             let p = SamplingParams {
+                logit_bias,
                 temperature,
                 top_k,
                 top_p,
@@ -682,6 +758,45 @@ mod tests {
         assert_eq!(
             s.sample(&[1.0, 1.0, 1.0], &p, &history, 1, &mut Rng::new(1)),
             0
+        );
+    }
+
+    #[test]
+    fn logit_bias_moves_a_greedy_pick_and_bans_a_token() {
+        let pick = |bias: Vec<(u32, f32)>| {
+            let p = SamplingParams {
+                logit_bias: bias,
+                ..SamplingParams::default()
+            };
+            Sampler::new().sample(&[1.0, 3.0, 2.0], &p, &[], 0, &mut Rng::new(1))
+        };
+        assert_eq!(pick(vec![]), 1);
+        assert_eq!(pick(vec![(1, -100.0)]), 2);
+        assert_eq!(pick(vec![(0, 100.0)]), 0);
+        assert_eq!(pick(vec![(9, 100.0)]), 1); // outside the vocabulary
+    }
+
+    #[test]
+    fn logprobs_are_the_log_softmax_of_the_raw_logits() {
+        // Probabilities 1/8, 1/2, 1/4, 1/8 whatever constant is added.
+        let logits: Vec<f32> = [1.0f32, 4.0, 2.0, 1.0]
+            .iter()
+            .map(|p| p.ln() + 30.0)
+            .collect();
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-5, "{a} {b}");
+        let l = token_logprobs(&logits, 2, 3);
+        near(l.logprob, 0.25f32.ln());
+        assert_eq!(l.top.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 2, 0]); // 0 ties with 3
+        near(l.top[0].1, 0.5f32.ln());
+        near(l.top[2].1, 0.125f32.ln());
+        assert!(token_logprobs(&logits, 0, 0).top.is_empty());
+        assert_eq!(token_logprobs(&logits, 0, 99).top.len(), 4);
+        // NaN is impossible, and does not spoil the others.
+        let l = token_logprobs(&[f32::NAN, 0.0, 0.0], 1, 1);
+        near(l.logprob, 0.5f32.ln());
+        assert_eq!(
+            token_logprobs(&[f32::NAN, 0.0], 0, 0).logprob,
+            f32::NEG_INFINITY
         );
     }
 
