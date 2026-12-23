@@ -28,6 +28,7 @@ extern "C" {
 // Device and errors.
 const char* atl_error_string(int status);
 int atl_device_name(char* host_buf, size_t len);
+int atl_kernels_fit(void);  // 0 if the kernels were built for this GPU
 int atl_init(void);  // creates the cuBLAS handle; call once, before any matmul
 
 // Memory.

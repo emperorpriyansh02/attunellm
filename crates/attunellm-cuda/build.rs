@@ -3,9 +3,14 @@
 //!
 //! `nvcc` must be on `PATH` (the `cc` crate finds it there and knows which
 //! flags it takes). `CUDA_PATH` names the CUDA toolkit for linking (default
-//! `/usr/local/cuda`), and `ATTUNELLM_CUDA_ARCH` the GPU to build for
-//! (default `native`, the GPU in this machine; `sm_75` for a T4, `sm_100`
-//! for a B200).
+//! `/usr/local/cuda`), and `ATTUNELLM_CUDA_ARCH` the GPUs to build for:
+//! `native` (the default: the GPU in this machine), one (`sm_75` for a T4,
+//! `sm_89` for an L4 or L40, `sm_120` for an RTX PRO 6000), a list
+//! (`sm_75,sm_89,sm_120`) or `all` (Turing to Blackwell; CUDA 12.8 or newer).
+//! A list builds machine code for each GPU and PTX for the newest, so one
+//! binary runs on all of them.
+
+include!("build_arch.rs");
 
 const KERNELS: [&str; 8] = [
     "memory",
@@ -20,6 +25,7 @@ const KERNELS: [&str; 8] = [
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
+    println!("cargo:rerun-if-changed=build_arch.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=ATTUNELLM_CUDA_ARCH");
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
@@ -27,13 +33,19 @@ fn main() {
     }
     let cuda = std::env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".to_string());
     let arch = std::env::var("ATTUNELLM_CUDA_ARCH").unwrap_or_else(|_| "native".to_string());
+    let arch_flags = match nvcc_arch_flags(&arch) {
+        Ok(flags) => flags,
+        Err(e) => panic!("{e}"),
+    };
+    // What the kernels were built for, for the error a GPU outside it gets.
+    println!("cargo:rustc-env=ATTUNELLM_CUDA_ARCH_BUILT={}", arch.trim());
 
     let mut build = cc::Build::new();
-    build
-        .cuda(true)
-        .flag(format!("-arch={arch}"))
-        .flag("-std=c++17")
-        .include("kernels");
+    build.cuda(true);
+    for flag in &arch_flags {
+        build.flag(flag);
+    }
+    build.flag("-std=c++17").include("kernels");
     for kernel in KERNELS {
         build.file(format!("kernels/{kernel}.cu"));
     }

@@ -63,6 +63,15 @@ impl CudaBackend {
         check(unsafe { ffi::atl_device_name(buf.as_mut_ptr(), buf.len()) })?;
         // SAFETY: the buffer now holds a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
+        // SAFETY: no arguments; asks for an empty kernel's attributes.
+        if let Err(e) = check(unsafe { ffi::atl_kernels_fit() }) {
+            return Err(BackendError::Device(format!(
+                "the CUDA kernels were built for ATTUNELLM_CUDA_ARCH={} and cannot run on {}: \
+                 rebuild on this machine (native), for its sm_ number or with all ({e})",
+                env!("ATTUNELLM_CUDA_ARCH_BUILT"),
+                name.to_string_lossy()
+            )));
+        }
         // SAFETY: no arguments; creates the cuBLAS handle once.
         check(unsafe { ffi::atl_init() })?;
         Ok(Self {
