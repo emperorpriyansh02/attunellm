@@ -384,7 +384,7 @@ fn f16_weights_match_the_cpu_with_rounded_weights() {
 fn int8_weights_match_the_cpu_with_the_same_int8_weights() {
     let (g, c) = (gpu(), CpuBackend);
     // The CPU stores what int8 reads back as (each value times its group's
-    // scale), so up to 16 rows (our int8 kernel, f32 activations) match it
+    // scale), so up to 4 rows (our int8 matvec, f32 activations) match it
     // as the f32 matvec does; more rows use the tensor cores (dequantizing
     // tile by tile, or the whole matrix for cuBLAS past 256 rows), rounding
     // weights and activations to half.
@@ -410,7 +410,7 @@ fn int8_weights_match_the_cpu_with_the_same_int8_weights() {
             c.matmul(&cw, &x, rows, cols, &mut expected).unwrap();
             let what = format!("int8 matmul {rows} rows, {outs}x{cols}");
             let got = down(&g, &out, rows * outs);
-            if rows <= 16 {
+            if rows <= 4 {
                 assert_close(&what, &got, &expected, TOL);
             } else {
                 assert_scaled(&what, &got, &expected, 5e-3);
@@ -513,7 +513,7 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
                     code.name()
                 );
                 let got = down(&g, &out, rows * outs);
-                if rows <= 16 {
+                if rows <= 4 {
                     assert_close(&what, &got, &expected, TOL);
                 } else {
                     assert_scaled(&what, &got, &expected, 5e-3);
@@ -593,7 +593,7 @@ fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
                 // order of the f32 sums alone moves those by more than
                 // TOL of themselves (Q6_K, 1,024 inputs: 2.6e-4); measured
                 // against the largest output instead.
-                if rows <= 16 {
+                if rows <= 4 {
                     assert_scaled(&what, &got, &expected, 2e-5);
                 } else {
                     assert_scaled(&what, &got, &expected, 5e-3);
@@ -611,7 +611,16 @@ fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
 #[ignore = "needs a CUDA GPU"]
 fn quantized_and_f16_matmul_times() {
     let g = gpu();
-    for (outs, cols) in [(4096, 4096), (24576, 4096), (4096, 12288)] {
+    // Qwen2.5-0.5B's and 3B's widths, then an 8B model's.
+    for (outs, cols) in [
+        (896, 896),
+        (9728, 896),
+        (2048, 2048),
+        (22016, 2048),
+        (4096, 4096),
+        (24576, 4096),
+        (4096, 12288),
+    ] {
         let w = data(outs * cols, 12);
         let mut u4 = random_quant(QuantCode::U4, (outs, cols), (128, 1), 3);
         u4.scales
@@ -649,7 +658,7 @@ fn quantized_and_f16_matmul_times() {
                 .unwrap(),
             ),
         ];
-        for rows in [1, 2, 4, 8, 16, 32, 64, 256, 512] {
+        for rows in [1, 2, 4, 5, 8, 16, 32, 64, 256, 512] {
             let x = up(&g, &data(rows * cols, 13));
             let mut out = g.alloc(rows * outs).unwrap();
             let mut probe = vec![0.0; 1];
