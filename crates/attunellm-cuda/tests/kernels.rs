@@ -845,8 +845,10 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
 /// Encoder windows (an audio encoder's, an embedding model's): every row of
 /// a window attends to all of it. The tensor-prefill kernel against the CPU,
 /// with windows longer than a tile, shorter than a warp's 16 rows and of one
-/// row, and with grouped heads of 128; then Whisper large-v3's two windows of
-/// 1,500 rows over 20 heads against the tiled kernel, with both timed.
+/// row, with grouped heads of 128, MMS-1B's heads of 80 and grouped heads of
+/// 96; then Whisper large-v3's two windows of 1,500 rows over 20 heads and
+/// MMS-1B's two of 1,999 over 16 heads of 80 against the tiled kernel, with
+/// both timed.
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn tensor_prefill_matches_the_cpu_on_encoder_windows() {
@@ -856,7 +858,12 @@ fn tensor_prefill_matches_the_cpu_on_encoder_windows() {
     let shapes: Vec<Shape> = vec![
         (4, 4, 64, vec![1500, 104, 37, 1], true),
         (16, 4, 128, vec![100, 64, 65, 15], true),
+        // MMS-1B's heads of 80 and a grouped 96: the two-tile tail load.
+        (16, 16, 80, vec![300, 77, 9, 1], true),
+        (8, 2, 96, vec![130, 64, 3], true),
         (20, 20, 64, vec![1500, 1500], false),
+        // MMS-1B's 40 s windows (1,999 rows) over 16 heads of 80.
+        (16, 16, 80, vec![1999, 1999], false),
     ];
     let page_size = 16;
     for (n_heads, n_kv_heads, head_dim, windows, on_cpu) in shapes {

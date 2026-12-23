@@ -953,6 +953,24 @@ __device__ inline void ldmatrix_x4(unsigned int (&r)[4], const __half* row) {
                  : "memory");
 }
 
+// Two 8x8 tiles, as ldmatrix_x4's first two (lanes 0 to 15 give the rows):
+// the last 16 values of a head whose size is not a multiple of 32.
+__device__ inline void ldmatrix_x2(unsigned int (&r)[4], const __half* row) {
+    unsigned int at = static_cast<unsigned int>(__cvta_generic_to_shared(row));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "r"(at)
+                 : "memory");
+}
+
+__device__ inline void ldmatrix_x2_trans(unsigned int (&r)[4], const __half* row) {
+    unsigned int at = static_cast<unsigned int>(__cvta_generic_to_shared(row));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "r"(at)
+                 : "memory");
+}
+
 __device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row) {
     unsigned int at = static_cast<unsigned int>(__cvta_generic_to_shared(row));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -969,7 +987,9 @@ __device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row
 //   scores (rows x keys) = Q (rows x head) . K^T,   O += P (rows x keys) . V.
 // Keys and values come into shared memory TP_KEYS at a time, each row padded
 // to HD + 8 halves so ldmatrix reads 8 rows without bank conflicts: plain for
-// the keys (B is K^T, column-major), transposed for the values. Lane l (group
+// the keys (B is K^T, column-major), transposed for the values.
+// Four 8-value steps of the head go in one ldmatrix; a head of 80 or 96
+// (not a multiple of 32) takes its last 16 values with a two-tile load. Lane l (group
 // g = l / 4, thread t = l % 4) holds the scores of rows g and g + 8 for keys
 // 2t and 2t + 1 of every 8, which is also the A layout of the weights for the
 // output, so the softmax needs only shuffles within groups of 4 lanes. Query
@@ -985,6 +1005,7 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
     constexpr int KS = HD / 8;       // 8-value steps of the head
     constexpr int STRIDE = HD + 8;   // halves per shared row
     constexpr int NT = TP_KEYS / 8;  // 8-key columns of a key tile
+    static_assert(HD % 16 == 0, "ldmatrix takes the head 16 values at a time");
     __shared__ __align__(16) __half ks[TP_KEYS * STRIDE];
     __shared__ __align__(16) __half vs[TP_KEYS * STRIDE];
     __shared__ int lens_of[TP_WARPS];
@@ -1069,9 +1090,14 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
 #pragma unroll
             for (int s4 = 0; s4 < KS; s4 += 4) {
                 unsigned int kb[4];  // head values 8 (s4 + j) of keys t0 + 8 n ..
-                ldmatrix_x4(kb, ks + (8 * n + (lane & 7)) * STRIDE + 8 * (s4 + (lane >> 3)));
+                const __half* key_row = ks + (8 * n + (lane & 7)) * STRIDE;
+                if (s4 + 4 <= KS)
+                    ldmatrix_x4(kb, key_row + 8 * (s4 + (lane >> 3)));
+                else  // the head's last 16 values (KS is even)
+                    ldmatrix_x2(kb, key_row + 8 * (s4 + ((lane >> 3) & 1)));
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
+                    if (s4 + j >= KS) break;
                     mma_16x8x8_rows(sc[n], qhi[s4 + j][0], qhi[s4 + j][1], kb[j]);
                     mma_16x8x8_rows(sc[n], qlo[s4 + j][0], qlo[s4 + j][1], kb[j]);
                 }
@@ -1130,9 +1156,14 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
 #pragma unroll
             for (int d4 = 0; d4 < KS; d4 += 4) {
                 unsigned int vb[4];  // head values 8 (d4 + i) of keys t0 + 8 j ..
-                ldmatrix_x4_trans(vb, vs + (8 * j + (lane & 7)) * STRIDE + 8 * (d4 + (lane >> 3)));
+                const __half* value_row = vs + (8 * j + (lane & 7)) * STRIDE;
+                if (d4 + 4 <= KS)
+                    ldmatrix_x4_trans(vb, value_row + 8 * (d4 + (lane >> 3)));
+                else
+                    ldmatrix_x2_trans(vb, value_row + 8 * (d4 + ((lane >> 3) & 1)));
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
+                    if (d4 + i >= KS) break;
                     mma_16x8x8_rows(o[d4 + i], phi0, phi1, vb[i]);
                     mma_16x8x8_rows(o[d4 + i], plo0, plo1, vb[i]);
                 }
@@ -1174,6 +1205,16 @@ static int tensor_prefill(const float* q, const KV* k_cache, const KV* v_cache,
         switch (head_dim) {
             case 64:
                 tensor_prefill_kernel<64><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                    q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
+                    page_size, max_pages, rows);
+                break;
+            case 80:
+                tensor_prefill_kernel<80><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                    q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
+                    page_size, max_pages, rows);
+                break;
+            case 96:
+                tensor_prefill_kernel<96><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
                     page_size, max_pages, rows);
                 break;

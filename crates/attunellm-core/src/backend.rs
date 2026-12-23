@@ -148,7 +148,7 @@ pub enum AttentionKernel {
     /// windows: one block per query head and tile of up to
     /// `TENSOR_PREFILL_ROWS` rows, 16 rows a warp; keys and values go
     /// through shared memory 64 at a time, the scores and the softmax stay
-    /// in registers. f16 caches, head sizes 64 and 128.
+    /// in registers. f16 caches, head sizes 64, 80, 96 and 128.
     TensorPrefill,
 }
 
@@ -203,8 +203,11 @@ pub const FLASH_MAX_GROUP: usize = 8;
 /// The largest head size the flash-decode kernel holds: 8 values a lane.
 pub const FLASH_MAX_HEAD_DIM: usize = 256;
 
-/// The head sizes the tensor-decode and tensor-prefill kernels are built for.
+/// The head sizes the tensor-decode kernel is built for.
 pub const TENSOR_HEAD_DIMS: [usize; 2] = [64, 128];
+/// The head sizes the tensor-prefill kernel is built for: 16 values a step,
+/// MMS-1B's 80 (1,280 over 16 heads) among them.
+pub const TENSOR_PREFILL_HEAD_DIMS: [usize; 4] = [64, 80, 96, 128];
 
 /// Rows per tile of the tensor-prefill kernel: 16 for each of its 4 warps.
 pub const TENSOR_PREFILL_ROWS: usize = 64;
@@ -302,7 +305,7 @@ impl PagedAttention {
                     && self.group() <= FLASH_MAX_GROUP
             }
             AttentionKernel::TensorPrefill => {
-                self.kv_dtype == Dtype::F16 && TENSOR_HEAD_DIMS.contains(&self.head_dim)
+                self.kv_dtype == Dtype::F16 && TENSOR_PREFILL_HEAD_DIMS.contains(&self.head_dim)
             }
         }
     }
@@ -2163,7 +2166,7 @@ mod tests {
     }
 
     #[test]
-    fn tensor_prefill_runs_half_caches_with_heads_of_64_or_128() {
+    fn tensor_prefill_runs_half_caches_with_heads_of_64_80_96_or_128() {
         let p = |head_dim, kv_dtype| PagedAttention {
             n_heads: 16,
             n_kv_heads: 4,
@@ -2173,9 +2176,12 @@ mod tests {
             kernel: AttentionKernel::TensorPrefill,
             kv_dtype,
         };
-        assert!(p(64, Dtype::F16).supported() && p(128, Dtype::F16).supported());
+        for head_dim in [64, 80, 96, 128] {
+            assert!(p(head_dim, Dtype::F16).supported(), "heads of {head_dim}");
+        }
         assert!(!p(64, Dtype::F32).supported()); // tensor cores read halves
-        assert!(!p(96, Dtype::F16).supported() && !p(256, Dtype::F16).supported());
+        // Heads of 16 values a step only (MMS's 80, not 72), at most 128.
+        assert!(!p(72, Dtype::F16).supported() && !p(256, Dtype::F16).supported());
         // Any group: a block runs one query head.
         let mha = PagedAttention {
             n_kv_heads: 16,
