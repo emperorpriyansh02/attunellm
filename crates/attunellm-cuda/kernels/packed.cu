@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(NW * KW * WARP)
     constexpr int BM = 16 * MT;
     constexpr int A_HALVES = BM * P_LD;         // a team's activations for a chunk
     constexpr int A_LOADS = 2 * MT / NW;        // 16-byte loads of them a lane
-    constexpr int SUMS = NW * WARP * (P_OUTS / 8);  // float4: a team's sums for 16 rows
+    constexpr int SUMS = KW > 1 ? NW * WARP * (P_OUTS / 8) : 0;  // float4: a team's sums for 16 rows
     static_assert(A_LOADS > 0, "more tiles than activations to load");
     __shared__ __align__(16) unsigned char smem[KW * A_HALVES * 2 > SUMS * 16 ? KW * A_HALVES * 2 : SUMS * 16];
 
