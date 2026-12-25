@@ -508,6 +508,8 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
         (128, 32, 32, 1),
         (100, 96, 96, 1),
         (10_300, 160, 32, 1),
+        // Enough tiles for blocks of 4 by 64 rows on any GPU we build for.
+        (20_500, 64, 64, 1),
     ];
     let mut worst = [0.0f32; 2];
     for code in codes {

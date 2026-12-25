@@ -255,20 +255,25 @@ void launch_shape(const PMat& m, const __half* x, float* out, int rows, int cols
     matmul_p_kernel<C, MT, NW, KW><<<blocks, NW * KW * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
 }
 
-// From this many blocks of one tile (10,240 outputs for 32 rows), blocks of
-// two tiles still fill the GPU and read the activations half as often.
-constexpr int P_WIDE = 160;
-
 template <int C>
 int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int outs) {
     const __half* xh = nullptr;
     const int e = half_activations(x, rows, cols, &xh);
     if (e != 0) return e;
-    // 32 rows a block at most: with 64, a T4 ran 4096 × 4096 in 294 us, the
-    // time of nearly four blocks of 32 (79 us), as fewer blocks fit at once.
+    // Bigger blocks read and unpack the weights and the activations fewer
+    // times, which on a card at its power limit is speed: Qwen3-8B AWQ's step
+    // for 64 sequences on a T4 took 85 ms with 4 tiles by 64 rows and 96 ms
+    // with 2 by 32. They need to fill the GPU, two blocks a multiprocessor;
+    // 64 rows of a narrow matrix do not (4096 outputs: 294 us, against 142).
+    const int full = 2 * g_sms;
+    const int by32 = (rows + 31) / 32, by64 = (rows + 63) / 64;
+    // Rows padded to 64s must cost less than the ninth the big blocks save.
+    const bool tall = rows > 32 && 16 * by64 <= 9 * by32;
     if (rows <= 16) {
         launch_shape<C, 1, 1, 4>(m, xh, out, rows, cols, outs);
-    } else if (m.tiles * ((rows + 31) / 32) >= P_WIDE) {
+    } else if (tall && m.tiles / 4 * by64 >= full) {
+        launch_shape<C, 4, 4, 1>(m, xh, out, rows, cols, outs);
+    } else if (m.tiles / 2 * by32 >= full) {
         launch_shape<C, 2, 2, 2>(m, xh, out, rows, cols, outs);
     } else {
         launch_shape<C, 2, 1, 4>(m, xh, out, rows, cols, outs);
