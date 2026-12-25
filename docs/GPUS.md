@@ -38,8 +38,10 @@ was built for and how to rebuild.
 Run the GPU tests first: each kernel is checked against the CPU, so they show the GPU gives the same answers.
 
 ```bash
-cargo test --release --workspace --features attunellm-cli/cuda,attunellm-cuda/cuda -- --include-ignored
+cargo test --release --workspace --features attunellm-cli/cuda,attunellm-cuda/cuda -- --include-ignored --test-threads=1
 ```
+
+Keep `--test-threads=1`: the kernels share one stream and one scratch buffer, as the engine uses the GPU from one thread. Tests side by side overwrite each other's inputs and fail falsely.
 
 Then the speed: compare with vLLM and SGLang on the same GPU, not with T4 numbers.
 The KV cache is capped by the GPU's free memory; on a 48 GB L40 or a 96 GB RTX PRO 6000
