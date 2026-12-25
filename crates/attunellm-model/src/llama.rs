@@ -38,7 +38,7 @@ use crate::cache::{KvLayout, PagedKvCache};
 use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation};
 use crate::error::ModelError;
-use crate::matrix::{table_dtype, upload_matrix};
+use crate::matrix::{table_dtype, upload_matrix, upload_values};
 use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
@@ -392,6 +392,7 @@ impl<B: Backend> Llama<B> {
         let mut n_linear = 0;
         // The KV cache layers: one per attention layer with its own keys
         // and values, each its own size.
+        let hidden = c.hidden_size;
         let mut kv_dims = Vec::new();
         let mut cache_of = vec![0; weights.layer_count()];
         for i in 0..weights.layer_count() {
@@ -416,11 +417,11 @@ impl<B: Backend> Llama<B> {
                         // A layer that reads another's keys and values
                         // projects queries alone.
                         wqkv: if own.is_some() {
-                            upload_matrix(b, &[&a.wq], wd)?
+                            upload_matrix(b, &[&a.wq], wd, hidden)?
                         } else {
-                            upload_matrix(b, &[&a.wq, &a.wk, &a.wv], wd)?
+                            upload_matrix(b, &[&a.wq, &a.wk, &a.wv], wd, hidden)?
                         },
-                        wo: upload_matrix(b, &[&a.wo], wd)?,
+                        wo: upload_matrix(b, &[&a.wo], wd, a.wo.len() / hidden)?,
                         bqkv: match (&a.bq, &a.bk, &a.bv) {
                             (Some(q), Some(k), Some(v)) => Some(b.upload(&stack(&[q, k, v]))?),
                             _ => None,
@@ -430,7 +431,7 @@ impl<B: Backend> Llama<B> {
                         w_out_gate: a
                             .w_out_gate
                             .as_ref()
-                            .map(|w| upload_matrix(b, &[w], wd))
+                            .map(|w| upload_matrix(b, &[w], wd, hidden))
                             .transpose()?,
                     }
                 }
@@ -438,12 +439,12 @@ impl<B: Backend> Llama<B> {
                     n_linear += 1;
                     DeviceMixer::Linear {
                         state: n_linear - 1,
-                        w_in: upload_matrix(b, &[&w.w_qkv, &w.w_z, &w.w_b, &w.w_a], wd)?,
+                        w_in: upload_matrix(b, &[&w.w_qkv, &w.w_z, &w.w_b, &w.w_a], wd, hidden)?,
                         conv: b.upload(&w.conv)?,
                         a_log: b.upload(&w.a_log)?,
                         dt_bias: b.upload(&w.dt_bias)?,
                         norm: b.upload(&w.norm)?,
-                        w_out: upload_matrix(b, &[&w.w_out], wd)?,
+                        w_out: upload_matrix(b, &[&w.w_out], wd, w.w_out.len() / hidden)?,
                     }
                 }
             };
@@ -452,8 +453,8 @@ impl<B: Backend> Llama<B> {
                 mixer,
                 post_attn_norm: l.post_attn_norm.as_ref().map(|w| b.upload(w)).transpose()?,
                 mlp_norm: b.upload(&l.mlp_norm)?,
-                w_gate_up: upload_matrix(b, &[&l.w_gate, &l.w_up], wd)?,
-                w_down: upload_matrix(b, &[&l.w_down], wd)?,
+                w_gate_up: upload_matrix(b, &[&l.w_gate, &l.w_up], wd, hidden)?,
+                w_down: upload_matrix(b, &[&l.w_down], wd, l.w_down.len() / hidden)?,
                 post_mlp_norm: l.post_mlp_norm.as_ref().map(|w| b.upload(w)).transpose()?,
                 ple: match &l.ple {
                     Some(p) => Some(DeviceLayerPle {
@@ -470,11 +471,11 @@ impl<B: Backend> Llama<B> {
                                     .enumerate()
                                     .map(|(i, w)| w * a.output_scale[i % d])
                                     .collect();
-                                b.upload_as(&folded, wd)?
+                                upload_values(b, &folded, wd, hidden)?
                             }
-                            _ => upload_matrix(b, &[&p.gate], wd)?,
+                            _ => upload_matrix(b, &[&p.gate], wd, hidden)?,
                         },
-                        proj: upload_matrix(b, &[&p.proj], wd)?,
+                        proj: upload_matrix(b, &[&p.proj], wd, p.proj.len() / hidden)?,
                         norm: b.upload(&p.norm)?,
                     }),
                     None => None,
@@ -495,8 +496,8 @@ impl<B: Backend> Llama<B> {
                 },
                 laurel: match &l.laurel {
                     Some(a) => Some(DeviceLaurel {
-                        left: upload_matrix(b, &[&a.left], wd)?,
-                        right: upload_matrix(b, &[&a.right], wd)?,
+                        left: upload_matrix(b, &[&a.left], wd, hidden)?,
+                        right: upload_matrix(b, &[&a.right], wd, a.right.len() / hidden)?,
                         norm: b.upload(&a.norm)?,
                     }),
                     None => None,
@@ -531,10 +532,10 @@ impl<B: Backend> Llama<B> {
         let tied_scaled = c.embed_scale.is_some() && lm_head.is_none();
         let shared = tied_scaled && table_dtype(wd) == wd;
         let output = match lm_head {
-            Some(head) => Some(upload_matrix(b, &[&head], wd)?),
+            Some(head) => Some(upload_matrix(b, &[&head], wd, hidden)?),
             None if shared => None,
             None if wd != Dtype::F32 || c.embed_scale.is_some() => {
-                Some(b.upload_as(&weights.embed()?, wd)?)
+                Some(upload_values(b, &weights.embed()?, wd, hidden)?)
             }
             None => None,
         };

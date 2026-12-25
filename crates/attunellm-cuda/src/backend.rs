@@ -21,8 +21,9 @@ use attunellm_core::{
     QuantMatrix, RelPosAttention, RowMix, SPAN, check_mix_rows, f32_to_f16,
 };
 
-use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices};
+use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
 use crate::ffi::{self, check, int};
+use crate::packed::{PackedCode, PackedLayout};
 
 /// The current CUDA device.
 #[derive(Clone, Debug)]
@@ -121,6 +122,60 @@ impl CudaBackend {
         *self.spans.borrow_mut() = None;
         // SAFETY: no pointers.
         check(unsafe { ffi::atl_profile(0) })
+    }
+
+    /// `matmul` with weights packed for the tensor cores.
+    fn matmul_packed(
+        &self,
+        w: &CudaBuffer,
+        p: &PackedLayout,
+        x: &CudaBuffer,
+        rows: usize,
+        cols: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "matmul";
+        let outs = p.rows;
+        if p.cols != cols || w.len() != outs * cols {
+            return Err(BackendError::Shape {
+                op,
+                detail: format!("weights packed for {} inputs, not {cols}", p.cols),
+            });
+        }
+        int(op, rows * cols)?; // the activations it rounds to half
+        let (r, c, o, group) = (
+            int(op, rows)?,
+            int(op, cols)?,
+            int(op, outs)?,
+            int(op, p.group)?,
+        );
+        let label = match p.code {
+            PackedCode::U4 => "matmul uint4",
+            PackedCode::U8 => "matmul uint8",
+            PackedCode::I8 => "matmul int8",
+            PackedCode::F8 => "matmul fp8",
+            PackedCode::U4Min => "matmul gguf",
+        };
+        let bias = p.bias_at.map_or(std::ptr::null(), |at| w.raw_at(at));
+        let bytes = w.bytes() + rows * (cols + outs) * 4;
+        // SAFETY: `w` holds what `p` describes, `x` rows × cols floats and
+        // `out` rows × outs (`matmul` checked them and their types).
+        self.timed(label, [rows, outs, cols], bytes, || {
+            check(unsafe {
+                ffi::atl_matmul_p(
+                    p.code as i32,
+                    w.raw(),
+                    w.raw_at(p.scales_at),
+                    bias,
+                    group,
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    r,
+                    c,
+                    o,
+                )
+            })
+        })
     }
 
     /// Runs `launch`, timing it when profiling.
@@ -556,10 +611,16 @@ impl Backend for CudaBackend {
             }
             Dtype::I8 => {
                 int(op, rows * cols)?; // the activations it rounds to half
-                let q = w.quant().ok_or_else(|| BackendError::Shape {
-                    op,
-                    detail: "an int8 buffer without its layout".to_string(),
-                })?;
+                let q = match w.quant() {
+                    Some(Quant::Flat(q)) => q,
+                    Some(Quant::Packed(p)) => return self.matmul_packed(w, &p, x, rows, cols, out),
+                    None => {
+                        return Err(BackendError::Shape {
+                            op,
+                            detail: "an int8 buffer without its layout".to_string(),
+                        });
+                    }
+                };
                 let (group, block_rows) = (int(op, q.group)?, int(op, q.block_rows)?);
                 let zeros = q.zeros_at.map_or(std::ptr::null(), |at| w.raw_at(at));
                 let (code, label) = match q.code {

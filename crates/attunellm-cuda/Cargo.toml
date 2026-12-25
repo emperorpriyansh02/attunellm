@@ -16,6 +16,7 @@ attunellm-core = { workspace = true, optional = true }
 cc = "1"
 
 [dev-dependencies]
+attunellm-core.workspace = true
 attunellm-cpu.workspace = true
 attunellm-loader.workspace = true
 attunellm-model.workspace = true

@@ -51,6 +51,19 @@ unsafe extern "C" {
         cols: i32,
         outs: i32,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_matmul_p(
+        code: i32,
+        codes: *const c_void,
+        scales: *const c_void,
+        bias: *const c_void,
+        group: i32,
+        x: *const f32,
+        out: *mut f32,
+        rows: i32,
+        cols: i32,
+        outs: i32,
+    ) -> i32;
     pub fn atl_add_rms_norm(
         x: *mut f32,
         y: *const f32,

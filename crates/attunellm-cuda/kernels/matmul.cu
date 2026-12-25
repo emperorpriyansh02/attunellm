@@ -252,6 +252,15 @@ static int reserve_half_scratch(size_t n) {
     return 0;
 }
 
+int half_activations(const float* x, int rows, int cols, const __half** out) {
+    size_t n = static_cast<size_t>(rows) * cols;
+    int e = reserve_half_scratch(n);
+    if (e != 0) return e;
+    to_half_kernel<<<blocks_for(rows * cols), BLOCK, 0, g_stream>>>(x, half_scratch, n);
+    *out = half_scratch;
+    return launch_status();
+}
+
 int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols, int outs) {
     if (rows == 0 || outs == 0) return 0;
     const __half* wh = static_cast<const __half*>(w);

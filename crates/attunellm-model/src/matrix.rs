@@ -486,11 +486,13 @@ fn stack(parts: &[&Vec<f32>]) -> Vec<f32> {
 /// Weight matrices one above another, uploaded as one: values stored as
 /// `wd`, or a checkpoint's quantized matrices as they are. Quantized parts
 /// that cannot stack (or come with values) are dequantized and stored as
-/// `table_dtype(wd)`.
+/// `table_dtype(wd)`. `ins` is how many inputs a row has: int8 made here
+/// tells the backend, which may store whole rows in an order of its own.
 pub fn upload_matrix<B: Backend>(
     b: &B,
     parts: &[&Matrix],
     wd: Dtype,
+    ins: usize,
 ) -> Result<B::Buffer, ModelError> {
     let dense: Vec<&Vec<f32>> = parts
         .iter()
@@ -500,7 +502,7 @@ pub fn upload_matrix<B: Backend>(
         })
         .collect();
     if dense.len() == parts.len() {
-        return Ok(b.upload_as(&stack(&dense), wd)?);
+        return upload_values(b, &stack(&dense), wd, ins);
     }
     let fallback = table_dtype(wd);
     let quantized: Vec<&QuantMatrix> = parts
@@ -517,6 +519,26 @@ pub fn upload_matrix<B: Backend>(
     }
     let values: Vec<Vec<f32>> = parts.iter().map(|m| (*m).clone().into_dense()).collect();
     Ok(b.upload_as(&stack(&values.iter().collect::<Vec<_>>()), fallback)?)
+}
+
+/// `data`, rows of `ins` values, stored as `wd`.
+pub fn upload_values<B: Backend>(
+    b: &B,
+    data: &[f32],
+    wd: Dtype,
+    ins: usize,
+) -> Result<B::Buffer, ModelError> {
+    if wd != Dtype::I8 {
+        return Ok(b.upload_as(data, wd)?);
+    }
+    if ins == 0 || !data.len().is_multiple_of(ins) {
+        return Err(ModelError::Config(format!(
+            "{} weights are not rows of {ins}",
+            data.len()
+        )));
+    }
+    let m = QuantMatrix::int8(data, data.len() / ins, ins);
+    Ok(b.upload_quant(&m, table_dtype(wd))?)
 }
 
 #[cfg(test)]
@@ -548,13 +570,17 @@ mod tests {
         let q = QuantMatrix::int8(&w, 2, 128);
         let quantized = Matrix::Quantized(q.clone());
         // Values as the precision says; quantized as they are.
-        let up = upload_matrix(&b, &[&dense, &dense], Dtype::F32).unwrap();
+        let up = upload_matrix(&b, &[&dense, &dense], Dtype::F32, 128).unwrap();
         assert_eq!(&up[..256], &w[..]);
-        let up = upload_matrix(&b, &[&quantized, &quantized], Dtype::F32).unwrap();
+        let up = upload_matrix(&b, &[&quantized, &quantized], Dtype::F32, 128).unwrap();
         assert_eq!(up[..256], q.dequantize()[..]);
         // Mixed: dequantized, stored f16 under any precision but f32.
-        let up = upload_matrix(&b, &[&dense, &quantized], Dtype::I8).unwrap();
+        let up = upload_matrix(&b, &[&dense, &quantized], Dtype::I8, 128).unwrap();
         assert_eq!(up.len(), 512);
         assert_eq!(table_dtype(Dtype::I8), Dtype::F16);
+        // int8 made at load: the same values as `upload_as`, with a shape.
+        let up = upload_matrix(&b, &[&dense, &dense], Dtype::I8, 128).unwrap();
+        assert_eq!(up[..256], b.upload_as(&w, Dtype::I8).unwrap()[..]);
+        assert!(upload_matrix(&b, &[&dense], Dtype::I8, 100).is_err());
     }
 }

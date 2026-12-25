@@ -502,7 +502,14 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
         (300, 384, 128, 128),
         (257, 200, 128, 128),
         (96, 160, 160, 96),
+        // Packed for the tensor cores: chunks of 32 inputs that do not share
+        // out evenly between a block's warps, and an odd number of tiles
+        // in the kernel for wide matrices.
+        (128, 32, 32, 1),
+        (100, 96, 96, 1),
+        (10_300, 160, 32, 1),
     ];
+    let mut worst = [0.0f32; 2];
     for code in codes {
         for (i, &(outs, cols, group, block_rows)) in layouts.iter().enumerate() {
             let m = random_quant(code, (outs, cols), (group, block_rows), 31 + i as u64);
@@ -520,14 +527,27 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
                     code.name()
                 );
                 let got = down(&g, &out, rows * outs);
-                if rows <= 4 {
+                // Packed (packed.rs), activations round to f16 at any number
+                // of rows; the matvec for other shapes keeps them f32.
+                let packed = cols % 32 == 0
+                    && group.min(cols) % 32 == 0
+                    && (block_rows > 1 || cols % group == 0);
+                if rows <= 4 && !packed {
                     assert_close(&what, &got, &expected, TOL);
                 } else {
                     assert_scaled(&what, &got, &expected, 5e-3);
+                    let largest = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let off = got.iter().zip(&expected).map(|(a, b)| (a - b).abs());
+                    let k = usize::from(packed);
+                    worst[k] = worst[k].max(off.fold(0.0, f32::max) / largest);
                 }
             }
         }
     }
+    println!(
+        "largest difference: {:.1e} packed, {:.1e} not",
+        worst[1], worst[0]
+    );
 }
 
 /// Random blocks of a GGUF format, each block's f16 fields (scales, mins)
@@ -580,9 +600,15 @@ fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
         .collect();
     assert!(!formats.is_empty());
     for format in formats {
-        for (i, (outs, cols)) in [(64, 256), (577, 512), (1536, 1024), (300, 2560)]
-            .into_iter()
-            .enumerate()
+        for (i, (outs, cols)) in [
+            (64, 256),
+            (577, 512),
+            (1536, 1024),
+            (300, 2560),
+            (10_300, 256),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let m = random_blocks(format, outs, cols, 70 + i as u64);
             let gw = g.upload_quant(&m, Dtype::F16).unwrap();
@@ -600,7 +626,8 @@ fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
                 // order of the f32 sums alone moves those by more than
                 // TOL of themselves (Q6_K, 1,024 inputs: 2.6e-4); measured
                 // against the largest output instead.
-                if rows <= 4 {
+                // Q4_K is packed: activations in f16 at any number of rows.
+                if rows <= 4 && format != NumberFormat::Q4_K {
                     assert_scaled(&what, &got, &expected, 2e-5);
                 } else {
                     assert_scaled(&what, &got, &expected, 5e-3);
@@ -635,7 +662,11 @@ fn quantized_and_f16_matmul_times() {
             .for_each(|s| *s = round_to_f16(*s / 4.0));
         let weights = [
             ("f16", g.upload_as(&w, Dtype::F16).unwrap()),
-            ("int8", g.upload_as(&w, Dtype::I8).unwrap()),
+            (
+                "int8",
+                g.upload_quant(&QuantMatrix::int8(&w, outs, cols), Dtype::F16)
+                    .unwrap(),
+            ),
             (
                 "uint4 (AWQ, GPTQ)",
                 g.upload_quant(&u4, Dtype::F16).unwrap(),

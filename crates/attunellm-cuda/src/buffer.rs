@@ -11,6 +11,7 @@ use attunellm_core::{
 use crate::ffi::{
     atl_alloc_bytes, atl_alloc_indices, atl_free, atl_free_indices, atl_upload_bytes, check,
 };
+use crate::packed::{PackedLayout, pack};
 
 /// Where a quantized matrix's parts sit in its buffer: the codes first,
 /// then the scales (f16, or f32 for fp8) and the zeros, each from a 16-byte
@@ -24,6 +25,15 @@ pub(crate) struct QuantLayout {
     pub zeros_at: Option<usize>,
 }
 
+/// How a quantized buffer holds its matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Quant {
+    /// Row-major, as the checkpoint has it: any shape and format.
+    Flat(QuantLayout),
+    /// In the tensor cores' order (packed.rs).
+    Packed(PackedLayout),
+}
+
 /// Owns `len` values of device memory, stored as `dtype` (`I8`: a quantized
 /// matrix, as `quant` lays it out). It is not `Send`: the engine uses the
 /// GPU from one thread.
@@ -32,7 +42,7 @@ pub struct CudaBuffer {
     len: usize,
     dtype: Dtype,
     bytes: usize,
-    quant: Option<QuantLayout>,
+    quant: Option<Quant>,
 }
 
 impl CudaBuffer {
@@ -58,7 +68,7 @@ impl CudaBuffer {
         len: usize,
         dtype: Dtype,
         bytes: usize,
-        quant: Option<QuantLayout>,
+        quant: Option<Quant>,
     ) -> Result<Self, BackendError> {
         let mut ptr = std::ptr::null_mut();
         // SAFETY: atl_alloc_bytes writes one device pointer through `&mut ptr`.
@@ -72,11 +82,27 @@ impl CudaBuffer {
         })
     }
 
-    /// `m` on the GPU as it is: codes, scales and zeros.
+    /// `m` on the GPU: packed for the tensor cores if its shape and format
+    /// allow, else as it is.
     pub(crate) fn upload_quant(m: &QuantMatrix) -> Result<Self, BackendError> {
         if let Some(same) = m.as_scaled() {
             return Self::upload_quant(&same);
         }
+        match pack(m) {
+            Some((layout, bytes)) => Self::upload_codes(m.len(), Quant::Packed(layout), &bytes),
+            None => Self::upload_flat(m),
+        }
+    }
+
+    fn upload_codes(len: usize, quant: Quant, bytes: &[u8]) -> Result<Self, BackendError> {
+        let buf = Self::alloc_bytes(len, Dtype::I8, bytes.len(), Some(quant))?;
+        // SAFETY: `buf` holds bytes.len() bytes.
+        check(unsafe { atl_upload_bytes(buf.ptr, bytes.as_ptr().cast(), bytes.len()) })?;
+        Ok(buf)
+    }
+
+    /// `m` as it is: codes, scales and zeros.
+    fn upload_flat(m: &QuantMatrix) -> Result<Self, BackendError> {
         let pad = |b: &mut Vec<u8>| b.resize(b.len().div_ceil(16) * 16, 0);
         let mut bytes = Vec::with_capacity(m.codes.len() + 4 * m.scales.len() + m.zeros.len() + 48);
         match m.code {
@@ -117,14 +143,11 @@ impl CudaBuffer {
             scales_at,
             zeros_at,
         };
-        let buf = Self::alloc_bytes(m.len(), Dtype::I8, bytes.len(), Some(layout))?;
-        // SAFETY: `buf` holds bytes.len() bytes.
-        check(unsafe { atl_upload_bytes(buf.ptr, bytes.as_ptr().cast(), bytes.len()) })?;
-        Ok(buf)
+        Self::upload_codes(m.len(), Quant::Flat(layout), &bytes)
     }
 
     /// How a quantized buffer is laid out (`None` for `f32` and `f16`).
-    pub(crate) fn quant(&self) -> Option<QuantLayout> {
+    pub(crate) fn quant(&self) -> Option<Quant> {
         self.quant
     }
 

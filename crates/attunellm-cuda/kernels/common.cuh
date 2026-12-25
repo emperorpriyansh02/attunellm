@@ -36,6 +36,10 @@ constexpr int WARP = 32;
 // The status of the kernel just launched: 0, or why it could not start.
 inline int launch_status() { return static_cast<int>(cudaGetLastError()); }
 
+// `rows` rows of activations rounded to f16, in a scratch buffer that the
+// next call reuses (matmul.cu). Returns a status.
+int half_activations(const float* x, int rows, int cols, const __half** out);
+
 // Enough blocks for one thread per value, capped so huge inputs loop instead.
 inline int blocks_for(int n) {
     int blocks = (n + BLOCK - 1) / BLOCK;

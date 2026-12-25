@@ -80,6 +80,11 @@ int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols
 // code this build does not read gives cudaErrorNotSupported.
 int atl_matmul_q(int code, const void* codes, const void* scales, const void* zeros, int group,
                  int block_rows, const float* x, float* out, int rows, int cols, int outs);
+// The same with weights packed for the tensor cores (src/packed.rs): `code`
+// is a PackedCode, `group` the inputs a scale covers, `bias` null for int8
+// and fp8. Activations are rounded to f16.
+int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group,
+                 const float* x, float* out, int rows, int cols, int outs);
 // x += y, then out = RMSNorm(x), for `rows` rows of n.
 int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, float* out, int n,
                      int rows);
