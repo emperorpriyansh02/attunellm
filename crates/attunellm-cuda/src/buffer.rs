@@ -102,7 +102,7 @@ impl CudaBuffer {
     }
 
     /// `m` as it is: codes, scales and zeros.
-    fn upload_flat(m: &QuantMatrix) -> Result<Self, BackendError> {
+    pub(crate) fn upload_flat(m: &QuantMatrix) -> Result<Self, BackendError> {
         let pad = |b: &mut Vec<u8>| b.resize(b.len().div_ceil(16) * 16, 0);
         let mut bytes = Vec::with_capacity(m.codes.len() + 4 * m.scales.len() + m.zeros.len() + 48);
         match m.code {

@@ -344,8 +344,9 @@ impl Backend for CudaBackend {
             return self.upload(data);
         }
         if dtype == Dtype::I8 {
-            // Groups along the flat array: the matrix's shape is not needed.
-            return CudaBuffer::upload_quant(&QuantMatrix::int8(data, 1, data.len()));
+            // Groups along the flat array: without the matrix's shape it cannot
+            // be packed for the tensor cores (upload_quant's way).
+            return CudaBuffer::upload_flat(&QuantMatrix::int8(data, 1, data.len()));
         }
         let halves: Vec<u16> = data.iter().map(|&x| f32_to_f16(x)).collect();
         let mut buf = CudaBuffer::alloc(data.len(), Dtype::F16)?;

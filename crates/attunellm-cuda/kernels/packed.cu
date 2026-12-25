@@ -255,8 +255,8 @@ void launch_shape(const PMat& m, const __half* x, float* out, int rows, int cols
     matmul_p_kernel<C, MT, NW, KW><<<blocks, NW * KW * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
 }
 
-// From this many tiles (10,240 outputs), blocks of two tiles still fill the
-// GPU and read the activations half as often.
+// From this many blocks of one tile (10,240 outputs for 32 rows), blocks of
+// two tiles still fill the GPU and read the activations half as often.
 constexpr int P_WIDE = 160;
 
 template <int C>
@@ -264,15 +264,14 @@ int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int 
     const __half* xh = nullptr;
     const int e = half_activations(x, rows, cols, &xh);
     if (e != 0) return e;
-    const bool wide = m.tiles >= P_WIDE;
+    // 32 rows a block at most: with 64, a T4 ran 4096 × 4096 in 294 us, the
+    // time of nearly four blocks of 32 (79 us), as fewer blocks fit at once.
     if (rows <= 16) {
         launch_shape<C, 1, 1, 4>(m, xh, out, rows, cols, outs);
-    } else if (rows <= 32) {
-        if (wide) launch_shape<C, 2, 2, 2>(m, xh, out, rows, cols, outs);
-        else launch_shape<C, 2, 1, 4>(m, xh, out, rows, cols, outs);
+    } else if (m.tiles * ((rows + 31) / 32) >= P_WIDE) {
+        launch_shape<C, 2, 2, 2>(m, xh, out, rows, cols, outs);
     } else {
-        if (wide) launch_shape<C, 4, 2, 2>(m, xh, out, rows, cols, outs);
-        else launch_shape<C, 4, 1, 4>(m, xh, out, rows, cols, outs);
+        launch_shape<C, 2, 1, 4>(m, xh, out, rows, cols, outs);
     }
     return launch_status();
 }

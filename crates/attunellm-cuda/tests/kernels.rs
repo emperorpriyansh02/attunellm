@@ -626,8 +626,9 @@ fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
                 // order of the f32 sums alone moves those by more than
                 // TOL of themselves (Q6_K, 1,024 inputs: 2.6e-4); measured
                 // against the largest output instead.
-                // Q4_K is packed: activations in f16 at any number of rows.
-                if rows <= 4 && format != NumberFormat::Q4_K {
+                // All but Q6_K are packed: activations in f16 at any number of
+                // rows.
+                if rows <= 4 && format == NumberFormat::Q6_K {
                     assert_scaled(&what, &got, &expected, 2e-5);
                 } else {
                     assert_scaled(&what, &got, &expected, 5e-3);
