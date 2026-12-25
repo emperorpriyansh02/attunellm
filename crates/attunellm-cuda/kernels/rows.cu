@@ -327,11 +327,30 @@ static int rope_write_kv(const float* qkv, const float* bias, const float* q_nor
 // RMSNorm(x). One block per row; each thread adds, writes back and squares
 // its own values, so x is read and written once.
 __global__ void add_rms_norm_kernel(float* x, const float* y, const float* weight, float eps,
-                                    float* out, int n) {
+                                    float* out, int n, bool wide) {
     float* xr = x + static_cast<size_t>(blockIdx.x) * n;
     const float* yr = y + static_cast<size_t>(blockIdx.x) * n;
     float* or_ = out + static_cast<size_t>(blockIdx.x) * n;
     float sum = 0.0f;
+    if (wide) {
+        // Four values a load: a single row is bound by its loads' latency.
+        float4* x4 = reinterpret_cast<float4*>(xr);
+        const float4* y4 = reinterpret_cast<const float4*>(yr);
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        float4* o4 = reinterpret_cast<float4*>(or_);
+        for (int i = threadIdx.x; i < n / 4; i += blockDim.x) {
+            const float4 a = x4[i], b = y4[i];
+            const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+            x4[i] = v;
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+        const float s = 1.0f / sqrtf(block_sum(sum) / n + eps);
+        for (int i = threadIdx.x; i < n / 4; i += blockDim.x) {
+            const float4 v = x4[i], w = w4[i];
+            o4[i] = make_float4(v.x * s * w.x, v.y * s * w.y, v.z * s * w.z, v.w * s * w.w);
+        }
+        return;
+    }
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         float v = xr[i] + yr[i];
         xr[i] = v;
@@ -358,7 +377,27 @@ __global__ void argmax_rows_kernel(const float* logits, int vocab, unsigned int*
     const float* row = logits + static_cast<size_t>(blockIdx.x) * vocab;
     float v = NAN;
     int idx = 0;
-    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+    // Sixteen values a thread at a time, four loads in flight; the rest (or
+    // all, off a 16-byte boundary) one at a time.
+    constexpr int STEP = 16;
+    int whole = on_16_bytes(row) ? vocab - vocab % STEP : 0;
+    for (int i = threadIdx.x * STEP; i < whole; i += blockDim.x * STEP) {
+        float4 q[STEP / 4];
+#pragma unroll
+        for (int k = 0; k < STEP / 4; ++k) q[k] = reinterpret_cast<const float4*>(row + i)[k];
+#pragma unroll
+        for (int k = 0; k < STEP / 4; ++k) {
+            const float a[4] = {q[k].x, q[k].y, q[k].z, q[k].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (beats(a[j], i + 4 * k + j, v, idx)) {
+                    v = a[j];
+                    idx = i + 4 * k + j;
+                }
+            }
+        }
+    }
+    for (int i = whole + threadIdx.x; i < vocab; i += blockDim.x) {
         if (beats(row[i], i, v, idx)) {
             v = row[i];
             idx = i;
@@ -522,7 +561,8 @@ int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int*
 int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, float* out, int n,
                      int rows) {
     if (n == 0 || rows == 0) return 0;
-    add_rms_norm_kernel<<<rows, BLOCK, 0, g_stream>>>(x, y, weight, eps, out, n);
+    const bool wide = n % 4 == 0 && on_16_bytes(x) && on_16_bytes(y) && on_16_bytes(weight) && on_16_bytes(out);
+    add_rms_norm_kernel<<<rows, BLOCK, 0, g_stream>>>(x, y, weight, eps, out, n, wide);
     return launch_status();
 }
 

@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#include <stdint.h>
 
 #include "attunellm.h"
 
@@ -32,6 +33,9 @@ __device__ inline void st(__half* p, float v) { *p = __float2half_rn(v); }
 // Threads per block for every kernel: 8 warps.
 constexpr int BLOCK = 256;
 constexpr int WARP = 32;
+
+// Whether `p` can be read 16 bytes at a time.
+__host__ __device__ inline bool on_16_bytes(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
 
 // The status of the kernel just launched: 0, or why it could not start.
 inline int launch_status() { return static_cast<int>(cudaGetLastError()); }
