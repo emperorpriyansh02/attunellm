@@ -154,7 +154,7 @@ impl CudaBackend {
             PackedCode::U8 => "matmul uint8",
             PackedCode::I8 => "matmul int8",
             PackedCode::F8 => "matmul fp8",
-            PackedCode::U4Min => "matmul gguf",
+            PackedCode::U4Min | PackedCode::I8Halves => "matmul gguf",
         };
         let bias = p.bias_at.map_or(std::ptr::null(), |at| w.raw_at(at));
         let bytes = w.bytes() + rows * (cols + outs) * 4;

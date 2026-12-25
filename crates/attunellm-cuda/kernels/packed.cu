@@ -21,7 +21,7 @@
 
 namespace {
 
-enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4 };
+enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4, P_I8HALVES = 5 };
 
 constexpr int P_OUTS = 64;   // outputs a tile
 constexpr int P_CHUNK = 32;  // inputs a chunk: two halves of 16
@@ -30,7 +30,7 @@ constexpr int P_LD = 40;     // halves between rows in shared memory: banks spre
 struct PMat {
     const int4* codes;
     const int4* scales;
-    const int4* bias;  // null for int8 and fp8
+    const int4* bias;  // null for int8 and fp8; Q6_K's scales of second halves
     int group;         // inputs a scale covers
     int groups;        // of them a row
     int tiles;
@@ -39,7 +39,7 @@ struct PMat {
 template <int C>
 struct PCode {
     static constexpr int LOADS = C == P_U4 || C == P_U4MIN ? 1 : 2;  // a half chunk, a lane
-    static constexpr bool BIAS = C == P_U4 || C == P_U8 || C == P_U4MIN;
+    static constexpr bool BIAS = C == P_U4 || C == P_U8 || C == P_U4MIN || C == P_I8HALVES;
 };
 
 __device__ __forceinline__ void p_mma(const unsigned int (&a)[4], __half2 b0, __half2 b1, float (&c)[4]) {
@@ -105,7 +105,7 @@ __device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __
     }
     const __half2 n = as_half2((w & 0x00FF00FFu) | 0x64006400u);
     // 0x6480 is 1024 + 128.
-    return __hmul2(__hsub2(n, C == P_I8 ? as_half2(0x64806480u) : bias), scale);
+    return __hmul2(__hsub2(n, C == P_U8 ? bias : as_half2(0x64806480u)), scale);
 }
 
 // One chunk's codes, scales and biases, in flight or held by a lane.
@@ -190,7 +190,7 @@ __global__ void __launch_bounds__(NW * KW * WARP)
             __half2 w[P_OUTS / 8][2];
 #pragma unroll
             for (int j = 0; j < P_OUTS / 8; ++j) {
-                const __half2 scale = p_both(now.scale, j);
+                const __half2 scale = p_both(C == P_I8HALVES && h == 1 ? now.bias : now.scale, j);
                 const __half2 bias = PCode<C>::BIAS ? p_both(now.bias, j) : scale;
 #pragma unroll
                 for (int r = 0; r < 2; ++r) w[j][r] = p_weights<C>(now.raw + h * PCode<C>::LOADS, j, r, scale, bias);
@@ -290,6 +290,7 @@ int atl_matmul_p(int code, const void* codes, const void* scales, const void* bi
         case P_I8: return matmul_p<P_I8>(m, x, out, rows, cols, outs);
         case P_F8: return matmul_p<P_F8>(m, x, out, rows, cols, outs);
         case P_U4MIN: return matmul_p<P_U4MIN>(m, x, out, rows, cols, outs);
+        case P_I8HALVES: return matmul_p<P_I8HALVES>(m, x, out, rows, cols, outs);
         default: return cudaErrorNotSupported;
     }
 }

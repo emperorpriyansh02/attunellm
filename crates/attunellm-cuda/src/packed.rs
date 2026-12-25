@@ -10,7 +10,7 @@
 //! The matrix is cut into tiles of 64 outputs (the last padded with zeros)
 //! and each tile into chunks of 32 inputs, two halves of 16. A half is 512
 //! bytes of 4-bit codes, 16 a lane, or 1,024 of 8-bit codes, in two loads.
-//! Scales, and zeros or mins, are f16, one per output and group of inputs,
+//! Scales, and zeros or mins (`bias`), are f16, one per output and group of inputs,
 //! 16 bytes a lane: those of its 8 outputs.
 
 use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
@@ -34,18 +34,21 @@ pub enum PackedCode {
     F8 = 3,
     /// code · scale + `bias`, 4 bits: GGUF's Q4_K.
     U4Min = 4,
+    /// As `I8`, with a scale for each half chunk: the first half's in the
+    /// scales, the second's in `bias`. GGUF's Q6_K, its codes plus 96.
+    I8Halves = 5,
 }
 
 impl PackedCode {
     pub fn bits(self) -> usize {
         match self {
             Self::U4 | Self::U4Min => 4,
-            Self::U8 | Self::I8 | Self::F8 => 8,
+            Self::U8 | Self::I8 | Self::F8 | Self::I8Halves => 8,
         }
     }
 
     fn has_bias(self) -> bool {
-        matches!(self, Self::U4 | Self::U8 | Self::U4Min)
+        !matches!(self, Self::I8 | Self::F8)
     }
 }
 
@@ -88,6 +91,9 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
     }
     if m.code == QuantCode::Blocks(NumberFormat::Q4_K) {
         return pack_q4_k(m);
+    }
+    if m.code == QuantCode::Blocks(NumberFormat::Q6_K) {
+        return pack_q6_k(m);
     }
     let code = match m.code {
         QuantCode::U4 => PackedCode::U4,
@@ -174,6 +180,48 @@ fn pack_q4_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         row,
         scale,
         bias,
+    ))
+}
+
+/// Q6_K's 6-bit codes, 32 below their value, a byte each: the tensor cores
+/// want them faster than six bits can be put together. A scale covers 16
+/// values, d · sc of a super-block of 256.
+fn pack_q6_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
+    const VALUES: usize = 256;
+    const BYTES: usize = 210;
+    if !m.cols.is_multiple_of(VALUES) {
+        return None;
+    }
+    let block = |r: usize, c: usize| {
+        let at = (r * m.cols + c) / VALUES * BYTES;
+        &m.codes[at..at + BYTES]
+    };
+    // The scale of the 16 values from input `c`.
+    let scale = |r: usize, c: usize| {
+        let b = block(r, c);
+        let d = f16_to_f32(u16::from_le_bytes([b[208], b[209]]));
+        f32_to_f16(d * f32::from(b[192 + c % VALUES / HALF] as i8))
+    };
+    let row = |r: usize, out: &mut [u8]| {
+        for (i, values) in out.chunks_exact_mut(VALUES).enumerate() {
+            let b = block(r, i * VALUES);
+            for (c, v) in values.iter_mut().enumerate() {
+                // Of each 128 values, four runs of 32: low bits from two
+                // rows of bytes, a nibble each; high bits two a byte.
+                let (side, run, l) = (c / 128, c % 128 / 32, c % 32);
+                let low = (b[64 * side + 32 * (run % 2) + l] >> (4 * (run / 2))) & 15;
+                let high = (b[128 + 32 * side + l] >> (2 * run)) & 3;
+                *v = (low | (high << 4)) + 128 - 32;
+            }
+        }
+    };
+    Some(assemble(
+        PackedCode::I8Halves,
+        (m.rows, m.cols),
+        CHUNK,
+        row,
+        |r, g| scale(r, g * CHUNK),
+        |r, g| scale(r, g * CHUNK + HALF),
     ))
 }
 

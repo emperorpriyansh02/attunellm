@@ -77,6 +77,11 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                     for sub in 0..8 {
                         let scale = half(bytes, l.scales_at + table + 2 * sub);
                         let bias = l.bias_at.map(|at| half(bytes, at + table + 2 * sub));
+                        // Q6_K: the second half's scale in the bias table.
+                        let scale = match l.code {
+                            PackedCode::I8Halves if h == 1 => bias.unwrap(),
+                            _ => scale,
+                        };
                         for register in 0..2 {
                             for second in 0..2 {
                                 let word = |i: usize| {
@@ -93,7 +98,7 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                     PackedCode::U4 | PackedCode::U8 => {
                                         (1024.0 + q - bias.unwrap()) * scale
                                     }
-                                    PackedCode::I8 => (q - 128.0) * scale,
+                                    PackedCode::I8 | PackedCode::I8Halves => (q - 128.0) * scale,
                                     PackedCode::F8 => {
                                         let b = q as u16;
                                         f16_to_f32((b & 0x80) << 8 | (b & 0x7F) << 7) * scale
@@ -188,6 +193,25 @@ fn q4_k_blocks_read_back_as_their_values() {
 }
 
 #[test]
+fn q6_k_blocks_read_back_as_their_values() {
+    let format = NumberFormat::Q6_K;
+    let (rows, cols) = (70, 512);
+    let mut n = Noise(78);
+    let mut codes: Vec<u8> = (0..rows * cols / 256 * 210)
+        .map(|_| n.next() as u8)
+        .collect();
+    for block in codes.chunks_exact_mut(210) {
+        let d = f32_to_f16((n.next() % 1000) as f32 * 1e-6);
+        block[208..].copy_from_slice(&d.to_le_bytes());
+    }
+    check(
+        "Q6_K",
+        &QuantMatrix::block_format(format, rows, cols, codes),
+        1e-3,
+    );
+}
+
+#[test]
 fn shapes_the_kernel_cannot_read_are_left_as_they_are() {
     for (rows, cols, group, block_rows) in [
         (64, 200, 128, 128), // inputs not whole chunks
@@ -196,6 +220,6 @@ fn shapes_the_kernel_cannot_read_are_left_as_they_are() {
     ] {
         assert!(pack(&random(QuantCode::U4, rows, cols, group, block_rows)).is_none());
     }
-    let q6 = NumberFormat::Q6_K;
-    assert!(pack(&QuantMatrix::block_format(q6, 1, 256, vec![0; 210])).is_none());
+    let q5 = NumberFormat::Q5_K;
+    assert!(pack(&QuantMatrix::block_format(q5, 1, 256, vec![0; 176])).is_none());
 }
