@@ -5,8 +5,10 @@
 //! sequence generating, a prompt chunk, a single token, on scattered pages)
 //! must give the same logits as the reference kernel. The kernels that pass
 //! are then timed on a decode step of the engine's batch, a decode step of one
-//! sequence, and a prefill step shaped like the engine's own limits, and the
-//! fastest of each becomes the plan.
+//! sequence, and a prefill step shaped like the engine's own limits. They take
+//! turns, a step each, so a card that warms up and lowers its clock slows them
+//! all alike. The fastest of each becomes the plan, if it is clearly faster
+//! than the kernel the model would use without measuring.
 
 use std::time::Instant;
 
@@ -14,6 +16,14 @@ use crate::backend::{AttentionKernel, PagedAttention};
 use crate::batch::{BatchLanguageModel, SeqChunk};
 use crate::generate::GenerateError;
 use crate::kv::{PagePool, SeqPages};
+
+/// How much faster than the default a kernel must be to replace it: timings
+/// this close are noise.
+const CLEARLY_FASTER: f64 = 0.03;
+
+/// Untimed rounds first: a step's first run warms up, and its second may be
+/// recorded as a device graph.
+const WARM_ROUNDS: usize = 2;
 
 /// Decode steps of at most this many sequences use the plan's `decode_one`.
 pub const SMALL_DECODE: usize = 4;
@@ -251,18 +261,58 @@ fn max_relative_diff(got: &[f32], reference: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// Seconds per step: `steps` steps after one warm-up, each built by `chunks`.
-fn time_steps(
+/// The kernel for one kind of step from the milliseconds of those that
+/// passed: the fastest, but `default` if it is among them and none is
+/// clearly faster.
+fn choose(timed: &[(AttentionKernel, f64)], default: AttentionKernel) -> AttentionKernel {
+    let Some(&(fastest, best)) = timed.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return AttentionKernel::Reference;
+    };
+    match timed.iter().find(|(k, _)| *k == default) {
+        Some(&(_, ms)) if best > ms * (1.0 - CLEARLY_FASTER) => default,
+        _ => fastest,
+    }
+}
+
+/// The median milliseconds of a step under each of `results`' kernels that
+/// passed, given to `keep`. The kernels take turns, a step each, for `steps`
+/// rounds, every second round in the opposite order. A kernel whose step
+/// fails is ruled out.
+fn time_in_turns(
     model: &mut dyn BatchLanguageModel,
+    results: &mut [KernelResult],
     steps: usize,
     mut run: impl FnMut(&mut dyn BatchLanguageModel, usize) -> Result<(), GenerateError>,
-) -> Result<f64, GenerateError> {
-    run(model, 0)?;
-    let start = Instant::now();
-    for i in 0..steps {
-        run(model, i)?;
+    keep: fn(&mut KernelResult) -> &mut Option<f64>,
+) {
+    let mut samples = vec![Vec::with_capacity(steps); results.len()];
+    for round in 0..WARM_ROUNDS + steps {
+        for k in 0..results.len() {
+            let k = if round % 2 == 0 {
+                k
+            } else {
+                results.len() - 1 - k
+            };
+            if !results[k].passed() {
+                continue;
+            }
+            model.set_attention_plan(AttentionPlan::only(results[k].kernel));
+            let start = Instant::now();
+            match run(model, round.saturating_sub(WARM_ROUNDS)) {
+                Ok(()) if round >= WARM_ROUNDS => {
+                    samples[k].push(start.elapsed().as_secs_f64() * 1e3);
+                }
+                Ok(()) => {}
+                Err(e) => results[k].error = Some(e.to_string()),
+            }
+        }
     }
-    Ok(start.elapsed().as_secs_f64() / steps.max(1) as f64)
+    for (r, mut ms) in results.iter_mut().zip(samples) {
+        if r.passed() {
+            ms.sort_by(f64::total_cmp);
+            *keep(r) = ms.get(ms.len() / 2).copied();
+        }
+    }
 }
 
 /// Checks and times every attention kernel the model's backend offers, sets
@@ -355,13 +405,15 @@ pub fn tune_attention(
         seqs.push(pages);
     }
     let one = [1u32];
-    for r in report.results.iter_mut().filter(|r| r.passed()) {
-        model.set_attention_plan(AttentionPlan::only(r.kernel));
-        // The whole batch, then its first sequence alone (rewriting the
-        // same positions, which leaves the cache as it was).
-        for alone in [false, true] {
-            let n = if alone { 1 } else { seqs.len() };
-            let timed = time_steps(model, steps, |m, i| {
+    // The whole batch, then its first sequence alone (rewriting the same
+    // positions, which leaves the cache as it was).
+    for alone in [false, true] {
+        let n = if alone { 1 } else { seqs.len() };
+        time_in_turns(
+            model,
+            &mut report.results,
+            steps,
+            |m, i| {
                 let batch: Vec<SeqChunk<'_>> = seqs[..n]
                     .iter()
                     .enumerate()
@@ -375,13 +427,13 @@ pub fn tune_attention(
                     })
                     .collect();
                 m.step(&batch).map(|_| ())
-            });
-            match (timed, alone) {
-                (Ok(s), false) => r.decode_ms = Some(s * 1e3),
-                (Ok(s), true) => r.decode_one_ms = Some(s * 1e3),
-                (Err(e), _) => r.error = Some(e.to_string()),
-            }
-        }
+            },
+            if alone {
+                |r| &mut r.decode_one_ms
+            } else {
+                |r| &mut r.decode_ms
+            },
+        );
     }
 
     // 3. Prefill timing: one chunk of `prefill_tokens` from position 0.
@@ -391,9 +443,11 @@ pub fn tune_attention(
     }
     let prompt: Vec<u32> = (0..prefill_tokens).map(|i| token(99, i, vocab)).collect();
     let pages = pages_for(prefill_tokens, ps, &mut pool)?;
-    for r in report.results.iter_mut().filter(|r| r.passed()) {
-        model.set_attention_plan(AttentionPlan::only(r.kernel));
-        let timed = time_steps(model, steps.min(4), |m, _| {
+    time_in_turns(
+        model,
+        &mut report.results,
+        steps.min(4),
+        |m, _| {
             m.step(&[SeqChunk {
                 tokens: &prompt,
                 pos: 0,
@@ -403,28 +457,26 @@ pub fn tune_attention(
                 prompt_len: 0,
             }])
             .map(|_| ())
-        });
-        match timed {
-            Ok(s) => r.prefill_ms = Some(s * 1e3),
-            Err(e) => r.error = Some(e.to_string()),
-        }
-    }
+        },
+        |r| &mut r.prefill_ms,
+    );
 
-    // 4. The fastest correct kernel for each kind of step.
-    let fastest = |time: fn(&KernelResult) -> Option<f64>| {
-        report
+    // 4. The plan: for each kind of step, the default or a correct kernel
+    // clearly faster than it.
+    let pick = |default: AttentionKernel, time: fn(&KernelResult) -> Option<f64>| {
+        let timed: Vec<_> = report
             .results
             .iter()
             .filter(|r| r.passed())
-            .filter_map(|r| time(r).map(|t| (r.kernel, t)))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(k, _)| k)
-            .unwrap_or_default()
+            .filter_map(|r| time(r).map(|ms| (r.kernel, ms)))
+            .collect();
+        choose(&timed, default)
     };
+    let default = model.default_attention_plan();
     report.plan = AttentionPlan {
-        decode: fastest(|r| r.decode_ms),
-        decode_one: fastest(|r| r.decode_one_ms),
-        prefill: fastest(|r| r.prefill_ms),
+        decode: pick(default.decode, |r| r.decode_ms),
+        decode_one: pick(default.decode_one, |r| r.decode_one_ms),
+        prefill: pick(default.prefill, |r| r.prefill_ms),
     };
     model.set_attention_plan(report.plan);
     Ok(report)
@@ -445,6 +497,11 @@ mod tests {
         out: Vec<u32>,
         logits: Vec<f32>,
         prefill_runs: usize,
+        default: AttentionPlan,
+        /// Every step takes this much longer than the one before it: a card
+        /// warming up and lowering its clock.
+        slowing: f64,
+        runs: usize,
     }
 
     impl Fake {
@@ -455,6 +512,9 @@ mod tests {
                 out: Vec::new(),
                 logits: Vec::new(),
                 prefill_runs: 0,
+                default: AttentionPlan::default(),
+                slowing: 0.0,
+                runs: 0,
             }
         }
 
@@ -481,7 +541,9 @@ mod tests {
                 (AttentionKernel::TensorPrefill, true) => 11,
                 (AttentionKernel::TensorPrefill, false) => 3,
             };
-            std::thread::sleep(Duration::from_millis(ms));
+            self.runs += 1;
+            let slower = 1.0 + self.slowing * self.runs as f64;
+            std::thread::sleep(Duration::from_millis(ms).mul_f64(slower));
             kernel
         }
     }
@@ -529,6 +591,9 @@ mod tests {
         fn attention_plan(&self) -> AttentionPlan {
             self.plan
         }
+        fn default_attention_plan(&self) -> AttentionPlan {
+            self.default
+        }
     }
 
     fn quick() -> TuneSpec {
@@ -562,6 +627,38 @@ mod tests {
                 .filter(|r| r.passed())
                 .all(|r| r.decode_ms.is_some() && r.decode_one_ms.is_some())
         );
+    }
+
+    #[test]
+    fn a_card_that_slows_down_does_not_favour_the_kernels_timed_first() {
+        // For a batch flash-decode takes 7 ms and the reference 8 ms: timed
+        // one after the other, flash-decode would run on the slower card.
+        let mut m = Fake::new(vec![
+            AttentionKernel::Reference,
+            AttentionKernel::FlashDecode,
+        ]);
+        m.slowing = 0.05;
+        let spec = TuneSpec {
+            steps: 8,
+            ..quick()
+        };
+        let report = tune_attention(&mut m, &spec).unwrap();
+        assert_eq!(
+            report.plan,
+            AttentionPlan::only(AttentionKernel::FlashDecode)
+        );
+    }
+
+    #[test]
+    fn the_default_stays_unless_a_kernel_is_clearly_faster() {
+        use AttentionKernel::{BatchDecode, FlashDecode, TensorDecode};
+        let timed = [(FlashDecode, 25.0), (TensorDecode, 24.5)];
+        assert_eq!(choose(&timed, FlashDecode), FlashDecode);
+        let timed = [(FlashDecode, 25.0), (TensorDecode, 24.0)];
+        assert_eq!(choose(&timed, FlashDecode), TensorDecode);
+        // A default that failed its check, or that the backend lacks.
+        assert_eq!(choose(&timed, BatchDecode), TensorDecode);
+        assert_eq!(choose(&[], FlashDecode), AttentionKernel::Reference);
     }
 
     #[test]

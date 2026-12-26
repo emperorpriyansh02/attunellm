@@ -947,9 +947,7 @@ impl<B: Backend> Whisper<B> {
             backend,
         };
         // Untuned, each kind of step takes the kernel built for it.
-        let kernels = whisper.backend.attention_kernels();
-        let shape = whisper.self_attention(AttentionKernel::Reference);
-        whisper.plan = AttentionPlan::default_for(&kernels, &shape);
+        whisper.plan = whisper.default_attention_plan();
         Ok(whisper)
     }
 
@@ -1421,6 +1419,11 @@ impl<B: Backend> BatchLanguageModel for Whisper<B> {
 
     fn attention_plan(&self) -> AttentionPlan {
         self.plan
+    }
+
+    fn default_attention_plan(&self) -> AttentionPlan {
+        let kernels = self.backend.attention_kernels();
+        AttentionPlan::default_for(&kernels, &self.self_attention(AttentionKernel::Reference))
     }
 
     fn precision(&self) -> Precision {

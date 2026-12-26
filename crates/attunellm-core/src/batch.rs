@@ -110,6 +110,12 @@ pub trait BatchLanguageModel {
         AttentionPlan::default()
     }
 
+    /// The plan to use without measuring; the tuner leaves it only for a
+    /// kernel that is clearly faster.
+    fn default_attention_plan(&self) -> AttentionPlan {
+        AttentionPlan::default()
+    }
+
     /// How the model stores its weights and KV cache.
     fn precision(&self) -> Precision {
         Precision::default()

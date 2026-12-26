@@ -912,6 +912,10 @@ impl<B: Backend> BatchLanguageModel for Qwen3Asr<B> {
         self.llm.attention_plan()
     }
 
+    fn default_attention_plan(&self) -> AttentionPlan {
+        self.llm.default_attention_plan()
+    }
+
     fn precision(&self) -> Precision {
         self.llm.precision()
     }

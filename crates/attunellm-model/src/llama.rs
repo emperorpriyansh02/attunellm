@@ -1419,6 +1419,13 @@ impl<B: Backend> Llama<B> {
         self.plan
     }
 
+    /// The kernels built for each kind of step, of those the backend offers
+    /// and that run this model's attention.
+    pub fn default_attention_plan(&self) -> AttentionPlan {
+        let kernels = BatchLanguageModel::attention_kernels(self);
+        AttentionPlan::default_for(&kernels, &self.attention(AttentionKernel::Reference))
+    }
+
     /// One step: each chunk's greedy next token, in order. Only the tokens
     /// cross back to the host.
     pub fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], ModelError> {
@@ -1909,6 +1916,10 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn attention_plan(&self) -> AttentionPlan {
         self.plan
+    }
+
+    fn default_attention_plan(&self) -> AttentionPlan {
+        Llama::default_attention_plan(self)
     }
 
     fn precision(&self) -> Precision {
