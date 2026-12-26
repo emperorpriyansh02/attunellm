@@ -1,5 +1,6 @@
 // `out[r] = w · x[r]` for quantized weights packed for the tensor cores
-// (src/packed.rs has the layout): every number of rows, one kernel.
+// (src/packed.rs has the layout). `matmul_p_kernel` takes any number of rows;
+// `matmul_p_few_kernel`, below it, up to 8 for half the instructions.
 //
 // A lane's 16-byte load of codes is, bit for bit, its share of the weight
 // operand of `mma.m16n8k16` for 8 output tiles, so codes become f16 weights
@@ -249,10 +250,200 @@ __global__ void __launch_bounds__(NW * KW * WARP)
         }
 }
 
+// Register r of output tile `sub`: two codes as the f16s that count from
+// BASE, 64 + n in 4 bits and 1024 + n in 8, whose mantissas hold n where some
+// of the codes already are; fp8 as its value over 2^8. `base` is BASE in a
+// register (see the kernel).
+template <int C>
+struct PCount {
+    static constexpr bool NIBBLES = C == P_U4 || C == P_U4MIN;
+    static constexpr unsigned int BASE = NIBBLES ? 0x54005400u : 0x64006400u;
+    // What a code of weight 0 counts, less `bias` (1024 + zero) where it has one.
+    static constexpr float ZERO = C == P_U4 ? 64.0f - 1024.0f : C == P_U8 ? 0.0f
+                                : C == P_U4MIN ? 64.0f : 1024.0f + 128.0f;
+};
+template <int C>
+__device__ __forceinline__ unsigned int p_counts(const int4* raw, int sub, int r, unsigned int base) {
+    if (PCount<C>::NIBBLES) {
+        const unsigned int w = p_word(raw[0], sub / 2);
+        const int at = 4 * (2 * (sub % 2) + r);  // to bits 4-7
+        return ((at == 0 ? w << 4 : w >> (at - 4 & 31)) & 0x00F000F0u) | base;
+    }
+    const unsigned int w = p_word(raw[sub / 4], sub % 4);
+    if (C == P_F8) {  // the sign to bit 15, where the high codes have it
+        return ((r == 0 ? w << 8 : w) & 0x80008000u) | ((r == 0 ? w << 7 : w >> 1) & 0x3F803F80u);
+    }
+    return ((w >> (8 * r)) & 0x00FF00FFu) | base;
+}
+
+// Up to 8 rows. The weights are the operand of 16 rows and the activations
+// that of 8 columns: the same registers, two output tiles an instruction, so
+// half the instructions of `matmul_p_kernel`, whose 16 rows would be mostly
+// zeros. A share of the inputs is runs of RUN chunks with one scale: scales
+// and zeros multiply a run's sums, not each weight, whose codes then take a
+// shift and a LOP3 a pair.
+//
+// With w = (n - zero) · scale: w · x = scale · Σ n x - zero · scale · Σ x,
+// and Σ x comes from a multiplication by ones. Codes count from 64 or 1024,
+// so the difference costs an f32 sum about four bits of its 24.
+template <int C, int RUN, int NW, int KW>
+__global__ void __launch_bounds__(NW * KW * WARP)
+    matmul_p_few_kernel(PMat m, const __half* __restrict__ x, float* __restrict__ out, int rows, int cols, int outs) {
+    constexpr int ROWS = 8;
+    constexpr int PAIRS = P_OUTS / 16;
+    constexpr int LOADS = 2 * PCode<C>::LOADS;
+    constexpr int A_HALVES = ROWS * P_LD;
+    constexpr int SUMS = KW > 1 ? NW * WARP * PAIRS : 0;
+    __shared__ __align__(16) unsigned char smem[KW * A_HALVES * 2 > SUMS * 16 ? KW * A_HALVES * 2 : SUMS * 16];
+
+    const int lane = threadIdx.x % WARP;
+    const int warp = threadIdx.x / WARP;
+    const int team = warp / NW;
+    const int own = blockIdx.x * NW + warp % NW;
+    const int tile = own < m.tiles ? own : 0;
+    __half* xs = reinterpret_cast<__half*>(smem) + team * A_HALVES;
+    const bool loads_x = warp % NW == 0;  // 8 rows are one load a lane, of one warp
+    auto team_sync = [] {
+        if (NW == 1)
+            __syncwarp();
+        else
+            __syncthreads();
+    };
+
+    float acc[PAIRS][4];
+#pragma unroll
+    for (int j = 0; j < PAIRS; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
+
+    const int chunks = cols / P_CHUNK;
+    const int runs = (chunks + RUN - 1) / RUN;
+    const int steps = (runs + KW - 1) / KW * RUN;  // the same for every team
+    // blockIdx.y is 0, which the compiler does not know: it keeps `base` in a
+    // register, and `(w & mask) | base` is one LOP3, which has room for one
+    // constant, where two constants would make it two.
+    const unsigned int base = PCount<C>::BASE | blockIdx.y;
+    int4 x_next, raw_next[LOADS];
+    auto fetch = [&](int step) {
+        const int chunk = (step / RUN * KW + team) * RUN + step % RUN;
+        const bool real = chunk < chunks;
+        if (loads_x)
+            x_next = real && lane / 4 < rows
+                         ? *reinterpret_cast<const int4*>(x + static_cast<size_t>(lane / 4) * cols + chunk * P_CHUNK + 8 * (lane % 4))
+                         : make_int4(0, 0, 0, 0);
+        const int4* w = m.codes + (static_cast<size_t>(tile) * chunks + (real ? chunk : 0)) * (LOADS * WARP) + lane;
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) raw_next[j] = w[j * WARP];
+    };
+    fetch(0);
+    for (int step = 0; step < steps; step += RUN) {
+        const int first = (step / RUN * KW + team) * RUN;
+        const size_t g = (static_cast<size_t>(tile) * m.groups + (first < chunks ? first * P_CHUNK / m.group : 0)) * 8 + lane / 4;
+        const int4 scale = m.scales[g];
+        const int4 bias = PCode<C>::BIAS ? m.bias[g] : scale;
+        float sum[PAIRS][4], xsum[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            xsum[e] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < PAIRS; ++j) sum[j][e] = 0.0f;
+        }
+#pragma unroll
+        for (int c = 0; c < RUN; ++c) {
+            if (loads_x) *reinterpret_cast<int4*>(xs + (lane / 4) * P_LD + 8 * (lane % 4)) = x_next;
+            int4 raw[LOADS];
+#pragma unroll
+            for (int j = 0; j < LOADS; ++j) raw[j] = raw_next[j];
+            team_sync();
+            if (step + c + 1 < steps) fetch(step + c + 1);
+            // Four matrices of 8 rows by 8 inputs: this lane's of each is row
+            // lane / 4, inputs 2 (lane % 4) and + 1.
+            unsigned int b[4];
+            p_load_a(b, xs + (lane % 8) * P_LD + 8 * (lane / 8));
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const __half2 b0 = as_half2(b[2 * h]), b1 = as_half2(b[2 * h + 1]);
+#pragma unroll
+                for (int j = 0; j < PAIRS; ++j) {
+                    const int4* half = raw + h * PCode<C>::LOADS;
+                    const unsigned int a[4] = {p_counts<C>(half, 2 * j, 0, base), p_counts<C>(half, 2 * j + 1, 0, base),
+                                               p_counts<C>(half, 2 * j, 1, base), p_counts<C>(half, 2 * j + 1, 1, base)};
+                    p_mma(a, b0, b1, sum[j]);
+                }
+                if (C != P_F8) {
+                    const unsigned int ones[4] = {0x3C003C00u, 0x3C003C00u, 0x3C003C00u, 0x3C003C00u};
+                    p_mma(ones, b0, b1, xsum);
+                }
+            }
+            team_sync();
+        }
+#pragma unroll
+        for (int j = 0; j < PAIRS; ++j)
+#pragma unroll
+            for (int up = 0; up < 2; ++up) {
+                const float s = __half2float(__low2half(p_both(scale, 2 * j + up)));
+                float shift = 0.0f;  // what Σ x is multiplied by
+                if (C != P_F8) {
+                    const float z = PCode<C>::BIAS ? __half2float(__low2half(p_both(bias, 2 * j + up))) : 0.0f;
+                    shift = C == P_U4MIN ? z - PCount<C>::ZERO * s : -(z + PCount<C>::ZERO) * s;
+                }
+#pragma unroll
+                for (int e = 2 * up; e < 2 * up + 2; ++e) {
+                    acc[j][e] += s * sum[j][e];
+                    if (C != P_F8) acc[j][e] += shift * xsum[e];
+                }
+            }
+    }
+
+    // The teams' sums, one team after another.
+    if (KW > 1) {
+        float4* sums = reinterpret_cast<float4*>(smem) + (threadIdx.x % (NW * WARP)) * PAIRS;
+        __syncthreads();
+#pragma unroll
+        for (int t = KW - 1; t >= 0; --t) {
+            if (team == t) {
+#pragma unroll
+                for (int j = 0; j < PAIRS; ++j) {
+                    if (t < KW - 1) {
+                        const float4 s = sums[j];
+                        acc[j][0] += s.x;
+                        acc[j][1] += s.y;
+                        acc[j][2] += s.z;
+                        acc[j][3] += s.w;
+                    }
+                    if (t > 0) sums[j] = make_float4(acc[j][0], acc[j][1], acc[j][2], acc[j][3]);
+                }
+            }
+            __syncthreads();
+        }
+        if (team > 0) return;
+    }
+    if (own >= m.tiles) return;
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const int r = 2 * (lane % 4) + e;
+        if (r >= rows) continue;
+#pragma unroll
+        for (int j = 0; j < P_OUTS / 8; ++j) {
+            const int o = own * P_OUTS + 8 * j + lane / 4;
+            if (o < outs) out[static_cast<size_t>(r) * outs + o] = acc[j / 2][2 * (j % 2) + e];
+        }
+    }
+}
+
 template <int C, int MT, int NW, int KW>
 void launch_shape(const PMat& m, const __half* x, float* out, int rows, int cols, int outs) {
     const dim3 blocks((m.tiles + NW - 1) / NW, (rows + 16 * MT - 1) / (16 * MT));
     matmul_p_kernel<C, MT, NW, KW><<<blocks, NW * KW * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
+}
+
+template <int C, int NW, int KW>
+void launch_few(const PMat& m, const __half* x, float* out, int rows, int cols, int outs) {
+    const int blocks = (m.tiles + NW - 1) / NW;
+    if (m.groups == 1 || m.group % (4 * P_CHUNK) == 0)
+        matmul_p_few_kernel<C, 4, NW, KW><<<blocks, NW * KW * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
+    else
+        matmul_p_few_kernel<C, 1, NW, KW><<<blocks, NW * KW * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
 }
 
 template <int C>
@@ -261,19 +452,32 @@ int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int 
     const int e = half_activations(x, rows, cols, &xh);
     if (e != 0) return e;
     // Bigger blocks read and unpack the weights and the activations fewer
-    // times, which on a card at its power limit is speed: Qwen3-8B AWQ's step
-    // for 64 sequences on a T4 took 85 ms with 4 tiles by 64 rows and 96 ms
-    // with 2 by 32. They need to fill the GPU, two blocks a multiprocessor;
-    // 64 rows of a narrow matrix do not (4096 outputs: 294 us, against 142).
-    const int full = 2 * g_sms;
+    // times, which on a card at its power limit is speed, while they fill the
+    // GPU: two blocks a multiprocessor where the inputs are read by one team,
+    // three for every four where two teams share them. On a T4, 64 rows by
+    // 4096 outputs took 592 us in blocks of 4 teams by 32 rows and 416 in 2
+    // teams by 64 rows; 24576 outputs, 779 there and 739 in 4 tiles by 64.
     const int by32 = (rows + 31) / 32, by64 = (rows + 63) / 64;
     // Rows padded to 64s must cost less than the ninth the big blocks save.
     const bool tall = rows > 32 && 16 * by64 <= 9 * by32;
+    const bool wide = m.tiles / 4 * (tall ? by64 : by32) >= 2 * g_sms;
+    const auto fills = [&](int blocks) { return 4 * blocks >= 3 * g_sms; };
+    // Q6_K has two scales a chunk: the general kernel reads those.
+    if constexpr (C != P_I8HALVES) {
+        if (rows <= 8) {
+            launch_few<C, 1, 4>(m, xh, out, rows, cols, outs);
+            return launch_status();
+        }
+    }
     if (rows <= 16) {
         launch_shape<C, 1, 1, 4>(m, xh, out, rows, cols, outs);
-    } else if (tall && m.tiles / 4 * by64 >= full) {
+    } else if (tall && wide) {
         launch_shape<C, 4, 4, 1>(m, xh, out, rows, cols, outs);
-    } else if (m.tiles / 2 * by32 >= full) {
+    } else if (tall && fills((m.tiles + 1) / 2 * by64)) {
+        launch_shape<C, 4, 2, 2>(m, xh, out, rows, cols, outs);
+    } else if (wide) {
+        launch_shape<C, 2, 4, 1>(m, xh, out, rows, cols, outs);
+    } else if (fills((m.tiles + 1) / 2 * by32)) {
         launch_shape<C, 2, 2, 2>(m, xh, out, rows, cols, outs);
     } else {
         launch_shape<C, 2, 1, 4>(m, xh, out, rows, cols, outs);

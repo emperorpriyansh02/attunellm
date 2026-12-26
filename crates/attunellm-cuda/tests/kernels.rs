@@ -508,6 +508,8 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
         (128, 32, 32, 1),
         (100, 96, 96, 1),
         (10_300, 160, 32, 1),
+        // One scale for all of a row's inputs, more than a run of chunks.
+        (640, 1184, 1184, 1),
         // Enough tiles for blocks of 4 by 64 rows on any GPU we build for.
         (20_500, 64, 64, 1),
     ];
@@ -518,7 +520,7 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
             let gw = g.upload_quant(&m, Dtype::F16).unwrap();
             assert_eq!((gw.dtype(), gw.len()), (Dtype::I8, outs * cols));
             let cw = c.upload_quant(&m, Dtype::F16).unwrap();
-            for rows in [1, 2, 5, 16, 17, 64, 100, 256, 300] {
+            for rows in [1, 2, 5, 8, 9, 16, 17, 32, 64, 100, 256, 300] {
                 let x = data(rows * cols, 8 + rows as u64);
                 let mut out = g.alloc(rows * outs).unwrap();
                 g.matmul(&gw, &up(&g, &x), rows, cols, &mut out).unwrap();
@@ -615,7 +617,7 @@ fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
             let m = random_blocks(format, outs, cols, 70 + i as u64);
             let gw = g.upload_quant(&m, Dtype::F16).unwrap();
             let cw = c.upload_quant(&m, Dtype::F16).unwrap();
-            for rows in [1, 3, 16, 17, 64, 300] {
+            for rows in [1, 3, 8, 9, 16, 17, 64, 300] {
                 let x = data(rows * cols, 9 + rows as u64);
                 let mut out = g.alloc(rows * outs).unwrap();
                 g.matmul(&gw, &up(&g, &x), rows, cols, &mut out).unwrap();
