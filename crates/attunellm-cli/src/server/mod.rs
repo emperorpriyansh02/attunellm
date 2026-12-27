@@ -11,6 +11,7 @@
 
 pub mod chat;
 pub mod embeddings;
+mod form;
 pub mod openai;
 mod python;
 pub mod speech;
@@ -28,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use attunellm_core::{
     Command, Event, GenerateError, LiveIo, Request, SamplingParams, TextTokenizer, TokenLogprobs,
 };
+use attunellm_grammar::{Before, Form};
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
@@ -240,6 +242,7 @@ struct AppState {
     max_context: usize,
     vocab_size: usize,
     next_id: AtomicUsize,
+    forms: form::Forms,
     created: u64,
 }
 
@@ -319,6 +322,7 @@ pub fn router(served: Served, engine: &EngineThread) -> Router {
         max_context: engine.facts.max_context,
         vocab_size: engine.facts.vocab_size,
         next_id: AtomicUsize::new(0),
+        forms: form::Forms::default(),
         created: now(),
     });
     Router::new()
@@ -378,15 +382,28 @@ struct Jobs {
 }
 
 /// Tokenizes every prompt, checks that each fits, and hands `n` requests
-/// for each to the engine: all of them, or none.
+/// for each to the engine: all of them, or none. `before` is what may stand
+/// before the answer's form.
 fn start(
     st: &AppState,
     prompts: &[Prompt],
-    spec: Generation,
+    mut spec: Generation,
     kind: Kind,
     reading: Option<Reading>,
+    before: Before,
 ) -> Result<Jobs, ApiError> {
     let reading = reading.map(Arc::new);
+    let constraint = match spec.form.take() {
+        Some(form) => {
+            // Those the model can write.
+            let mut ends = st.served.stop.clone();
+            ends.retain(|&t| (t as usize) < st.vocab_size);
+            let tokenizer = st.served.tokenizer.as_ref();
+            let constraint = st.forms.constraint(form, before, tokenizer, &ends);
+            Some(constraint.map_err(ApiError::bad)?)
+        }
+        None => None,
+    };
     if let Some(&(t, _)) = spec
         .logit_bias
         .iter()
@@ -474,6 +491,7 @@ fn start(
                     .seed
                     .map_or_else(|| random_seed(id), |s| s.wrapping_add(choice as u64)),
                 stop_loops: false,
+                constraint: constraint.clone(),
             };
             let (tx, rx) = unbounded_channel();
             let request = Request {
@@ -702,12 +720,25 @@ async fn completions(
     let b = body(parsed)?;
     st.serves(b.common.model.as_deref())?;
     let spec = b.common.check(Kind::Completion)?;
-    let jobs = start(&st, &b.prompts()?, spec, Kind::Completion, None)?;
+    let jobs = start(
+        &st,
+        &b.prompts()?,
+        spec,
+        Kind::Completion,
+        None,
+        Before::Nothing,
+    )?;
     respond(st, jobs, Kind::Completion).await
 }
 
-/// A chat's prompt, and how to read its answers.
-fn chat_prompt(served: &Served, b: &ChatBody) -> Result<(String, Option<Reading>), ApiError> {
+/// A chat's prompt, how to read its answers, and what may stand before
+/// their form. A form in `spec` becomes one that also lets the model call
+/// its tools, or, where a call is asked for, one of calls alone.
+fn chat_prompt(
+    served: &Served,
+    b: &ChatBody,
+    spec: &mut Generation,
+) -> Result<(String, Option<Reading>, Before), ApiError> {
     let source = served.chat.source();
     let usage = b.tool_use()?;
     let mut messages = b.messages()?;
@@ -723,14 +754,31 @@ fn chat_prompt(served: &Served, b: &ChatBody) -> Result<(String, Option<Reading>
     }
     let offered = match usage.choice {
         ToolChoice::None => Vec::new(),
-        ToolChoice::Auto => usage.tools,
-        ToolChoice::Required | ToolChoice::Named(_) => {
-            return Err(ApiError::bad(
-                "tool_choice supports only none and auto for now",
-            ));
-        }
+        _ => usage.tools,
     };
     let format = (!offered.is_empty()).then(|| native.unwrap_or(ToolFormat::Hermes));
+    if let Some(format) = format {
+        let calls = |tools: Vec<Value>, several| Form::Calls {
+            style: format.call_style(source),
+            tools,
+            several,
+        };
+        spec.form = match (&usage.choice, spec.form.take()) {
+            (ToolChoice::Named(name), _) => {
+                let named = |t: &&Value| t["function"]["name"] == **name;
+                Some(calls(
+                    offered.iter().filter(named).cloned().collect(),
+                    false,
+                ))
+            }
+            (ToolChoice::Required, _) => Some(calls(offered.clone(), usage.parallel)),
+            (_, Some(answer)) => Some(Form::Either(vec![
+                calls(offered.clone(), usage.parallel),
+                answer,
+            ])),
+            (_, None) => None,
+        };
+    }
     let in_template: &[Value] = if native.is_some() {
         &offered
     } else {
@@ -742,8 +790,12 @@ fn chat_prompt(served: &Served, b: &ChatBody) -> Result<(String, Option<Reading>
         .chat
         .render_with(&messages, in_template, &b.template_kwargs()?)
         .map_err(ApiError::bad)?;
-    let separate = b.separate_reasoning.unwrap_or(served.separate_reasoning);
+    // A thought before an answer of some form is not part of that answer.
+    let separate = b
+        .separate_reasoning
+        .unwrap_or(served.separate_reasoning || spec.form.is_some());
     let thinking = Thinking::of_template(source);
+    let before = thinking.map_or(Before::Nothing, |t| t.before(&prompt, separate));
     let reading = (format.is_some() || (separate && thinking.is_some())).then(|| Reading {
         format,
         tools: Arc::new(offered),
@@ -752,7 +804,7 @@ fn chat_prompt(served: &Served, b: &ChatBody) -> Result<(String, Option<Reading>
         separate,
         inside: thinking.is_some_and(|t| t.is_open(&prompt)),
     });
-    Ok((prompt, reading))
+    Ok((prompt, reading, before))
 }
 
 async fn chat_completions(
@@ -761,9 +813,16 @@ async fn chat_completions(
 ) -> Result<Response, ApiError> {
     let b = body(parsed)?;
     st.serves(b.common.model.as_deref())?;
-    let spec = b.common.check(Kind::Chat)?;
-    let (prompt, reading) = chat_prompt(&st.served, &b)?;
-    let jobs = start(&st, &[Prompt::Text(prompt)], spec, Kind::Chat, reading)?;
+    let mut spec = b.common.check(Kind::Chat)?;
+    let (prompt, reading, before) = chat_prompt(&st.served, &b, &mut spec)?;
+    let jobs = start(
+        &st,
+        &[Prompt::Text(prompt)],
+        spec,
+        Kind::Chat,
+        reading,
+        before,
+    )?;
     respond(st, jobs, Kind::Chat).await
 }
 

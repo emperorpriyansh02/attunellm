@@ -29,6 +29,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::batch::{BatchLanguageModel, Media, SeqChunk};
+use crate::constraint::keep_allowed;
 use crate::generate::{GenerateError, argmax};
 use crate::kv::{PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
@@ -142,6 +143,8 @@ struct Sequence {
     stop: Vec<u32>,
     sampling: SamplingParams,
     rng: Rng,
+    /// Where the new tokens are in their form (`SamplingParams::constraint`).
+    form: u32,
     /// How many of `tokens` have their keys and values in the cache.
     computed: usize,
     pages: SeqPages,
@@ -220,6 +223,9 @@ pub struct Scheduler {
     /// Beside `next` when a step read the logits; else empty.
     next_logprobs: Vec<Option<TokenLogprobs>>,
     sampler: Sampler,
+    /// A constrained request's logits, the tokens its form rules out at
+    /// minus infinity.
+    kept: Vec<f32>,
     events: Vec<Event>,
     /// Requests left waiting this step because a running sequence computes
     /// their start (`SHARED_PREFIX_WAIT`).
@@ -237,6 +243,7 @@ impl Scheduler {
             next: Vec::with_capacity(config.max_batch),
             next_logprobs: Vec::new(),
             sampler: Sampler::new(),
+            kept: Vec::new(),
             events: Vec::new(),
             deferred: Vec::with_capacity(LPM_WINDOW),
             config,
@@ -311,6 +318,7 @@ impl Scheduler {
             max_new: r.max_new,
             stop: r.stop,
             rng: Rng::new(r.sampling.seed),
+            form: r.sampling.constraint.as_ref().map_or(0, |c| c.0.start()),
             sampling: r.sampling,
             media: r.media,
             computed: 0,
@@ -613,19 +621,34 @@ impl Scheduler {
         let vocab = logits.len() / self.plan.len();
         for (row, &(i, n)) in logits.chunks_exact(vocab).zip(&self.plan) {
             let s = &mut self.running[i];
-            let token = if n < s.remaining() {
-                0 // the chunk stops inside the prompt: no token is wanted
-            } else if s.sampling.is_greedy() {
-                argmax(row)
+            if n < s.remaining() {
+                // The chunk stops inside the prompt: no token is wanted.
+                self.next.push(0);
+                self.next_logprobs.push(None);
+                continue;
+            }
+            let form = s.sampling.constraint.as_ref().map(|c| &c.0);
+            let from = match form {
+                Some(form) => {
+                    keep_allowed(row, &form.allowed(s.form), &mut self.kept);
+                    &self.kept
+                }
+                None => row,
+            };
+            let token = if s.sampling.is_greedy() {
+                argmax(from)
             } else {
                 self.sampler
-                    .sample(row, &s.sampling, &s.tokens, s.prompt_len, &mut s.rng)
+                    .sample(from, &s.sampling, &s.tokens, s.prompt_len, &mut s.rng)
             };
+            if let Some(form) = form {
+                s.form = form.next(s.form, token);
+            }
             self.next.push(token);
-            self.next_logprobs.push(match s.sampling.logprobs {
-                Some(top) if n == s.remaining() => Some(token_logprobs(row, token, top)),
-                _ => None,
-            });
+            // The model's own, whatever its form allowed.
+            let top = s.sampling.logprobs;
+            self.next_logprobs
+                .push(top.map(|top| token_logprobs(row, token, top)));
         }
         Ok(())
     }
@@ -678,6 +701,71 @@ mod tests {
             stop: Vec::new(),
             sampling: SamplingParams::default(),
             media: None,
+        }
+    }
+
+    /// Allows the tokens `state * 10` to `state * 10 + 9`, then 99 as the end.
+    struct Tens;
+
+    impl crate::constraint::Constraint for Tens {
+        fn start(&self) -> u32 {
+            1
+        }
+        fn next(&self, state: u32, _: u32) -> u32 {
+            state + 1
+        }
+        fn allowed(&self, state: u32) -> Arc<[u64]> {
+            let mut bits = [0u64; 2];
+            let tokens = if state < 5 {
+                state * 10..state * 10 + 10
+            } else {
+                99..100
+            };
+            for t in tokens {
+                bits[t as usize / 64] |= 1 << (t % 64);
+            }
+            Arc::new(bits)
+        }
+    }
+
+    /// A constrained request picks only what its form allows, greedy or not,
+    /// goes on where it was after a preemption, and leaves its neighbours be.
+    #[test]
+    fn a_form_decides_which_tokens_may_come() {
+        for (temperature, pages) in [(0.0, 64), (1.5, 64), (1.5, 7)] {
+            let mut m = Counter::new(4, pages);
+            let mut s = Scheduler::new(config(&m, false, Policy::Fcfs));
+            s.submit(request(0, vec![40, 41], 6)).unwrap();
+            for id in 1..4 {
+                let mut r = request(id, vec![40 + id as u32; 5], 9);
+                r.stop = vec![99];
+                r.sampling.temperature = temperature;
+                r.sampling.seed = id as u64;
+                r.sampling.constraint = Some(crate::constraint::SharedConstraint(Arc::new(Tens)));
+                s.submit(r).unwrap();
+            }
+            let mut preempted = 0;
+            while !s.is_idle() {
+                for e in s.step(&mut m).unwrap() {
+                    if let Event::Finished {
+                        id,
+                        tokens,
+                        preemptions,
+                        ..
+                    } = e
+                    {
+                        preempted += preemptions;
+                        if *id == 0 {
+                            assert_eq!(*tokens, [42, 43, 44, 45, 46, 47]);
+                        } else {
+                            let tens: Vec<u32> = tokens.iter().map(|t| t / 10).collect();
+                            assert_eq!(tens, [1, 2, 3, 4, 9], "{tokens:?}");
+                            assert_eq!(tokens[4], 99);
+                        }
+                    }
+                }
+            }
+            assert_eq!(preempted > 0, pages < 64, "{pages} pages");
         }
     }
 

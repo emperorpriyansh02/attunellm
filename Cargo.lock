@@ -82,6 +82,7 @@ dependencies = [
  "attunellm-core",
  "attunellm-cpu",
  "attunellm-cuda",
+ "attunellm-grammar",
  "attunellm-loader",
  "attunellm-model",
  "attunellm-quant",
@@ -124,6 +125,17 @@ dependencies = [
  "attunellm-quant",
  "cc",
  "serde_json",
+]
+
+[[package]]
+name = "attunellm-grammar"
+version = "0.1.0"
+dependencies = [
+ "attunellm-core",
+ "attunellm-tokenizer",
+ "regex-syntax",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

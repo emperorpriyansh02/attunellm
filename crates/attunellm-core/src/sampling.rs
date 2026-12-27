@@ -4,6 +4,7 @@
 //! Each request has its own seeded random numbers, so a run can be repeated
 //! exactly, whatever else is in the batch.
 
+use crate::constraint::SharedConstraint;
 use crate::generate::argmax;
 
 /// How one request picks its tokens. The default is greedy decoding.
@@ -36,6 +37,8 @@ pub struct SamplingParams {
     /// End the request when its new tokens end in a loop (`loop_length`):
     /// a speech model's guard against writing the same piece for ever.
     pub stop_loops: bool,
+    /// The form the new tokens must follow; None leaves them free.
+    pub constraint: Option<SharedConstraint>,
 }
 
 impl Default for SamplingParams {
@@ -52,6 +55,7 @@ impl Default for SamplingParams {
             logprobs: None,
             seed: 0,
             stop_loops: false,
+            constraint: None,
         }
     }
 }
@@ -104,7 +108,7 @@ impl SamplingParams {
 
     /// True when picking the token takes the logits themselves.
     pub fn needs_logits(&self) -> bool {
-        !self.is_greedy() || self.logprobs.is_some()
+        !self.is_greedy() || self.logprobs.is_some() || self.constraint.is_some()
     }
 }
 

@@ -17,6 +17,7 @@ attunellm-audio.workspace = true
 attunellm-core.workspace = true
 attunellm-cpu.workspace = true
 attunellm-cuda = { workspace = true, optional = true }
+attunellm-grammar.workspace = true
 attunellm-loader.workspace = true
 attunellm-model.workspace = true
 attunellm-quant.workspace = true

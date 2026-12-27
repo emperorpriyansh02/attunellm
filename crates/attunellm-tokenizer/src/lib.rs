@@ -3,17 +3,20 @@
 //! tokenizers) and serves it through the core's `TextTokenizer` port.
 
 mod ctc;
+mod pieces;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use ctc::CtcVocab;
 
-use attunellm_core::{TextTokenizer, TokenizerError};
+use attunellm_core::{TextTokenizer, TokenText, TokenizerError};
 use serde_json::{Value, json};
 use tokenizers::{DecodeOptions, EncodeOptions};
 
 pub struct HfTokenizer {
     inner: tokenizers::Tokenizer,
+    /// Its file, read again for the tokens' texts when they are asked for.
+    path: PathBuf,
 }
 
 impl HfTokenizer {
@@ -31,7 +34,10 @@ impl HfTokenizer {
             .unwrap_or_default();
         let text = as_transformers_builds(&text, &config)?;
         let inner = tokenizers::from_str(&text).map_err(|e| TokenizerError(e.to_string()))?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            path: path.into(),
+        })
     }
 
     /// `text`'s ids with no special tokens added (a piece of a prompt that
@@ -116,6 +122,13 @@ impl TextTokenizer for HfTokenizer {
 
     fn encode_rendered(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
         self.encode_plain(text)
+    }
+
+    fn token_texts(&self) -> Result<Vec<Option<TokenText>>, TokenizerError> {
+        let bad = |e: String| TokenizerError(format!("{}: {e}", self.path.display()));
+        let text = std::fs::read_to_string(&self.path).map_err(|e| bad(e.to_string()))?;
+        let file = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+        pieces::token_texts(&file)
     }
 
     /// Encodes like `transformers`: special tokens are added only if the

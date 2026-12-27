@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use attunellm_grammar::{Before, CallStyle};
 use serde_json::{Map, Value};
 
 use super::chat::Message;
@@ -54,6 +55,18 @@ impl ToolFormat {
             Some(Self::Llama)
         } else {
             None
+        }
+    }
+
+    /// The form a call of this model is held to when it must make one.
+    pub fn call_style(self, source: &str) -> CallStyle {
+        match self {
+            Self::Hermes => CallStyle::Hermes,
+            Self::QwenXml => CallStyle::QwenXml,
+            Self::Mistral if source.contains("[ARGS]") => CallStyle::MistralArgs,
+            Self::Mistral => CallStyle::MistralList,
+            Self::Llama => CallStyle::Llama,
+            Self::Gemma => CallStyle::Gemma,
         }
     }
 
@@ -106,6 +119,22 @@ impl Thinking {
     /// The markers a chat template writes; None when its model does not think.
     pub fn of_template(source: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| source.contains(t.close))
+    }
+
+    /// What may stand before an answer's form: the thought `prompt` began,
+    /// or, if `free`, one the model begins itself, unless the prompt shows
+    /// it is not to think.
+    pub fn before(&self, prompt: &str, free: bool) -> Before {
+        let open = match self.is_open(prompt) {
+            true => None,
+            false if free && !prompt.trim_end().ends_with(self.close) => Some(self.open),
+            false => return Before::Nothing,
+        };
+        Before::Thought {
+            open,
+            close: self.close,
+            special: self.special,
+        }
     }
 
     /// Whether `prompt` ends inside a thought: the template opened it.
