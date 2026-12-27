@@ -64,6 +64,16 @@ fn reads_gemma4_s_config() {
     assert_eq!((c.layer_rules(0).window, c.layer_rules(2).window), (8, 0));
 }
 
+/// Gemma 4 12B's text model has a name of its own for the same layers.
+#[test]
+fn the_unified_text_model_is_the_same_one() {
+    let path = fixture("tiny_gemma4").join("config.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    json["text_config"]["model_type"] = "gemma4_unified_text".into();
+    assert_eq!(LlamaConfig::from_json(&json.to_string()).unwrap(), config());
+}
+
 #[test]
 fn every_position_s_logits_match_transformers() {
     let file = WeightFile::open(fixture("tiny_gemma4_ref.safetensors")).unwrap();

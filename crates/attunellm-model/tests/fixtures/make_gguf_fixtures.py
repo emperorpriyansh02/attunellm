@@ -2,7 +2,7 @@
 
     pip install gguf && python make_gguf_fixtures.py
 
-For each family (Llama, Qwen 2 and 3, Gemma 1, 2 and 3), tiny_gguf/<name>.gguf holds the family's tiny model as
+For each family (Llama, Qwen 2 and 3, Gemma 1 to 4), tiny_gguf/<name>.gguf holds the family's tiny model as
 llama.cpp's converter writes it (q and k rows permuted for `llama`, Gemma's
 norms with 1 added), its matrices quantized to the block types listed, with
 llama.cpp's metadata and a byte-level BPE tokenizer of the fixtures' 96
@@ -43,6 +43,8 @@ FAMILIES = {
     "qwen2moe": ("tiny_qwen2_moe", "qwen2moe", {"attn": T.Q8_0, "ffn": T.Q5_0, "output": T.Q8_0}),
     "qwen3moe": ("tiny_qwen3_moe", "qwen3moe", {"attn": T.Q8_0, "ffn": T.Q8_0, "output": T.Q8_0}),
     "gemma2": ("tiny_gemma2", "gemma2", {"attn": T.Q4_0, "ffn": T.Q8_0, "output": T.Q8_0}),
+    "gemma4": ("tiny_gemma4", "gemma4", {"attn": T.Q8_0, "ffn": T.Q5_1, "output": T.Q8_0}),
+    "gemma4moe": ("tiny_gemma4_moe", "gemma4", {"attn": T.Q8_0, "ffn": T.Q5_1, "output": T.Q8_0}),
 }
 
 GGUF_NAMES = {
@@ -55,6 +57,19 @@ GGUF_NAMES = {
     "mlp.shared_expert.gate_proj": "ffn_gate_shexp", "mlp.shared_expert.up_proj": "ffn_up_shexp",
     "mlp.shared_expert.down_proj": "ffn_down_shexp", "mlp.shared_expert_gate": "ffn_gate_inp_shexp",
 }
+GEMMA4 = {
+    "layer_scalar": "layer_output_scale.weight", "router.scale": "ffn_gate_inp.scale",
+    "router.per_expert_scale": "ffn_down_exps.scale", "router.proj.weight": "ffn_gate_inp.weight",
+    "experts.gate_up_proj": "ffn_gate_up_exps.weight", "experts.down_proj": "ffn_down_exps.weight",
+    "post_feedforward_layernorm_1.weight": "post_ffw_norm_1.weight",
+    "post_feedforward_layernorm_2.weight": "post_ffw_norm_2.weight",
+    "pre_feedforward_layernorm_2.weight": "pre_ffw_norm_2.weight",
+    "per_layer_input_gate.weight": "inp_gate.weight", "per_layer_projection.weight": "proj.weight",
+    "post_per_layer_input_norm.weight": "post_norm.weight",
+}
+PER_LAYER = {"model.embed_tokens_per_layer.weight": "per_layer_token_embd.weight",
+             "model.per_layer_model_projection.weight": "per_layer_model_proj.weight",
+             "model.per_layer_projection_norm.weight": "per_layer_proj_norm.weight"}
 MIXTRAL = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
 
 
@@ -82,7 +97,11 @@ def gguf_name(arch, hf):
         return "output_norm.weight"
     if hf == "lm_head.weight":
         return "output.weight"
+    if hf in PER_LAYER:
+        return PER_LAYER[hf]
     _, _, layer, rest = hf.split(".", 3)
+    if arch == "gemma4" and rest in GEMMA4:
+        return f"blk.{layer}.{GEMMA4[rest]}"
     part, kind = rest.rsplit(".", 1)
     gemma = arch.startswith("gemma")
     extra = {
@@ -104,27 +123,59 @@ def unpermute(w, n_head):
     return w.reshape(n_head, w.shape[0] // n_head // 2, 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
 
 
+def gemma4_metadata(writer, c):
+    """As convert_hf_to_gguf's Gemma4Model writes it, its rope_freqs tensor with it."""
+    sliding = [t == "sliding_attention" for t in c["layer_types"]]
+    full = next(v for v in c["per_layer_config"].values())
+    kv = c["num_key_value_heads"]
+    if full.get("num_key_value_heads", kv) != kv:
+        writer.add_head_count_kv([kv if s else full["num_key_value_heads"] for s in sliding])
+    else:
+        writer.add_head_count_kv(kv)
+    writer.add_sliding_window(c["sliding_window"])
+    writer.add_sliding_window_pattern(sliding)
+    writer.add_shared_kv_layers(c["num_kv_shared_layers"])
+    writer.add_embedding_length_per_layer_input(c["hidden_size_per_layer_input"] or 0)
+    writer.add_final_logit_softcapping(c["final_logit_softcapping"])
+    writer.add_key_length(full["head_dim"])
+    writer.add_value_length(full["head_dim"])
+    writer.add_key_length_swa(c["head_dim"])
+    writer.add_value_length_swa(c["head_dim"])
+    rope = c["rope_parameters"]
+    writer.add_rope_freq_base_swa(rope["sliding_attention"]["rope_theta"])
+    pairs = full["head_dim"] // 2
+    turning = int(full["head_dim"] * rope["full_attention"]["partial_rotary_factor"] / 2)
+    writer.add_tensor("rope_freqs.weight", np.array([1.0] * turning + [1e30] * (pairs - turning), dtype=np.float32))
+
+
 def metadata(writer, arch, c, n_layers):
     writer.add_name(f"tiny {arch}")
     writer.add_context_length(c.get("max_position_embeddings", 64))
     writer.add_embedding_length(c["hidden_size"])
     writer.add_block_count(n_layers)
-    writer.add_feed_forward_length(c["intermediate_size"])
+    if c.get("use_double_wide_mlp"):
+        own = n_layers - c["num_kv_shared_layers"]
+        writer.add_feed_forward_length([c["intermediate_size"] * (1 if l < own else 2) for l in range(n_layers)])
+    else:
+        writer.add_feed_forward_length(c["intermediate_size"])
     experts = c.get("num_local_experts") or c.get("num_experts")
     if experts:
         writer.add_expert_count(experts)
-        writer.add_expert_used_count(c["num_experts_per_tok"])
+        writer.add_expert_used_count(c.get("num_experts_per_tok") or c["top_k_experts"])
     # Files of 2024 leave the widths of Qwen 2's experts out.
-    if "moe_intermediate_size" in c and arch != "qwen2moe":
+    if c.get("moe_intermediate_size") and arch != "qwen2moe":
         writer.add_expert_feed_forward_length(c["moe_intermediate_size"])
     writer.add_head_count(c["num_attention_heads"])
-    writer.add_head_count_kv(c.get("num_key_value_heads", c["num_attention_heads"]))
+    if arch != "gemma4":
+        writer.add_head_count_kv(c.get("num_key_value_heads", c["num_attention_heads"]))
     writer.add_layer_norm_rms_eps(c.get("rms_norm_eps", 1e-6))
     params = c.get("rope_parameters", {})
     params = params.get("full_attention", params)  # Gemma 3: the global layers'
     rope = c.get("rope_theta") or params.get("rope_theta", 10000.0)
     writer.add_rope_freq_base(rope)
-    if c.get("head_dim"):
+    if arch == "gemma4":
+        gemma4_metadata(writer, c)
+    elif c.get("head_dim"):
         writer.add_key_length(c["head_dim"])
         writer.add_value_length(c["head_dim"])
     if arch in ("gemma2", "gemma3"):
@@ -158,11 +209,12 @@ def write(name, arch, config, tensors, types):
             g = permute(w, heads, heads)
         elif arch == "llama" and hf.endswith("k_proj.weight"):
             g = permute(w, heads, kv)
-        if arch.startswith("gemma") and hf.endswith("norm.weight"):
+        shifted = arch.startswith("gemma") and arch != "gemma4" and hf.endswith("norm.weight")
+        if shifted:
             g = w + 1.0
         if hf.endswith("shared_expert_gate.weight"):
             g = w[0]  # the converter drops dimensions of 1
-        kind = "attn" if "self_attn" in hf else "ffn" if "mlp" in hf and not hf.endswith("gate.weight") else "output" if hf == "lm_head.weight" else None
+        kind = "attn" if "self_attn" in hf else "ffn" if ("mlp" in hf or ".experts." in hf) and not hf.endswith("gate.weight") else "output" if hf == "lm_head.weight" else None
         qtype = types.get(kind) if w.ndim >= 2 and kind is not None and not hf.endswith("norm.weight") else None
         if qtype is None:
             writer.add_tensor(gguf_name(arch, hf), g)
@@ -176,7 +228,7 @@ def write(name, arch, config, tensors, types):
             back = unpermute(back, heads)
         elif arch == "llama" and hf.endswith("k_proj.weight"):
             back = unpermute(back, kv)
-        if arch.startswith("gemma") and hf.endswith("norm.weight"):
+        if shifted:
             back = back - 1.0
         back = np.ascontiguousarray(back.reshape(w.shape).astype(np.float32))
         if isinstance(names[hf], dict):
@@ -247,6 +299,7 @@ def qwen3k():
 def main():
     for name, (src, arch, types) in FAMILIES.items():
         config = json.load(open(os.path.join(HERE, src, "config.json")))
+        config = config.get("text_config", config)
         if arch == "gemma2":
             # llama.cpp scales Gemma 2's queries by the head size (27B's by
             # hidden / heads): the reference is the model the GGUF holds.
@@ -255,6 +308,9 @@ def main():
             # llama.cpp normalizes the kept probabilities whatever the model.
             config["norm_topk_prob"] = True
         tensors = load_file(os.path.join(HERE, src, "model.safetensors"))
+        if name == "gemma4":  # the language model alone
+            at = "model.language_model."
+            tensors = {k.replace(at, "model."): v for k, v in tensors.items() if k.startswith(at)}
         write(name, arch, config, tensors, types)
     qwen3k()
 

@@ -39,7 +39,7 @@ use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_matrix, upload_values};
-use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, PleTables, PleWeights};
+use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
 /// stacked: gate and up in one.
@@ -73,6 +73,7 @@ struct DeviceMoe<T> {
     config: MoeConfig,
     router: T,
     shared_gate: Option<T>,
+    norms: Option<MoeNorms<T>>,
     /// Every expert's matrices, as `upload_experts` keeps them: loaded last.
     experts: Option<DeviceMlp<T>>,
 }
@@ -549,7 +550,7 @@ impl<B: Backend> Llama<B> {
                         cache_layer: cache_of[i],
                         layout: QkvLayout {
                             n_heads: c.n_heads,
-                            n_kv_heads: if own.is_some() { 0 } else { c.n_kv_heads },
+                            n_kv_heads: if own.is_some() { 0 } else { c.kv_heads_of(i) },
                             head_dim: c.head_dim_of(i),
                         },
                         // A layer that reads another's keys and values
@@ -600,6 +601,16 @@ impl<B: Backend> Llama<B> {
                         config,
                         router: b.upload(&m.router)?,
                         shared_gate: m.shared_gate.as_ref().map(|w| b.upload(w)).transpose()?,
+                        norms: match &m.norms {
+                            Some(n) => Some(MoeNorms {
+                                router: b.upload(&n.router)?,
+                                input: b.upload(&n.input)?,
+                                beside: b.upload(&n.beside)?,
+                                sum: b.upload(&n.sum)?,
+                                scale: b.upload(&n.scale)?,
+                            }),
+                            None => None,
+                        },
                         experts: None,
                     }),
                     _ => None,
@@ -1439,8 +1450,15 @@ impl<B: Backend> Llama<B> {
             if let (Some(m), Some(s)) = (&layer.moe, &mut self.moe) {
                 let (route, ff) = (m.config.route, m.config.intermediate);
                 let pairs = route.pairs(n);
+                if let Some(norms) = &m.norms {
+                    b.rms_norm(&self.x, &norms.router, eps, n, &mut self.xb)?;
+                }
                 b.matmul(&m.router, &self.xb, n, d, &mut s.scores)?;
-                b.route_experts(&s.scores, n, route, None, &mut s.picks)?;
+                let scale = m.norms.as_ref().map(|n| &n.scale);
+                b.route_experts(&s.scores, n, route, scale, &mut s.picks)?;
+                if let Some(norms) = &m.norms {
+                    b.rms_norm(&self.x, &norms.input, eps, n, &mut self.xb)?;
+                }
                 b.gather_rows(&self.xb, d, &s.picks.row_of, &mut s.pair_in)?;
                 let w = m.experts.as_ref().ok_or_else(|| {
                     ModelError::Config(format!("layer {l}'s experts were not loaded"))
@@ -1465,6 +1483,11 @@ impl<B: Backend> Llama<B> {
                     shared,
                     &mut self.proj,
                 )?;
+                if let (Some(norms), Some((beside, _))) = (&m.norms, &s.shared) {
+                    b.rms_norm(&self.proj, &norms.sum, eps, n, &mut self.xb)?;
+                    b.rms_norm(beside, &norms.beside, eps, n, &mut self.proj)?;
+                    b.add_in_place(&mut self.proj, &self.xb, n * d)?;
+                }
             }
             let out = match (&layer.post_mlp_norm, &mut self.post) {
                 (Some(w), Some(post)) => {
@@ -1813,6 +1836,7 @@ fn fit_layer(
     room: usize,
 ) -> Result<PagedAttention, ModelError> {
     let shape = |kernel| PagedAttention {
+        n_kv_heads: c.kv_heads_of(l),
         head_dim: c.head_dim_of(l),
         rules: c.layer_rules(l),
         kernel,
@@ -1838,7 +1862,7 @@ fn row_limited(c: &LlamaConfig, page_size: usize, max_pages: usize, kv_dtype: Dt
             !ROW_FREE.into_iter().any(|kernel| {
                 PagedAttention {
                     n_heads: c.n_heads,
-                    n_kv_heads: c.n_kv_heads,
+                    n_kv_heads: c.kv_heads_of(l),
                     head_dim: c.head_dim_of(l),
                     page_size,
                     max_pages,
@@ -1967,14 +1991,20 @@ pub const PLE_ON_HOST: &str = "ATTUNELLM_PLE_ON_HOST";
 /// Scratch values for steps of up to `rows` rows: every kernel's need, with
 /// the row-hungry ones counted for at most `SCRATCH_ROWS` rows.
 fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: usize) -> usize {
-    let head_dims = [c.head_dim, c.max_head_dim()];
+    let heads = [
+        (c.n_kv_heads, c.head_dim),
+        (
+            c.global_kv_heads.unwrap_or(c.n_kv_heads),
+            c.global_head_dim.unwrap_or(c.head_dim),
+        ),
+    ];
     AttentionKernel::ALL
         .into_iter()
-        .flat_map(|kernel| head_dims.map(|d| (kernel, d)))
-        .filter_map(|(kernel, head_dim)| {
+        .flat_map(|kernel| heads.map(|h| (kernel, h)))
+        .filter_map(|(kernel, (n_kv_heads, head_dim))| {
             let p = PagedAttention {
                 n_heads: c.n_heads,
-                n_kv_heads: c.n_kv_heads,
+                n_kv_heads,
                 head_dim,
                 page_size,
                 max_pages,

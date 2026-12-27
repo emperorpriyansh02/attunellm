@@ -8,6 +8,10 @@ Hugging Face transformers (CPU, float32), saved next to this script.
                      token, normalized, and a shared expert; its experts
                      stacked in one tensor a kind, as Qwen3.5's files are
   tiny_mixtral/      4 experts, 2 a token, normalized; Mixtral's tensor names
+  tiny_gemma4_moe/   Gemma 4 26B-A4B's layer: 8 experts, 3 a token, beside a
+                     dense feed-forward, with their own norms and scales;
+                     fewer key heads in the full-attention layers, whose
+                     values are their keys; a window of 8
   tiny_moe_ref.safetensors  {name}_logits_{i}: every position's logits
   tiny_moe_ref.json         the prompts, 12 greedy tokens each, versions
 
@@ -22,6 +26,7 @@ import torch
 import transformers
 from safetensors.numpy import load_file, save_file
 from transformers import (
+    Gemma4ForCausalLM, Gemma4TextConfig,
     MixtralConfig, MixtralForCausalLM, Qwen2MoeConfig, Qwen2MoeForCausalLM, Qwen3_5MoeForCausalLM,
     Qwen3_5MoeTextConfig, Qwen3MoeConfig, Qwen3MoeForCausalLM,
 )
@@ -48,6 +53,13 @@ models = {
     "mixtral": (MixtralForCausalLM, MixtralConfig(
         **common, num_hidden_layers=2, intermediate_size=64, num_local_experts=4, num_experts_per_tok=2,
         sliding_window=None)),
+    "gemma4_moe": (Gemma4ForCausalLM, Gemma4TextConfig(
+        **{**common, "tie_word_embeddings": True, "hidden_act": None}, num_hidden_layers=4, intermediate_size=96,
+        head_dim=16, global_head_dim=32, num_global_key_value_heads=1, attention_k_eq_v=True,
+        hidden_activation="gelu_pytorch_tanh", sliding_window=8, layer_types=["sliding_attention", "full_attention"] * 2,
+        num_kv_shared_layers=0, hidden_size_per_layer_input=0, vocab_size_per_layer_input=96, enable_moe_block=True,
+        moe_intermediate_size=32, num_experts=8, top_k_experts=3, final_logit_softcapping=30.0,
+        use_bidirectional_attention="vision")),
 }
 prompts = [[1, 5, 17, 42, 9, 63, 3, 30, 11, 77, 24, 58], [1, 90, 4, 4, 61], [1, 33]]
 ref, tensors = {"versions": {"torch": torch.__version__, "transformers": transformers.__version__}}, {}
@@ -60,8 +72,13 @@ for name, (cls, cfg) in models.items():
         if "norm" in pname:
             plain = not zero_centred or pname.endswith("linear_attn.norm.weight")
             torch.nn.init.normal_(p, mean=1.0 if plain else 0.0, std=0.1)
+        elif pname.endswith("scale"):
+            torch.nn.init.normal_(p, mean=1.0, std=0.3)
         else:
             torch.nn.init.normal_(p, mean=0.0, std=0.5 if pname.endswith("A_log") else 0.3)
+    if name == "gemma4_moe":
+        for i, layer in enumerate(model.model.layers):
+            layer.layer_scalar.fill_(0.6 + 0.15 * i)
     model = model.float().eval()
     out = os.path.join(HERE, f"tiny_{name}")
     model.save_pretrained(out)

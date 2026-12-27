@@ -345,7 +345,13 @@ fn model_with<B: Backend>(
     Llama::with_expert_slots(b, config, &weights, kv, precision, slots).unwrap()
 }
 
-const FAMILIES: [&str; 4] = ["qwen3_moe", "qwen2_moe", "qwen35_moe", "mixtral"];
+const FAMILIES: [&str; 5] = [
+    "qwen3_moe",
+    "qwen2_moe",
+    "qwen35_moe",
+    "mixtral",
+    "gemma4_moe",
+];
 
 fn logits_off<B: Backend>(
     m: &mut Llama<B>,

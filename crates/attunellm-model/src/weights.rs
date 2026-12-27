@@ -105,6 +105,22 @@ pub struct MoeWeights<T = Vec<f32>, M = T> {
     /// The gate of the expert every token goes to (the layer's `mlp`):
     /// `1 × hidden`.
     pub shared_gate: Option<T>,
+    pub norms: Option<MoeNorms<T>>,
+}
+
+/// The norms around a Gemma 4 layer's experts: RMSNorm weights of `hidden`
+/// values, but for `scale`.
+#[derive(Clone)]
+pub struct MoeNorms<T = Vec<f32>> {
+    /// On the router's input: its learned scale over √hidden.
+    pub router: T,
+    /// On the experts' input.
+    pub input: T,
+    /// On the feed-forward beside them, and on the experts' sum.
+    pub beside: T,
+    pub sum: T,
+    /// What each expert's normalized weight is multiplied by.
+    pub scale: T,
 }
 
 /// One layer: its token mixer, then its feed-forward.
@@ -215,6 +231,7 @@ impl<T, M> LayerWeights<T, M> {
                         .map(|e| e.map(&mut f))
                         .collect::<Result<_, _>>()?,
                     shared_gate: m.shared_gate,
+                    norms: m.norms,
                 }),
                 None => None,
             },
@@ -583,6 +600,7 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
         mlp: match c.moe_of(i) {
             None => Some(load_mlp(r, &format!("{p}.mlp"), QWEN_MLP, ff, d)?),
             Some(m) => match m.shared {
+                Some(ff) if m.normed => Some(load_mlp(r, &format!("{p}.mlp"), QWEN_MLP, ff, d)?),
                 Some(ff) => Some(load_mlp(
                     r,
                     &format!("{p}.mlp.shared_expert"),
@@ -662,6 +680,8 @@ fn has(r: &Reader<'_>, name: &str) -> bool {
 fn moe_names(r: &Reader<'_>, layer: &str) -> (String, [&'static str; 3]) {
     if has(r, &format!("{layer}.block_sparse_moe.gate.weight")) {
         (format!("{layer}.block_sparse_moe"), MIXTRAL_MLP)
+    } else if has(r, &format!("{layer}.router.proj.weight")) {
+        (layer.to_string(), QWEN_MLP)
     } else {
         (format!("{layer}.mlp"), QWEN_MLP)
     }
@@ -675,8 +695,27 @@ fn load_router(
     d: usize,
 ) -> Result<MoeWeights<Vec<f32>, Matrix>, ModelError> {
     let (at, _) = moe_names(r, layer);
+    let experts = m.route.experts;
+    if m.normed {
+        let norm = |n: &str| r.norm(&format!("{layer}.{n}.weight"), d);
+        let mut router = r.get(&format!("{at}.router.scale"), &[d])?;
+        router.iter_mut().for_each(|w| *w /= (d as f32).sqrt());
+        return Ok(MoeWeights {
+            router: r.get(&format!("{at}.router.proj.weight"), &[experts, d])?,
+            experts: Vec::new(),
+            shared_gate: None,
+            norms: Some(MoeNorms {
+                router,
+                input: norm("pre_feedforward_layernorm_2")?,
+                beside: norm("post_feedforward_layernorm_1")?,
+                sum: norm("post_feedforward_layernorm_2")?,
+                scale: r.get(&format!("{at}.router.per_expert_scale"), &[experts])?,
+            }),
+        });
+    }
     Ok(MoeWeights {
-        router: r.get(&format!("{at}.gate.weight"), &[m.route.experts, d])?,
+        norms: None,
+        router: r.get(&format!("{at}.gate.weight"), &[experts, d])?,
         experts: Vec::new(),
         shared_gate: optional(m.shared.is_some(), || {
             let name = format!("{at}.shared_expert_gate.weight");
@@ -1034,7 +1073,12 @@ fn attention(
             Matrix::Dense(Vec::new())
         },
         wv: if own_kv {
-            r.matrix(&name("v_proj"), [kv, d])?
+            let from = if c.values_are_keys(l) {
+                "k_proj"
+            } else {
+                "v_proj"
+            };
+            r.matrix(&name(from), [kv, d])?
         } else {
             Matrix::Dense(Vec::new())
         },
@@ -1205,6 +1249,16 @@ impl<T> LlamaWeights<T> {
                     experts: experts?,
                     shared_gate: match &m.shared_gate {
                         Some(t) => Some(f(t, Small)?),
+                        None => None,
+                    },
+                    norms: match &m.norms {
+                        Some(n) => Some(MoeNorms {
+                            router: f(&n.router, Norm)?,
+                            input: f(&n.input, Norm)?,
+                            beside: f(&n.beside, Norm)?,
+                            sum: f(&n.sum, Norm)?,
+                            scale: f(&n.scale, Small)?,
+                        }),
                         None => None,
                     },
                 }),

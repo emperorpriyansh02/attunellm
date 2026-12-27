@@ -17,7 +17,7 @@
 //! | `gemma2` | Gemma 2 (2B, 9B) | Gemma 1's, plus a norm after attention and after the feed-forward as well as before each; every other layer attends within a sliding window; attention scores and the final logits soft-capped (`cap · tanh(x / cap)`); queries scaled by `query_pre_attn_scalar^-1/2` |
 //! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer; 4B's language model) | Gemma 2's norms, plus QK-norm; five of every six layers slide, with their own RoPE theta; no soft-capping |
 //! | `gemma3n_text` | Gemma 3n E2B and E4B (their language model) | Gemma 4's plain norms, value norm, unscaled q·k, KV sharing and per-layer inputs (from a table that may have fewer rows than the vocabulary: other ids read row 0), plus AltUp (four streams of the hidden state, predicted and corrected around each layer, the per-layer inputs added to streams 1-3), LAuReL (a low-rank residual beside attention), activation sparsity in the first layers' feed-forwards, and feed-forward widths per layer; heads of one size, plain rotary |
-//! | `gemma4_text` | Gemma 4 E2B and E4B (their language model) | Gemma 3's layout with plain RMSNorm weights (`x̂ · w`); the full-attention layers have heads of their own size (512) and proportional rotary (a quarter of the pairs turn, at frequencies over the whole head); an RMSNorm without weights on each value head; `q · k` unscaled; the last layers reuse the keys and values of the last earlier layer of their type, with feed-forwards twice as wide (E2B); per-layer inputs (a token table and a projection of the embeddings, added to each layer's output through a gate); each layer's output multiplied by a scalar; final soft-capping |
+//! | `gemma4_text` | Gemma 4 (its language model): E2B, E4B, 12B (`gemma4_unified_text`), 31B and the 26B-A4B mixture | Gemma 3's layout with plain RMSNorm weights (`x̂ · w`); the full-attention layers have heads of their own size (512) and proportional rotary (a quarter of the pairs turn, at frequencies over the whole head); an RMSNorm without weights on each value head; `q · k` unscaled; the last layers reuse the keys and values of the last earlier layer of their type, with feed-forwards twice as wide (E2B); per-layer inputs (a token table and a projection of the embeddings, added to each layer's output through a gate); each layer's output multiplied by a scalar; final soft-capping. The larger ones have fewer key heads in the full-attention layers, whose values are their keys; 26B-A4B adds experts beside each feed-forward, chosen from the layer's own norm of the residual, each side normed before they join |
 //!
 //! The mixture-of-experts models of these families (`qwen2_moe`,
 //! `qwen3_moe`, `qwen3_5_moe`, `mixtral`: Mistral's decoder) are the same
@@ -173,8 +173,11 @@ pub struct MoeConfig {
     /// An expert's feed-forward width.
     pub intermediate: usize,
     /// The width of an expert every token goes to besides, gated by a
-    /// sigmoid (Qwen2 MoE, Qwen3.5 MoE).
+    /// sigmoid (Qwen2 MoE, Qwen3.5 MoE) unless `normed`.
     pub shared: Option<usize>,
+    /// The router and the experts read norms of their own, and the experts'
+    /// sum and the shared feed-forward are normed and added (Gemma 4).
+    pub normed: bool,
 }
 
 /// The numbers that fix a model's shape (Llama and the variants in the
@@ -241,6 +244,12 @@ pub struct LlamaConfig {
     /// The heads of the full-attention layers when their size differs
     /// (Gemma 4: 512).
     pub global_head_dim: Option<usize>,
+    /// The full-attention layers' key and value heads, when they have a
+    /// number of their own (Gemma 4 26B-A4B and 31B: 2 and 4).
+    pub global_kv_heads: Option<usize>,
+    /// The full-attention layers have no value projection: their values are
+    /// their keys (Gemma 4 26B-A4B and 31B).
+    pub global_values_are_keys: bool,
     /// Gemma 4's proportional rotary on the full-attention layers: how many
     /// of a head's pairs turn (a quarter), at frequencies over the whole head.
     pub global_rope_pairs: Option<usize>,
@@ -351,6 +360,8 @@ struct RawConfig {
     /// transformers 5's name for it.
     num_local_experts: Option<usize>,
     num_experts_per_tok: Option<usize>,
+    /// Gemma 4's name for it.
+    top_k_experts: Option<usize>,
     moe_intermediate_size: Option<usize>,
     shared_expert_intermediate_size: Option<usize>,
     norm_topk_prob: Option<bool>,
@@ -439,7 +450,7 @@ impl LlamaConfig {
             "gemma3_text" => Architecture::Gemma3,
             "mistral" | "ministral" | "mixtral" => Architecture::Mistral,
             "ministral3" => Architecture::Ministral3,
-            "gemma4_text" => Architecture::Gemma4,
+            "gemma4_text" | "gemma4_unified_text" => Architecture::Gemma4,
             "gemma3n_text" => Architecture::Gemma3n,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
@@ -524,16 +535,11 @@ impl LlamaConfig {
         };
         if gemma4 {
             let refuse = |what: &str| Err(ModelError::Unsupported(format!("Gemma 4 {what}")));
-            if raw.enable_moe_block {
-                return refuse("mixture-of-experts blocks (26B-A4B)");
-            }
-            if raw.attention_k_eq_v || raw.num_global_key_value_heads.is_some() {
-                return refuse("keys used as values (31B)");
-            }
+            // "vision": only an image's tokens attend both ways.
             if raw
                 .use_bidirectional_attention
                 .as_ref()
-                .is_some_and(|v| !v.is_null())
+                .is_some_and(|v| !v.is_null() && v != "vision")
             {
                 return refuse("bidirectional attention");
             }
@@ -853,6 +859,7 @@ impl LlamaConfig {
         } else {
             Gemma4Layers {
                 global_head_dim: None,
+                global_kv_heads: None,
                 global_rope_pairs: None,
                 kv_shared_from: if gemma3n {
                     kv_sharing(raw.num_kv_shared_layers.unwrap_or(0), &sliding_layers)?
@@ -874,6 +881,8 @@ impl LlamaConfig {
         };
         Ok(Self {
             global_head_dim: gemma4_parts.global_head_dim,
+            global_kv_heads: gemma4_parts.global_kv_heads,
+            global_values_are_keys: gemma4 && raw.attention_k_eq_v,
             global_rope_pairs: gemma4_parts.global_rope_pairs,
             v_norm: gemma_late,
             global_rope_factor,
@@ -999,6 +1008,21 @@ impl LlamaConfig {
         }
     }
 
+    /// Layer `l`'s key (or value) heads: the larger Gemma 4s'
+    /// full-attention layers have fewer.
+    pub fn kv_heads_of(&self, l: usize) -> usize {
+        match self.global_kv_heads {
+            Some(g) if self.is_global(l) => g,
+            _ => self.n_kv_heads,
+        }
+    }
+
+    /// Whether layer `l` has no value projection: its values are its keys,
+    /// before the keys' norm and rotary.
+    pub fn values_are_keys(&self, l: usize) -> bool {
+        self.global_values_are_keys && self.is_global(l)
+    }
+
     /// Layer `l`'s query values per token.
     pub fn q_dim_of(&self, l: usize) -> usize {
         self.n_heads * self.head_dim_of(l)
@@ -1006,7 +1030,7 @@ impl LlamaConfig {
 
     /// Layer `l`'s key (or value) values per token.
     pub fn kv_dim_of(&self, l: usize) -> usize {
-        self.n_kv_heads * self.head_dim_of(l)
+        self.kv_heads_of(l) * self.head_dim_of(l)
     }
 
     /// The largest head, queries, keys and feed-forward of any layer: the
@@ -1020,7 +1044,9 @@ impl LlamaConfig {
     }
 
     pub fn max_kv_dim(&self) -> usize {
-        self.n_kv_heads * self.max_head_dim()
+        let global = self.global_kv_heads.unwrap_or(self.n_kv_heads);
+        self.kv_dim()
+            .max(global * self.global_head_dim.unwrap_or(self.head_dim))
     }
 
     pub fn max_intermediate(&self) -> usize {
@@ -1081,6 +1107,7 @@ impl LlamaConfig {
 /// Gemma 4's per-layer shapes, from its config.
 struct Gemma4Layers {
     global_head_dim: Option<usize>,
+    global_kv_heads: Option<usize>,
     global_rope_pairs: Option<usize>,
     kv_shared_from: Vec<Option<usize>>,
     layer_intermediate: Vec<usize>,
@@ -1098,20 +1125,27 @@ fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError
         "qwen3_moe" => (raw.norm_topk_prob.unwrap_or(false), false),
         "qwen2_moe" => (raw.norm_topk_prob.unwrap_or(false), true),
         "qwen3_5_moe" | "qwen3_5_moe_text" => (true, true),
+        // Its shared feed-forward is the layer's own, `intermediate_size`.
+        "gemma4_text" if raw.enable_moe_block => (true, true),
         _ => return Ok((None, vec![false; n])),
     };
     let need = |v: Option<usize>, name: &str| {
         v.filter(|&v| v > 0)
             .ok_or_else(|| ModelError::Config(format!("`{name}` is missing")))
     };
-    // Mixtral's experts have the config's one width.
+    let normed = kind == "gemma4_text";
+    // Mixtral's experts and Gemma 4's shared feed-forward have the config's
+    // one width.
     let one = match &raw.intermediate_size {
-        Some(Widths::One(w)) if kind == "mixtral" => Some(*w),
+        Some(Widths::One(w)) => Some(*w),
         _ => None,
     };
     let route = MoeRoute {
         experts: need(raw.num_experts.or(raw.num_local_experts), "num_experts")?,
-        top_k: need(raw.num_experts_per_tok, "num_experts_per_tok")?,
+        top_k: need(
+            raw.num_experts_per_tok.or(raw.top_k_experts),
+            "num_experts_per_tok",
+        )?,
         normalize,
     };
     route
@@ -1119,15 +1153,21 @@ fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError
         .map_err(|e| ModelError::Unsupported(e.to_string()))?;
     let moe = MoeConfig {
         route,
-        intermediate: need(raw.moe_intermediate_size.or(one), "moe_intermediate_size")?,
+        intermediate: need(
+            raw.moe_intermediate_size
+                .or(one.filter(|_| kind == "mixtral")),
+            "moe_intermediate_size",
+        )?,
         shared: if shared {
             Some(need(
-                raw.shared_expert_intermediate_size,
+                raw.shared_expert_intermediate_size
+                    .or(one.filter(|_| normed)),
                 "shared_expert_intermediate_size",
             )?)
         } else {
             None
         },
+        normed,
     };
     // Some Qwen layers may stay dense.
     let step = raw.decoder_sparse_step.unwrap_or(1).max(1);
@@ -1155,6 +1195,7 @@ fn gemma4_layers(
 ) -> Result<Gemma4Layers, ModelError> {
     let n = raw.num_hidden_layers;
     let mut global = None;
+    let mut kv_heads = raw.num_global_key_value_heads;
     match &raw.per_layer_config {
         Some(serde_json::Value::Object(layers)) => {
             for (key, layer) in layers {
@@ -1166,13 +1207,16 @@ fn gemma4_layers(
                         "per_layer_config for layer {l}, not a full-attention layer"
                     )));
                 }
-                if layer
-                    .get("num_key_value_heads")
-                    .is_some_and(|v| v.as_u64() != raw.num_key_value_heads.map(|h| h as u64))
-                {
-                    return Err(ModelError::Unsupported(
-                        "key/value heads of the full-attention layers' own".to_string(),
-                    ));
+                let own = layer["num_key_value_heads"].as_u64().map(|h| h as usize);
+                match (kv_heads, own) {
+                    (_, None) => {}
+                    (None, Some(_)) => kv_heads = own,
+                    (Some(g), Some(h)) if g == h => {}
+                    _ => {
+                        return Err(ModelError::Unsupported(
+                            "full-attention layers with different numbers of key heads".to_string(),
+                        ));
+                    }
                 }
                 let d = layer["head_dim"].as_u64().map(|d| d as usize);
                 match (global, d) {
@@ -1193,6 +1237,13 @@ fn gemma4_layers(
     if global.is_some_and(|g| g == 0 || !g.is_multiple_of(2)) {
         return Err(ModelError::Config(format!("global head_dim {global:?}")));
     }
+    let kv_heads = kv_heads.filter(|&h| Some(h) != raw.num_key_value_heads);
+    if kv_heads.is_some_and(|h| h == 0 || !raw.num_attention_heads.is_multiple_of(h)) {
+        return Err(ModelError::Config(format!(
+            "{} query heads over {kv_heads:?} key heads",
+            raw.num_attention_heads
+        )));
+    }
     let full_dim = global.unwrap_or(head_dim);
     let global_rope_pairs = rotary_factor.map(|f| (f * full_dim as f32 / 2.0) as usize);
     let kv_shared_from = kv_sharing(raw.num_kv_shared_layers.unwrap_or(0), sliding)?;
@@ -1207,6 +1258,7 @@ fn gemma4_layers(
         .collect();
     Ok(Gemma4Layers {
         global_head_dim: global,
+        global_kv_heads: kv_heads,
         global_rope_pairs,
         kv_shared_from,
         layer_intermediate,

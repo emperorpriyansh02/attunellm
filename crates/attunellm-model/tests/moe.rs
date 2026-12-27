@@ -11,7 +11,13 @@ use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
 const VOCAB: usize = 96;
-const MODELS: [&str; 4] = ["qwen3_moe", "qwen2_moe", "qwen35_moe", "mixtral"];
+const MODELS: [&str; 5] = [
+    "qwen3_moe",
+    "qwen2_moe",
+    "qwen35_moe",
+    "mixtral",
+    "gemma4_moe",
+];
 
 fn fixture(name: &str) -> PathBuf {
     [env!("CARGO_MANIFEST_DIR"), "tests", "fixtures", name]
@@ -54,6 +60,7 @@ fn reads_each_family_s_experts() {
             },
             intermediate,
             shared,
+            normed: false,
         })
     };
     let c = config("qwen3_moe");
@@ -67,6 +74,17 @@ fn reads_each_family_s_experts() {
     let c = config("mixtral");
     assert_eq!(c.architecture, Architecture::Mistral);
     assert_eq!(c.moe, moe(4, 2, true, 64, None));
+    let c = config("gemma4_moe");
+    assert_eq!(c.architecture, Architecture::Gemma4);
+    let normed = moe(8, 3, true, 32, Some(96)).map(|m| MoeConfig { normed: true, ..m });
+    assert_eq!(c.moe, normed);
+    assert_eq!((c.kv_heads_of(0), c.kv_heads_of(1)), (2, 1));
+    assert_eq!((c.head_dim_of(0), c.head_dim_of(1)), (16, 32));
+    assert_eq!(
+        (c.kv_dim_of(0), c.kv_dim_of(1), c.max_kv_dim()),
+        (32, 32, 32)
+    );
+    assert!(!c.values_are_keys(0) && c.values_are_keys(1));
 }
 
 #[test]

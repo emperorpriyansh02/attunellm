@@ -19,7 +19,7 @@ use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 8] = [
+const ARCHITECTURES: [(&str, &str, bool); 9] = [
     ("llama", "llama", true),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
@@ -28,6 +28,7 @@ const ARCHITECTURES: [(&str, &str, bool); 8] = [
     ("gemma", "gemma", false),
     ("gemma2", "gemma2", false),
     ("gemma3", "gemma3_text", false),
+    ("gemma4", "gemma4_text", false),
 ];
 
 fn malformed(what: impl Into<String>) -> WeightError {
@@ -41,13 +42,20 @@ fn unsupported(tensor: &str, kind: impl Into<String>) -> WeightError {
     }
 }
 
+/// Factors of the rotary embedding's frequencies.
+const ROPE_FREQS: &str = "rope_freqs.weight";
+
 /// The Hugging Face name of a GGUF tensor in an `arch` model.
 fn hf_name(arch: &str, name: &str) -> Option<String> {
     let gemma = arch.starts_with("gemma");
+    let gemma4 = arch == "gemma4";
     let fixed = match name {
         "token_embd.weight" => Some("model.embed_tokens.weight"),
         "output_norm.weight" => Some("model.norm.weight"),
         "output.weight" => Some("lm_head.weight"),
+        "per_layer_token_embd.weight" => Some("model.embed_tokens_per_layer.weight"),
+        "per_layer_model_proj.weight" => Some("model.per_layer_model_projection.weight"),
+        "per_layer_proj_norm.weight" => Some("model.per_layer_projection_norm.weight"),
         _ => None,
     };
     if let Some(f) = fixed {
@@ -57,7 +65,28 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
     let (layer, tail) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
     let (part, kind) = tail.rsplit_once('.')?;
+    // Gemma 4's scales have no `.weight`, and its router its own place.
+    let scale = match tail {
+        "layer_output_scale.weight" => Some("layer_scalar"),
+        "ffn_gate_inp.scale" => Some("router.scale"),
+        "ffn_down_exps.scale" => Some("router.per_expert_scale"),
+        _ => None,
+    };
+    if let (true, Some(scale)) = (gemma4, scale) {
+        return Some(format!("model.layers.{layer}.{scale}"));
+    }
     let hf = match part {
+        "ffn_gate_inp" if gemma4 => "router.proj",
+        "ffn_gate_exps" if gemma4 => "experts.gate_proj",
+        "ffn_up_exps" if gemma4 => "experts.up_proj",
+        "ffn_gate_up_exps" if gemma4 => "experts.gate_up_proj",
+        "ffn_down_exps" if gemma4 => "experts.down_proj",
+        "post_ffw_norm_1" if gemma4 => "post_feedforward_layernorm_1",
+        "post_ffw_norm_2" if gemma4 => "post_feedforward_layernorm_2",
+        "pre_ffw_norm_2" if gemma4 => "pre_feedforward_layernorm_2",
+        "inp_gate" if gemma4 => "per_layer_input_gate",
+        "proj" if gemma4 => "per_layer_projection",
+        "post_norm" if gemma4 => "post_per_layer_input_norm",
         "attn_norm" => "input_layernorm",
         "attn_q" => "self_attn.q_proj",
         "attn_k" => "self_attn.k_proj",
@@ -113,7 +142,10 @@ impl GgufWeights {
             .is_some_and(|a| a.2);
         let (mut infos, mut names, mut reordered) = (Vec::new(), HashMap::new(), HashMap::new());
         for info in file.tensors() {
-            if info.name == "rope_freqs.weight" {
+            if info.name == ROPE_FREQS && arch == "gemma4" {
+                continue; // which pairs turn: `gemma4_config` reads it
+            }
+            if info.name == ROPE_FREQS {
                 return Err(unsupported(
                     &info.name,
                     "rope frequency factors (Llama 3.1's RoPE scaling)",
@@ -125,14 +157,16 @@ impl GgufWeights {
                     format!("a tensor with no place in a {arch} model"),
                 )
             })?;
-            let heads = if info.name.ends_with("attn_q.weight") {
+            let heads = if !permuted {
+                None
+            } else if info.name.ends_with("attn_q.weight") {
                 Some(number(&meta, &format!("{arch}.attention.head_count"))?)
             } else if info.name.ends_with("attn_k.weight") {
                 Some(kv_heads(&meta, &arch)?)
             } else {
                 None
             };
-            if let (true, Some(heads)) = (permuted, heads) {
+            if let Some(heads) = heads {
                 let bytes = file.tensor_bytes(&info.name)?;
                 reordered.insert(hf.clone(), unpermute(bytes, &info.shape, heads)?);
             }
@@ -231,13 +265,26 @@ fn number(meta: &Value, key: &str) -> Result<usize, WeightError> {
         .ok_or_else(|| malformed(format!("no {key}")))
 }
 
-/// `{arch}.attention.head_count_kv`: a number, or one per layer (all equal).
+/// A number, or the first layer's when there is one a layer.
+fn first_number(meta: &Value, key: &str) -> Result<usize, WeightError> {
+    match &meta[key] {
+        Value::Array(per_layer) => per_layer
+            .first()
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .ok_or_else(|| malformed(format!("no {key}"))),
+        _ => number(meta, key),
+    }
+}
+
+/// `{arch}.attention.head_count_kv`: a number, or one per layer (all equal,
+/// but for Gemma 4, whose sliding layers' it is: `gemma4_config`).
 fn kv_heads(meta: &Value, arch: &str) -> Result<usize, WeightError> {
     let key = format!("{arch}.attention.head_count_kv");
     match &meta[&key] {
         Value::Array(per_layer) => {
             let first = per_layer.first().and_then(Value::as_u64);
-            if per_layer.iter().any(|v| v.as_u64() != first) {
+            if arch != "gemma4" && per_layer.iter().any(|v| v.as_u64() != first) {
                 return Err(unsupported(
                     &key,
                     "a different number of KV heads per layer",
@@ -284,7 +331,7 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
         "model_type": model_type,
         "vocab_size": vocab,
         "hidden_size": number(meta, &key("embedding_length"))?,
-        "intermediate_size": number(meta, &key("feed_forward_length"))?,
+        "intermediate_size": first_number(meta, &key("feed_forward_length"))?,
         "num_hidden_layers": number(meta, &key("block_count"))?,
         "num_attention_heads": heads,
         "num_key_value_heads": kv_heads(meta, &arch)?,
@@ -373,6 +420,9 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
         config["rope_local_base_freq"] = 10000.0.into();
         config["sliding_window_pattern"] = 6.into();
     }
+    if arch == "gemma4" {
+        gemma4_config(weights, &mut config)?;
+    }
     let id = |k: &str| meta[format!("tokenizer.ggml.{k}")].as_u64();
     let token = |i: Option<u64>| -> Value {
         match (i, tokens) {
@@ -400,6 +450,89 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
         tokenizer_config,
         generation_config: json!({ "eos_token_id": eos, "bos_token_id": id("bos_token_id") }),
     })
+}
+
+/// What Gemma 4 has beside the other families: two kinds of layers, each
+/// with its own heads and rotary embedding, layers that read others' keys
+/// and values, per-layer inputs, and experts beside the feed-forward.
+fn gemma4_config(weights: &GgufWeights, config: &mut Value) -> Result<(), WeightError> {
+    let meta = weights.metadata();
+    let of = |k: &str| &meta[format!("gemma4.{k}")];
+    let sliding: Vec<bool> = of("attention.sliding_window_pattern")
+        .as_array()
+        .and_then(|a| a.iter().map(Value::as_bool).collect())
+        .ok_or_else(|| malformed("no gemma4.attention.sliding_window_pattern, one a layer"))?;
+    // A value a layer: the sliding layers' and the full ones' (else null).
+    let split = |v: &Value| -> (Value, Value) {
+        let at = |kind| sliding.iter().position(|&s| s == kind);
+        match v.as_array() {
+            Some(a) => {
+                let of = |kind| at(kind).and_then(|l| a.get(l)).cloned();
+                (
+                    of(true).unwrap_or(Value::Null),
+                    of(false).unwrap_or(Value::Null),
+                )
+            }
+            None => (v.clone(), Value::Null),
+        }
+    };
+    let (kv, global_kv) = split(of("attention.head_count_kv"));
+    config["num_key_value_heads"] = if kv.is_null() { global_kv.clone() } else { kv };
+    config["num_global_key_value_heads"] = global_kv;
+    config["head_dim"] = of("attention.key_length_swa").clone();
+    config["global_head_dim"] = of("attention.key_length").clone();
+    config["sliding_window"] = of("attention.sliding_window").clone();
+    config["final_logit_softcapping"] = of("final_logit_softcapping").clone();
+    let kind = |&s: &bool| {
+        if s {
+            "sliding_attention"
+        } else {
+            "full_attention"
+        }
+    };
+    config["layer_types"] = sliding.iter().map(kind).collect::<Vec<_>>().into();
+    config["num_kv_shared_layers"] = of("attention.shared_kv_layers").clone();
+    config["hidden_size_per_layer_input"] = of("embedding_length_per_layer_input").clone();
+    // The layers that share keys and values may have wider feed-forwards.
+    let widths = of("feed_forward_length").as_array();
+    config["use_double_wide_mlp"] = widths.is_some_and(|w| w.first() != w.last()).into();
+    // No value projection: the values are the keys.
+    config["attention_k_eq_v"] = sliding
+        .iter()
+        .position(|&s| !s)
+        .is_some_and(|l| {
+            let has = |p: &str| {
+                let name = format!("model.layers.{l}.self_attn.{p}_proj.weight");
+                weights.tensor_info(&name).is_ok()
+            };
+            has("k") && !has("v")
+        })
+        .into();
+    config["enable_moe_block"] = config["num_experts"].is_u64().into();
+    // The frequency factors turn the first pairs and stop the others.
+    let share = match weights.file.tensor_bytes(ROPE_FREQS) {
+        Ok(bytes) => {
+            let pairs = bytes.len() / 4;
+            let turning = bytes
+                .chunks_exact(4)
+                .take_while(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) == 1.0)
+                .count();
+            turning as f64 / pairs.max(1) as f64
+        }
+        Err(_) => 0.25,
+    };
+    config["rope_parameters"] = json!({
+        "full_attention": {
+            "rope_type": "proportional",
+            "partial_rotary_factor": share,
+            "rope_theta": of("rope.freq_base"),
+        },
+        "sliding_attention": {
+            "rope_type": "default",
+            "rope_theta": of("rope.freq_base_swa").as_f64().unwrap_or(10000.0),
+        },
+    });
+    Ok(())
 }
 
 /// The split before byte-level BPE, by `tokenizer.ggml.pre` (llama.cpp's
@@ -491,7 +624,8 @@ fn start_token(meta: &Value, tokens: &[Value], default: bool) -> Option<Value> {
 fn tokenizer(meta: &Value) -> Result<Option<Value>, WeightError> {
     match meta["tokenizer.ggml.model"].as_str() {
         Some("gpt2") => byte_level_bpe(meta),
-        Some("llama") => sentencepiece_bpe(meta).map(Some),
+        // Gemma 4's holds its merges.
+        Some("llama" | "gemma4") => sentencepiece_bpe(meta).map(Some),
         _ => Ok(None),
     }
 }
