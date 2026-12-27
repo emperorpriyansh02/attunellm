@@ -19,6 +19,7 @@ use crate::packed::{PackedLayout, pack};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QuantLayout {
     pub code: QuantCode,
+    pub cols: usize,
     pub group: usize,
     pub block_rows: usize,
     pub scales_at: usize,
@@ -34,6 +35,16 @@ pub(crate) enum Quant {
     Packed(PackedLayout),
 }
 
+/// How a buffer holds a mixture's experts: one after another, then a table
+/// of their addresses, which the kernels find them by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExpertStack {
+    pub count: usize,
+    /// Bytes from one expert to the next.
+    pub stride: usize,
+    pub table_at: usize,
+}
+
 /// Owns `len` values of device memory, stored as `dtype` (`I8`: a quantized
 /// matrix, as `quant` lays it out). It is not `Send`: the engine uses the
 /// GPU from one thread.
@@ -43,6 +54,7 @@ pub struct CudaBuffer {
     dtype: Dtype,
     bytes: usize,
     quant: Option<Quant>,
+    experts: Option<ExpertStack>,
 }
 
 impl CudaBuffer {
@@ -79,7 +91,39 @@ impl CudaBuffer {
             dtype,
             bytes,
             quant,
+            experts: None,
         })
+    }
+
+    /// Room for `count` experts, each of `one`'s length, stored as `dtype`
+    /// in `stride` bytes, with their table filled in. `one` lays each out.
+    pub(crate) fn alloc_experts(
+        count: usize,
+        len: usize,
+        dtype: Dtype,
+        stride: usize,
+        one: Option<Quant>,
+    ) -> Result<Self, BackendError> {
+        let stride = stride.next_multiple_of(16);
+        let stack = ExpertStack {
+            count,
+            stride,
+            table_at: stride * count,
+        };
+        let bytes = stack.table_at + count * size_of::<u64>();
+        let mut buf = Self::alloc_bytes(len * count, dtype, bytes, one)?;
+        buf.experts = Some(stack);
+        let table: Vec<u64> = (0..count).map(|e| buf.raw_at(e * stride) as u64).collect();
+        let at = buf.raw_at(stack.table_at).cast_mut();
+        // SAFETY: the buffer has room for `count` addresses at `table_at`.
+        check(unsafe { atl_upload_bytes(at, table.as_ptr().cast(), size_of_val(&*table)) })?;
+        Ok(buf)
+    }
+
+    /// The experts the buffer holds, if it is a mixture's (`quant` then lays
+    /// out one of them).
+    pub(crate) fn experts(&self) -> Option<ExpertStack> {
+        self.experts
     }
 
     /// `m` on the GPU: packed for the tensor cores if its shape and format
@@ -138,6 +182,7 @@ impl CudaBuffer {
         pad(&mut bytes);
         let layout = QuantLayout {
             code: m.code,
+            cols: m.cols,
             group: m.group,
             block_rows: m.block_rows,
             scales_at,

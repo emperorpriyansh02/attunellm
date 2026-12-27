@@ -19,6 +19,7 @@
 // l / 4 and + 8, outputs 2 (l % 4) and + 1.
 
 #include "common.cuh"
+#include "experts.cuh"
 
 namespace {
 
@@ -125,9 +126,11 @@ struct PChunk {
     }
 };
 
+// The body of `matmul_p_kernel` and of the experts' kernel: a block's tiles
+// of outputs from `tile0`, its rows from `r0`.
 template <int C, int MT, int NW, int KW>
-__global__ void __launch_bounds__(NW * KW * WARP)
-    matmul_p_kernel(PMat m, const __half* __restrict__ x, float* __restrict__ out, int rows, int cols, int outs) {
+__device__ __forceinline__ void p_many(const PMat& m, const __half* __restrict__ x, float* __restrict__ out, int rows,
+                                       int cols, int outs, int tile0, int r0) {
     constexpr int BM = 16 * MT;
     constexpr int A_HALVES = BM * P_LD;         // a team's activations for a chunk
     constexpr int A_LOADS = 2 * MT / NW;        // 16-byte loads of them a lane
@@ -139,8 +142,7 @@ __global__ void __launch_bounds__(NW * KW * WARP)
     const int warp = threadIdx.x / WARP;
     const int team = warp / NW;  // its share of the inputs
     const int member = threadIdx.x % (NW * WARP);
-    const int r0 = blockIdx.y * BM;
-    const int own = blockIdx.x * NW + warp % NW;
+    const int own = tile0 + warp % NW;
     const int tile = own < m.tiles ? own : 0;  // past the last: works on tile 0, writes nothing
     __half* xs = reinterpret_cast<__half*>(smem) + team * A_HALVES;
     // A warp alone in its team waits for itself only.
@@ -250,6 +252,12 @@ __global__ void __launch_bounds__(NW * KW * WARP)
         }
 }
 
+template <int C, int MT, int NW, int KW>
+__global__ void __launch_bounds__(NW * KW * WARP)
+    matmul_p_kernel(PMat m, const __half* __restrict__ x, float* __restrict__ out, int rows, int cols, int outs) {
+    p_many<C, MT, NW, KW>(m, x, out, rows, cols, outs, blockIdx.x * NW, blockIdx.y * 16 * MT);
+}
+
 // Register r of output tile `sub`: two codes as the f16s that count from
 // BASE, 64 + n in 4 bits and 1024 + n in 8, whose mantissas hold n where some
 // of the codes already are; fp8 as its value over 2^8. `base` is BASE in a
@@ -287,8 +295,8 @@ __device__ __forceinline__ unsigned int p_counts(const int4* raw, int sub, int r
 // and Σ x comes from a multiplication by ones. Codes count from 64 or 1024,
 // so the difference costs an f32 sum about four bits of its 24.
 template <int C, int RUN, int NW, int KW>
-__global__ void __launch_bounds__(NW * KW * WARP)
-    matmul_p_few_kernel(PMat m, const __half* __restrict__ x, float* __restrict__ out, int rows, int cols, int outs) {
+__device__ __forceinline__ void p_few(const PMat& m, const __half* __restrict__ x, float* __restrict__ out, int rows,
+                                      int cols, int outs, int tile0) {
     constexpr int ROWS = 8;
     constexpr int PAIRS = P_OUTS / 16;
     constexpr int LOADS = 2 * PCode<C>::LOADS;
@@ -299,7 +307,7 @@ __global__ void __launch_bounds__(NW * KW * WARP)
     const int lane = threadIdx.x % WARP;
     const int warp = threadIdx.x / WARP;
     const int team = warp / NW;
-    const int own = blockIdx.x * NW + warp % NW;
+    const int own = tile0 + warp % NW;
     const int tile = own < m.tiles ? own : 0;
     __half* xs = reinterpret_cast<__half*>(smem) + team * A_HALVES;
     const bool loads_x = warp % NW == 0;  // 8 rows are one load a lane, of one warp
@@ -319,10 +327,10 @@ __global__ void __launch_bounds__(NW * KW * WARP)
     const int chunks = cols / P_CHUNK;
     const int runs = (chunks + RUN - 1) / RUN;
     const int steps = (runs + KW - 1) / KW * RUN;  // the same for every team
-    // blockIdx.y is 0, which the compiler does not know: it keeps `base` in a
+    // blockIdx.z is 0, which the compiler does not know: it keeps `base` in a
     // register, and `(w & mask) | base` is one LOP3, which has room for one
     // constant, where two constants would make it two.
-    const unsigned int base = PCount<C>::BASE | blockIdx.y;
+    const unsigned int base = PCount<C>::BASE | blockIdx.z;
     int4 x_next, raw_next[LOADS];
     auto fetch = [&](int step) {
         const int chunk = (step / RUN * KW + team) * RUN + step % RUN;
@@ -431,6 +439,41 @@ __global__ void __launch_bounds__(NW * KW * WARP)
     }
 }
 
+template <int C, int RUN, int NW, int KW>
+__global__ void __launch_bounds__(NW * KW * WARP)
+    matmul_p_few_kernel(PMat m, const __half* __restrict__ x, float* __restrict__ out, int rows, int cols, int outs) {
+    p_few<C, RUN, NW, KW>(m, x, out, rows, cols, outs, blockIdx.x * NW);
+}
+
+// Experts (moe.cu): every block of blockIdx.y multiplies one tile's rows by
+// its expert's matrix, whose address `table` has. `m` has the shape they all
+// share, `scales_at` and `bias_at` where their parts are.
+struct PExperts {
+    const unsigned char* const* table;
+    int experts;
+    size_t scales_at;
+    size_t bias_at;
+    const unsigned int* tiles;
+    int pairs;
+};
+
+template <int C, int RUN, int KW>
+__global__ void __launch_bounds__(KW * WARP)
+    matmul_p_experts_kernel(PMat m, PExperts e, const __half* __restrict__ x, float* __restrict__ out, int cols, int outs) {
+    const ExpertTile t(e.tiles, blockIdx.y, e.experts, e.pairs);
+    if (t.count == 0) return;
+    const unsigned char* w = e.table[t.expert];
+    m.codes = reinterpret_cast<const int4*>(w);
+    m.scales = reinterpret_cast<const int4*>(w + e.scales_at);
+    m.bias = reinterpret_cast<const int4*>(w + e.bias_at);
+    x += static_cast<size_t>(t.first) * cols;
+    out += static_cast<size_t>(t.first) * outs;
+    if constexpr (C == P_I8HALVES)
+        p_many<C, 1, 1, KW>(m, x, out, t.count, cols, outs, blockIdx.x, 0);
+    else
+        p_few<C, RUN, 1, KW>(m, x, out, t.count, cols, outs, blockIdx.x);
+}
+
 template <int C, int MT, int NW, int KW>
 void launch_shape(const PMat& m, const __half* x, float* out, int rows, int cols, int outs) {
     const dim3 blocks((m.tiles + NW - 1) / NW, (rows + 16 * MT - 1) / (16 * MT));
@@ -485,7 +528,39 @@ int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int 
     return launch_status();
 }
 
+template <int C>
+int matmul_p_experts(const PMat& m, const PExperts& e, int n_tiles, const float* x, float* out, int cols, int outs) {
+    const __half* xh = nullptr;
+    const int s = half_activations(x, e.pairs, cols, &xh);
+    if (s != 0) return s;
+    const dim3 blocks(m.tiles, n_tiles);
+    // One scale over 4 chunks: one multiplication by it for all of them.
+    if (C != P_I8HALVES && (m.groups == 1 || m.group % (4 * P_CHUNK) == 0))
+        matmul_p_experts_kernel<C, 4, 4><<<blocks, 4 * WARP, 0, g_stream>>>(m, e, xh, out, cols, outs);
+    else
+        matmul_p_experts_kernel<C, 1, 4><<<blocks, 4 * WARP, 0, g_stream>>>(m, e, xh, out, cols, outs);
+    return launch_status();
+}
+
 }  // namespace
+
+int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales_at, size_t bias_at, int group,
+                         const unsigned int* tiles, int n_tiles, int pairs, const float* x, float* out, int cols,
+                         int outs) {
+    if (pairs == 0 || outs == 0) return 0;
+    if (group <= 0 || group % P_CHUNK != 0 || cols % P_CHUNK != 0) return cudaErrorInvalidValue;
+    const PMat m{nullptr, nullptr, nullptr, group, (cols + group - 1) / group, (outs + P_OUTS - 1) / P_OUTS};
+    const PExperts e{static_cast<const unsigned char* const*>(table), experts, scales_at, bias_at, tiles, pairs};
+    switch (code) {
+        case P_U4: return matmul_p_experts<P_U4>(m, e, n_tiles, x, out, cols, outs);
+        case P_U8: return matmul_p_experts<P_U8>(m, e, n_tiles, x, out, cols, outs);
+        case P_I8: return matmul_p_experts<P_I8>(m, e, n_tiles, x, out, cols, outs);
+        case P_F8: return matmul_p_experts<P_F8>(m, e, n_tiles, x, out, cols, outs);
+        case P_U4MIN: return matmul_p_experts<P_U4MIN>(m, e, n_tiles, x, out, cols, outs);
+        case P_I8HALVES: return matmul_p_experts<P_I8HALVES>(m, e, n_tiles, x, out, cols, outs);
+        default: return cudaErrorNotSupported;
+    }
+}
 
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group, const float* x,
                  float* out, int rows, int cols, int outs) {

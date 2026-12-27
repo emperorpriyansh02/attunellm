@@ -64,6 +64,73 @@ unsafe extern "C" {
         cols: i32,
         outs: i32,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_dequantize(
+        code: i32,
+        codes: *const c_void,
+        scales: *const c_void,
+        zeros: *const c_void,
+        group: i32,
+        block_rows: i32,
+        cols: i32,
+        outs: i32,
+        out: *mut c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_route_experts(
+        scores: *const f32,
+        rows: i32,
+        experts: i32,
+        top_k: i32,
+        normalize: i32,
+        scale: *const f32,
+        weights: *mut f32,
+        pair_of: *mut u32,
+        row_of: *mut u32,
+        tiles: *mut u32,
+        max_tiles: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_matmul_experts(
+        half: i32,
+        table: *const c_void,
+        experts: i32,
+        tiles: *const u32,
+        n_tiles: i32,
+        pairs: i32,
+        x: *const f32,
+        out: *mut f32,
+        cols: i32,
+        outs: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_matmul_p_experts(
+        code: i32,
+        table: *const c_void,
+        experts: i32,
+        scales_at: usize,
+        bias_at: usize,
+        group: i32,
+        tiles: *const u32,
+        n_tiles: i32,
+        pairs: i32,
+        x: *const f32,
+        out: *mut f32,
+        cols: i32,
+        outs: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_combine_experts(
+        y: *const f32,
+        width: i32,
+        rows: i32,
+        top_k: i32,
+        weights: *const f32,
+        pair_of: *const u32,
+        shared: *const f32,
+        gate: *const f32,
+        out: *mut f32,
+    ) -> i32;
     pub fn atl_add_rms_norm(
         x: *mut f32,
         y: *const f32,

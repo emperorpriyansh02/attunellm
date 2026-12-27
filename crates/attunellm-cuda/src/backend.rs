@@ -15,10 +15,12 @@ use attunellm_core::backend::{
     check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
     check_sigmoid_mul, check_swiglu, check_write_kv,
 };
+use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, check_upload_experts};
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, MAX_MIX, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode,
-    QuantMatrix, RelPosAttention, RowMix, SPAN, check_mix_rows, f32_to_f16,
+    DeviceIndices, Dtype, ExpertPicks, MAX_MIX, MoeRoute, NumberFormat, PagedAttention, QkvLayout,
+    QkvPrep, QuantCode, QuantMatrix, RelPosAttention, RowMix, SPAN, TILE_FIELDS, check_mix_rows,
+    f32_to_f16,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
@@ -215,6 +217,17 @@ impl CudaBackend {
         // SAFETY: no arguments; only waits.
         check(unsafe { ffi::atl_synchronize() })
     }
+}
+
+/// The kernels' number for a flat quantized format.
+fn code_of(code: QuantCode) -> Option<i32> {
+    Some(match code {
+        QuantCode::I8 => 0,
+        QuantCode::U4 => 1,
+        QuantCode::U8 => 2,
+        QuantCode::F8E4M3 => 3,
+        QuantCode::Blocks(f) => 100 + ggml_type(f)?,
+    })
 }
 
 /// Every buffer must hold `f32` values: only matmul weights and the KV cache
@@ -591,6 +604,12 @@ impl Backend for CudaBackend {
         let outs = check_matmul(w.len(), x.len(), out.len(), rows, cols)?;
         let op = "matmul";
         f32s(op, &[x, out])?;
+        if w.experts().is_some() {
+            return Err(BackendError::Shape {
+                op,
+                detail: "a mixture's experts are multiplied by matmul_experts".to_string(),
+            });
+        }
         let (r, c, o) = (int(op, rows)?, int(op, cols)?, int(op, outs)?);
         // Weights once, activations in and out: what the profile divides by.
         let bytes = w.bytes() + rows * (cols + outs) * 4;
@@ -624,21 +643,17 @@ impl Backend for CudaBackend {
                 };
                 let (group, block_rows) = (int(op, q.group)?, int(op, q.block_rows)?);
                 let zeros = q.zeros_at.map_or(std::ptr::null(), |at| w.raw_at(at));
-                let (code, label) = match q.code {
-                    QuantCode::I8 => (0, "matmul int8"),
-                    QuantCode::U4 => (1, "matmul uint4"),
-                    QuantCode::U8 => (2, "matmul uint8"),
-                    QuantCode::F8E4M3 => (3, "matmul fp8"),
-                    QuantCode::Blocks(f) => match ggml_type(f) {
-                        Some(t) => (100 + t, "matmul gguf"),
-                        None => {
-                            return Err(BackendError::Shape {
-                                op,
-                                detail: format!("{} blocks are not read here", q.code.name()),
-                            });
-                        }
-                    },
+                let label = match q.code {
+                    QuantCode::I8 => "matmul int8",
+                    QuantCode::U4 => "matmul uint4",
+                    QuantCode::U8 => "matmul uint8",
+                    QuantCode::F8E4M3 => "matmul fp8",
+                    QuantCode::Blocks(_) => "matmul gguf",
                 };
+                let code = code_of(q.code).ok_or_else(|| BackendError::Shape {
+                    op,
+                    detail: format!("{} blocks are not read here", q.code.name()),
+                })?;
                 // SAFETY: as above, with `w` holding the outs × cols codes,
                 // then their scales and zeros where its layout says.
                 self.timed(label, shape, bytes, || {
@@ -660,6 +675,252 @@ impl Backend for CudaBackend {
                 })
             }
         }
+    }
+
+    /// Quantized experts stay packed for the tensor cores; a format or shape
+    /// that does not pack is kept as f16.
+    fn upload_experts(&self, experts: Vec<CudaBuffer>) -> Result<CudaBuffer, BackendError> {
+        check_upload_experts(&experts)?;
+        let op = "upload_experts";
+        let (first, count) = (&experts[0], experts.len());
+        let (len, dtype) = (first.len(), first.dtype());
+        let flat = match first.quant() {
+            Some(Quant::Flat(q)) => Some(q),
+            _ => None,
+        };
+        if experts.iter().any(|e| e.quant() != first.quant()) {
+            return Err(BackendError::Shape {
+                op,
+                detail: "experts quantized in different ways".to_string(),
+            });
+        }
+        let to = match flat {
+            None => CudaBuffer::alloc_experts(count, len, dtype, first.bytes(), first.quant())?,
+            Some(_) => CudaBuffer::alloc_experts(count, len, Dtype::F16, 2 * len, None)?,
+        };
+        let stride = to.experts().map_or(0, |s| s.stride);
+        for (i, e) in experts.iter().enumerate() {
+            let at = to.raw_at(i * stride).cast_mut();
+            match flat {
+                // SAFETY: expert i has e.bytes() bytes at `at`, `stride` apart.
+                None => check(unsafe { ffi::atl_copy_bytes(at, e.raw(), e.bytes()) })?,
+                Some(q) => {
+                    let code = code_of(q.code).ok_or_else(|| BackendError::Shape {
+                        op,
+                        detail: format!("{} blocks are not read here", q.code.name()),
+                    })?;
+                    let zeros = q.zeros_at.map_or(std::ptr::null(), |z| e.raw_at(z));
+                    let (cols, outs) = (int(op, q.cols)?, int(op, len / q.cols.max(1))?);
+                    let (group, rows) = (int(op, q.group)?, int(op, q.block_rows)?);
+                    // SAFETY: `e` holds the outs × cols codes, scales and
+                    // zeros its layout says, and `at` has room for as many
+                    // halves.
+                    check(unsafe {
+                        ffi::atl_dequantize(
+                            code,
+                            e.raw(),
+                            e.raw_at(q.scales_at),
+                            zeros,
+                            group,
+                            rows,
+                            cols,
+                            outs,
+                            at,
+                        )
+                    })?;
+                }
+            }
+        }
+        // The copies must end before the experts are freed.
+        self.synchronize()?;
+        Ok(to)
+    }
+
+    fn route_experts(
+        &self,
+        scores: &CudaBuffer,
+        rows: usize,
+        route: MoeRoute,
+        scale: Option<&CudaBuffer>,
+        picks: &mut ExpertPicks<CudaBuffer, CudaIndices>,
+    ) -> Result<(), BackendError> {
+        let op = "route_experts";
+        let (scale_len, weights) = (scale.map(|s| s.len()), picks.weights.len());
+        check_route(scores.len(), rows, route, scale_len, weights, picks)?;
+        f32s(op, &[scores, &picks.weights])?;
+        if let Some(scale) = scale {
+            f32s(op, &[scale])?;
+        }
+        let (pairs, max_tiles) = (route.pairs(rows), route.max_tiles(rows));
+        int(op, rows * route.experts)?;
+        let (r, e, k) = (
+            int(op, rows)?,
+            int(op, route.experts)?,
+            int(op, route.top_k)?,
+        );
+        let tiles = int(op, max_tiles)?;
+        let bytes = 4 * (rows * route.experts + 4 * pairs);
+        // SAFETY: `scores` holds rows × experts floats, `scale` one an expert,
+        // the picks' buffers a value a pair and TILE_FIELDS a tile (checked
+        // above).
+        self.timed(
+            "route experts",
+            [rows, route.experts, k as usize],
+            bytes,
+            || {
+                check(unsafe {
+                    ffi::atl_route_experts(
+                        scores.as_ptr(),
+                        r,
+                        e,
+                        k,
+                        route.normalize as i32,
+                        scale.map_or(std::ptr::null(), CudaBuffer::as_ptr),
+                        picks.weights.as_mut_ptr(),
+                        picks.pair_of.as_mut_ptr(),
+                        picks.row_of.as_mut_ptr(),
+                        picks.tiles.as_mut_ptr(),
+                        tiles,
+                    )
+                })
+            },
+        )?;
+        picks.pair_of.set_in_use(pairs, pairs as u32);
+        picks.row_of.set_in_use(pairs, rows as u32);
+        let limit = route.experts.max(pairs + 1) as u32;
+        picks.tiles.set_in_use(TILE_FIELDS * max_tiles, limit);
+        Ok(())
+    }
+
+    fn matmul_experts(
+        &self,
+        w: &CudaBuffer,
+        experts: usize,
+        x: &CudaBuffer,
+        picks: &ExpertPicks<CudaBuffer, CudaIndices>,
+        cols: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "matmul_experts";
+        let (pairs, tiles) = (picks.row_of.count(), picks.tiles.count() / TILE_FIELDS);
+        let outs = check_matmul_experts(w.len(), experts, x.len(), pairs, cols, out.len())?;
+        f32s(op, &[x, out])?;
+        let stack = w.experts().filter(|s| s.count == experts);
+        let Some(stack) = stack else {
+            return Err(BackendError::Shape {
+                op,
+                detail: format!("weights that are not {experts} experts of `upload_experts`"),
+            });
+        };
+        int(op, pairs * cols)?; // the activations it rounds to half
+        let (e, t, p) = (int(op, experts)?, int(op, tiles)?, int(op, pairs)?);
+        let (c, o) = (int(op, cols)?, int(op, outs)?);
+        let table = w.raw_at(stack.table_at);
+        // Weights once a tile that is likely full: about what it reads.
+        let bytes = pairs.div_ceil(4).min(tiles) * stack.stride + pairs * (cols + outs) * 4;
+        let shape = [pairs, outs, cols];
+        let layout = match w.quant() {
+            None => {
+                let half = (w.dtype() == Dtype::F16) as i32;
+                // SAFETY: `table` has the addresses of `experts` matrices of
+                // outs × cols values, `x` and `out` a row a pair, and the
+                // kernel skips a tile that names anything else.
+                return self.timed("matmul experts", shape, bytes, || {
+                    check(unsafe {
+                        ffi::atl_matmul_experts(
+                            half,
+                            table,
+                            e,
+                            picks.tiles.as_ptr(),
+                            t,
+                            p,
+                            x.as_ptr(),
+                            out.as_mut_ptr(),
+                            c,
+                            o,
+                        )
+                    })
+                });
+            }
+            Some(Quant::Packed(l)) if l.cols == cols && l.rows == outs => l,
+            Some(_) => {
+                return Err(BackendError::Shape {
+                    op,
+                    detail: format!("experts that are not packed for {cols} inputs"),
+                });
+            }
+        };
+        let group = int(op, layout.group)?;
+        // SAFETY: as above, each matrix being what `layout` describes.
+        self.timed("matmul experts", shape, bytes, || {
+            check(unsafe {
+                ffi::atl_matmul_p_experts(
+                    layout.code as i32,
+                    table,
+                    e,
+                    layout.scales_at,
+                    layout.bias_at.unwrap_or(0),
+                    group,
+                    picks.tiles.as_ptr(),
+                    t,
+                    p,
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    c,
+                    o,
+                )
+            })
+        })
+    }
+
+    fn combine_experts(
+        &self,
+        y: &CudaBuffer,
+        width: usize,
+        rows: usize,
+        top_k: usize,
+        picks: &ExpertPicks<CudaBuffer, CudaIndices>,
+        shared: Option<(&CudaBuffer, &CudaBuffer)>,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "combine_experts";
+        check_combine(
+            y.len(),
+            width,
+            rows,
+            top_k,
+            picks.weights.len(),
+            picks.pair_of.count(),
+            shared.map(|(x, gate)| (x.len(), gate.len())),
+            out.len(),
+        )?;
+        f32s(op, &[y, &picks.weights, out])?;
+        if let Some((x, gate)) = shared {
+            f32s(op, &[x, gate])?;
+        }
+        int(op, rows * width)?;
+        let (w, r, k) = (int(op, width)?, int(op, rows)?, int(op, top_k)?);
+        let null = std::ptr::null();
+        let (x, gate) = shared.map_or((null, null), |(x, g)| (x.as_ptr(), g.as_ptr()));
+        let bytes = 4 * rows * width * (top_k + 1);
+        // SAFETY: `y` holds a row a pair, `out` and `x` one a token, `gate`
+        // a value a token and the picks top_k values a token below `pairs`
+        // (checked above and by `route_experts`).
+        self.timed("combine experts", [rows, width, top_k], bytes, || {
+            check(unsafe {
+                ffi::atl_combine_experts(
+                    y.as_ptr(),
+                    w,
+                    r,
+                    k,
+                    picks.weights.as_ptr(),
+                    picks.pair_of.as_ptr(),
+                    x,
+                    gate,
+                    out.as_mut_ptr(),
+                )
+            })
+        })
     }
 
     fn rope(

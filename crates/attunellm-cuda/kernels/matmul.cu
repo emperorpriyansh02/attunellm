@@ -7,6 +7,7 @@
 #include <cublas_v2.h>
 
 #include "common.cuh"
+#include "experts.cuh"
 
 constexpr int OUTS_PER_BLOCK = BLOCK / WARP;
 
@@ -40,6 +41,8 @@ int atl_init(void) {
     if (e != cudaSuccess) return e;
     e = cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, device);
     if (e != cudaSuccess) return e;
+    const int experts = experts_init();
+    if (experts != 0) return experts;
     e = cudaMalloc(&g_flash_tickets, FLASH_TICKETS * sizeof(unsigned int));
     if (e != cudaSuccess) return e;
     return cudaMemset(g_flash_tickets, 0, FLASH_TICKETS * sizeof(unsigned int));
@@ -1294,6 +1297,50 @@ static int matmul_g(const unsigned char* codes, const float* x, float* out, int 
         if (s != CUBLAS_STATUS_SUCCESS) return ATL_CUBLAS_ERROR + s;
     }
     return launch_status();
+}
+
+// The whole matrix as f16, for experts whose format has no kernel of theirs.
+template <int C>
+static int dequant_q(const QMat& m, int cols, int outs, __half* out) {
+    const size_t n = static_cast<size_t>(outs) * cols;
+    dequant_q_kernel<C><<<blocks_for(static_cast<int>(n < (1u << 30) ? n : (1u << 30))), BLOCK, 0, g_stream>>>(
+        m, 0, cols, n, out);
+    return launch_status();
+}
+
+template <int T>
+static int dequant_g(const QMat& m, int cols, int outs, __half* out) {
+    if (cols % 8 != 0) return cudaErrorInvalidValue;
+    const size_t n = static_cast<size_t>(outs) * cols;
+    dequant_g_kernel<T><<<blocks_for(static_cast<int>(n / 8 < (1u << 30) ? n / 8 : (1u << 30))), BLOCK, 0, g_stream>>>(
+        m.codes, 0, cols, n, out);
+    return launch_status();
+}
+
+int atl_dequantize(int code, const void* codes, const void* scales, const void* zeros, int group, int block_rows,
+                   int cols, int outs, void* out) {
+    if (cols == 0 || outs == 0) return 0;
+    if (code < 100 && (group <= 0 || block_rows <= 0)) return cudaErrorInvalidValue;
+    const QMat m{static_cast<const unsigned char*>(codes), scales, static_cast<const unsigned char*>(zeros), group,
+                 block_rows, group > 0 ? (cols + group - 1) / group : 0};
+    __half* to = static_cast<__half*>(out);
+    switch (code) {
+        case Q_I8: return dequant_q<Q_I8>(m, cols, outs, to);
+        case Q_U4: return dequant_q<Q_U4>(m, cols, outs, to);
+        case Q_U8: return dequant_q<Q_U8>(m, cols, outs, to);
+        case Q_F8: return dequant_q<Q_F8>(m, cols, outs, to);
+        case 102: return dequant_g<2>(m, cols, outs, to);
+        case 103: return dequant_g<3>(m, cols, outs, to);
+        case 106: return dequant_g<6>(m, cols, outs, to);
+        case 107: return dequant_g<7>(m, cols, outs, to);
+        case 108: return dequant_g<8>(m, cols, outs, to);
+        case 110: return dequant_g<10>(m, cols, outs, to);
+        case 111: return dequant_g<11>(m, cols, outs, to);
+        case 112: return dequant_g<12>(m, cols, outs, to);
+        case 113: return dequant_g<13>(m, cols, outs, to);
+        case 114: return dequant_g<14>(m, cols, outs, to);
+        default: return cudaErrorNotSupported;
+    }
 }
 
 int atl_matmul_q(int code, const void* codes, const void* scales, const void* zeros, int group,

@@ -60,7 +60,8 @@ impl MoeRoute {
 }
 
 /// The experts a step's tokens go to. A token's choices are its highest
-/// first; pairs are ordered by expert, then by token.
+/// first; an expert's pairs are next to one another, the experts in order (which
+/// of its pairs a token's is may differ between backends).
 pub struct ExpertPicks<T, I> {
     /// Token r's choice c, at `r · top_k + c`: the expert's weight in the
     /// token's output.

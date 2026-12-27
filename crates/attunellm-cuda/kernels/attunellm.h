@@ -85,6 +85,26 @@ int atl_matmul_q(int code, const void* codes, const void* scales, const void* ze
 // and fp8. Activations are rounded to f16.
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group,
                  const float* x, float* out, int rows, int cols, int outs);
+// A quantized matrix (as atl_matmul_q reads it) as outs × cols halves.
+int atl_dequantize(int code, const void* codes, const void* scales, const void* zeros, int group, int block_rows,
+                   int cols, int outs, void* out);
+// Mixture-of-experts layers (attunellm-core's moe.rs). `table` holds the
+// address of each expert's matrix; `tiles` n_tiles × (expert, first pair,
+// pairs), a pair being a row of `x` and of `out`.
+int atl_route_experts(const float* scores, int rows, int experts, int top_k, int normalize,
+                      const float* scale, float* weights, unsigned int* pair_of,
+                      unsigned int* row_of, unsigned int* tiles, int max_tiles);
+// Experts of floats, or halves when `half` is 1.
+int atl_matmul_experts(int half, const void* table, int experts, const unsigned int* tiles,
+                       int n_tiles, int pairs, const float* x, float* out, int cols, int outs);
+// Experts packed as for atl_matmul_p, their parts at the same offsets.
+int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales_at, size_t bias_at,
+                         int group, const unsigned int* tiles, int n_tiles, int pairs,
+                         const float* x, float* out, int cols, int outs);
+// `shared` and `gate` null when no expert is shared.
+int atl_combine_experts(const float* y, int width, int rows, int top_k, const float* weights,
+                        const unsigned int* pair_of, const float* shared, const float* gate,
+                        float* out);
 // x += y, then out = RMSNorm(x), for `rows` rows of n.
 int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, float* out, int n,
                      int rows);
