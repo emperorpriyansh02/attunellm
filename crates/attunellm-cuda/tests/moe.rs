@@ -214,6 +214,7 @@ fn quant(
                 b[at..at + 2].copy_from_slice(&half.to_le_bytes());
             }
         }
+        m.validate().unwrap();
         return m;
     }
     m.scales = (0..m.blocks())
@@ -258,6 +259,7 @@ fn experts_multiply_as_the_reference() {
     ];
     for (name, code, dtype) in formats {
         let shapes: &[(usize, usize, usize)] = match code {
+            Some(QuantCode::Blocks(NumberFormat::Q5_1)) => &[(100, 512, 32), (256, 256, 32)],
             Some(QuantCode::Blocks(_)) => &[(100, 512, 256), (256, 256, 256)],
             None => &[(96, 64, 0), (50, 36, 0), (17, 30, 0)],
             // The last does not pack: kept as f16.

@@ -79,10 +79,10 @@ fn reads_each_family_s_experts() {
     let normed = moe(8, 3, true, 32, Some(96)).map(|m| MoeConfig { normed: true, ..m });
     assert_eq!(c.moe, normed);
     assert_eq!((c.kv_heads_of(0), c.kv_heads_of(1)), (2, 1));
-    assert_eq!((c.head_dim_of(0), c.head_dim_of(1)), (16, 32));
+    assert_eq!((c.head_dim_of(0), c.head_dim_of(1)), (32, 64));
     assert_eq!(
         (c.kv_dim_of(0), c.kv_dim_of(1), c.max_kv_dim()),
-        (32, 32, 32)
+        (64, 64, 64)
     );
     assert!(!c.values_are_keys(0) && c.values_are_keys(1));
 }

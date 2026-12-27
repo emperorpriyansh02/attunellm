@@ -15,6 +15,9 @@ Hugging Face transformers (CPU, float32), saved next to this script.
   tiny_moe_ref.safetensors  {name}_logits_{i}: every position's logits
   tiny_moe_ref.json         the prompts, 12 greedy tokens each, versions
 
+Heads of 32 values or more where keys are normed: the GPU's kernels norm no
+smaller ones.
+
     python make_moe_fixtures.py        (torch, transformers, safetensors)
 """
 
@@ -38,7 +41,7 @@ common = dict(vocab_size=96, hidden_size=64, num_attention_heads=4, num_key_valu
               eos_token_id=2, tie_word_embeddings=False)
 models = {
     "qwen3_moe": (Qwen3MoeForCausalLM, Qwen3MoeConfig(
-        **common, num_hidden_layers=3, intermediate_size=128, moe_intermediate_size=32, head_dim=16,
+        **common, num_hidden_layers=3, intermediate_size=128, moe_intermediate_size=32, head_dim=32,
         num_experts=8, num_experts_per_tok=3, norm_topk_prob=False, mlp_only_layers=[1])),
     "qwen2_moe": (Qwen2MoeForCausalLM, Qwen2MoeConfig(
         **common, num_hidden_layers=2, intermediate_size=128, moe_intermediate_size=32,
@@ -55,7 +58,7 @@ models = {
         sliding_window=None)),
     "gemma4_moe": (Gemma4ForCausalLM, Gemma4TextConfig(
         **{**common, "tie_word_embeddings": True, "hidden_act": None}, num_hidden_layers=4, intermediate_size=96,
-        head_dim=16, global_head_dim=32, num_global_key_value_heads=1, attention_k_eq_v=True,
+        head_dim=32, global_head_dim=64, num_global_key_value_heads=1, attention_k_eq_v=True,
         hidden_activation="gelu_pytorch_tanh", sliding_window=8, layer_types=["sliding_attention", "full_attention"] * 2,
         num_kv_shared_layers=0, hidden_size_per_layer_input=0, vocab_size_per_layer_input=96, enable_moe_block=True,
         moe_intermediate_size=32, num_experts=8, top_k_experts=3, final_logit_softcapping=30.0,
