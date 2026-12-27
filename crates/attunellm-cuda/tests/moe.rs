@@ -382,9 +382,16 @@ fn logits_off<B: Backend>(
 
 /// How far the GPU's logits are from the CPU's in the same precision.
 fn off_the_cpu(name: &str, precision: Precision, prompt: &[u32]) -> f32 {
-    let mut on_gpu = model(gpu(), name, precision);
-    let mut on_cpu = model(CpuBackend, name, precision);
-    logits_off(&mut on_gpu, prompt, &mut |pos, t| {
+    off_from(
+        &mut model(gpu(), name, precision),
+        &mut model(CpuBackend, name, precision),
+        prompt,
+    )
+}
+
+/// How far `m`'s logits are from the CPU model's.
+fn off_from<B: Backend>(m: &mut Llama<B>, on_cpu: &mut Llama<CpuBackend>, prompt: &[u32]) -> f32 {
+    logits_off(m, prompt, &mut |pos, t| {
         on_cpu.forward(t, pos).unwrap().to_vec()
     })
 }
@@ -431,7 +438,10 @@ fn tiny_mixtures_match_transformers() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// int8 experts, packed for the tensor cores, against the CPU's int8.
+/// int8 experts, packed for the tensor cores, against the CPU's int8. The
+/// kernel rounds its inputs to f16, which moves some of these random models
+/// ten times as far as others: each is held to twice what rounding its
+/// weights to f16 does on the CPU.
 #[test]
 #[ignore = "needs a GPU"]
 fn tiny_mixtures_in_int8_match_the_cpu() {
@@ -443,9 +453,18 @@ fn tiny_mixtures_in_int8_match_the_cpu() {
         };
         let prompt: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
         let off = off_the_cpu(name, precision, &prompt);
-        println!("{name} int8: logits within {off:.1e} of the CPU's");
-        if off >= 2e-2 {
-            wrong.push(format!("{name}: {off}"));
+        let halves = Precision {
+            weights: Dtype::F16,
+            ..Precision::all(Dtype::F32)
+        };
+        let rounding = off_from(
+            &mut model(CpuBackend, name, halves),
+            &mut model(CpuBackend, name, Precision::all(Dtype::F32)),
+            &prompt,
+        );
+        println!("{name} int8: logits within {off:.1e} of the CPU's, f16 rounding {rounding:.1e}");
+        if off >= 2.0 * rounding {
+            wrong.push(format!("{name}: {off}, f16 rounding {rounding}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
