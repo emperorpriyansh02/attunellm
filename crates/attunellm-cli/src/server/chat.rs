@@ -6,7 +6,8 @@
 //! Python string methods such as `.strip()`, `{% break %}` and
 //! `{% continue %}`, and its whitespace rules: trim_blocks and
 //! lstrip_blocks). A model without a template
-//! gets ChatML.
+//! gets ChatML. `tojson`, `string` and printed values read as Python writes
+//! them (`{"a": 1}`, `True`, `None`), as the models saw in training.
 //!
 //! transformers' own tags `{% generation %}` and `{% endgeneration %}`
 //! (Qwen3-ASR's template has them) mark the assistant's tokens for training
@@ -15,8 +16,12 @@
 
 use std::path::Path;
 
+use minijinja::value::{Kwargs, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, context};
 use serde::Serialize;
+use serde_json::Value as Json;
+
+use super::python;
 
 /// `format` for the UTC time `secs` after the epoch, as Python's strftime
 /// writes it for the codes chat templates use: %Y %y %m %d %e %H %M %S %b
@@ -100,10 +105,34 @@ pub const CHATML: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.
 {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
 
 /// One message, as the template sees it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// What a message does not have is not there at all, for templates that ask
+/// `'tool_calls' in message`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Message {
     pub role: String,
     pub content: String,
+    /// The calls the assistant made, in OpenAI's shape but with their
+    /// arguments as an object.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<Json>,
+    /// Which call a tool's message answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+}
+
+impl Message {
+    /// A message of text only.
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            ..Self::default()
+        }
+    }
 }
 
 pub struct ChatTemplate {
@@ -112,6 +141,8 @@ pub struct ChatTemplate {
     eos: String,
     /// The model's own template, or ChatML.
     pub own: bool,
+    /// The template as it was written.
+    source: String,
 }
 
 impl ChatTemplate {
@@ -136,6 +167,24 @@ impl ChatTemplate {
                 .map_or(0, |d| d.as_secs());
             strftime(&format, secs)
         });
+        env.add_filter(
+            "tojson",
+            |v: minijinja::Value, options: Kwargs| -> Result<String, Error> {
+                let indent = options.get::<Option<usize>>("indent")?;
+                let sort = options.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+                // `ensure_ascii` and `separators` stay at transformers' values.
+                Ok(python::dumps(&json(&v)?, indent, sort))
+            },
+        );
+        env.add_filter("string", |v: minijinja::Value| -> Result<String, Error> {
+            printed(&v)
+        });
+        env.set_formatter(|out, state, v| match v.kind() {
+            ValueKind::Bool | ValueKind::None | ValueKind::Map | ValueKind::Seq => {
+                out.write_str(&printed(v)?).map_err(Error::from)
+            }
+            _ => minijinja::escape_formatter(out, state, v),
+        });
         env.add_template_owned("chat", plain_generation_tags(template))
             .map_err(|e| format!("the chat template does not parse: {e}"))?;
         Ok(Self {
@@ -143,7 +192,13 @@ impl ChatTemplate {
             bos: bos.to_string(),
             eos: eos.to_string(),
             own,
+            source: template.to_string(),
         })
+    }
+
+    /// The template's text, which tells how the model writes its tool calls.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// The model folder's template: `chat_template.jinja`, else
@@ -181,21 +236,51 @@ impl ChatTemplate {
 
     /// The prompt for `messages`, ready for the assistant's reply.
     pub fn render(&self, messages: &[Message]) -> Result<String, String> {
-        self.render_json(&serde_json::to_value(messages).map_err(|e| e.to_string())?)
+        let messages = serde_json::to_value(messages).map_err(|e| e.to_string())?;
+        self.render_with(&messages, &[], &serde_json::Map::new())
     }
 
     /// The prompt for `messages` as JSON, whose content may be a list of
     /// parts (`{"type": "audio"}`), ready for the assistant's reply.
-    pub fn render_json(&self, messages: &serde_json::Value) -> Result<String, String> {
+    pub fn render_json(&self, messages: &Json) -> Result<String, String> {
+        self.render_with(messages, &[], &serde_json::Map::new())
+    }
+
+    /// The prompt for `messages` with the tools the model may call, and the
+    /// client's own values for the template (`chat_template_kwargs`).
+    pub fn render_with(
+        &self,
+        messages: &Json,
+        tools: &[Json],
+        kwargs: &serde_json::Map<String, Json>,
+    ) -> Result<String, String> {
         let template = self.env.get_template("chat").map_err(|e| e.to_string())?;
         template
             .render(context! {
                 messages => minijinja::Value::from_serialize(messages),
+                // None, not undefined, without tools: as transformers.
+                tools => (!tools.is_empty()).then(|| minijinja::Value::from_serialize(tools)),
+                documents => (),
                 add_generation_prompt => true,
                 bos_token => &self.bos,
                 eos_token => &self.eos,
+                ..minijinja::Value::from_serialize(kwargs)
             })
             .map_err(|e| format!("the chat template failed: {e}"))
+    }
+}
+
+/// A template's value as JSON.
+fn json(v: &minijinja::Value) -> Result<Json, Error> {
+    serde_json::to_value(v).map_err(|e| Error::new(ErrorKind::BadSerialization, e.to_string()))
+}
+
+/// A template's value as Python's `str()` writes it.
+fn printed(v: &minijinja::Value) -> Result<String, Error> {
+    match v.as_str() {
+        Some(s) => Ok(s.to_string()),
+        None if v.is_undefined() => Ok(String::new()),
+        None => Ok(python::repr(&json(v)?)),
     }
 }
 
@@ -268,12 +353,8 @@ mod tests {
     fn generation_tags_render_what_they_hold() {
         let template = "{%- for m in messages -%}\n{{- '<|im_start|>' + m.role + '\\n' -}}\n{%- if m.role == 'assistant' -%}\n    {%- generation -%}\n    {{- m.content | trim -}}\n    {%-endgeneration-%}\n{%- else -%}\n{{- m.content -}}\n{%- endif %}\n<|im_end|>\n{% endfor -%}\n{%- if add_generation_prompt %}<|im_start|>assistant\n{% generation %}{% endgeneration %}{% endif %}";
         let chat = ChatTemplate::new(template, "", "", true).unwrap();
-        let messages = [("user", "Hi"), ("assistant", "  Hello!  "), ("user", "Bye")].map(
-            |(role, content)| Message {
-                role: role.into(),
-                content: content.into(),
-            },
-        );
+        let messages = [("user", "Hi"), ("assistant", "  Hello!  "), ("user", "Bye")]
+            .map(|(role, content)| Message::text(role, content));
         assert_eq!(
             chat.render(&messages).unwrap(),
             "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"
@@ -289,14 +370,8 @@ mod tests {
 
     fn messages() -> Vec<Message> {
         vec![
-            Message {
-                role: "system".into(),
-                content: "Be brief.".into(),
-            },
-            Message {
-                role: "user".into(),
-                content: "  Hi!  ".into(),
-            },
+            Message::text("system", "Be brief."),
+            Message::text("user", "  Hi!  "),
         ]
     }
 
@@ -337,10 +412,7 @@ mod tests {
             t.render(&messages()).unwrap(),
             "<s>[SYSTEM] Be brief.</s>[USER] Hi!</s>[ASSISTANT] "
         );
-        let bad = vec![Message {
-            role: "robot".into(),
-            content: "x".into(),
-        }];
+        let bad = vec![Message::text("robot", "x")];
         assert!(t.render(&bad).unwrap_err().contains("bad role"));
     }
 

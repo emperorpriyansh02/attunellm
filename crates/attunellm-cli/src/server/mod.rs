@@ -12,8 +12,10 @@
 pub mod chat;
 pub mod embeddings;
 pub mod openai;
+mod python;
 pub mod speech;
 pub mod text;
+pub mod tools;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -39,8 +41,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use chat::ChatTemplate;
-use openai::{BadRequest, ChatBody, CompletionBody, Generation, Kind, Prompt};
+use openai::{BadRequest, ChatBody, CompletionBody, Generation, Kind, Prompt, ToolChoice};
 use text::{TextStream, token_text};
+use tools::{AnswerParser, Part, Reading, Thinking, ToolFormat};
 
 /// What the engine thread runs: a model and its scheduler, serving commands.
 pub trait LiveEngine {
@@ -226,6 +229,9 @@ pub struct Served {
     pub chat: ChatTemplate,
     /// Every id that ends a request unless it asks `ignore_eos`.
     pub stop: Vec<u32>,
+    /// Chat answers give the model's thinking in `reasoning_content`, unless
+    /// a request says otherwise.
+    pub separate_reasoning: bool,
 }
 
 struct AppState {
@@ -357,6 +363,9 @@ struct Job {
     /// The prompt's last tokens: the text stream starts after them.
     prompt_tail: Vec<u32>,
     spec: Arc<Generation>,
+    /// How to tell calls and thinking from the answer; None leaves the text
+    /// as it is.
+    reading: Option<Arc<Reading>>,
     stop_ids: Vec<u32>,
     rx: UnboundedReceiver<FromEngine>,
 }
@@ -375,7 +384,9 @@ fn start(
     prompts: &[Prompt],
     spec: Generation,
     kind: Kind,
+    reading: Option<Reading>,
 ) -> Result<Jobs, ApiError> {
+    let reading = reading.map(Arc::new);
     if let Some(&(t, _)) = spec
         .logit_bias
         .iter()
@@ -482,6 +493,7 @@ fn start(
                 echo: echo.clone(),
                 prompt_tail: ids[ids.len().saturating_sub(8)..].to_vec(),
                 spec: spec.clone(),
+                reading: reading.clone(),
                 stop_ids: stop_ids.clone(),
                 rx,
             });
@@ -508,13 +520,25 @@ enum Finish {
     Stop,
     /// `max_tokens` reached.
     Length,
+    /// The model ended its answer with calls to tools.
+    ToolCalls,
 }
 
 impl Finish {
+    /// The same end for an answer with this many calls: a finished one
+    /// waits for their results.
+    fn with_calls(self, calls: usize) -> Self {
+        match self {
+            Finish::Stop if calls > 0 => Finish::ToolCalls,
+            other => other,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Finish::Stop => "stop",
             Finish::Length => "length",
+            Finish::ToolCalls => "tool_calls",
         }
     }
 }
@@ -551,7 +575,13 @@ async fn drive(
         job.spec.stop.clone(),
         &job.prompt_tail,
     )
-    .skip_special(job.spec.skip_special_tokens);
+    .skip_special(
+        job.spec.skip_special_tokens
+            && !job
+                .reading
+                .as_ref()
+                .is_some_and(|r| r.needs_special_tokens()),
+    );
     let mut tokens = 0;
     let mut finish = Finish::Length;
     let mut scored = Scored::new();
@@ -672,8 +702,57 @@ async fn completions(
     let b = body(parsed)?;
     st.serves(b.common.model.as_deref())?;
     let spec = b.common.check(Kind::Completion)?;
-    let jobs = start(&st, &b.prompts()?, spec, Kind::Completion)?;
+    let jobs = start(&st, &b.prompts()?, spec, Kind::Completion, None)?;
     respond(st, jobs, Kind::Completion).await
+}
+
+/// A chat's prompt, and how to read its answers.
+fn chat_prompt(served: &Served, b: &ChatBody) -> Result<(String, Option<Reading>), ApiError> {
+    let source = served.chat.source();
+    let usage = b.tool_use()?;
+    let mut messages = b.messages()?;
+    if !source.contains("developer") {
+        // OpenAI's newer name for the system's role.
+        for m in messages.iter_mut().filter(|m| m.role == "developer") {
+            m.role = "system".into();
+        }
+    }
+    let native = ToolFormat::of_template(source);
+    if native == Some(ToolFormat::Mistral) {
+        tools::nine_character_ids(&mut messages);
+    }
+    let offered = match usage.choice {
+        ToolChoice::None => Vec::new(),
+        ToolChoice::Auto => usage.tools,
+        ToolChoice::Required | ToolChoice::Named(_) => {
+            return Err(ApiError::bad(
+                "tool_choice supports only none and auto for now",
+            ));
+        }
+    };
+    let format = (!offered.is_empty()).then(|| native.unwrap_or(ToolFormat::Hermes));
+    let in_template: &[Value] = if native.is_some() {
+        &offered
+    } else {
+        messages = tools::plain_messages(&messages, &offered);
+        &[]
+    };
+    let messages = serde_json::to_value(messages).map_err(|e| ApiError::internal(e.to_string()))?;
+    let prompt = served
+        .chat
+        .render_with(&messages, in_template, &b.template_kwargs()?)
+        .map_err(ApiError::bad)?;
+    let separate = b.separate_reasoning.unwrap_or(served.separate_reasoning);
+    let thinking = Thinking::of_template(source);
+    let reading = (format.is_some() || (separate && thinking.is_some())).then(|| Reading {
+        format,
+        tools: Arc::new(offered),
+        parallel: usage.parallel,
+        thinking,
+        separate,
+        inside: thinking.is_some_and(|t| t.is_open(&prompt)),
+    });
+    Ok((prompt, reading))
 }
 
 async fn chat_completions(
@@ -683,12 +762,8 @@ async fn chat_completions(
     let b = body(parsed)?;
     st.serves(b.common.model.as_deref())?;
     let spec = b.common.check(Kind::Chat)?;
-    let prompt = st
-        .served
-        .chat
-        .render(&b.messages()?)
-        .map_err(ApiError::bad)?;
-    let jobs = start(&st, &[Prompt::Text(prompt)], spec, Kind::Chat)?;
+    let (prompt, reading) = chat_prompt(&st.served, &b)?;
+    let jobs = start(&st, &[Prompt::Text(prompt)], spec, Kind::Chat, reading)?;
     respond(st, jobs, Kind::Chat).await
 }
 
@@ -727,6 +802,41 @@ impl Head {
     }
 }
 
+/// The ids of one answer's calls.
+struct CallIds {
+    reading: Option<Arc<Reading>>,
+    seed: u64,
+}
+
+impl CallIds {
+    fn new(job: &Job) -> Self {
+        Self {
+            reading: job.reading.clone(),
+            seed: random_seed(job.id),
+        }
+    }
+
+    fn of(&self, index: usize) -> String {
+        self.reading
+            .as_ref()
+            .map_or_else(String::new, |r| r.call_id(self.seed ^ index as u64))
+    }
+
+    /// A streamed chat's `delta` for one part of the answer.
+    fn delta(&self, part: Part) -> Value {
+        match part {
+            Part::Text(t) => json!({"content": t}),
+            Part::Reasoning(t) => json!({"reasoning_content": t}),
+            Part::Call { index, name } => json!({"tool_calls": [{
+                "index": index, "id": self.of(index), "type": "function",
+                "function": {"name": name, "arguments": ""}}]}),
+            Part::Arguments { index, text } => {
+                json!({"tool_calls": [{"index": index, "function": {"arguments": text}}]})
+            }
+        }
+    }
+}
+
 /// One whole answer: its `choices` entry and how many tokens it has.
 async fn collect(st: &AppState, job: Job, kind: Kind) -> Result<(Value, usize), ApiError> {
     let index = job.index;
@@ -736,10 +846,16 @@ async fn collect(st: &AppState, job: Job, kind: Kind) -> Result<(Value, usize), 
         offset: 0,
     };
     let (mut text, mut scored, mut end) = (String::new(), Scored::new(), (Finish::Length, 0));
+    let mut parser = job.reading.as_deref().cloned().map(AnswerParser::new);
+    let ids = CallIds::new(&job);
+    let mut parts = Vec::new();
     drive(st, job, |piece| {
         match piece {
             Piece::Text(t, s) => {
-                text.push_str(&t);
+                match &mut parser {
+                    Some(p) => p.push(&t, &mut parts),
+                    None => text.push_str(&t),
+                }
                 scored.extend(s);
             }
             Piece::End {
@@ -755,10 +871,38 @@ async fn collect(st: &AppState, job: Job, kind: Kind) -> Result<(Value, usize), 
     })
     .await?;
     let logprobs = writer.write(st, &scored)?;
+    let (mut reasoning, mut calls) = (String::new(), Vec::new());
+    if let Some(p) = &mut parser {
+        p.finish(&mut parts);
+        end.0 = end.0.with_calls(p.calls());
+    }
+    for part in parts {
+        match part {
+            Part::Text(t) => text.push_str(&t),
+            Part::Reasoning(t) => reasoning.push_str(&t),
+            Part::Call { name, .. } => calls.push((name, String::new())),
+            Part::Arguments { index, text } => calls[index].1.push_str(&text),
+        }
+    }
     let mut choice = json!({"index": index, "logprobs": logprobs, "finish_reason": end.0.name()});
     match kind {
         Kind::Completion => choice["text"] = json!(text),
-        Kind::Chat => choice["message"] = json!({"role": "assistant", "content": text}),
+        Kind::Chat => {
+            // OpenAI's: an answer of calls alone has no content.
+            let content = (calls.is_empty() || !text.is_empty()).then_some(text);
+            let mut message = json!({"role": "assistant", "content": content});
+            if !reasoning.is_empty() {
+                message["reasoning_content"] = json!(reasoning);
+            }
+            if !calls.is_empty() {
+                let calls = calls.into_iter().enumerate().map(|(i, (name, arguments))| {
+                    json!({"id": ids.of(i), "type": "function",
+                        "function": {"name": name, "arguments": arguments}})
+                });
+                message["tool_calls"] = calls.collect();
+            }
+            choice["message"] = message;
+        }
     }
     Ok((choice, end.1))
 }
@@ -793,20 +937,27 @@ async fn stream_one(
         top: job.spec.logprobs,
         offset: 0,
     };
-    // `text` None: a chunk with no text of its own (the last).
-    let chunk = |text: Option<&str>, logprobs: Value, finish: Option<Finish>| {
+    let mut parser = job.reading.as_deref().cloned().map(AnswerParser::new);
+    let ids = CallIds::new(&job);
+    // `part` None: a chunk with nothing of its own (the last).
+    let chunk = |part: Option<Part>, logprobs: Value, finish: Option<Finish>| {
         let mut choice = json!({
             "index": index, "logprobs": logprobs, "finish_reason": finish.map(Finish::name),
         });
         match kind {
-            Kind::Completion => choice["text"] = json!(text.unwrap_or("")),
-            Kind::Chat => choice["delta"] = text.map_or(json!({}), |t| json!({"content": t})),
+            Kind::Completion => {
+                choice["text"] = match part {
+                    Some(Part::Text(t)) => json!(t),
+                    _ => json!(""),
+                }
+            }
+            Kind::Chat => choice["delta"] = part.map_or(json!({}), |p| ids.delta(p)),
         }
         head.object(vec![choice], None)
     };
     let send = |o: Value| tx.send(SseEvent::default().data(o.to_string())).is_ok();
     if kind == Kind::Chat {
-        let mut o = chunk(Some(""), Value::Null, None);
+        let mut o = chunk(Some(Part::Text(String::new())), Value::Null, None);
         o["choices"][0]["delta"]["role"] = json!("assistant");
         if !send(o) {
             st.abort(job.id);
@@ -814,31 +965,60 @@ async fn stream_one(
         }
     }
     let (mut tokens, mut failed) = (None, None);
+    let mut parts = Vec::new();
+    let mut scored = Scored::new();
     drive(st, job, |piece| {
-        let (text, scored, finish) = match piece {
-            Piece::Text(t, s) => (Some(t), s, None),
-            Piece::End {
-                finish,
-                completion_tokens,
-                rest,
-            } => {
-                tokens = Some(completion_tokens);
-                (None, rest, Some(finish))
+        let mut finish = None;
+        match (piece, &mut parser) {
+            (Piece::Text(t, s), None) => {
+                parts.push(Part::Text(t));
+                scored.extend(s);
             }
-        };
+            (Piece::Text(t, s), Some(p)) => {
+                p.push(&t, &mut parts);
+                scored.extend(s);
+                if parts.is_empty() {
+                    return true; // held back: its tokens go with the next part
+                }
+            }
+            (
+                Piece::End {
+                    finish: end,
+                    completion_tokens,
+                    rest,
+                },
+                p,
+            ) => {
+                tokens = Some(completion_tokens);
+                scored.extend(rest);
+                finish = Some(match p {
+                    Some(p) => {
+                        p.finish(&mut parts);
+                        end.with_calls(p.calls())
+                    }
+                    None => end,
+                });
+            }
+        }
         // Null, not an empty list, where a chunk brings no token.
         let logprobs = if scored.is_empty() {
             Ok(Value::Null)
         } else {
             writer.write(st, &scored)
         };
-        match logprobs {
-            Ok(l) => send(chunk(text.as_deref(), l, finish)), // false: the client left
+        scored.clear();
+        let mut logprobs = match logprobs {
+            Ok(l) => l,
             Err(e) => {
                 failed = Some(e);
-                false
+                return false;
             }
-        }
+        };
+        // The tokens go with the first chunk; false: the client left.
+        parts
+            .drain(..)
+            .all(|p| send(chunk(Some(p), logprobs.take(), None)))
+            && (finish.is_none() || send(chunk(None, logprobs.take(), finish)))
     })
     .await?;
     failed.map_or(Ok(tokens), Err)

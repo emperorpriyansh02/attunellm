@@ -10,8 +10,8 @@ use std::sync::Arc;
 use attunellm_cli::server::chat::{ChatTemplate, Message};
 use attunellm_cli::server::{self, EngineFacts, EngineThread, LiveEngine, Served};
 use attunellm_core::{
-    BatchLanguageModel, LiveIo, SchedulerConfig, TextTokenizer, TokenizerError, generate,
-    logits_along, serve_live,
+    BatchLanguageModel, Command, Event, LiveIo, SchedulerConfig, TextTokenizer, TokenizerError,
+    generate, logits_along, serve_live,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -91,6 +91,67 @@ impl LiveEngine for Tiny {
     }
 }
 
+/// An engine that answers every request with the same text, then a stop
+/// token (96), and keeps the last prompt.
+struct Scripted {
+    answer: String,
+    prompt: Arc<std::sync::Mutex<String>>,
+}
+
+impl LiveEngine for Scripted {
+    fn facts(&self) -> EngineFacts {
+        EngineFacts {
+            max_context: 10_000,
+            vocab_size: 97,
+            stop: Vec::new(),
+            description: "scripted".into(),
+        }
+    }
+    fn serve(&mut self, io: &mut dyn LiveIo) {
+        let mut commands = Vec::new();
+        loop {
+            io.receive(true, &mut commands);
+            for command in commands.drain(..) {
+                let request = match command {
+                    Command::Submit(r) => r,
+                    Command::Abort(_) => continue,
+                    Command::Stop => return,
+                };
+                *self.prompt.lock().unwrap() = Ascii.decode(&request.prompt).unwrap();
+                let mut tokens = Ascii.encode(&self.answer).unwrap();
+                tokens.push(96);
+                tokens.truncate(request.max_new);
+                let sent = tokens.iter().all(|&token| {
+                    io.emit(&Event::Token {
+                        id: request.id,
+                        token,
+                        logprobs: None,
+                    })
+                });
+                if sent {
+                    io.emit(&Event::Finished {
+                        id: request.id,
+                        tokens,
+                        preemptions: 0,
+                        cached_tokens: 0,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// A server whose model writes `answer`, and where its prompts land.
+fn scripted(template: &str, answer: &str) -> (Running, Arc<std::sync::Mutex<String>>) {
+    let prompt = Arc::new(std::sync::Mutex::new(String::new()));
+    let engine = Scripted {
+        answer: answer.into(),
+        prompt: prompt.clone(),
+    };
+    let engine = EngineThread::start(move || Ok(Box::new(engine) as Box<dyn LiveEngine>)).unwrap();
+    (run(engine, template, vec![96]), prompt)
+}
+
 /// A running server; stops when dropped.
 struct Running {
     port: u16,
@@ -109,11 +170,16 @@ fn start(stop_ids: Vec<u32>, max_batch: usize) -> Running {
     let engine =
         EngineThread::start(move || Ok(Box::new(Tiny(tiny(max_batch))) as Box<dyn LiveEngine>))
             .unwrap();
+    run(engine, SHORT, stop_ids)
+}
+
+fn run(engine: EngineThread, template: &str, stop_ids: Vec<u32>) -> Running {
     let served = Served {
         name: "tiny".into(),
         tokenizer: Arc::new(Ascii),
-        chat: ChatTemplate::new(SHORT, "", "", true).unwrap(),
+        chat: ChatTemplate::new(template, "", "", true).unwrap(),
         stop: stop_ids,
+        separate_reasoning: false,
     };
     let router = server::router(served, &engine);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -305,14 +371,8 @@ fn requests_served_together_each_get_their_own_text() {
 fn chat_renders_the_template_then_completes() {
     let s = start(Vec::new(), 4);
     let messages = vec![
-        Message {
-            role: "system".into(),
-            content: "Be brief.".into(),
-        },
-        Message {
-            role: "user".into(),
-            content: "Hi".into(),
-        },
+        Message::text("system", "Be brief."),
+        Message::text("user", "Hi"),
     ];
     let prompt = ChatTemplate::new(SHORT, "", "", true)
         .unwrap()
@@ -737,4 +797,132 @@ fn a_client_that_leaves_frees_every_answers_place() {
     let (status, body) = post(s.port, "/v1/completions", greedy("stay", 5));
     assert_eq!(status, 200);
     assert_eq!(body["choices"][0]["text"], expected("stay", 5).1);
+}
+
+/// A template in Qwen's manner: tools, calls and thinking.
+const TOOLS: &str = "{% if tools %}<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools>{% endif %}\
+    {% for m in messages %}{{ m.role }}:{{ m.content }}{% for c in m.tool_calls %}\
+    <tool_call>{{ c.function | tojson }}</tool_call>{% endfor %}{{ '\n' }}{% endfor %}assistant:\
+    {% if enable_thinking %}<think>\n{% endif %}{# </think> #}";
+
+fn weather() -> Value {
+    json!([{"type": "function", "function": {"name": "get_weather", "description": "The weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}])
+}
+
+const ANSWER: &str = "I look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+#[test]
+fn a_chat_with_tools_answers_with_a_call() {
+    let (s, prompt) = scripted(TOOLS, ANSWER);
+    let ask = json!({"model": "tiny", "tools": weather(), "messages": [{"role": "user", "content": "Weather?"}]});
+    let (status, body) = post(s.port, "/v1/chat/completions", ask.clone());
+    assert_eq!(status, 200, "{body}");
+    let choice = &body["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(choice["message"]["content"], "I look.");
+    let call = &choice["message"]["tool_calls"][0];
+    assert_eq!(call["type"], "function");
+    assert_eq!(
+        call["function"],
+        json!({"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"})
+    );
+    assert!(call["id"].as_str().unwrap().starts_with("call_"));
+    // The template saw the tool as the client wrote it, keys in order.
+    assert!(prompt.lock().unwrap().starts_with(
+        "<tools>{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": "
+    ));
+
+    // The result goes back, with the call as this server wrote it.
+    let mut next = ask.clone();
+    let history = next["messages"].as_array_mut().unwrap();
+    history.push(choice["message"].clone());
+    history.push(json!({"role": "tool", "tool_call_id": call["id"], "content": "sunny"}));
+    let (status, body) = post(s.port, "/v1/chat/completions", next);
+    assert_eq!(status, 200, "{body}");
+    assert!(prompt.lock().unwrap().ends_with(
+        "assistant:I look.<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>\n\
+         tool:sunny\nassistant:"
+    ));
+
+    // Told not to call, the model gets no tools and its text is left alone.
+    let mut none = ask;
+    none["tool_choice"] = json!("none");
+    let (_, body) = post(s.port, "/v1/chat/completions", none);
+    assert_eq!(body["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    assert!(!prompt.lock().unwrap().contains("<tools>"));
+}
+
+#[test]
+fn a_streamed_call_adds_up_to_the_whole_one() {
+    let (s, _) = scripted(TOOLS, ANSWER);
+    let body = json!({"model": "tiny", "stream": true, "tools": weather(),
+        "messages": [{"role": "user", "content": "Weather?"}]});
+    let (_, raw) = http(s.port, "POST", "/v1/chat/completions", &body.to_string());
+    let chunks: Vec<Value> = events(&raw)
+        .iter()
+        .filter_map(|d| serde_json::from_str(d).ok())
+        .collect();
+    let (mut content, mut name, mut arguments, mut ids) =
+        (String::new(), String::new(), String::new(), 0);
+    for c in &chunks {
+        let delta = &c["choices"][0]["delta"];
+        content += delta["content"].as_str().unwrap_or("");
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            assert_eq!(call["index"], 0);
+            ids += usize::from(call["id"].is_string());
+            name += call["function"]["name"].as_str().unwrap_or("");
+            arguments += call["function"]["arguments"].as_str().unwrap_or("");
+        }
+    }
+    assert_eq!(
+        (content.as_str(), name.as_str(), ids),
+        ("I look.", "get_weather", 1)
+    );
+    assert_eq!(arguments, "{\"city\": \"Paris\"}");
+    let last = &chunks.last().unwrap()["choices"][0];
+    assert_eq!(
+        (&last["finish_reason"], &last["delta"]),
+        (&json!("tool_calls"), &json!({}))
+    );
+}
+
+#[test]
+fn a_call_cut_by_max_tokens_ends_with_length() {
+    let (s, _) = scripted(TOOLS, ANSWER);
+    let body = json!({"model": "tiny", "max_tokens": 70, "tools": weather(),
+        "messages": [{"role": "user", "content": "Weather?"}]});
+    let (_, body) = post(s.port, "/v1/chat/completions", body);
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
+}
+
+#[test]
+fn a_model_without_tools_in_its_template_gets_them_in_the_prompt() {
+    let (s, prompt) = scripted(SHORT, ANSWER);
+    let body = json!({"model": "tiny", "tools": weather(), "messages": [{"role": "user", "content": "Weather?"}]});
+    let (status, body) = post(s.port, "/v1/chat/completions", body);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
+    let prompt = prompt.lock().unwrap();
+    assert!(prompt.contains("<tools>") && prompt.ends_with("Weather?\na:"));
+}
+
+#[test]
+fn thinking_comes_apart_when_asked() {
+    let (s, prompt) = scripted(TOOLS, "Let me see.\n</think>\n\nIt is noon.");
+    let mut body = json!({"model": "tiny", "chat_template_kwargs": {"enable_thinking": true},
+        "messages": [{"role": "user", "content": "Time?"}]});
+    let (_, whole) = post(s.port, "/v1/chat/completions", body.clone());
+    let content = &whole["choices"][0]["message"]["content"];
+    assert_eq!(content, "Let me see.\n</think>\n\nIt is noon.");
+    assert!(prompt.lock().unwrap().ends_with("<think>\n"));
+    body["separate_reasoning"] = json!(true);
+    let (_, apart) = post(s.port, "/v1/chat/completions", body);
+    let message = &apart["choices"][0]["message"];
+    assert_eq!(message["content"], "It is noon.");
+    assert_eq!(message["reasoning_content"], "Let me see.");
 }
