@@ -19,6 +19,12 @@
 //! | `gemma3n_text` | Gemma 3n E2B and E4B (their language model) | Gemma 4's plain norms, value norm, unscaled q·k, KV sharing and per-layer inputs (from a table that may have fewer rows than the vocabulary: other ids read row 0), plus AltUp (four streams of the hidden state, predicted and corrected around each layer, the per-layer inputs added to streams 1-3), LAuReL (a low-rank residual beside attention), activation sparsity in the first layers' feed-forwards, and feed-forward widths per layer; heads of one size, plain rotary |
 //! | `gemma4_text` | Gemma 4 E2B and E4B (their language model) | Gemma 3's layout with plain RMSNorm weights (`x̂ · w`); the full-attention layers have heads of their own size (512) and proportional rotary (a quarter of the pairs turn, at frequencies over the whole head); an RMSNorm without weights on each value head; `q · k` unscaled; the last layers reuse the keys and values of the last earlier layer of their type, with feed-forwards twice as wide (E2B); per-layer inputs (a token table and a projection of the embeddings, added to each layer's output through a gate); each layer's output multiplied by a scalar; final soft-capping |
 //!
+//! The mixture-of-experts models of these families (`qwen2_moe`,
+//! `qwen3_moe`, `qwen3_5_moe`, `mixtral`: Mistral's decoder) are the same
+//! decoders with experts for a feed-forward (`MoeConfig`): a router's softmax
+//! picks a few a token, whose outputs are summed by weight, with a gated
+//! expert for every token besides in Qwen2's and Qwen3.5's.
+//!
 //! Sliding windows, soft-capped scores and a query scale of a model's own
 //! are `ScoreRules` of the attention kernels (only some kernels have them;
 //! the plan picks among those).
@@ -33,7 +39,7 @@
 //! implemented (RoPE scalings other than YaRN, Qwen2's `use_sliding_window`,
 //! biases elsewhere, another activation) is refused.
 
-use attunellm_core::DeltaNet;
+use attunellm_core::{DeltaNet, MoeRoute};
 use serde::Deserialize;
 
 use crate::error::ModelError;
@@ -160,6 +166,17 @@ pub enum LayerKind {
     Linear,
 }
 
+/// A model's mixture-of-experts layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeConfig {
+    pub route: MoeRoute,
+    /// An expert's feed-forward width.
+    pub intermediate: usize,
+    /// The width of an expert every token goes to besides, gated by a
+    /// sigmoid (Qwen2 MoE, Qwen3.5 MoE).
+    pub shared: Option<usize>,
+}
+
 /// The numbers that fix a model's shape (Llama and the variants in the
 /// table above).
 #[derive(Clone, Debug, PartialEq)]
@@ -253,6 +270,11 @@ pub struct LlamaConfig {
     /// Rows of the per-layer token table when fewer than the vocabulary
     /// (Gemma 3n: ids past it read row 0).
     pub ple_vocab: Option<usize>,
+    /// Mixture-of-experts layers, when there are any...
+    pub moe: Option<MoeConfig>,
+    /// ...and which layers are, `n_layers` of them. In one, the feed-forward
+    /// width is that of the shared expert (0: none).
+    pub moe_layers: Vec<bool>,
 }
 
 /// `intermediate_size`: one width, or one per layer (Gemma 3n).
@@ -269,7 +291,8 @@ struct RawConfig {
     model_type: String,
     vocab_size: usize,
     hidden_size: usize,
-    intermediate_size: Widths,
+    /// Absent when every layer is a mixture of experts (Qwen3.5 MoE).
+    intermediate_size: Option<Widths>,
     num_hidden_layers: usize,
     num_attention_heads: usize,
     num_key_value_heads: Option<usize>,
@@ -324,6 +347,15 @@ struct RawConfig {
     altup_correct_scale: Option<bool>,
     laurel_rank: Option<usize>,
     activation_sparsity_pattern: Option<Vec<f32>>,
+    num_experts: Option<usize>,
+    /// transformers 5's name for it.
+    num_local_experts: Option<usize>,
+    num_experts_per_tok: Option<usize>,
+    moe_intermediate_size: Option<usize>,
+    shared_expert_intermediate_size: Option<usize>,
+    norm_topk_prob: Option<bool>,
+    decoder_sparse_step: Option<usize>,
+    mlp_only_layers: Option<Vec<usize>>,
 }
 
 #[derive(Deserialize)]
@@ -397,13 +429,15 @@ impl LlamaConfig {
         }
         let architecture = match raw.model_type.as_str() {
             "llama" => Architecture::Llama,
-            "qwen2" => Architecture::Qwen2,
-            "qwen3" => Architecture::Qwen3,
-            "qwen3_5" | "qwen3_5_text" => Architecture::Qwen35,
+            // A mixture of experts is its family's decoder with another
+            // feed-forward.
+            "qwen2" | "qwen2_moe" => Architecture::Qwen2,
+            "qwen3" | "qwen3_moe" => Architecture::Qwen3,
+            "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => Architecture::Qwen35,
             "gemma" => Architecture::Gemma,
             "gemma2" => Architecture::Gemma2,
             "gemma3_text" => Architecture::Gemma3,
-            "mistral" | "ministral" => Architecture::Mistral,
+            "mistral" | "ministral" | "mixtral" => Architecture::Mistral,
             "ministral3" => Architecture::Ministral3,
             "gemma4_text" => Architecture::Gemma4,
             "gemma3n_text" => Architecture::Gemma3n,
@@ -426,16 +460,32 @@ impl LlamaConfig {
         // unscaled q·k, KV sharing, per-layer inputs.
         let gemma_late = gemma3n || gemma4;
         let n = raw.num_hidden_layers;
-        let layer_intermediate = match &raw.intermediate_size {
-            Widths::One(w) => vec![*w; n],
-            Widths::PerLayer(w) if w.len() == n => w.clone(),
-            Widths::PerLayer(w) => {
+        let (moe, moe_layers) = mixture(&raw)?;
+        let mut layer_intermediate = match &raw.intermediate_size {
+            None if n > 0 && moe_layers.iter().all(|&m| m) => vec![0; n],
+            None => {
+                return Err(ModelError::Config(
+                    "`intermediate_size` is missing".to_string(),
+                ));
+            }
+            Some(Widths::One(w)) => vec![*w; n],
+            Some(Widths::PerLayer(w)) if w.len() == n => w.clone(),
+            Some(Widths::PerLayer(w)) => {
                 return Err(ModelError::Config(format!(
                     "{} feed-forward widths for {n} layers",
                     w.len()
                 )));
             }
         };
+        if let Some(m) = moe {
+            for (width, _) in layer_intermediate
+                .iter_mut()
+                .zip(&moe_layers)
+                .filter(|(_, moe)| **moe)
+            {
+                *width = m.shared.unwrap_or(0);
+            }
+        }
         let intermediate_size = layer_intermediate.iter().copied().max().unwrap_or(0);
         let activation_sparsity = match (&raw.activation_sparsity_pattern, gemma3n) {
             (Some(p), true) if p.len() == n => p.clone(),
@@ -531,7 +581,8 @@ impl LlamaConfig {
         // transformers' Mistral and Ministral 3 put `sliding_window`, when
         // set, on every layer whatever `layer_types` says (Ministral 8B
         // 2410's config has both); its Ministral class follows the types.
-        let window_everywhere = (raw.model_type == "mistral" || raw.model_type == "ministral3")
+        let window_everywhere = ["mistral", "ministral3", "mixtral"]
+            .contains(&raw.model_type.as_str())
             && raw.sliding_window.is_some();
         let per_type_windows = gemma || raw.model_type == "ministral";
         let mut sliding_layers = vec![window_everywhere; raw.num_hidden_layers];
@@ -838,6 +889,8 @@ impl LlamaConfig {
             laurel_rank: raw.laurel_rank.filter(|&r| gemma3n && r > 0),
             activation_sparsity,
             ple_vocab,
+            moe,
+            moe_layers,
             architecture,
             quant,
             attention_bias,
@@ -986,6 +1039,12 @@ impl LlamaConfig {
             .unwrap_or(self.intermediate_size)
     }
 
+    /// Layer `l`'s mixture of experts, if it is one.
+    pub fn moe_of(&self, l: usize) -> Option<MoeConfig> {
+        self.moe
+            .filter(|_| self.moe_layers.get(l).copied().unwrap_or(false))
+    }
+
     /// Layer `l`'s linear RoPE scaling: the divisor of its frequencies (0:
     /// none).
     pub fn rope_factor_of(&self, l: usize) -> f32 {
@@ -1025,6 +1084,59 @@ struct Gemma4Layers {
     global_rope_pairs: Option<usize>,
     kv_shared_from: Vec<Option<usize>>,
     layer_intermediate: Vec<usize>,
+}
+
+/// The mixture-of-experts layers a config asks for, as its family's
+/// transformers model reads it: their shape and which layers they are.
+fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError> {
+    let n = raw.num_hidden_layers;
+    let kind = raw.model_type.as_str();
+    // Whether the kept probabilities are normalized when the config does not
+    // say, and whether a shared expert joins.
+    let (normalize, shared) = match kind {
+        "mixtral" => (true, false),
+        "qwen3_moe" => (raw.norm_topk_prob.unwrap_or(false), false),
+        "qwen2_moe" => (raw.norm_topk_prob.unwrap_or(false), true),
+        "qwen3_5_moe" | "qwen3_5_moe_text" => (true, true),
+        _ => return Ok((None, vec![false; n])),
+    };
+    let need = |v: Option<usize>, name: &str| {
+        v.filter(|&v| v > 0)
+            .ok_or_else(|| ModelError::Config(format!("`{name}` is missing")))
+    };
+    // Mixtral's experts have the config's one width.
+    let one = match &raw.intermediate_size {
+        Some(Widths::One(w)) if kind == "mixtral" => Some(*w),
+        _ => None,
+    };
+    let route = MoeRoute {
+        experts: need(raw.num_experts.or(raw.num_local_experts), "num_experts")?,
+        top_k: need(raw.num_experts_per_tok, "num_experts_per_tok")?,
+        normalize,
+    };
+    route
+        .check()
+        .map_err(|e| ModelError::Unsupported(e.to_string()))?;
+    let moe = MoeConfig {
+        route,
+        intermediate: need(raw.moe_intermediate_size.or(one), "moe_intermediate_size")?,
+        shared: if shared {
+            Some(need(
+                raw.shared_expert_intermediate_size,
+                "shared_expert_intermediate_size",
+            )?)
+        } else {
+            None
+        },
+    };
+    // Some Qwen layers may stay dense.
+    let step = raw.decoder_sparse_step.unwrap_or(1).max(1);
+    let dense = raw.mlp_only_layers.as_deref().unwrap_or_default();
+    let by_step = kind == "qwen2_moe" || kind == "qwen3_moe";
+    let layers = (0..n)
+        .map(|i| !by_step || (!dense.contains(&i) && (i + 1).is_multiple_of(step)))
+        .collect();
+    Ok((Some(moe), layers))
 }
 
 /// As transformers' Gemma4TextConfig works them out: the full-attention

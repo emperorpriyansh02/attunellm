@@ -249,6 +249,45 @@ pub fn load_matrix(
     Ok(Matrix::Quantized(m))
 }
 
+/// The tensor `name` (`[count, rows, cols]`: the experts of a mixture stored
+/// as one) as its `count` matrices, in blocks if it is stored so.
+pub fn load_stack(
+    source: &dyn WeightSource,
+    registry: &DequantRegistry,
+    name: &str,
+    [count, rows, cols]: [usize; 3],
+) -> Result<Vec<Matrix>, ModelError> {
+    let info = source.tensor_info(name)?;
+    // The same rows, whether an expert's gate and up are one matrix or two.
+    let same = info.shape.len() == 3
+        && info.shape[2] == cols
+        && info.shape[0] * info.shape[1] == count * rows
+        && count.is_multiple_of(info.shape[0]);
+    let bytes = source.tensor_bytes(name)?;
+    let one = bytes.len() / count.max(1);
+    if !same || one * count != bytes.len() {
+        return Err(shape_error(name, vec![count, rows, cols], &info.shape));
+    }
+    let blocks = info.format.info().block_values > 1;
+    bytes
+        .chunks_exact(one)
+        .map(|b| {
+            if blocks {
+                let m = QuantMatrix::block_format(info.format, rows, cols, b.to_vec());
+                m.validate()
+                    .map_err(|e| ModelError::Config(format!("`{name}`: {e}")))?;
+                return Ok(Matrix::Quantized(m));
+            }
+            let mut values = vec![0.0; rows * cols];
+            registry
+                .get(info.format)
+                .and_then(|d| d.dequantize(b, &mut values))
+                .map_err(|e| ModelError::Config(format!("`{name}`: {e}")))?;
+            Ok(Matrix::Dense(values))
+        })
+        .collect()
+}
+
 fn raw<'a>(source: &'a dyn WeightSource, name: &str) -> Option<RawTensor<'a>> {
     source.raw_tensor(name).ok()
 }

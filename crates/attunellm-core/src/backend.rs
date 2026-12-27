@@ -13,6 +13,7 @@
 //! checks live here, once, and every backend uses them.
 
 use crate::half::Dtype;
+use crate::moe::{ExpertPicks, MoeRoute};
 use crate::quant::{QuantCode, QuantMatrix};
 
 /// What can go wrong on a device.
@@ -1098,6 +1099,59 @@ pub trait Backend {
         })
     }
 
+    /// The matrices of a mixture's experts (each a `matmul`'s `w`, all of one
+    /// shape and storage) as one buffer for `matmul_experts`.
+    fn upload_experts(&self, _experts: Vec<Self::Buffer>) -> Result<Self::Buffer, BackendError> {
+        Err(no_experts("upload_experts"))
+    }
+
+    /// Chooses each of the first `rows` tokens' experts from its `route.experts`
+    /// scores, as `route` says, and groups the pairs. A chosen expert's weight
+    /// is multiplied by its `scale` (Gemma 4's), after normalizing.
+    fn route_experts(
+        &self,
+        _scores: &Self::Buffer,
+        _rows: usize,
+        _route: MoeRoute,
+        _scale: Option<&Self::Buffer>,
+        _picks: &mut ExpertPicks<Self::Buffer, Self::Indices>,
+    ) -> Result<(), BackendError> {
+        Err(no_experts("route_experts"))
+    }
+
+    /// `out[p] = w_e · x[p]` for every pair p of `picks`, `w_e` being the
+    /// matrix of its expert among the `experts` in `w`, and `x` a row of
+    /// `cols` values a pair.
+    fn matmul_experts(
+        &self,
+        _w: &Self::Buffer,
+        _experts: usize,
+        _x: &Self::Buffer,
+        _picks: &ExpertPicks<Self::Buffer, Self::Indices>,
+        _cols: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(no_experts("matmul_experts"))
+    }
+
+    /// Each token's experts' outputs (`y`, a row of `width` values a pair)
+    /// summed by their weights: `out[r] = Σ_c weight(r, c) · y[pair(r, c)]`,
+    /// plus `sigmoid(gate[r]) · x[r]` for `shared = (x, gate)`, the output of
+    /// an expert every token goes to.
+    #[allow(clippy::too_many_arguments)]
+    fn combine_experts(
+        &self,
+        _y: &Self::Buffer,
+        _width: usize,
+        _rows: usize,
+        _top_k: usize,
+        _picks: &ExpertPicks<Self::Buffer, Self::Indices>,
+        _shared: Option<(&Self::Buffer, &Self::Buffer)>,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(no_experts("combine_experts"))
+    }
+
     /// Scales each of the first `rows` rows of `x` (`width` values) to the
     /// root mean square of the same row of `target`:
     /// `x · rms(target) / sqrt(max(mean(x²), floor))` (Gemma 3n's streams).
@@ -1468,6 +1522,13 @@ fn unsupported(dtype: Dtype) -> BackendError {
 
 fn shape(op: &'static str, detail: String) -> BackendError {
     BackendError::Shape { op, detail }
+}
+
+fn no_experts(op: &'static str) -> BackendError {
+    shape(
+        op,
+        "this backend runs no mixture-of-experts layers".to_string(),
+    )
 }
 
 /// `a * b`, or a `Shape` error naming `op` if it overflows.

@@ -12,10 +12,13 @@ use attunellm_core::backend::{
     check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
     check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
 };
+use attunellm_core::moe::{
+    check_combine, check_matmul_experts, check_route, check_upload_experts, group_experts,
+};
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
-    Dtype, HostIndices, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix,
-    RelPosAttention, RowMix, check_mix_rows, round_to_f16, round_to_i8,
+    Dtype, ExpertPicks, HostIndices, MoeRoute, PagedAttention, QkvLayout, QkvPrep, QuantCode,
+    QuantMatrix, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows, round_to_f16, round_to_i8,
 };
 
 use crate::activation::gelu;
@@ -23,6 +26,7 @@ use crate::batch;
 use crate::conformer;
 use crate::conv;
 use crate::deltanet;
+use crate::moe;
 use crate::norm::{layer_norm, rms_norm};
 use crate::rope::{frequencies, query_scale, rope_table};
 use crate::{add_in_place, silu_mul};
@@ -174,6 +178,90 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         check_matmul(w.len(), x.len(), out.len(), rows, cols)?;
         batch::matmul(w, x, rows, cols, out);
+        Ok(())
+    }
+
+    fn upload_experts(&self, experts: Vec<Vec<f32>>) -> Result<Vec<f32>, BackendError> {
+        check_upload_experts(&experts)?;
+        Ok(experts.concat())
+    }
+
+    fn route_experts(
+        &self,
+        scores: &Vec<f32>,
+        rows: usize,
+        route: MoeRoute,
+        scale: Option<&Vec<f32>>,
+        picks: &mut ExpertPicks<Vec<f32>, HostIndices>,
+    ) -> Result<(), BackendError> {
+        let (scale_len, weights) = (scale.map(Vec::len), picks.weights.len());
+        check_route(scores.len(), rows, route, scale_len, weights, picks)?;
+        let pairs = route.pairs(rows);
+        let mut chosen = vec![0; pairs];
+        moe::choose_experts(
+            &scores[..rows * route.experts],
+            route,
+            scale.map(Vec::as_slice),
+            &mut chosen,
+            &mut picks.weights[..pairs],
+        );
+        let limit = route.experts.max(pairs + 1) as u32;
+        group_experts(
+            &chosen,
+            route,
+            picks.pair_of.write(pairs, pairs as u32),
+            picks.row_of.write(pairs, rows as u32),
+            picks
+                .tiles
+                .write(TILE_FIELDS * route.max_tiles(rows), limit),
+        );
+        Ok(())
+    }
+
+    fn matmul_experts(
+        &self,
+        w: &Vec<f32>,
+        experts: usize,
+        x: &Vec<f32>,
+        picks: &ExpertPicks<Vec<f32>, HostIndices>,
+        cols: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let pairs = picks.row_of.count();
+        check_matmul_experts(w.len(), experts, x.len(), pairs, cols, out.len())?;
+        moe::matmul_experts(w, experts, x, picks.tiles.values(), cols, out);
+        Ok(())
+    }
+
+    fn combine_experts(
+        &self,
+        y: &Vec<f32>,
+        width: usize,
+        rows: usize,
+        top_k: usize,
+        picks: &ExpertPicks<Vec<f32>, HostIndices>,
+        shared: Option<(&Vec<f32>, &Vec<f32>)>,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_combine(
+            y.len(),
+            width,
+            rows,
+            top_k,
+            picks.weights.len(),
+            picks.pair_of.count(),
+            shared.map(|(x, gate)| (x.len(), gate.len())),
+            out.len(),
+        )?;
+        moe::combine_experts(
+            y,
+            width,
+            top_k,
+            &picks.weights,
+            picks.pair_of.values(),
+            shared.map(|(x, gate)| (x.as_slice(), gate.as_slice())),
+            &mut out[..rows * width],
+        );
         Ok(())
     }
 

@@ -19,10 +19,12 @@ use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 6] = [
+const ARCHITECTURES: [(&str, &str, bool); 8] = [
     ("llama", "llama", true),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
+    ("qwen2moe", "qwen2_moe", false),
+    ("qwen3moe", "qwen3_moe", false),
     ("gemma", "gemma", false),
     ("gemma2", "gemma2", false),
     ("gemma3", "gemma3_text", false),
@@ -66,6 +68,15 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
         "ffn_gate" => "mlp.gate_proj",
         "ffn_up" => "mlp.up_proj",
         "ffn_down" => "mlp.down_proj",
+        "ffn_gate_inp" => "mlp.gate",
+        "ffn_gate_exps" => "mlp.experts.gate_proj",
+        "ffn_up_exps" => "mlp.experts.up_proj",
+        "ffn_gate_up_exps" => "mlp.experts.gate_up_proj",
+        "ffn_down_exps" => "mlp.experts.down_proj",
+        "ffn_gate_inp_shexp" => "mlp.shared_expert_gate",
+        "ffn_gate_shexp" => "mlp.shared_expert.gate_proj",
+        "ffn_up_shexp" => "mlp.shared_expert.up_proj",
+        "ffn_down_shexp" => "mlp.shared_expert.down_proj",
         "ffn_norm" if gemma => "pre_feedforward_layernorm",
         "ffn_norm" => "post_attention_layernorm",
         "post_attention_norm" if gemma => "post_attention_layernorm",
@@ -297,6 +308,31 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
             "rope_type": kind,
             "factor": meta[&key("rope.scaling.factor")].as_f64().unwrap_or(1.0),
         });
+    }
+    // Experts: Mixtral is a `llama` with them.
+    if let Some(experts) = meta[&key("expert_count")].as_u64().filter(|&e| e > 0) {
+        let of = |k: &str| meta[&key(k)].as_u64();
+        let ff = config["intermediate_size"].clone();
+        if arch == "llama" {
+            config["model_type"] = "mixtral".into();
+        }
+        config["num_experts"] = experts.into();
+        config["num_experts_per_tok"] = number(meta, &key("expert_used_count"))?.into();
+        config["moe_intermediate_size"] =
+            of("expert_feed_forward_length").map_or(ff.clone(), Value::from);
+        config["shared_expert_intermediate_size"] =
+            of("expert_shared_feed_forward_length").map_or(ff, Value::from);
+        // llama.cpp normalizes Qwen 3's kept probabilities and not Qwen 2's.
+        config["norm_topk_prob"] = (arch != "qwen2moe").into();
+        // The layers without a router are dense.
+        let layers = config["num_hidden_layers"].as_u64().unwrap_or(0);
+        config["mlp_only_layers"] = (0..layers)
+            .filter(|l| {
+                let router = format!("model.layers.{l}.mlp.gate.weight");
+                weights.tensor_info(&router).is_err()
+            })
+            .collect::<Vec<_>>()
+            .into();
     }
     if arch.starts_with("gemma") {
         config["hidden_activation"] = "gelu_pytorch_tanh".into();

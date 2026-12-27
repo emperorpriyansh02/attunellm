@@ -13,9 +13,9 @@ use std::sync::Arc;
 use attunellm_core::{WeightSource, f16_to_f32, f32_to_f16, load_f32};
 use attunellm_quant::{DequantRegistry, NumberFormat};
 
-use crate::config::{Architecture, LayerKind, LlamaConfig};
+use crate::config::{Architecture, LayerKind, LlamaConfig, MoeConfig};
 use crate::error::ModelError;
-use crate::matrix::{CheckpointQuant, Matrix, load_matrix};
+use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack};
 
 /// A layer as `LlamaWeightSet` hands it over: matrices dense or quantized.
 pub type LoadedLayer = LayerWeights<Vec<f32>, Matrix>;
@@ -69,7 +69,44 @@ pub enum Mixer<T = Vec<f32>, M = T> {
     Linear(LinearWeights<T, M>),
 }
 
-/// One layer: its token mixer, then the SwiGLU feed-forward.
+/// A gated feed-forward (SwiGLU, or GeGLU): `down · (act(gate · x) · up · x)`.
+#[derive(Clone)]
+pub struct Mlp<M> {
+    pub gate: M,
+    pub up: M,
+    pub down: M,
+}
+
+impl<M> Mlp<M> {
+    fn map<N, E>(self, mut f: impl FnMut(M) -> Result<N, E>) -> Result<Mlp<N>, E> {
+        Ok(Mlp {
+            gate: f(self.gate)?,
+            up: f(self.up)?,
+            down: f(self.down)?,
+        })
+    }
+
+    fn as_ref(&self) -> Mlp<&M> {
+        Mlp {
+            gate: &self.gate,
+            up: &self.up,
+            down: &self.down,
+        }
+    }
+}
+
+/// A layer's mixture of experts.
+#[derive(Clone)]
+pub struct MoeWeights<T = Vec<f32>, M = T> {
+    /// A score an expert: `experts × hidden`.
+    pub router: T,
+    pub experts: Vec<Mlp<M>>,
+    /// The gate of the expert every token goes to (the layer's `mlp`):
+    /// `1 × hidden`.
+    pub shared_gate: Option<T>,
+}
+
+/// One layer: its token mixer, then its feed-forward.
 #[derive(Clone)]
 pub struct LayerWeights<T = Vec<f32>, M = T> {
     pub attn_norm: T,
@@ -77,9 +114,10 @@ pub struct LayerWeights<T = Vec<f32>, M = T> {
     /// The norm on the mixer's output before it joins the residual (Gemma).
     pub post_attn_norm: Option<T>,
     pub mlp_norm: T,
-    pub w_gate: M,
-    pub w_up: M,
-    pub w_down: M,
+    /// The feed-forward every token goes through (in a mixture of experts,
+    /// the shared expert, if it has one).
+    pub mlp: Option<Mlp<M>>,
+    pub moe: Option<MoeWeights<T, M>>,
     /// The norm on the feed-forward's output before it joins the residual
     /// (Gemma).
     pub post_mlp_norm: Option<T>,
@@ -166,9 +204,19 @@ impl<T, M> LayerWeights<T, M> {
             mixer,
             post_attn_norm: self.post_attn_norm,
             mlp_norm: self.mlp_norm,
-            w_gate: f(self.w_gate)?,
-            w_up: f(self.w_up)?,
-            w_down: f(self.w_down)?,
+            mlp: self.mlp.map(|m| m.map(&mut f)).transpose()?,
+            moe: match self.moe {
+                Some(m) => Some(MoeWeights {
+                    router: m.router,
+                    experts: m
+                        .experts
+                        .into_iter()
+                        .map(|e| e.map(&mut f))
+                        .collect::<Result<_, _>>()?,
+                    shared_gate: m.shared_gate,
+                }),
+                None => None,
+            },
             post_mlp_norm: self.post_mlp_norm,
             ple: match self.ple {
                 Some(p) => Some(LayerPle {
@@ -531,9 +579,23 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
         mixer,
         post_attn_norm,
         mlp_norm,
-        w_gate: r.matrix(&format!("{p}.mlp.gate_proj"), [ff, d])?,
-        w_up: r.matrix(&format!("{p}.mlp.up_proj"), [ff, d])?,
-        w_down: r.matrix(&format!("{p}.mlp.down_proj"), [d, ff])?,
+        mlp: match c.moe_of(i) {
+            None => Some(load_mlp(r, &format!("{p}.mlp"), QWEN_MLP, ff, d)?),
+            Some(m) => match m.shared {
+                Some(ff) => Some(load_mlp(
+                    r,
+                    &format!("{p}.mlp.shared_expert"),
+                    QWEN_MLP,
+                    ff,
+                    d,
+                )?),
+                None => None,
+            },
+        },
+        moe: match c.moe_of(i) {
+            Some(m) => Some(load_moe(r, &p, m, d)?),
+            None => None,
+        },
         post_mlp_norm,
         ple: match c.per_layer_input {
             Some(dim) => Some(LayerPle {
@@ -568,6 +630,94 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
             }),
             None => None,
         },
+    })
+}
+
+/// A feed-forward's matrices' names: gate, up and down.
+const QWEN_MLP: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
+/// Mixtral's names for them.
+const MIXTRAL_MLP: [&str; 3] = ["w1", "w3", "w2"];
+
+fn load_mlp(
+    r: &Reader<'_>,
+    at: &str,
+    [gate, up, down]: [&str; 3],
+    ff: usize,
+    d: usize,
+) -> Result<Mlp<Matrix>, ModelError> {
+    Ok(Mlp {
+        gate: r.matrix(&format!("{at}.{gate}"), [ff, d])?,
+        up: r.matrix(&format!("{at}.{up}"), [ff, d])?,
+        down: r.matrix(&format!("{at}.{down}"), [d, ff])?,
+    })
+}
+
+/// A layer's experts, however the checkpoint stores them: a matrix each, or
+/// all of a kind in one tensor (`[experts, out, in]`), gate and up fused
+/// (transformers 5) or apart (GGUF).
+fn load_moe(
+    r: &Reader<'_>,
+    layer: &str,
+    m: MoeConfig,
+    d: usize,
+) -> Result<MoeWeights<Vec<f32>, Matrix>, ModelError> {
+    let (n, ff) = (m.route.experts, m.intermediate);
+    let has = |name: &str| r.source.tensor_info(&format!("{}{name}", r.prefix)).is_ok();
+    let (at, names) = if has(&format!("{layer}.block_sparse_moe.gate.weight")) {
+        (format!("{layer}.block_sparse_moe"), MIXTRAL_MLP)
+    } else {
+        (format!("{layer}.mlp"), QWEN_MLP)
+    };
+    let stack = |name: &str, shape: [usize; 3]| {
+        load_stack(
+            r.source,
+            r.registry,
+            &format!("{}{at}.experts.{name}", r.prefix),
+            shape,
+        )
+    };
+    let zip = |gate: Vec<Matrix>, up: Vec<Matrix>, down: Vec<Matrix>| {
+        gate.into_iter()
+            .zip(up)
+            .zip(down)
+            .map(|((gate, up), down)| Mlp { gate, up, down })
+            .collect()
+    };
+    // transformers names a stack without `.weight`, GGUF's adapter with it.
+    let named = |kind: &str| {
+        [kind.to_string(), format!("{kind}.weight")]
+            .into_iter()
+            .find(|n| has(&format!("{at}.experts.{n}")))
+    };
+    let down = || match named("down_proj") {
+        Some(name) => stack(&name, [n, d, ff]),
+        None => Err(ModelError::Config(format!(
+            "`{at}` has no down projections"
+        ))),
+    };
+    let experts = if let Some(fused) = named("gate_up_proj") {
+        let (mut gate, mut up) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for (i, half) in stack(&fused, [2 * n, ff, d])?.into_iter().enumerate() {
+            if i % 2 == 0 { &mut gate } else { &mut up }.push(half);
+        }
+        zip(gate, up, down()?)
+    } else if has(&format!("{at}.experts.gate_proj.weight")) {
+        zip(
+            stack("gate_proj.weight", [n, ff, d])?,
+            stack("up_proj.weight", [n, ff, d])?,
+            down()?,
+        )
+    } else {
+        (0..n)
+            .map(|e| load_mlp(r, &format!("{at}.experts.{e}"), names, ff, d))
+            .collect::<Result<_, _>>()?
+    };
+    Ok(MoeWeights {
+        router: r.get(&format!("{at}.gate.weight"), &[n, d])?,
+        experts,
+        shared_gate: optional(m.shared.is_some(), || {
+            r.get(&format!("{at}.shared_expert_gate.weight"), &[1, d])
+        })?,
     })
 }
 
@@ -987,14 +1137,32 @@ impl<T> LlamaWeights<T> {
                 }),
                 None => None,
             };
+            let mut mlp_of = |m: &Mlp<T>| m.as_ref().map(|t| f(t, Matrix));
+            let mlp = l.mlp.as_ref().map(&mut mlp_of).transpose()?;
+            let experts = l.moe.as_ref().map(|m| {
+                m.experts
+                    .iter()
+                    .map(&mut mlp_of)
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            let moe = match (&l.moe, experts) {
+                (Some(m), Some(experts)) => Some(MoeWeights {
+                    router: f(&m.router, Small)?,
+                    experts: experts?,
+                    shared_gate: match &m.shared_gate {
+                        Some(t) => Some(f(t, Small)?),
+                        None => None,
+                    },
+                }),
+                _ => None,
+            };
             layers.push(LayerWeights {
                 attn_norm: f(&l.attn_norm, Norm)?,
                 mixer,
                 post_attn_norm,
                 mlp_norm: f(&l.mlp_norm, Norm)?,
-                w_gate: f(&l.w_gate, Matrix)?,
-                w_up: f(&l.w_up, Matrix)?,
-                w_down: f(&l.w_down, Matrix)?,
+                mlp,
+                moe,
                 post_mlp_norm,
                 ple,
                 scalar,
@@ -1058,9 +1226,12 @@ mod tests {
             }),
             post_attn_norm: None,
             mlp_norm: t.clone(),
-            w_gate: t.clone(),
-            w_up: t.clone(),
-            w_down: t,
+            mlp: Some(Mlp {
+                gate: t.clone(),
+                up: t.clone(),
+                down: t,
+            }),
+            moe: None,
             post_mlp_norm: None,
             ple: None,
             scalar: None,
@@ -1086,9 +1257,12 @@ mod tests {
             }),
             post_attn_norm: None,
             mlp_norm: t.clone(),
-            w_gate: t.clone(),
-            w_up: t.clone(),
-            w_down: t,
+            mlp: Some(Mlp {
+                gate: t.clone(),
+                up: t.clone(),
+                down: t,
+            }),
+            moe: None,
             post_mlp_norm: None,
             ple: None,
             scalar: None,
@@ -1113,7 +1287,10 @@ mod tests {
         let Mixer::Attention(a) = &sums.layers[0].mixer else {
             panic!("an attention layer")
         };
-        assert_eq!((a.wq, sums.layers[1].w_down), (4.0, 5.0));
+        assert_eq!(
+            (a.wq, sums.layers[1].mlp.as_ref().unwrap().down),
+            (4.0, 5.0)
+        );
         assert_eq!(*sums.output(), 6.0); // tied: the embedding
         assert_eq!(w.map(|_| Err::<f32, &str>("full")).err(), Some("full"));
     }
@@ -1162,7 +1339,10 @@ mod tests {
             (l.w_qkv, l.conv, l.a_log),
             (TensorKind::Matrix, TensorKind::Small, TensorKind::Small)
         );
-        assert_eq!(kinds.layers[0].w_down, TensorKind::Matrix);
+        assert_eq!(
+            kinds.layers[0].mlp.as_ref().unwrap().down,
+            TensorKind::Matrix
+        );
         assert_eq!(kinds.lm_head, Some(TensorKind::Matrix));
     }
 

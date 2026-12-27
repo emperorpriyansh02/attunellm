@@ -29,17 +29,17 @@ use std::sync::Arc;
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
-    EmbedSpec, EmbeddingModel, GenerateError, LanguageModel, PagedAttention, Pooling, Precision,
-    QkvLayout, QkvPrep, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, pool,
+    EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, LanguageModel, PagedAttention, Pooling,
+    Precision, QkvLayout, QkvPrep, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, pool,
 };
 use attunellm_quant::DequantRegistry;
 
 use crate::cache::{KvLayout, PagedKvCache};
 use crate::config::LayerKind;
-use crate::config::{LlamaConfig, MlpActivation};
+use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::error::ModelError;
-use crate::matrix::{table_dtype, upload_matrix, upload_values};
-use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, PleTables, PleWeights};
+use crate::matrix::{Matrix, table_dtype, upload_matrix, upload_values};
+use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeWeights, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
 /// stacked: gate and up in one.
@@ -49,8 +49,8 @@ struct DeviceLayer<T> {
     /// Gemma's norms on the mixer's and the feed-forward's outputs.
     post_attn_norm: Option<T>,
     mlp_norm: T,
-    w_gate_up: T,
-    w_down: T,
+    mlp: Option<DeviceMlp<T>>,
+    moe: Option<DeviceMoe<T>>,
     post_mlp_norm: Option<T>,
     /// Gemma 4's per-layer input: gate, projection and the norm after it.
     ple: Option<DeviceLayerPle<T>>,
@@ -61,6 +61,20 @@ struct DeviceLayer<T> {
     altup: Option<DeviceAltUp<T>>,
     laurel: Option<DeviceLaurel<T>>,
     sparsity: Option<f32>,
+}
+
+/// A feed-forward's gate and up in one matrix, and its down.
+struct DeviceMlp<T> {
+    gate_up: T,
+    down: T,
+}
+
+struct DeviceMoe<T> {
+    config: MoeConfig,
+    router: T,
+    shared_gate: Option<T>,
+    /// Every expert's matrices, as `upload_experts` keeps them.
+    experts: DeviceMlp<T>,
 }
 
 struct DeviceAltUp<T> {
@@ -175,6 +189,57 @@ struct AltUpScratch<T> {
     laurel_rank: T,
     laurel: T,
     plus_minus: T,
+}
+
+/// Scratch for the mixture-of-experts layers: one row per token, or per
+/// token-expert pair.
+struct MoeScratch<T, I> {
+    scores: T,
+    picks: ExpertPicks<T, I>,
+    /// Each pair's token's normed hidden state, then its expert's fused
+    /// projections, their product and its output.
+    pair_in: T,
+    pair_gate_up: T,
+    pair_ffn: T,
+    pair_out: T,
+    /// The shared expert's output and its gate, when there is one.
+    shared: Option<(T, T)>,
+}
+
+fn upload_mlp<B: Backend>(
+    b: &B,
+    m: &Mlp<Matrix>,
+    wd: Dtype,
+    hidden: usize,
+) -> Result<DeviceMlp<B::Buffer>, ModelError> {
+    Ok(DeviceMlp {
+        gate_up: upload_matrix(b, &[&m.gate, &m.up], wd, hidden)?,
+        down: upload_matrix(b, &[&m.down], wd, m.down.len() / hidden)?,
+    })
+}
+
+fn upload_moe<B: Backend>(
+    b: &B,
+    m: &MoeWeights<Vec<f32>, Matrix>,
+    config: MoeConfig,
+    wd: Dtype,
+    hidden: usize,
+) -> Result<DeviceMoe<B::Buffer>, ModelError> {
+    let (mut gate_up, mut down) = (Vec::new(), Vec::new());
+    for e in &m.experts {
+        let e = upload_mlp(b, e, wd, hidden)?;
+        gate_up.push(e.gate_up);
+        down.push(e.down);
+    }
+    Ok(DeviceMoe {
+        config,
+        router: b.upload(&m.router)?,
+        shared_gate: m.shared_gate.as_ref().map(|w| b.upload(w)).transpose()?,
+        experts: DeviceMlp {
+            gate_up: b.upload_experts(gate_up)?,
+            down: b.upload_experts(down)?,
+        },
+    })
 }
 
 /// Matrices in PyTorch's `[out, in]` layout, stacked along `out`: one matmul
@@ -292,6 +357,7 @@ pub struct Llama<B: Backend> {
     /// (Gemma 3n's: other ids read row 0).
     ple_ids: Option<B::Indices>,
     altup: Option<AltUpScratch<B::Buffer>>,
+    moe: Option<MoeScratch<B::Buffer, B::Indices>>,
     /// Per linear layer, every slot's convolution state and recurrent state.
     conv_states: Vec<B::Buffer>,
     rec_states: Vec<B::Buffer>,
@@ -453,8 +519,14 @@ impl<B: Backend> Llama<B> {
                 mixer,
                 post_attn_norm: l.post_attn_norm.as_ref().map(|w| b.upload(w)).transpose()?,
                 mlp_norm: b.upload(&l.mlp_norm)?,
-                w_gate_up: upload_matrix(b, &[&l.w_gate, &l.w_up], wd, hidden)?,
-                w_down: upload_matrix(b, &[&l.w_down], wd, l.w_down.len() / hidden)?,
+                mlp: match &l.mlp {
+                    Some(m) => Some(upload_mlp(b, m, wd, hidden)?),
+                    None => None,
+                },
+                moe: match (&l.moe, c.moe_of(i)) {
+                    (Some(m), Some(config)) => Some(upload_moe(b, m, config, wd, hidden)?),
+                    _ => None,
+                },
                 post_mlp_norm: l.post_mlp_norm.as_ref().map(|w| b.upload(w)).transpose()?,
                 ple: match &l.ple {
                     Some(p) => Some(DeviceLayerPle {
@@ -612,6 +684,24 @@ impl<B: Backend> Llama<B> {
             }
             None => None,
         };
+        let moe = match c.moe {
+            Some(m) => {
+                let pairs = m.route.pairs(rows);
+                Some(MoeScratch {
+                    scores: b.alloc(rows * m.route.experts)?,
+                    picks: ExpertPicks::new(b, m.route, rows)?,
+                    pair_in: b.alloc(pairs * c.hidden_size)?,
+                    pair_gate_up: b.alloc(pairs * 2 * m.intermediate)?,
+                    pair_ffn: b.alloc(pairs * m.intermediate)?,
+                    pair_out: b.alloc(pairs * c.hidden_size)?,
+                    shared: match m.shared {
+                        Some(_) => Some((b.alloc(rows * c.hidden_size)?, b.alloc(rows)?)),
+                        None => None,
+                    },
+                })
+            }
+            None => None,
+        };
         let proj = b.alloc(rows * c.hidden_size)?;
         let post = if c.sandwich_norms {
             Some(b.alloc(rows * c.hidden_size)?)
@@ -705,6 +795,7 @@ impl<B: Backend> Llama<B> {
                 None
             },
             altup,
+            moe,
             conv_states,
             rec_states,
             last,
@@ -1226,18 +1317,55 @@ impl<B: Backend> Llama<B> {
                 // x += attention; xb = norm(x), in one kernel.
                 b.add_rms_norm(&mut self.x, out, &layer.mlp_norm, eps, n, &mut self.xb)?;
             }
-            // Feed-forward block: SwiGLU, or GeGLU (Gemma).
-            let ff = c.intermediate_of(l);
-            b.matmul(&layer.w_gate_up, &self.xb, n, d, &mut self.gate_up)?;
-            if let Some(multiplier) = layer.sparsity {
-                // Gemma 3n: each row's gate cut at mean + multiplier · std.
-                b.gaussian_topk(&mut self.gate_up, n, ff, 2 * ff, multiplier)?;
+            // Feed-forward block: SwiGLU, or GeGLU (Gemma); its output goes
+            // to `proj`.
+            let act = |gate_up: &B::Buffer, ff, rows, out: &mut B::Buffer| match c.mlp_activation {
+                MlpActivation::Silu => b.swiglu(gate_up, ff, rows, out),
+                MlpActivation::GeluTanh => b.geglu(gate_up, ff, rows, out),
+            };
+            if let Some(mlp) = &layer.mlp {
+                let ff = c.intermediate_of(l);
+                b.matmul(&mlp.gate_up, &self.xb, n, d, &mut self.gate_up)?;
+                if let Some(multiplier) = layer.sparsity {
+                    // Gemma 3n: each row's gate cut at mean + multiplier · std.
+                    b.gaussian_topk(&mut self.gate_up, n, ff, 2 * ff, multiplier)?;
+                }
+                act(&self.gate_up, ff, n, &mut self.ffn)?;
+                // A shared expert's waits for the others'.
+                let out = match self.moe.as_mut().and_then(|s| s.shared.as_mut()) {
+                    Some((shared, _)) if layer.moe.is_some() => shared,
+                    _ => &mut self.proj,
+                };
+                b.matmul(&mlp.down, &self.ffn, n, ff, out)?;
             }
-            match c.mlp_activation {
-                MlpActivation::Silu => b.swiglu(&self.gate_up, ff, n, &mut self.ffn)?,
-                MlpActivation::GeluTanh => b.geglu(&self.gate_up, ff, n, &mut self.ffn)?,
+            if let (Some(m), Some(s)) = (&layer.moe, &mut self.moe) {
+                let (route, ff) = (m.config.route, m.config.intermediate);
+                let pairs = route.pairs(n);
+                b.matmul(&m.router, &self.xb, n, d, &mut s.scores)?;
+                b.route_experts(&s.scores, n, route, None, &mut s.picks)?;
+                b.gather_rows(&self.xb, d, &s.picks.row_of, &mut s.pair_in)?;
+                let w = &m.experts;
+                let e = route.experts;
+                b.matmul_experts(&w.gate_up, e, &s.pair_in, &s.picks, d, &mut s.pair_gate_up)?;
+                act(&s.pair_gate_up, ff, pairs, &mut s.pair_ffn)?;
+                b.matmul_experts(&w.down, e, &s.pair_ffn, &s.picks, ff, &mut s.pair_out)?;
+                let shared = match (&m.shared_gate, &mut s.shared) {
+                    (Some(w), Some((out, gate))) => {
+                        b.matmul(w, &self.xb, n, d, gate)?;
+                        Some((&*out, &*gate))
+                    }
+                    _ => None,
+                };
+                b.combine_experts(
+                    &s.pair_out,
+                    d,
+                    n,
+                    route.top_k,
+                    &s.picks,
+                    shared,
+                    &mut self.proj,
+                )?;
             }
-            b.matmul(&layer.w_down, &self.ffn, n, ff, &mut self.proj)?;
             let out = match (&layer.post_mlp_norm, &mut self.post) {
                 (Some(w), Some(post)) => {
                     b.rms_norm(&self.proj, w, eps, n, post)?;

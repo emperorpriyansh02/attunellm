@@ -10,6 +10,10 @@ tokens. tiny_gguf/<name>_ref/ is a Hugging Face checkpoint of what those
 blocks decode to (by gguf-py, llama.cpp's own decoder), rows put back in
 Hugging Face's order: a model read from the GGUF must match it.
 
+The mixture-of-experts families (Mixtral under `llama`, Qwen 2 and 3 MoE)
+have their experts stacked in one tensor a kind (`ffn_gate_exps`), as the
+converter writes them; their references keep a matrix an expert.
+
 qwen3k is a wider Qwen3 (hidden 256, one layer) of random blocks of the five
 k-quants, whose rows of 256 the tiny models' widths do not fill; it has no
 reference (tests/gguf.rs reads it both ways: its blocks are checked against
@@ -18,7 +22,6 @@ gguf-py one by one in attunellm-quant).
 
 import json
 import os
-import shutil
 
 import numpy as np
 from gguf import GGUFWriter, GGMLQuantizationType as T, quants
@@ -36,6 +39,9 @@ FAMILIES = {
     "qwen3": ("tiny_qwen3", "qwen3", {"attn": T.Q5_0, "ffn": T.Q4_0, "output": T.Q8_0}),
     "gemma3": ("tiny_gemma3", "gemma3", {"attn": T.Q8_0, "ffn": T.Q4_1, "output": T.Q8_0}),
     "gemma": ("tiny_gemma", "gemma", {"attn": T.Q8_0, "ffn": T.Q5_0, "output": T.Q8_0}),
+    "mixtral": ("tiny_mixtral", "llama", {"attn": T.Q8_0, "ffn": T.Q4_0, "output": T.Q8_0}),
+    "qwen2moe": ("tiny_qwen2_moe", "qwen2moe", {"attn": T.Q8_0, "ffn": T.Q5_0, "output": T.Q8_0}),
+    "qwen3moe": ("tiny_qwen3_moe", "qwen3moe", {"attn": T.Q8_0, "ffn": T.Q8_0, "output": T.Q8_0}),
     "gemma2": ("tiny_gemma2", "gemma2", {"attn": T.Q4_0, "ffn": T.Q8_0, "output": T.Q8_0}),
 }
 
@@ -44,7 +50,29 @@ GGUF_NAMES = {
     "self_attn.o_proj": "attn_output", "self_attn.q_norm": "attn_q_norm",
     "self_attn.k_norm": "attn_k_norm", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up",
     "mlp.down_proj": "ffn_down", "input_layernorm": "attn_norm",
+    "mlp.experts.gate_proj": "ffn_gate_exps", "mlp.experts.up_proj": "ffn_up_exps",
+    "mlp.experts.down_proj": "ffn_down_exps", "mlp.gate": "ffn_gate_inp",
+    "mlp.shared_expert.gate_proj": "ffn_gate_shexp", "mlp.shared_expert.up_proj": "ffn_up_shexp",
+    "mlp.shared_expert.down_proj": "ffn_down_shexp", "mlp.shared_expert_gate": "ffn_gate_inp_shexp",
 }
+MIXTRAL = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
+
+
+def stack_experts(tensors):
+    """Each layer's experts in one tensor a kind, under Qwen's names; and the
+    names the stacked matrices had."""
+    out, names = {}, {}
+    for hf, w in tensors.items():
+        hf_q = hf.replace("block_sparse_moe", "mlp")
+        if ".mlp.experts." not in hf_q:
+            out[hf_q], names[hf_q] = w, hf
+            continue
+        at, rest = hf_q.split(".mlp.experts.")
+        expert, kind, _ = rest.split(".")
+        name = f"{at}.mlp.experts.{MIXTRAL.get(kind, kind)}.weight"
+        names.setdefault(name, {})[int(expert)] = hf
+        out.setdefault(name, {})[int(expert)] = w
+    return {n: np.stack([w[e] for e in range(len(w))]) if isinstance(w, dict) else w for n, w in out.items()}, names
 
 
 def gguf_name(arch, hf):
@@ -82,6 +110,14 @@ def metadata(writer, arch, c, n_layers):
     writer.add_embedding_length(c["hidden_size"])
     writer.add_block_count(n_layers)
     writer.add_feed_forward_length(c["intermediate_size"])
+    experts = c.get("num_local_experts") or c.get("num_experts")
+    if experts:
+        writer.add_expert_count(experts)
+        writer.add_expert_used_count(c["num_experts_per_tok"])
+    if "moe_intermediate_size" in c:
+        writer.add_expert_feed_forward_length(c["moe_intermediate_size"])
+    if "shared_expert_intermediate_size" in c:
+        writer.add_expert_shared_feed_forward_length(c["shared_expert_intermediate_size"])
     writer.add_head_count(c["num_attention_heads"])
     writer.add_head_count_kv(c.get("num_key_value_heads", c["num_attention_heads"]))
     writer.add_layer_norm_rms_eps(c.get("rms_norm_eps", 1e-6))
@@ -89,7 +125,7 @@ def metadata(writer, arch, c, n_layers):
     params = params.get("full_attention", params)  # Gemma 3: the global layers'
     rope = c.get("rope_theta") or params.get("rope_theta", 10000.0)
     writer.add_rope_freq_base(rope)
-    if "head_dim" in c:
+    if c.get("head_dim"):
         writer.add_key_length(c["head_dim"])
         writer.add_value_length(c["head_dim"])
     if arch in ("gemma2", "gemma3"):
@@ -113,6 +149,7 @@ def write(name, arch, config, tensors, types):
     path = os.path.join(OUT, f"{name}.gguf")
     writer = GGUFWriter(path, arch)
     metadata(writer, arch, config, config["num_hidden_layers"])
+    tensors, names = stack_experts(tensors)
     ref = {}
     heads, kv = config["num_attention_heads"], config.get("num_key_value_heads", config["num_attention_heads"])
     for hf, w in tensors.items():
@@ -124,8 +161,8 @@ def write(name, arch, config, tensors, types):
             g = permute(w, heads, kv)
         if arch.startswith("gemma") and hf.endswith("norm.weight"):
             g = w + 1.0
-        kind = "attn" if "self_attn" in hf else "ffn" if "mlp" in hf else "output" if hf == "lm_head.weight" else None
-        qtype = types.get(kind) if w.ndim == 2 and kind is not None and not hf.endswith("norm.weight") else None
+        kind = "attn" if "self_attn" in hf else "ffn" if "mlp" in hf and not hf.endswith("gate.weight") else "output" if hf == "lm_head.weight" else None
+        qtype = types.get(kind) if w.ndim >= 2 and kind is not None and not hf.endswith("norm.weight") else None
         if qtype is None:
             writer.add_tensor(gguf_name(arch, hf), g)
             back = g
@@ -140,7 +177,11 @@ def write(name, arch, config, tensors, types):
             back = unpermute(back, kv)
         if arch.startswith("gemma") and hf.endswith("norm.weight"):
             back = back - 1.0
-        ref[hf] = np.ascontiguousarray(back.astype(np.float32))
+        back = np.ascontiguousarray(back.astype(np.float32))
+        if isinstance(names[hf], dict):
+            ref.update({names[hf][e]: back[e].copy() for e in names[hf]})
+        else:
+            ref[names[hf]] = back
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -203,13 +244,15 @@ def qwen3k():
 
 
 def main():
-    shutil.rmtree(OUT, ignore_errors=True)
     for name, (src, arch, types) in FAMILIES.items():
         config = json.load(open(os.path.join(HERE, src, "config.json")))
         if arch == "gemma2":
             # llama.cpp scales Gemma 2's queries by the head size (27B's by
             # hidden / heads): the reference is the model the GGUF holds.
             config["query_pre_attn_scalar"] = config["head_dim"]
+        if arch == "qwen3moe":
+            # llama.cpp normalizes the kept probabilities whatever the model.
+            config["norm_topk_prob"] = True
         tensors = load_file(os.path.join(HERE, src, "model.safetensors"))
         write(name, arch, config, tensors, types)
     qwen3k()
