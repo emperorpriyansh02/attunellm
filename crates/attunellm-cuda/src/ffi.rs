@@ -7,6 +7,24 @@ use std::ffi::{CStr, c_char, c_void};
 
 use attunellm_core::BackendError;
 
+/// `atl_expert_cache` of attunellm.h: a mixture's experts when only some of
+/// them fit on the device.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertCache {
+    pub host: *const c_void,
+    pub slots: *mut c_void,
+    pub stride: usize,
+    pub table: *mut c_void,
+    pub slot_of: *mut c_void,
+    pub last_used: *mut c_void,
+    pub expert_in: *mut c_void,
+    pub clock: *mut c_void,
+    pub jobs: *mut c_void,
+    pub count: i32,
+    pub n_slots: i32,
+}
+
 unsafe extern "C" {
     pub fn atl_error_string(status: i32) -> *const c_char;
     pub fn atl_device_name(host_buf: *mut c_char, len: usize) -> i32;
@@ -20,6 +38,15 @@ unsafe extern "C" {
     pub fn atl_download(host_dst: *mut f32, src: *const f32, n: usize) -> i32;
     pub fn atl_copy(dst: *mut f32, src: *const f32, n: usize) -> i32;
     pub fn atl_copy_bytes(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn atl_alloc_host(out: *mut *mut c_void, bytes: usize) -> i32;
+    pub fn atl_free_host(p: *mut c_void) -> i32;
+    pub fn atl_expert_overflow(bytes: usize) -> i32;
+    pub fn atl_fetch_experts(
+        cache: *const ExpertCache,
+        tiles: *const u32,
+        n_tiles: i32,
+        pairs: i32,
+    ) -> i32;
     pub fn atl_alloc_indices(out: *mut *mut u32, n: usize) -> i32;
     pub fn atl_free_indices(p: *mut u32) -> i32;
     pub fn atl_upload_indices(dst: *mut u32, host_src: *const u32, n: usize) -> i32;

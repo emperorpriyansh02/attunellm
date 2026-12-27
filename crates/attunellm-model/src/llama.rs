@@ -39,7 +39,7 @@ use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_matrix, upload_values};
-use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeWeights, PleTables, PleWeights};
+use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
 /// stacked: gate and up in one.
@@ -73,8 +73,8 @@ struct DeviceMoe<T> {
     config: MoeConfig,
     router: T,
     shared_gate: Option<T>,
-    /// Every expert's matrices, as `upload_experts` keeps them.
-    experts: DeviceMlp<T>,
+    /// Every expert's matrices, as `upload_experts` keeps them: loaded last.
+    experts: Option<DeviceMlp<T>>,
 }
 
 struct DeviceAltUp<T> {
@@ -218,28 +218,55 @@ fn upload_mlp<B: Backend>(
     })
 }
 
-fn upload_moe<B: Backend>(
-    b: &B,
-    m: &MoeWeights<Vec<f32>, Matrix>,
-    config: MoeConfig,
-    wd: Dtype,
-    hidden: usize,
-) -> Result<DeviceMoe<B::Buffer>, ModelError> {
-    let (mut gate_up, mut down) = (Vec::new(), Vec::new());
-    for e in &m.experts {
-        let e = upload_mlp(b, e, wd, hidden)?;
-        gate_up.push(e.gate_up);
-        down.push(e.down);
+/// The device's memory kept free of experts: for what the kernels allocate
+/// as they first run, and for a layer's experts on their way in.
+const EXPERT_MARGIN: usize = 512 << 20;
+
+/// How many of a layer's `experts`, `bytes` all together, to keep on the
+/// device, when `layers` mixtures, this one included, share the `free` bytes.
+fn expert_slots(free: Option<usize>, bytes: usize, experts: usize, layers: usize) -> usize {
+    match free {
+        None => experts,
+        Some(free) => {
+            let share = free.saturating_sub(EXPERT_MARGIN.max(bytes)) / layers.max(1);
+            (share / bytes.div_ceil(experts.max(1)).max(1)).clamp(1, experts)
+        }
     }
-    Ok(DeviceMoe {
-        config,
-        router: b.upload(&m.router)?,
-        shared_gate: m.shared_gate.as_ref().map(|w| b.upload(w)).transpose()?,
-        experts: DeviceMlp {
-            gate_up: b.upload_experts(gate_up)?,
-            down: b.upload_experts(down)?,
-        },
-    })
+}
+
+/// What the KV cache may use of `free` bytes when all the experts would take
+/// `experts` of them: what they leave, or, when they do not fit anyway, room
+/// for `one` sequence and at least an eighth.
+fn kv_room(free: usize, experts: usize, one: usize) -> usize {
+    let least = (free / 8).max(one + EXPERT_MARGIN).min(free / 2);
+    free.saturating_sub(experts).max(least)
+}
+
+/// One layer's experts, `slots` of them on the device at a time (`None`: as
+/// many as `layers` such layers have room for).
+fn upload_moe_experts<B: Backend>(
+    b: &B,
+    experts: &[Mlp<Matrix>],
+    (wd, hidden): (Dtype, usize),
+    slots: Option<usize>,
+    layers: usize,
+) -> Result<(DeviceMlp<B::Buffer>, usize), ModelError> {
+    let free = b.free_memory();
+    let gate_up = experts
+        .iter()
+        .map(|m| upload_matrix(b, &[&m.gate, &m.up], wd, hidden))
+        .collect::<Result<Vec<_>, _>>()?;
+    let bytes = |all: &[B::Buffer]| all.iter().map(DeviceBuffer::bytes).sum::<usize>();
+    // A down projection is half as many values, stored the same way.
+    let both = bytes(&gate_up) / 2 * 3;
+    let slots = slots.unwrap_or_else(|| expert_slots(free, both, experts.len(), layers));
+    let gate_up = b.upload_experts(gate_up, slots)?;
+    let down = experts
+        .iter()
+        .map(|m| upload_matrix(b, &[&m.down], wd, m.down.len() / hidden))
+        .collect::<Result<Vec<_>, _>>()?;
+    let down = b.upload_experts(down, slots)?;
+    Ok((DeviceMlp { gate_up, down }, slots))
 }
 
 /// Matrices in PyTorch's `[out, in]` layout, stacked along `out`: one matmul
@@ -322,6 +349,8 @@ pub struct Llama<B: Backend> {
     precision: Precision,
     weights: DeviceWeights<B::Buffer>,
     cache: PagedKvCache<B>,
+    /// The fewest experts a mixture's layer keeps on the device.
+    expert_slots: Option<usize>,
     max_batch: usize,
     max_tokens: usize,
     max_context: usize,
@@ -407,6 +436,50 @@ impl<B: Backend> Llama<B> {
     /// from `weights` a layer at a time (from the file itself with
     /// `LazyLlamaWeights`), uploaded, then dropped.
     pub fn with_precision(
+        backend: B,
+        config: LlamaConfig,
+        weights: &dyn LlamaWeightSet,
+        layout: KvLayout,
+        precision: Precision,
+    ) -> Result<Self, ModelError> {
+        Self::with_expert_slots(backend, config, weights, layout, precision, None)
+    }
+
+    /// `with_precision`, a mixture keeping `slots` of each layer's experts
+    /// on the device (`None`: as many as fit).
+    pub fn with_expert_slots(
+        backend: B,
+        config: LlamaConfig,
+        weights: &dyn LlamaWeightSet,
+        layout: KvLayout,
+        precision: Precision,
+        slots: Option<usize>,
+    ) -> Result<Self, ModelError> {
+        let mut model = Self::without_experts(backend, config, weights, layout, precision)?;
+        let of = |i: &usize| model.config.moe_of(*i).is_some();
+        let mixtures: Vec<usize> = (0..model.weights.layers.len()).filter(of).collect();
+        let stored = (precision.weights, model.config.hidden_size);
+        for (done, &i) in mixtures.iter().enumerate() {
+            let (b, left) = (&model.backend, mixtures.len() - done);
+            let experts = weights.experts(i)?;
+            let (experts, slots) = upload_moe_experts(b, &experts, stored, slots, left)?;
+            if let Some(moe) = &mut model.weights.layers[i].moe {
+                moe.experts = Some(experts);
+            }
+            let fewest = model.expert_slots.unwrap_or(slots);
+            model.expert_slots = Some(fewest.min(slots));
+        }
+        Ok(model)
+    }
+
+    /// Of a mixture, the experts a layer keeps on the device (the fewest of
+    /// any layer) and how many it has.
+    pub fn expert_slots(&self) -> Option<(usize, usize)> {
+        let all = self.config.moe?.route.experts;
+        Some((self.expert_slots?, all))
+    }
+
+    fn without_experts(
         backend: B,
         config: LlamaConfig,
         weights: &dyn LlamaWeightSet,
@@ -524,7 +597,12 @@ impl<B: Backend> Llama<B> {
                     None => None,
                 },
                 moe: match (&l.moe, c.moe_of(i)) {
-                    (Some(m), Some(config)) => Some(upload_moe(b, m, config, wd, hidden)?),
+                    (Some(m), Some(config)) => Some(DeviceMoe {
+                        config,
+                        router: b.upload(&m.router)?,
+                        shared_gate: m.shared_gate.as_ref().map(|w| b.upload(w)).transpose()?,
+                        experts: None,
+                    }),
                     _ => None,
                 },
                 post_mlp_norm: l.post_mlp_norm.as_ref().map(|w| b.upload(w)).transpose()?,
@@ -625,6 +703,22 @@ impl<B: Backend> Llama<B> {
             _ => None,
         };
         let (altup_in, altup_out) = weights.altup()?;
+        // All the experts, as the first mixture's are stored: they are
+        // loaded last, and the KV cache leaves them room.
+        let mixtures: Vec<usize> = (0..layers.len())
+            .filter(|&i| c.moe_of(i).is_some())
+            .collect();
+        let expert_bytes = match (mixtures.first(), b.free_memory()) {
+            (Some(&i), Some(_)) => {
+                let mut bytes = 0;
+                for m in &weights.experts(i)? {
+                    let m = upload_mlp(b, m, wd, hidden)?;
+                    bytes += m.gate_up.bytes() + m.down.bytes();
+                }
+                bytes * mixtures.len()
+            }
+            _ => 0,
+        };
         let weights = DeviceWeights {
             embed,
             embed_scale: c.embed_scale.filter(|_| tied_scaled),
@@ -753,7 +847,11 @@ impl<B: Backend> Llama<B> {
         // The cache last, in what memory is left: the attention layers only.
         let page_bytes =
             2 * layout.page_size * kv_dims.iter().sum::<usize>() * precision.kv_cache.bytes();
-        let pages = pages_that_fit(layout.pages, page_bytes, b.free_memory());
+        let free = b.free_memory().map(|free| match expert_bytes {
+            0 => free,
+            bytes => kv_room(free, bytes, max_pages * page_bytes),
+        });
+        let pages = pages_that_fit(layout.pages, page_bytes, free);
         if pages == 0 {
             return Err(ModelError::Batch(format!(
                 "no room on the device for even one KV page of {page_bytes} bytes"
@@ -822,6 +920,7 @@ impl<B: Backend> Llama<B> {
                 pages: (0..max_pages as u32).collect(),
                 len: 0,
             },
+            expert_slots: None,
             max_batch: slots,
             max_tokens: rows,
             max_context,
@@ -1344,7 +1443,9 @@ impl<B: Backend> Llama<B> {
                 b.matmul(&m.router, &self.xb, n, d, &mut s.scores)?;
                 b.route_experts(&s.scores, n, route, None, &mut s.picks)?;
                 b.gather_rows(&self.xb, d, &s.picks.row_of, &mut s.pair_in)?;
-                let w = &m.experts;
+                let w = m.experts.as_ref().ok_or_else(|| {
+                    ModelError::Config(format!("layer {l}'s experts were not loaded"))
+                })?;
                 let e = route.experts;
                 b.matmul_experts(&w.gate_up, e, &s.pair_in, &s.picks, d, &mut s.pair_gate_up)?;
                 act(&s.pair_gate_up, ff, pairs, &mut s.pair_ffn)?;
@@ -2073,6 +2174,44 @@ mod tests {
         assert!((normal_quantile(0.95) - 1.644_853_626_951_472).abs() < 1e-8);
         assert!(normal_quantile(0.5).abs() < 1e-12);
         assert!((normal_quantile(0.01) + 2.326_347_874_040_841).abs() < 1e-8);
+    }
+
+    /// A 30B mixture on a 16 GB card: 48 layers of 128 experts, 3 MB each.
+    #[test]
+    fn experts_share_the_memory_that_is_left() {
+        let gib = 1usize << 30;
+        let layer = 128 * (3 << 20);
+        let load = |mut free: usize| -> Vec<usize> {
+            (0..48)
+                .map(|done| {
+                    let slots = expert_slots(Some(free), layer, 128, 48 - done);
+                    free -= slots * (3 << 20);
+                    slots
+                })
+                .collect()
+        };
+        let slots = load(12 * gib);
+        assert!(slots.iter().all(|&s| (80..=82).contains(&s)), "{slots:?}");
+        // All of them, with the margin to spare, or without a GPU's limit.
+        assert_eq!(load(48 * layer + EXPERT_MARGIN), [128; 48]);
+        assert_eq!(expert_slots(None, layer, 128, 48), 128);
+        // Never none.
+        assert_eq!(expert_slots(Some(gib / 4), layer, 128, 48), 1);
+    }
+
+    #[test]
+    fn experts_leave_the_cache_room() {
+        let gib = 1usize << 30;
+        // They fit: the cache has the rest.
+        assert_eq!(kv_room(12 * gib, 4 * gib, gib / 4), 8 * gib);
+        // They do not: a sequence and the margin, or an eighth.
+        assert_eq!(
+            kv_room(12 * gib, 18 * gib, 2 * gib),
+            2 * gib + EXPERT_MARGIN
+        );
+        assert_eq!(kv_room(12 * gib, 18 * gib, gib / 8), 12 * gib / 8);
+        // Never more than half for one long sequence.
+        assert_eq!(kv_room(12 * gib, 18 * gib, 20 * gib), 6 * gib);
     }
 
     #[test]

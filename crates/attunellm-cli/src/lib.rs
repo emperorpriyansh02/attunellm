@@ -333,7 +333,14 @@ fn build_on<B: Backend + Clone + 'static>(
 ) -> Result<Built, EngineError> {
     let name = backend.name();
     let build = |precision| {
-        Llama::with_precision(backend.clone(), config.clone(), weights, layout, precision)
+        let model =
+            Llama::with_precision(backend.clone(), config.clone(), weights, layout, precision)?;
+        if let Some((kept, all)) = model.expert_slots().filter(|(kept, all)| kept < all) {
+            eprintln!(
+                "experts: {kept} of a layer's {all} on the GPU at a time, the rest in the host's memory"
+            );
+        }
+        Ok::<_, ModelError>(model)
     };
     let half = Precision::all(Dtype::F16);
     let full = Precision::all(Dtype::F32);

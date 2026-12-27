@@ -9,7 +9,8 @@ use attunellm_core::{
 };
 
 use crate::ffi::{
-    atl_alloc_bytes, atl_alloc_indices, atl_free, atl_free_indices, atl_upload_bytes, check,
+    ExpertCache, atl_alloc_bytes, atl_alloc_host, atl_alloc_indices, atl_expert_overflow, atl_free,
+    atl_free_host, atl_free_indices, atl_upload_bytes, check,
 };
 use crate::packed::{PackedLayout, pack};
 
@@ -35,14 +36,53 @@ pub(crate) enum Quant {
     Packed(PackedLayout),
 }
 
-/// How a buffer holds a mixture's experts: one after another, then a table
-/// of their addresses, which the kernels find them by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a buffer holds a mixture's experts: `slots` of them one after
+/// another, then a table of their addresses, which the kernels find them by.
+/// With fewer slots than experts, all of them are in the host's memory too
+/// and what the kernels keep of the slots follows the table.
 pub(crate) struct ExpertStack {
     pub count: usize,
+    pub slots: usize,
     /// Bytes from one expert to the next.
     pub stride: usize,
     pub table_at: usize,
+    host: Option<HostMemory>,
+}
+
+impl ExpertStack {
+    /// Where the kernels' view of the slots is: each expert's slot, when it
+    /// was last used, each slot's expert, the jobs and the clock.
+    fn cache_parts(&self) -> [usize; 5] {
+        let (word, n) = (size_of::<u32>(), self.count);
+        let from = self.table_at + 8 * n;
+        [0, n, 2 * n, 2 * n + self.slots, 3 * n + self.slots].map(|at| from + at * word)
+    }
+}
+
+/// Pinned host memory, which the device reads over the bus.
+struct HostMemory(*mut c_void);
+
+impl HostMemory {
+    fn alloc(bytes: usize) -> Result<Self, BackendError> {
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: atl_alloc_host writes one pointer through `&mut ptr`.
+        check(unsafe { atl_alloc_host(&mut ptr, bytes) }).map_err(|e| {
+            BackendError::Device(format!(
+                "no {:.2} GB of host memory for a layer's experts, which do not all fit on the GPU: {e}",
+                bytes as f64 / 1e9
+            ))
+        })?;
+        Ok(Self(ptr))
+    }
+}
+
+impl Drop for HostMemory {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from atl_alloc_host and is freed once.
+        unsafe {
+            atl_free_host(self.0);
+        }
+    }
 }
 
 /// Owns `len` values of device memory, stored as `dtype` (`I8`: a quantized
@@ -95,35 +135,94 @@ impl CudaBuffer {
         })
     }
 
-    /// Room for `count` experts, each of `one`'s length, stored as `dtype`
-    /// in `stride` bytes, with their table filled in. `one` lays each out.
+    /// Room for `count` experts of `len` values, stored as `dtype` in
+    /// `stride` bytes and laid out as `one`, `slots` of them on the device:
+    /// the first, until the kernels bring others. Each is to be written
+    /// where `expert_at` says.
     pub(crate) fn alloc_experts(
-        count: usize,
+        (count, slots): (usize, usize),
         len: usize,
         dtype: Dtype,
         stride: usize,
         one: Option<Quant>,
     ) -> Result<Self, BackendError> {
         let stride = stride.next_multiple_of(16);
+        let slots = slots.clamp(1, count);
+        let host = (slots < count).then(|| HostMemory::alloc(stride * count));
         let stack = ExpertStack {
             count,
+            slots,
             stride,
-            table_at: stride * count,
+            table_at: stride * slots,
+            host: host.transpose()?,
         };
-        let bytes = stack.table_at + count * size_of::<u64>();
+        // The table (8 bytes an expert), then the parts `cache_parts` places.
+        let word = size_of::<u32>();
+        let bytes = stack.table_at + count * 8 + (3 * count + slots + 1) * word;
         let mut buf = Self::alloc_bytes(len * count, dtype, bytes, one)?;
+        // An expert without a slot is given an address before it is used.
+        let table: Vec<u64> = (0..count)
+            .map(|e| buf.raw_at(e.min(slots - 1) * stride) as u64)
+            .collect();
+        let slot_of: Vec<i32> = (0..count as i32)
+            .map(|e| if (e as usize) < slots { e } else { -1 })
+            .collect();
+        let [slot_of_at, _, expert_in_at, ..] = stack.cache_parts();
+        // SAFETY: the buffer has room for `count` addresses at `table_at`,
+        // `count` numbers at `slot_of_at` and `slots` at `expert_in_at`,
+        // whose first values are the same.
+        unsafe {
+            let up = |at: usize, from: *const c_void, bytes: usize| {
+                check(atl_upload_bytes(buf.raw_at(at).cast_mut(), from, bytes))
+            };
+            up(stack.table_at, table.as_ptr().cast(), count * 8)?;
+            up(slot_of_at, slot_of.as_ptr().cast(), count * word)?;
+            up(expert_in_at, slot_of.as_ptr().cast(), slots * word)?;
+            check(atl_expert_overflow((count - slots) * stride))?;
+        }
         buf.experts = Some(stack);
-        let table: Vec<u64> = (0..count).map(|e| buf.raw_at(e * stride) as u64).collect();
-        let at = buf.raw_at(stack.table_at).cast_mut();
-        // SAFETY: the buffer has room for `count` addresses at `table_at`.
-        check(unsafe { atl_upload_bytes(at, table.as_ptr().cast(), size_of_val(&*table)) })?;
         Ok(buf)
+    }
+
+    /// Where expert `e` is written when the experts are uploaded: its place
+    /// in the host's memory and its slot, each if it has one.
+    pub(crate) fn expert_at(&self, e: usize) -> [Option<*mut c_void>; 2] {
+        let Some(stack) = &self.experts else {
+            return [None, None];
+        };
+        debug_assert!(e < stack.count);
+        let host = stack.host.as_ref();
+        // SAFETY: the host memory holds `count` experts, `stride` apart.
+        let host = host.map(|h| unsafe { h.0.cast::<u8>().add(e * stack.stride).cast() });
+        let slot = (e < stack.slots).then(|| self.raw_at(e * stack.stride).cast_mut());
+        [host, slot]
+    }
+
+    /// The kernels' view of experts that are not all on the device.
+    pub(crate) fn expert_cache(&self) -> Option<ExpertCache> {
+        let stack = self.experts.as_ref()?;
+        let host = stack.host.as_ref()?.0.cast_const();
+        let [slot_of, last_used, expert_in, jobs, clock] =
+            stack.cache_parts().map(|at| self.raw_at(at).cast_mut());
+        Some(ExpertCache {
+            host,
+            slots: self.raw_at(0).cast_mut(),
+            stride: stack.stride,
+            table: self.raw_at(stack.table_at).cast_mut(),
+            slot_of,
+            last_used,
+            expert_in,
+            clock,
+            jobs,
+            count: stack.count as i32,
+            n_slots: stack.slots as i32,
+        })
     }
 
     /// The experts the buffer holds, if it is a mixture's (`quant` then lays
     /// out one of them).
-    pub(crate) fn experts(&self) -> Option<ExpertStack> {
-        self.experts
+    pub(crate) fn experts(&self) -> Option<&ExpertStack> {
+        self.experts.as_ref()
     }
 
     /// `m` on the GPU: packed for the tensor cores if its shape and format
@@ -196,11 +295,6 @@ impl CudaBuffer {
         self.quant
     }
 
-    /// Bytes of device memory the buffer holds.
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
-    }
-
     /// The device address `offset` bytes in.
     pub(crate) fn raw_at(&self, offset: usize) -> *const c_void {
         debug_assert!(offset <= self.bytes);
@@ -239,6 +333,10 @@ impl DeviceBuffer for CudaBuffer {
 
     fn dtype(&self) -> Dtype {
         self.dtype
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 

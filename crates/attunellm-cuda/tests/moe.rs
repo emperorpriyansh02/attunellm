@@ -277,8 +277,8 @@ fn experts_multiply_as_the_reference() {
                     }
                 }
             }
-            let w = g.upload_experts(on_gpu).unwrap();
-            let cw = c.upload_experts(on_cpu).unwrap();
+            let w = g.upload_experts(on_gpu, experts).unwrap();
+            let cw = c.upload_experts(on_cpu, experts).unwrap();
             for rows in [1, 3, 40] {
                 let route = MoeRoute {
                     experts,
@@ -327,19 +327,22 @@ fn fixture(parts: &[&str]) -> PathBuf {
 }
 
 fn model<B: Backend>(b: B, name: &str, precision: Precision) -> Llama<B> {
+    model_with(b, name, precision, None)
+}
+
+fn model_with<B: Backend>(
+    b: B,
+    name: &str,
+    precision: Precision,
+    slots: Option<usize>,
+) -> Llama<B> {
     let dir = format!("tiny_{name}");
     let json = std::fs::read_to_string(fixture(&[&dir, "config.json"])).unwrap();
     let config = LlamaConfig::from_json(&json).unwrap();
     let file = WeightFile::open(fixture(&[&dir, "model.safetensors"])).unwrap();
     let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
-    Llama::with_precision(
-        b,
-        config,
-        &weights,
-        KvLayout::for_batch(4, 64, 16),
-        precision,
-    )
-    .unwrap()
+    let kv = KvLayout::for_batch(4, 64, 16);
+    Llama::with_expert_slots(b, config, &weights, kv, precision, slots).unwrap()
 }
 
 const FAMILIES: [&str; 4] = ["qwen3_moe", "qwen2_moe", "qwen35_moe", "mixtral"];
@@ -417,5 +420,82 @@ fn tiny_mixtures_in_int8_match_the_cpu() {
         });
         println!("{name} int8: logits within {off:.1e} of the CPU's");
         assert!(off < 2e-2, "{name}: {off}");
+    }
+}
+
+/// Experts that do not all fit on the GPU: whatever tokens a step has and
+/// however few slots there are, each is multiplied by its own expert.
+#[test]
+#[ignore = "needs a GPU"]
+fn experts_come_from_the_host_when_needed() {
+    let g = gpu();
+    let mut noise = Noise(0xCAFE_1234);
+    let (experts, outs, cols) = (300, 96, 128);
+    let matrices: Vec<QuantMatrix> = (0..experts)
+        .map(|_| quant(&mut noise, QuantCode::U4, outs, cols, 128))
+        .collect();
+    let upload = |slots| {
+        let all = matrices
+            .iter()
+            .map(|m| g.upload_quant(m, Dtype::F16).unwrap())
+            .collect();
+        g.upload_experts(all, slots).unwrap()
+    };
+    let whole = upload(experts);
+    for slots in [1, 5, 40, 299] {
+        let w = upload(slots);
+        for (step, rows) in [1, 1, 2, 1, 30, 1, 200, 3, 1, 64].into_iter().enumerate() {
+            let route = MoeRoute {
+                experts,
+                top_k: 4,
+                normalize: true,
+            };
+            let scores = g.upload(&noise.values(rows * experts)).unwrap();
+            let mut picks = ExpertPicks::new(&g, route, rows).unwrap();
+            g.route_experts(&scores, rows, route, None, &mut picks)
+                .unwrap();
+            let x = g.upload(&noise.values(4 * rows * cols)).unwrap();
+            let run = |w: &CudaBuffer| {
+                let mut out = g.alloc(4 * rows * outs).unwrap();
+                g.matmul_experts(w, experts, &x, &picks, cols, &mut out)
+                    .unwrap();
+                down(&g, &out, 4 * rows * outs)
+            };
+            let want = run(&whole);
+            assert!(want.iter().any(|v| *v != 0.0));
+            // Twice: the second finds what fits already there.
+            assert_eq!(run(&w), want, "{slots} slots, step {step}");
+            assert_eq!(run(&w), want, "{slots} slots, step {step} again");
+        }
+    }
+}
+
+/// A whole model keeping 1, 2 or 3 experts a layer on the GPU, its decode
+/// steps replayed as graphs, writes what it writes with all of them there.
+#[test]
+#[ignore = "needs a GPU"]
+fn a_mixture_writes_the_same_from_the_host() {
+    for name in FAMILIES {
+        for weights in [Dtype::F16, Dtype::I8] {
+            let precision = Precision {
+                weights,
+                ..Precision::all(Dtype::F32)
+            };
+            let prompts: Vec<Vec<u32>> = (0..4)
+                .map(|s| {
+                    (0..5 + s)
+                        .map(|i| (i * 7 + s * 5 + 3) % VOCAB as u32)
+                        .collect()
+                })
+                .collect();
+            let want = generate_batch(&mut model(gpu(), name, precision), &prompts, 24, &[]);
+            let want = want.unwrap();
+            for slots in 1..=3 {
+                let mut m = model_with(gpu(), name, precision, Some(slots));
+                assert_eq!(m.expert_slots().unwrap().0, slots);
+                let got = generate_batch(&mut m, &prompts, 24, &[]).unwrap();
+                assert_eq!(got, want, "{name} {} {slots}", weights.name());
+            }
+        }
     }
 }

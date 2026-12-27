@@ -42,6 +42,11 @@ pub trait DeviceBuffer {
     fn dtype(&self) -> Dtype {
         Dtype::F32
     }
+
+    /// Bytes of the device's memory it takes.
+    fn bytes(&self) -> usize {
+        self.len() * self.dtype().bytes()
+    }
 }
 
 /// Host memory is a buffer too: the CPU backend uses it directly.
@@ -1100,8 +1105,14 @@ pub trait Backend {
     }
 
     /// The matrices of a mixture's experts (each a `matmul`'s `w`, all of one
-    /// shape and storage) as one buffer for `matmul_experts`.
-    fn upload_experts(&self, _experts: Vec<Self::Buffer>) -> Result<Self::Buffer, BackendError> {
+    /// shape and storage) as one buffer for `matmul_experts`. A device with
+    /// memory of its own keeps `slots` of them there at a time, and brings
+    /// the others from the host's when a step's tokens go to them.
+    fn upload_experts(
+        &self,
+        _experts: Vec<Self::Buffer>,
+        _slots: usize,
+    ) -> Result<Self::Buffer, BackendError> {
         Err(no_experts("upload_experts"))
     }
 

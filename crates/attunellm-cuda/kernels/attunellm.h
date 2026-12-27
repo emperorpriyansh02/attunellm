@@ -39,6 +39,7 @@ int atl_free(float* p);
 int atl_upload(float* dst, const float* host_src, size_t n);
 int atl_download(float* host_dst, const float* src, size_t n);
 int atl_copy(float* dst, const float* src, size_t n);
+// Either side may be pinned host memory.
 int atl_copy_bytes(void* dst, const void* src, size_t bytes);
 int atl_alloc_indices(unsigned int** out, size_t n);  // n zeroed indices
 int atl_free_indices(unsigned int* p);
@@ -94,6 +95,31 @@ int atl_dequantize(int code, const void* codes, const void* scales, const void* 
 int atl_route_experts(const float* scores, int rows, int experts, int top_k, int normalize,
                       const float* scale, float* weights, unsigned int* pair_of,
                       unsigned int* row_of, unsigned int* tiles, int max_tiles);
+// A mixture's experts when only some fit on the device: `host` has all of
+// them (pinned, `stride` bytes each), `slots` n_slots on the device. The rest
+// is device memory the kernels keep: each expert's address for this step
+// (`table`), its slot or -1, the step it was last used in, each slot's expert
+// or -1, the step now, and what to copy.
+typedef struct {
+    const char* host;
+    char* slots;
+    size_t stride;
+    void** table;
+    int* slot_of;
+    unsigned int* last_used;
+    int* expert_in;
+    unsigned int* clock;
+    unsigned int* jobs;
+    int count;
+    int n_slots;
+} atl_expert_cache;
+// Brings the experts of a step's tiles to the device.
+int atl_fetch_experts(const atl_expert_cache* c, const unsigned int* tiles, int n_tiles, int pairs);
+// Room for `bytes` of experts beyond the slots, shared by every layer.
+int atl_expert_overflow(size_t bytes);
+// Host memory the device reads (pinned).
+int atl_alloc_host(void** out, size_t bytes);
+int atl_free_host(void* p);
 // Experts of floats, or halves when `half` is 1.
 int atl_matmul_experts(int half, const void* table, int experts, const unsigned int* tiles,
                        int n_tiles, int pairs, const float* x, float* out, int cols, int outs);

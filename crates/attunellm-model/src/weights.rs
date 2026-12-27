@@ -100,6 +100,7 @@ impl<M> Mlp<M> {
 pub struct MoeWeights<T = Vec<f32>, M = T> {
     /// A score an expert: `experts × hidden`.
     pub router: T,
+    /// Empty in a `LlamaWeightSet`'s layer: they come from its `experts`.
     pub experts: Vec<Mlp<M>>,
     /// The gate of the expert every token goes to (the layer's `mlp`):
     /// `1 × hidden`.
@@ -593,7 +594,7 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
             },
         },
         moe: match c.moe_of(i) {
-            Some(m) => Some(load_moe(r, &p, m, d)?),
+            Some(m) => Some(load_router(r, &p, m, d)?),
             None => None,
         },
         post_mlp_norm,
@@ -652,22 +653,46 @@ fn load_mlp(
     })
 }
 
-/// A layer's experts, however the checkpoint stores them: a matrix each, or
-/// all of a kind in one tensor (`[experts, out, in]`), gate and up fused
-/// (transformers 5) or apart (GGUF).
-fn load_moe(
+/// Whether the checkpoint has the tensor `name` of the decoder.
+fn has(r: &Reader<'_>, name: &str) -> bool {
+    r.source.tensor_info(&format!("{}{name}", r.prefix)).is_ok()
+}
+
+/// Where a layer's mixture is, and what its experts' matrices are called.
+fn moe_names(r: &Reader<'_>, layer: &str) -> (String, [&'static str; 3]) {
+    if has(r, &format!("{layer}.block_sparse_moe.gate.weight")) {
+        (format!("{layer}.block_sparse_moe"), MIXTRAL_MLP)
+    } else {
+        (format!("{layer}.mlp"), QWEN_MLP)
+    }
+}
+
+/// A layer's mixture without its experts.
+fn load_router(
     r: &Reader<'_>,
     layer: &str,
     m: MoeConfig,
     d: usize,
 ) -> Result<MoeWeights<Vec<f32>, Matrix>, ModelError> {
-    let (n, ff) = (m.route.experts, m.intermediate);
-    let has = |name: &str| r.source.tensor_info(&format!("{}{name}", r.prefix)).is_ok();
-    let (at, names) = if has(&format!("{layer}.block_sparse_moe.gate.weight")) {
-        (format!("{layer}.block_sparse_moe"), MIXTRAL_MLP)
-    } else {
-        (format!("{layer}.mlp"), QWEN_MLP)
+    let (at, _) = moe_names(r, layer);
+    Ok(MoeWeights {
+        router: r.get(&format!("{at}.gate.weight"), &[m.route.experts, d])?,
+        experts: Vec::new(),
+        shared_gate: optional(m.shared.is_some(), || {
+            r.get(&format!("{at}.shared_expert_gate.weight"), &[1, d])
+        })?,
+    })
+}
+
+/// A layer's experts (none in a dense layer), however the checkpoint stores
+/// them: a matrix each, or all of a kind in one tensor (`[experts, out, in]`),
+/// gate and up fused (transformers 5) or apart (GGUF).
+fn load_experts(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<Vec<Mlp<Matrix>>, ModelError> {
+    let Some(m) = c.moe_of(i) else {
+        return Ok(Vec::new());
     };
+    let (n, ff, d) = (m.route.experts, m.intermediate, c.hidden_size);
+    let (at, names) = moe_names(r, &format!("layers.{i}"));
     let stack = |name: &str, shape: [usize; 3]| {
         load_stack(
             r.source,
@@ -687,7 +712,7 @@ fn load_moe(
     let named = |kind: &str| {
         [kind.to_string(), format!("{kind}.weight")]
             .into_iter()
-            .find(|n| has(&format!("{at}.experts.{n}")))
+            .find(|n| has(r, &format!("{at}.experts.{n}")))
     };
     let down = || match named("down_proj") {
         Some(name) => stack(&name, [n, d, ff]),
@@ -695,30 +720,23 @@ fn load_moe(
             "`{at}` has no down projections"
         ))),
     };
-    let experts = if let Some(fused) = named("gate_up_proj") {
+    if let Some(fused) = named("gate_up_proj") {
         let (mut gate, mut up) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for (i, half) in stack(&fused, [2 * n, ff, d])?.into_iter().enumerate() {
             if i % 2 == 0 { &mut gate } else { &mut up }.push(half);
         }
-        zip(gate, up, down()?)
-    } else if has(&format!("{at}.experts.gate_proj.weight")) {
-        zip(
+        Ok(zip(gate, up, down()?))
+    } else if has(r, &format!("{at}.experts.gate_proj.weight")) {
+        Ok(zip(
             stack("gate_proj.weight", [n, ff, d])?,
             stack("up_proj.weight", [n, ff, d])?,
             down()?,
-        )
+        ))
     } else {
         (0..n)
             .map(|e| load_mlp(r, &format!("{at}.experts.{e}"), names, ff, d))
-            .collect::<Result<_, _>>()?
-    };
-    Ok(MoeWeights {
-        router: r.get(&format!("{at}.gate.weight"), &[n, d])?,
-        experts,
-        shared_gate: optional(m.shared.is_some(), || {
-            r.get(&format!("{at}.shared_expert_gate.weight"), &[1, d])
-        })?,
-    })
+            .collect()
+    }
 }
 
 /// Gemma 3n's and 4's per-layer inputs: the projection, its norm and the
@@ -794,7 +812,13 @@ impl LlamaWeights {
         };
         let d = c.hidden_size;
         let layers = (0..c.layer_kinds.len())
-            .map(|i| load_layer(&r, c, i)?.map_matrices(|m| Ok(m.into_dense())))
+            .map(|i| {
+                let mut layer = load_layer(&r, c, i)?;
+                if let Some(moe) = &mut layer.moe {
+                    moe.experts = load_experts(&r, c, i)?;
+                }
+                layer.map_matrices(|m| Ok(m.into_dense()))
+            })
             .collect::<Result<Vec<_>, ModelError>>()?;
         let (altup_in, altup_out) = load_altup(&r, c)?;
         Ok(Self {
@@ -831,7 +855,11 @@ impl<T: ?Sized + ToOwned> std::ops::Deref for Held<'_, T> {
 /// (an 8B model is 33 GB) still loads, one layer in memory at a time.
 pub trait LlamaWeightSet {
     fn layer_count(&self) -> usize;
+    /// Layer `i`, a mixture's without its experts.
     fn layer(&self, i: usize) -> Result<LoadedLayer, ModelError>;
+    /// The experts of layer `i`, one after another (none in a dense layer):
+    /// most of a mixture's weights, loaded last, into what memory is left.
+    fn experts(&self, i: usize) -> Result<Vec<Mlp<Matrix>>, ModelError>;
     fn embed(&self) -> Result<Held<'_, [f32]>, ModelError>;
     fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError>;
     /// The output layer's own matrix, `None` when tied to the table.
@@ -857,7 +885,20 @@ impl LlamaWeightSet for LlamaWeights {
             .layers
             .get(i)
             .ok_or_else(|| ModelError::Config(format!("no layer {i}")))?;
-        l.clone().map_matrices(|m| Ok(Matrix::Dense(m)))
+        let mut l = l.clone();
+        if let Some(moe) = &mut l.moe {
+            moe.experts.clear();
+        }
+        l.map_matrices(|m| Ok(Matrix::Dense(m)))
+    }
+    fn experts(&self, i: usize) -> Result<Vec<Mlp<Matrix>>, ModelError> {
+        let moe = self.layers.get(i).and_then(|l| l.moe.as_ref());
+        let dense = |m: &Mlp<Vec<f32>>| Mlp {
+            gate: Matrix::Dense(m.gate.clone()),
+            up: Matrix::Dense(m.up.clone()),
+            down: Matrix::Dense(m.down.clone()),
+        };
+        Ok(moe.map_or(Vec::new(), |m| m.experts.iter().map(dense).collect()))
     }
     fn embed(&self) -> Result<Held<'_, [f32]>, ModelError> {
         Ok(Held::Borrowed(&self.embed))
@@ -911,6 +952,9 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
     }
     fn layer(&self, i: usize) -> Result<LoadedLayer, ModelError> {
         load_layer(&self.reader, &self.config, i)
+    }
+    fn experts(&self, i: usize) -> Result<Vec<Mlp<Matrix>>, ModelError> {
+        load_experts(&self.reader, &self.config, i)
     }
     fn embed(&self) -> Result<Held<'_, [f32]>, ModelError> {
         let c = &self.config;

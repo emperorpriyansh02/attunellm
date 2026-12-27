@@ -67,6 +67,13 @@ int atl_alloc(float** out, size_t n) {
 
 int atl_free(float* p) { return cudaFree(p); }
 
+int atl_alloc_host(void** out, size_t bytes) {
+    // Mapped into the device's address space, as all pinned memory is.
+    return cudaHostAlloc(out, bytes == 0 ? 4 : bytes, cudaHostAllocDefault);
+}
+
+int atl_free_host(void* p) { return cudaFreeHost(p); }
+
 int atl_upload_bytes(void* dst, const void* host_src, size_t bytes) {
     return to_device(dst, host_src, bytes);
 }
@@ -84,7 +91,7 @@ int atl_copy(float* dst, const float* src, size_t n) {
 }
 
 int atl_copy_bytes(void* dst, const void* src, size_t bytes) {
-    return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, g_stream);
+    return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, g_stream);
 }
 
 int atl_alloc_indices(unsigned int** out, size_t n) {

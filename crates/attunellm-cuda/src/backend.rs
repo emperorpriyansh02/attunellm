@@ -678,8 +678,14 @@ impl Backend for CudaBackend {
     }
 
     /// Quantized experts stay packed for the tensor cores; a format or shape
-    /// that does not pack is kept as f16.
-    fn upload_experts(&self, experts: Vec<CudaBuffer>) -> Result<CudaBuffer, BackendError> {
+    /// that does not pack is kept as f16. With fewer slots than experts, all
+    /// of them are in pinned host memory, and the device keeps the ones used
+    /// last (kernels/moe.cu).
+    fn upload_experts(
+        &self,
+        experts: Vec<CudaBuffer>,
+        slots: usize,
+    ) -> Result<CudaBuffer, BackendError> {
         check_upload_experts(&experts)?;
         let op = "upload_experts";
         let (first, count) = (&experts[0], experts.len());
@@ -694,17 +700,18 @@ impl Backend for CudaBackend {
                 detail: "experts quantized in different ways".to_string(),
             });
         }
+        let (many, bytes, quant) = ((count, slots), first.bytes(), first.quant());
         let to = match flat {
-            None => CudaBuffer::alloc_experts(count, len, dtype, first.bytes(), first.quant())?,
-            Some(_) => CudaBuffer::alloc_experts(count, len, Dtype::F16, 2 * len, None)?,
+            None => CudaBuffer::alloc_experts(many, len, dtype, bytes, quant)?,
+            Some(_) => CudaBuffer::alloc_experts(many, len, Dtype::F16, 2 * len, None)?,
         };
-        let stride = to.experts().map_or(0, |s| s.stride);
+        // A format that does not pack becomes f16 here, an expert at a time.
+        let half = flat
+            .map(|_| CudaBuffer::alloc(len, Dtype::F16))
+            .transpose()?;
         for (i, e) in experts.iter().enumerate() {
-            let at = to.raw_at(i * stride).cast_mut();
-            match flat {
-                // SAFETY: expert i has e.bytes() bytes at `at`, `stride` apart.
-                None => check(unsafe { ffi::atl_copy_bytes(at, e.raw(), e.bytes()) })?,
-                Some(q) => {
+            let from = match (flat, &half) {
+                (Some(q), Some(half)) => {
                     let code = code_of(q.code).ok_or_else(|| BackendError::Shape {
                         op,
                         detail: format!("{} blocks are not read here", q.code.name()),
@@ -713,8 +720,7 @@ impl Backend for CudaBackend {
                     let (cols, outs) = (int(op, q.cols)?, int(op, len / q.cols.max(1))?);
                     let (group, rows) = (int(op, q.group)?, int(op, q.block_rows)?);
                     // SAFETY: `e` holds the outs × cols codes, scales and
-                    // zeros its layout says, and `at` has room for as many
-                    // halves.
+                    // zeros its layout says, and `half` as many halves.
                     check(unsafe {
                         ffi::atl_dequantize(
                             code,
@@ -725,10 +731,17 @@ impl Backend for CudaBackend {
                             rows,
                             cols,
                             outs,
-                            at,
+                            half.raw().cast_mut(),
                         )
                     })?;
+                    half
                 }
+                _ => e,
+            };
+            for at in to.expert_at(i).into_iter().flatten() {
+                // SAFETY: `at` has room for an expert, on either side of the
+                // bus, and `from` holds one.
+                check(unsafe { ffi::atl_copy_bytes(at, from.raw(), from.bytes()) })?;
             }
         }
         // The copies must end before the experts are freed.
@@ -805,6 +818,8 @@ impl Backend for CudaBackend {
         let (pairs, tiles) = (picks.row_of.count(), picks.tiles.count() / TILE_FIELDS);
         let outs = check_matmul_experts(w.len(), experts, x.len(), pairs, cols, out.len())?;
         f32s(op, &[x, out])?;
+        // Which of them are on the device changes under a shared reference:
+        // that is the kernels' business, on the one stream they run on.
         let stack = w.experts().filter(|s| s.count == experts);
         let Some(stack) = stack else {
             return Err(BackendError::Shape {
@@ -816,6 +831,14 @@ impl Backend for CudaBackend {
         let (e, t, p) = (int(op, experts)?, int(op, tiles)?, int(op, pairs)?);
         let (c, o) = (int(op, cols)?, int(op, outs)?);
         let table = w.raw_at(stack.table_at);
+        if let Some(cache) = w.expert_cache() {
+            let shape = [pairs, stack.slots, experts];
+            // SAFETY: `cache` describes `w`'s parts, which only this call
+            // and the kernels change, in the stream's order.
+            self.timed("fetch experts", shape, pairs * stack.stride, || {
+                check(unsafe { ffi::atl_fetch_experts(&cache, picks.tiles.as_ptr(), t, p) })
+            })?;
+        }
         // Weights once a tile that is likely full: about what it reads.
         let bytes = pairs.div_ceil(4).min(tiles) * stack.stride + pairs * (cols + outs) * 4;
         let shape = [pairs, outs, cols];

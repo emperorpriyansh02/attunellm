@@ -181,7 +181,11 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
-    fn upload_experts(&self, experts: Vec<Vec<f32>>) -> Result<Vec<f32>, BackendError> {
+    fn upload_experts(
+        &self,
+        experts: Vec<Vec<f32>>,
+        _slots: usize, // the host's memory is the device's
+    ) -> Result<Vec<f32>, BackendError> {
         check_upload_experts(&experts)?;
         Ok(experts.concat())
     }

@@ -145,7 +145,7 @@ mod tests {
         let scores = [ln([0.6, 0.2, 0.2]), ln([0.1, 0.1, 0.8])].concat();
         b.route_experts(&scores, 2, r, None, &mut picks).unwrap();
         let experts = [1.0, 10.0, 100.0].map(|m| vec![m, 0.0, 0.0, m]).to_vec();
-        let w = b.upload_experts(experts).unwrap();
+        let w = b.upload_experts(experts, 3).unwrap();
         let x = vec![1.0, 2.0, 3.0, 4.0];
         let mut by_pair = vec![0.0; 8];
         b.gather_rows(&x, 2, &picks.row_of, &mut by_pair).unwrap();
@@ -183,9 +183,9 @@ mod tests {
     fn experts_of_different_sizes_are_refused() {
         assert!(
             CpuBackend
-                .upload_experts(vec![vec![0.0; 4], vec![0.0; 6]])
+                .upload_experts(vec![vec![0.0; 4], vec![0.0; 6]], 2)
                 .is_err()
         );
-        assert!(CpuBackend.upload_experts(Vec::new()).is_err());
+        assert!(CpuBackend.upload_experts(Vec::new(), 1).is_err());
     }
 }
