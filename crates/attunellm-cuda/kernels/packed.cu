@@ -23,7 +23,7 @@
 
 namespace {
 
-enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4, P_I8HALVES = 5 };
+enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4, P_I8HALVES = 5, P_U8MIN = 6, P_U4HALVES = 7 };
 
 constexpr int P_OUTS = 64;   // outputs a tile
 constexpr int P_CHUNK = 32;  // inputs a chunk: two halves of 16
@@ -32,7 +32,7 @@ constexpr int P_LD = 40;     // halves between rows in shared memory: banks spre
 struct PMat {
     const int4* codes;
     const int4* scales;
-    const int4* bias;  // null for int8 and fp8; Q6_K's scales of second halves
+    const int4* bias;  // null for int8 and fp8; the scales of second halves (Q6_K, Q3_K)
     int group;         // inputs a scale covers
     int groups;        // of them a row
     int tiles;
@@ -40,8 +40,10 @@ struct PMat {
 
 template <int C>
 struct PCode {
-    static constexpr int LOADS = C == P_U4 || C == P_U4MIN ? 1 : 2;  // a half chunk, a lane
-    static constexpr bool BIAS = C == P_U4 || C == P_U8 || C == P_U4MIN || C == P_I8HALVES;
+    static constexpr bool NIBBLES = C == P_U4 || C == P_U4MIN || C == P_U4HALVES;
+    static constexpr bool HALVES = C == P_I8HALVES || C == P_U4HALVES;  // `bias` is a scale
+    static constexpr int LOADS = NIBBLES ? 1 : 2;  // a half chunk, a lane
+    static constexpr bool BIAS = C != P_I8 && C != P_F8;
 };
 
 __device__ __forceinline__ void p_mma(const unsigned int (&a)[4], __half2 b0, __half2 b1, float (&c)[4]) {
@@ -94,10 +96,11 @@ __device__ __forceinline__ __half2 p_both(const int4& v, int k) {
 // weight is rounded once, by its scale.
 template <int C>
 __device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __half2 scale, __half2 bias) {
-    if (C == P_U4 || C == P_U4MIN) {
+    if (PCode<C>::NIBBLES) {
         const unsigned int w = p_word(raw[0], sub / 2) >> (4 * (2 * (sub % 2) + r));
         const __half2 n = as_half2((w & 0x000F000Fu) | 0x64006400u);
         if (C == P_U4) return __hmul2(__hsub2(n, bias), scale);
+        if (C == P_U4HALVES) return __hmul2(__hsub2(n, as_half2(0x64046404u)), scale);  // 1024 + 4
         return __hfma2(__hsub2(n, as_half2(0x64006400u)), scale, bias);
     }
     const unsigned int w = p_word(raw[sub / 4], sub % 4) >> (8 * r);
@@ -106,6 +109,7 @@ __device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __
         return __hmul2(as_half2(((w & 0x00800080u) << 8) | ((w & 0x007F007Fu) << 7)), scale);
     }
     const __half2 n = as_half2((w & 0x00FF00FFu) | 0x64006400u);
+    if (C == P_U8MIN) return __hfma2(__hsub2(n, as_half2(0x64006400u)), scale, bias);
     // 0x6480 is 1024 + 128.
     return __hmul2(__hsub2(n, C == P_U8 ? bias : as_half2(0x64806480u)), scale);
 }
@@ -193,7 +197,7 @@ __device__ __forceinline__ void p_many(const PMat& m, const __half* __restrict__
             __half2 w[P_OUTS / 8][2];
 #pragma unroll
             for (int j = 0; j < P_OUTS / 8; ++j) {
-                const __half2 scale = p_both(C == P_I8HALVES && h == 1 ? now.bias : now.scale, j);
+                const __half2 scale = p_both(PCode<C>::HALVES && h == 1 ? now.bias : now.scale, j);
                 const __half2 bias = PCode<C>::BIAS ? p_both(now.bias, j) : scale;
 #pragma unroll
                 for (int r = 0; r < 2; ++r) w[j][r] = p_weights<C>(now.raw + h * PCode<C>::LOADS, j, r, scale, bias);
@@ -264,11 +268,12 @@ __global__ void __launch_bounds__(NW * KW * WARP)
 // register (see the kernel).
 template <int C>
 struct PCount {
-    static constexpr bool NIBBLES = C == P_U4 || C == P_U4MIN;
+    static constexpr bool NIBBLES = PCode<C>::NIBBLES;
     static constexpr unsigned int BASE = NIBBLES ? 0x54005400u : 0x64006400u;
+    static constexpr bool MIN = C == P_U4MIN || C == P_U8MIN;  // `bias` is added
     // What a code of weight 0 counts, less `bias` (1024 + zero) where it has one.
     static constexpr float ZERO = C == P_U4 ? 64.0f - 1024.0f : C == P_U8 ? 0.0f
-                                : C == P_U4MIN ? 64.0f : 1024.0f + 128.0f;
+                                : C == P_U4MIN ? 64.0f : C == P_U8MIN ? 1024.0f : 1024.0f + 128.0f;
 };
 template <int C>
 __device__ __forceinline__ unsigned int p_counts(const int4* raw, int sub, int r, unsigned int base) {
@@ -393,7 +398,7 @@ __device__ __forceinline__ void p_few(const PMat& m, const __half* __restrict__ 
                 float shift = 0.0f;  // what Σ x is multiplied by
                 if (C != P_F8) {
                     const float z = PCode<C>::BIAS ? __half2float(__low2half(p_both(bias, 2 * j + up))) : 0.0f;
-                    shift = C == P_U4MIN ? z - PCount<C>::ZERO * s : -(z + PCount<C>::ZERO) * s;
+                    shift = PCount<C>::MIN ? z - PCount<C>::ZERO * s : -(z + PCount<C>::ZERO) * s;
                 }
 #pragma unroll
                 for (int e = 2 * up; e < 2 * up + 2; ++e) {
@@ -468,7 +473,7 @@ __global__ void __launch_bounds__(KW * WARP)
     m.bias = reinterpret_cast<const int4*>(w + e.bias_at);
     x += static_cast<size_t>(t.first) * cols;
     out += static_cast<size_t>(t.first) * outs;
-    if constexpr (C == P_I8HALVES)
+    if constexpr (PCode<C>::HALVES)
         p_many<C, 1, 1, KW>(m, x, out, t.count, cols, outs, blockIdx.x, 0);
     else
         p_few<C, RUN, 1, KW>(m, x, out, t.count, cols, outs, blockIdx.x);
@@ -505,8 +510,8 @@ int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int 
     const bool tall = rows > 32 && 16 * by64 <= 9 * by32;
     const bool wide = m.tiles / 4 * (tall ? by64 : by32) >= 2 * g_sms;
     const auto fills = [&](int blocks) { return 4 * blocks >= 3 * g_sms; };
-    // Q6_K has two scales a chunk: the general kernel reads those.
-    if constexpr (C != P_I8HALVES) {
+    // Q6_K and Q3_K have two scales a chunk: the general kernel reads those.
+    if constexpr (!PCode<C>::HALVES) {
         if (rows <= 8) {
             launch_few<C, 1, 4>(m, xh, out, rows, cols, outs);
             return launch_status();
@@ -535,7 +540,7 @@ int matmul_p_experts(const PMat& m, const PExperts& e, int n_tiles, const float*
     if (s != 0) return s;
     const dim3 blocks(m.tiles, n_tiles);
     // One scale over 4 chunks: one multiplication by it for all of them.
-    if (C != P_I8HALVES && (m.groups == 1 || m.group % (4 * P_CHUNK) == 0))
+    if (!PCode<C>::HALVES && (m.groups == 1 || m.group % (4 * P_CHUNK) == 0))
         matmul_p_experts_kernel<C, 4, 4><<<blocks, 4 * WARP, 0, g_stream>>>(m, e, xh, out, cols, outs);
     else
         matmul_p_experts_kernel<C, 1, 4><<<blocks, 4 * WARP, 0, g_stream>>>(m, e, xh, out, cols, outs);
@@ -558,6 +563,8 @@ int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales
         case P_F8: return matmul_p_experts<P_F8>(m, e, n_tiles, x, out, cols, outs);
         case P_U4MIN: return matmul_p_experts<P_U4MIN>(m, e, n_tiles, x, out, cols, outs);
         case P_I8HALVES: return matmul_p_experts<P_I8HALVES>(m, e, n_tiles, x, out, cols, outs);
+        case P_U8MIN: return matmul_p_experts<P_U8MIN>(m, e, n_tiles, x, out, cols, outs);
+        case P_U4HALVES: return matmul_p_experts<P_U4HALVES>(m, e, n_tiles, x, out, cols, outs);
         default: return cudaErrorNotSupported;
     }
 }
@@ -575,6 +582,8 @@ int atl_matmul_p(int code, const void* codes, const void* scales, const void* bi
         case P_F8: return matmul_p<P_F8>(m, x, out, rows, cols, outs);
         case P_U4MIN: return matmul_p<P_U4MIN>(m, x, out, rows, cols, outs);
         case P_I8HALVES: return matmul_p<P_I8HALVES>(m, x, out, rows, cols, outs);
+        case P_U8MIN: return matmul_p<P_U8MIN>(m, x, out, rows, cols, outs);
+        case P_U4HALVES: return matmul_p<P_U4HALVES>(m, x, out, rows, cols, outs);
         default: return cudaErrorNotSupported;
     }
 }

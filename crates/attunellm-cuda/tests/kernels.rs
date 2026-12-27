@@ -632,13 +632,7 @@ fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
                 // against the largest output instead.
                 // Packed formats (packed.rs) have their activations in f16 at
                 // any number of rows.
-                let packed = matches!(
-                    format,
-                    NumberFormat::Q4_0
-                        | NumberFormat::Q8_0
-                        | NumberFormat::Q4_K
-                        | NumberFormat::Q6_K
-                );
+                let packed = format != NumberFormat::Q2_K;
                 if rows <= 4 && !packed {
                     assert_scaled(&what, &got, &expected, 2e-5);
                 } else {
@@ -703,6 +697,14 @@ fn quantized_and_f16_matmul_times() {
                 "Q6_K",
                 g.upload_quant(
                     &random_blocks(NumberFormat::Q6_K, outs, cols, 6),
+                    Dtype::F16,
+                )
+                .unwrap(),
+            ),
+            (
+                "Q5_K",
+                g.upload_quant(
+                    &random_blocks(NumberFormat::Q5_K, outs, cols, 7),
                     Dtype::F16,
                 )
                 .unwrap(),

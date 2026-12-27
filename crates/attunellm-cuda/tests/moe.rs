@@ -202,6 +202,9 @@ fn quant(
         let (size, at): (usize, &[usize]) = match f {
             NumberFormat::Q4_K => (144, &[0, 2]),
             NumberFormat::Q5_K => (176, &[0, 2]),
+            NumberFormat::Q5_1 => (24, &[0, 2]),
+            NumberFormat::Q2_K => (84, &[80, 82]),
+            NumberFormat::Q3_K => (110, &[108]),
             NumberFormat::Q6_K => (210, &[208]),
             other => panic!("no blocks of {other:?} here"),
         };
@@ -248,6 +251,10 @@ fn experts_multiply_as_the_reference() {
         ("Q4_K", blocks(NumberFormat::Q4_K), Dtype::F16),
         ("Q6_K", blocks(NumberFormat::Q6_K), Dtype::F16),
         ("Q5_K", blocks(NumberFormat::Q5_K), Dtype::F16),
+        ("Q5_1", blocks(NumberFormat::Q5_1), Dtype::F16),
+        ("Q3_K", blocks(NumberFormat::Q3_K), Dtype::F16),
+        // Does not pack: kept as f16.
+        ("Q2_K", blocks(NumberFormat::Q2_K), Dtype::F16),
     ];
     for (name, code, dtype) in formats {
         let shapes: &[(usize, usize, usize)] = match code {

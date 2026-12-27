@@ -77,9 +77,9 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                     for sub in 0..8 {
                         let scale = half(bytes, l.scales_at + table + 2 * sub);
                         let bias = l.bias_at.map(|at| half(bytes, at + table + 2 * sub));
-                        // Q6_K: the second half's scale in the bias table.
+                        // Q6_K and Q3_K: the second half's scale in the bias table.
                         let scale = match l.code {
-                            PackedCode::I8Halves if h == 1 => bias.unwrap(),
+                            PackedCode::I8Halves | PackedCode::U4Halves if h == 1 => bias.unwrap(),
                             _ => scale,
                         };
                         for register in 0..2 {
@@ -103,7 +103,10 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                         let b = q as u16;
                                         f16_to_f32((b & 0x80) << 8 | (b & 0x7F) << 7) * scale
                                     }
-                                    PackedCode::U4Min => q * scale + bias.unwrap(),
+                                    PackedCode::U4Min | PackedCode::U8Min => {
+                                        q * scale + bias.unwrap()
+                                    }
+                                    PackedCode::U4Halves => (q - 4.0) * scale,
                                 };
                                 // The operand: output lane / 4, inputs 2(lane % 4), +1, +8, +9.
                                 let n = tile * TILE + 8 * sub + lane / 4;
@@ -171,44 +174,38 @@ fn every_code_reads_back_as_its_values() {
     }
 }
 
+/// Every GGUF block format but Q2_K, whose sub-blocks have two scales and
+/// two mins a chunk; Q8_0 and Q4_0 are packed as the int8 and uint4 they are.
 #[test]
-fn q4_k_blocks_read_back_as_their_values() {
-    let format = NumberFormat::Q4_K;
+fn gguf_blocks_read_back_as_their_values() {
+    // A block's values, bytes, and where its f16 scales and mins are.
+    let formats: [(NumberFormat, usize, usize, &[usize]); 9] = [
+        (NumberFormat::Q4_0, 32, 18, &[0]),
+        (NumberFormat::Q4_1, 32, 20, &[0, 2]),
+        (NumberFormat::Q5_0, 32, 22, &[0]),
+        (NumberFormat::Q5_1, 32, 24, &[0, 2]),
+        (NumberFormat::Q8_0, 32, 34, &[0]),
+        (NumberFormat::Q3_K, 256, 110, &[108]),
+        (NumberFormat::Q4_K, 256, 144, &[0, 2]),
+        (NumberFormat::Q5_K, 256, 176, &[0, 2]),
+        (NumberFormat::Q6_K, 256, 210, &[208]),
+    ];
     let (rows, cols) = (70, 512);
-    let mut n = Noise(77);
-    let mut codes: Vec<u8> = (0..rows * cols / 256 * 144)
-        .map(|_| n.next() as u8)
-        .collect();
-    for block in codes.chunks_exact_mut(144) {
-        for at in [0, 2] {
-            let d = f32_to_f16((n.next() % 1000) as f32 * 1e-6);
-            block[at..at + 2].copy_from_slice(&d.to_le_bytes());
+    for (format, values, size, halves) in formats {
+        let mut n = Noise(77);
+        let mut codes: Vec<u8> = (0..rows * cols / values * size)
+            .map(|_| n.next() as u8)
+            .collect();
+        for block in codes.chunks_exact_mut(size) {
+            for &at in halves {
+                let d = f32_to_f16((n.next() % 1000) as f32 * 1e-6);
+                block[at..at + 2].copy_from_slice(&d.to_le_bytes());
+            }
         }
+        let m = QuantMatrix::block_format(format, rows, cols, codes);
+        let m = m.as_scaled().unwrap_or(m);
+        check(&format!("{format:?}"), &m, 1e-3);
     }
-    check(
-        "Q4_K",
-        &QuantMatrix::block_format(format, rows, cols, codes),
-        1e-3,
-    );
-}
-
-#[test]
-fn q6_k_blocks_read_back_as_their_values() {
-    let format = NumberFormat::Q6_K;
-    let (rows, cols) = (70, 512);
-    let mut n = Noise(78);
-    let mut codes: Vec<u8> = (0..rows * cols / 256 * 210)
-        .map(|_| n.next() as u8)
-        .collect();
-    for block in codes.chunks_exact_mut(210) {
-        let d = f32_to_f16((n.next() % 1000) as f32 * 1e-6);
-        block[208..].copy_from_slice(&d.to_le_bytes());
-    }
-    check(
-        "Q6_K",
-        &QuantMatrix::block_format(format, rows, cols, codes),
-        1e-3,
-    );
 }
 
 #[test]
@@ -220,6 +217,6 @@ fn shapes_the_kernel_cannot_read_are_left_as_they_are() {
     ] {
         assert!(pack(&random(QuantCode::U4, rows, cols, group, block_rows)).is_none());
     }
-    let q5 = NumberFormat::Q5_K;
-    assert!(pack(&QuantMatrix::block_format(q5, 1, 256, vec![0; 176])).is_none());
+    let q2 = NumberFormat::Q2_K;
+    assert!(pack(&QuantMatrix::block_format(q2, 1, 256, vec![0; 84])).is_none());
 }

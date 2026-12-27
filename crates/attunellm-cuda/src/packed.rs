@@ -32,18 +32,23 @@ pub enum PackedCode {
     /// fp8 e4m3 · scale; the scales hold 256 times theirs, the kernel
     /// decoding a code to its value over 256; no `bias`.
     F8 = 3,
-    /// code · scale + `bias`, 4 bits: GGUF's Q4_K.
+    /// code · scale + `bias`, 4 bits: GGUF's Q4_1 and Q4_K.
     U4Min = 4,
     /// As `I8`, with a scale for each half chunk: the first half's in the
     /// scales, the second's in `bias`. GGUF's Q6_K, its codes plus 96.
     I8Halves = 5,
+    /// As `U4Min` with 8 bits: GGUF's 5-bit codes, a byte each (Q5_1, Q5_K).
+    U8Min = 6,
+    /// (code - 4) · scale, 4 bits, with a scale for each half chunk as
+    /// `I8Halves`: GGUF's Q3_K.
+    U4Halves = 7,
 }
 
 impl PackedCode {
     pub fn bits(self) -> usize {
         match self {
-            Self::U4 | Self::U4Min => 4,
-            Self::U8 | Self::I8 | Self::F8 | Self::I8Halves => 8,
+            Self::U4 | Self::U4Min | Self::U4Halves => 4,
+            Self::U8 | Self::I8 | Self::F8 | Self::I8Halves | Self::U8Min => 8,
         }
     }
 
@@ -89,11 +94,14 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
     if m.rows == 0 || m.cols == 0 || !m.cols.is_multiple_of(CHUNK) {
         return None;
     }
-    if m.code == QuantCode::Blocks(NumberFormat::Q4_K) {
-        return pack_q4_k(m);
-    }
-    if m.code == QuantCode::Blocks(NumberFormat::Q6_K) {
-        return pack_q6_k(m);
+    if let QuantCode::Blocks(f) = m.code {
+        return match f {
+            NumberFormat::Q3_K => pack_q3_k(m),
+            NumberFormat::Q4_K => pack_k_mins(m, false),
+            NumberFormat::Q5_K => pack_k_mins(m, true),
+            NumberFormat::Q6_K => pack_q6_k(m),
+            _ => pack_blocks_of_32(m, f),
+        };
     }
     let code = match m.code {
         QuantCode::U4 => PackedCode::U4,
@@ -130,20 +138,67 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
     Some(assemble(code, (m.rows, m.cols), group, row, scale, bias))
 }
 
-/// Q4_K's sub-blocks of 32 values: 4-bit codes with a scale and a min each,
-/// d · sc and dmin · mn of its super-block of 256.
-fn pack_q4_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
+/// A GGUF block's f16 at byte `at`.
+fn half(b: &[u8], at: usize) -> f32 {
+    f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
+}
+
+/// Q4_1, Q5_0 and Q5_1: blocks of 32 values with a scale, and a min but for
+/// Q5_0, whose zero is 16. Values j and j + 16 are byte j's nibbles, their
+/// fifth bits in 4 bytes before them.
+fn pack_blocks_of_32(m: &QuantMatrix, f: NumberFormat) -> Option<(PackedLayout, Vec<u8>)> {
+    const VALUES: usize = 32;
+    let (code, five, min) = match f {
+        NumberFormat::Q4_1 => (PackedCode::U4Min, false, true),
+        NumberFormat::Q5_0 => (PackedCode::I8, true, false),
+        NumberFormat::Q5_1 => (PackedCode::U8Min, true, true),
+        _ => return None,
+    };
+    let low_at = 2 + 2 * usize::from(min) + 4 * usize::from(five);
+    let bytes = low_at + VALUES / 2;
+    let block = |r: usize, g: usize| {
+        let at = (r * m.cols / VALUES + g) * bytes;
+        &m.codes[at..at + bytes]
+    };
+    // Int8 counts from 128.
+    let shift = if min { 0 } else { 128 - 16 };
+    let row = |r: usize, out: &mut [u8]| {
+        for (g, values) in out.chunks_exact_mut(VALUES).enumerate() {
+            let b = block(r, g);
+            for (c, v) in values.iter_mut().enumerate() {
+                let low = (b[low_at + c % 16] >> (4 * (c / 16))) & 15;
+                let high = if five {
+                    (b[low_at - 4 + c / 8] >> (c % 8)) & 1
+                } else {
+                    0
+                };
+                *v = (low | (high << 4)) + shift;
+            }
+        }
+    };
+    Some(assemble(
+        code,
+        (m.rows, m.cols),
+        VALUES,
+        row,
+        |r, g| f32_to_f16(half(block(r, g), 0)),
+        |r, g| f32_to_f16(half(block(r, g), 2)),
+    ))
+}
+
+/// Q4_K's and Q5_K's sub-blocks of 32 values: 4- or 5-bit codes with a scale
+/// and a min each, d · sc and dmin · mn of its super-block of 256.
+fn pack_k_mins(m: &QuantMatrix, five: bool) -> Option<(PackedLayout, Vec<u8>)> {
     const VALUES: usize = 256;
-    const BYTES: usize = 144;
     const SUB: usize = 32;
+    let bytes = if five { 176 } else { 144 };
     if !m.cols.is_multiple_of(VALUES) {
         return None;
     }
     let block = |r: usize, c: usize| {
-        let at = (r * m.cols + c) / VALUES * BYTES;
-        &m.codes[at..at + BYTES]
+        let at = (r * m.cols + c) / VALUES * bytes;
+        &m.codes[at..at + bytes]
     };
-    let half = |b: &[u8], at: usize| f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]));
     // The 6-bit scale and min of sub-block `i`, as ggml packs them.
     let sixes = |b: &[u8], i: usize| {
         let s = &b[4..16];
@@ -167,19 +222,62 @@ fn pack_q4_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
     };
     let row = |r: usize, out: &mut [u8]| {
         for (i, values) in out.chunks_exact_mut(VALUES).enumerate() {
-            let q = &block(r, i * VALUES)[16..];
+            let b = block(r, i * VALUES);
+            // Q5_K's fifth bits first: bit `sub` of byte c % 32.
+            let (high, q) = b[16..].split_at(if five { SUB } else { 0 });
             for (c, v) in values.iter_mut().enumerate() {
-                *v = (q[c / 64 * 32 + c % 32] >> (4 * (c % 64 / 32))) & 15;
+                let low = (q[c / 64 * 32 + c % 32] >> (4 * (c % 64 / 32))) & 15;
+                let high = high.get(c % SUB).map_or(0, |h| (h >> (c / SUB)) & 1);
+                *v = low | (high << 4);
+            }
+        }
+    };
+    let code = if five {
+        PackedCode::U8Min
+    } else {
+        PackedCode::U4Min
+    };
+    Some(assemble(code, (m.rows, m.cols), SUB, row, scale, bias))
+}
+
+/// Q3_K's 3-bit codes, 4 below their value, a nibble each. A scale covers 16
+/// values, d · (sc - 32) of a super-block of 256.
+fn pack_q3_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
+    const VALUES: usize = 256;
+    const BYTES: usize = 110;
+    if !m.cols.is_multiple_of(VALUES) {
+        return None;
+    }
+    let block = |r: usize, c: usize| {
+        let at = (r * m.cols + c) / VALUES * BYTES;
+        &m.codes[at..at + BYTES]
+    };
+    // The scale of the 16 values from input `c`: four low bits, eight of
+    // them in the bytes' low nibbles, and two high ones.
+    let scale = |r: usize, c: usize| {
+        let (b, i) = (block(r, c), c % VALUES / HALF);
+        let s = &b[96..108];
+        let low = (s[i % 8] >> (4 * (i / 8))) & 15;
+        let high = (s[8 + i % 4] >> (2 * (i / 4))) & 3;
+        f32_to_f16(half(b, 108) * (f32::from(low | (high << 4)) - 32.0))
+    };
+    let row = |r: usize, out: &mut [u8]| {
+        for (i, values) in out.chunks_exact_mut(VALUES).enumerate() {
+            let b = block(r, i * VALUES);
+            for (c, v) in values.iter_mut().enumerate() {
+                let (run, l) = (c / 32, c % 32);
+                let low = (b[32 + 32 * (run / 4) + l] >> (2 * (run % 4))) & 3;
+                *v = low | (((b[l] >> run) & 1) << 2);
             }
         }
     };
     Some(assemble(
-        PackedCode::U4Min,
+        PackedCode::U4Halves,
         (m.rows, m.cols),
-        SUB,
+        CHUNK,
         row,
-        scale,
-        bias,
+        |r, g| scale(r, g * CHUNK),
+        |r, g| scale(r, g * CHUNK + HALF),
     ))
 }
 
@@ -199,8 +297,7 @@ fn pack_q6_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
     // The scale of the 16 values from input `c`.
     let scale = |r: usize, c: usize| {
         let b = block(r, c);
-        let d = f16_to_f32(u16::from_le_bytes([b[208], b[209]]));
-        f32_to_f16(d * f32::from(b[192 + c % VALUES / HALF] as i8))
+        f32_to_f16(half(b, 208) * f32::from(b[192 + c % VALUES / HALF] as i8))
     };
     let row = |r: usize, out: &mut [u8]| {
         for (i, values) in out.chunks_exact_mut(VALUES).enumerate() {
