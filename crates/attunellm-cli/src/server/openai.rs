@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use attunellm_grammar::Form;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -193,6 +194,8 @@ pub struct Generation {
     /// The prompt's text before the answer's.
     pub echo: bool,
     pub skip_special_tokens: bool,
+    /// What the answer must look like.
+    pub form: Option<Form>,
 }
 
 /// Fields that change nothing in an answer: read, and left alone.
@@ -339,7 +342,85 @@ fn refuse<T>(message: impl Into<String>) -> Result<T, BadRequest> {
     Err(BadRequest(message.into()))
 }
 
+/// vLLM's and SGLang's own fields for a structured answer.
+const FORMS: [&str; 6] = [
+    "guided_choice",
+    "guided_json",
+    "guided_regex",
+    "json_schema",
+    "regex",
+    "structured_outputs",
+];
+
+/// A form by the name vLLM gives it in `structured_outputs`.
+fn form_named(name: &str, v: &Value) -> Result<Form, BadRequest> {
+    let text = |v: &Value| match v.as_str() {
+        Some(s) => Ok(s.to_string()),
+        None => refuse(format!("{name} must be a text")),
+    };
+    Ok(match name {
+        "json" => Form::Schema(match v {
+            // As a JSON text too.
+            Value::String(s) => match serde_json::from_str(s) {
+                Ok(schema) => schema,
+                Err(e) => return refuse(format!("the JSON schema is not JSON: {e}")),
+            },
+            schema => schema.clone(),
+        }),
+        "json_object" => Form::JsonObject,
+        "regex" => Form::Regex(text(v)?),
+        "choice" => match v.as_array() {
+            Some(list) => Form::Choice(list.iter().map(text).collect::<Result<_, _>>()?),
+            None => return refuse("choice must be a list of texts"),
+        },
+        other => return refuse(format!("structured output by `{other}` is not supported")),
+    })
+}
+
 impl Common {
+    /// The form asked for, in OpenAI's, vLLM's or SGLang's words.
+    fn form(&self) -> Result<Option<Form>, BadRequest> {
+        let mut forms = Vec::new();
+        if let Some(f) = self.response_format.as_ref().filter(|f| !f.is_null()) {
+            match f["type"].as_str() {
+                Some("text") => {}
+                Some("json_object") => forms.push(Form::JsonObject),
+                Some("json_schema") => match &f["json_schema"]["schema"] {
+                    Value::Null => {
+                        return refuse("response_format json_schema needs json_schema.schema");
+                    }
+                    schema => forms.push(form_named("json", schema)?),
+                },
+                _ => {
+                    return refuse("response_format must be text, json_object or json_schema");
+                }
+            }
+        }
+        for field in FORMS {
+            let Some(v) = self.other.get(field).filter(|v| !is_off(field, v)) else {
+                continue;
+            };
+            match field {
+                "structured_outputs" => {
+                    let Some(all) = v.as_object() else {
+                        return refuse("structured_outputs must be an object");
+                    };
+                    for (name, v) in all {
+                        if !v.is_null() && *v != false {
+                            forms.push(form_named(name, v)?);
+                        }
+                    }
+                }
+                "json_schema" => forms.push(form_named("json", v)?),
+                _ => forms.push(form_named(field.trim_start_matches("guided_"), v)?),
+            }
+        }
+        if forms.len() > 1 {
+            return refuse("an answer can follow only one form");
+        }
+        Ok(forms.pop())
+    }
+
     /// Checks every field and keeps what the engine uses. The server checks
     /// `model` itself: a wrong one is "not found", not a bad request.
     pub fn check(&self, kind: Kind) -> Result<Generation, BadRequest> {
@@ -350,6 +431,7 @@ impl Common {
             .filter(|(name, v)| !HARMLESS.contains(&name.as_str()) && !is_off(name, v))
             .map(|(name, _)| name)
             .collect();
+        unknown.retain(|name| !FORMS.contains(&name.as_str()));
         unknown.sort_unstable();
         if let Some(name) = unknown.first() {
             return refuse(format!("`{name}` is not supported"));
@@ -383,10 +465,9 @@ impl Common {
         if self.tools.as_ref().is_some_and(|t| !t.is_null()) {
             return refuse("tools belong to the chat endpoint");
         }
-        if let Some(f) = &self.response_format
-            && f["type"].as_str().is_some_and(|t| t != "text")
-        {
-            return refuse("only the text response format is supported");
+        let form = self.form()?;
+        if form.is_some() && self.ignore_eos {
+            return refuse("ignore_eos cannot be combined with a structured answer, which ends");
         }
         let temperature = self.temperature.unwrap_or(1.0);
         if !(0.0..=2.0).contains(&temperature) {
@@ -443,6 +524,7 @@ impl Common {
             logprobs,
             echo,
             skip_special_tokens: self.skip_special_tokens.unwrap_or(true),
+            form,
         })
     }
 }
@@ -686,7 +768,14 @@ mod tests {
             r#"{"prompt": "x", "stream_options": {"include_usage": true}}"#,
             r#"{"prompt": "x", "stream": true, "stream_options": {"continuous_usage_stats": true}}"#,
             r#"{"prompt": "x", "min_tokens": 5}"#,
-            r#"{"prompt": "x", "guided_json": {"type": "object"}}"#,
+            r#"{"prompt": "x", "guided_grammar": "root ::= x"}"#,
+            r#"{"prompt": "x", "structured_outputs": {"grammar": "root ::= x"}}"#,
+            r#"{"prompt": "x", "structured_outputs": {"json_object": true, "regex": "a"}}"#,
+            r#"{"prompt": "x", "response_format": {"type": "json_schema"}}"#,
+            r#"{"prompt": "x", "response_format": {"type": "structural_tag"}}"#,
+            r#"{"prompt": "x", "guided_json": "{", "max_tokens": 5}"#,
+            r#"{"prompt": "x", "guided_choice": ["a", 1]}"#,
+            r#"{"prompt": "x", "guided_regex": "a", "ignore_eos": true}"#,
             r#"{"prompt": "x", "use_beam_search": true}"#,
             r#"{"prompt": "x", "add_special_tokens": false}"#,
             r#"{"prompt": "x", "temprature": 0.5}"#,
@@ -715,6 +804,57 @@ mod tests {
 
     fn chat(body: Value) -> ChatBody {
         serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn a_form_can_be_asked_for_in_every_servers_words() {
+        let schema = json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+        let cases = [
+            (json!({"response_format": {"type": "text"}}), None),
+            (
+                json!({"response_format": {"type": "json_object"}}),
+                Some(Form::JsonObject),
+            ),
+            (
+                json!({"response_format": {"type": "json_schema",
+                "json_schema": {"name": "x", "strict": true, "schema": schema}}}),
+                Some(Form::Schema(schema.clone())),
+            ),
+            (
+                json!({"guided_json": schema}),
+                Some(Form::Schema(schema.clone())),
+            ),
+            (
+                json!({"json_schema": schema.to_string()}),
+                Some(Form::Schema(schema.clone())),
+            ),
+            (
+                json!({"structured_outputs": {"json": schema, "regex": null}}),
+                Some(Form::Schema(schema.clone())),
+            ),
+            (
+                json!({"structured_outputs": {"json_object": true}}),
+                Some(Form::JsonObject),
+            ),
+            (
+                json!({"guided_choice": ["a", "b"]}),
+                Some(Form::Choice(vec!["a".into(), "b".into()])),
+            ),
+            (
+                json!({"guided_regex": "a+", "guided_json": null}),
+                Some(Form::Regex("a+".into())),
+            ),
+            (json!({"regex": "a+"}), Some(Form::Regex("a+".into()))),
+        ];
+        for (mut body, form) in cases {
+            body["prompt"] = json!("x");
+            let c = completion(&body.to_string());
+            assert_eq!(
+                c.common.check(Kind::Completion).unwrap().form,
+                form,
+                "{body}"
+            );
+        }
     }
 
     #[test]

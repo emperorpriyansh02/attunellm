@@ -8,6 +8,7 @@ pub mod backend;
 pub mod batch;
 pub mod calibrate;
 pub mod clip;
+pub mod constraint;
 pub mod embed;
 pub mod generate;
 pub mod half;
@@ -34,6 +35,7 @@ pub use backend::{
 pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use clip::{ClipModel, serve_clip_live, transcribe_all};
+pub use constraint::{Constraint, SharedConstraint, keep_allowed};
 pub use embed::{EmbedSpec, EmbeddingModel, Pooling, cosine, embed_all, normalize, pool};
 pub use generate::{GenerateError, LanguageModel, argmax, generate};
 pub use half::{Dtype, Precision, f16_to_f32, f32_to_f16, round_to_f16};
@@ -52,7 +54,7 @@ pub use serve::{
     Arrival, Clock, LoadReport, Percentiles, RequestStats, SystemClock, percentile,
     poisson_arrivals, serve,
 };
-pub use tokenizer::{TextTokenizer, TokenizerError};
+pub use tokenizer::{TextTokenizer, TokenText, TokenizerError};
 pub use tune::{
     AttentionPlan, KernelCheck, KernelResult, LAYER_LIMIT, SMALL_DECODE, TuneReport, TuneSpec,
     tune_attention, worst_head,

@@ -1,0 +1,15 @@
+[package]
+name = "attunellm-grammar"
+description = "AttuneLLM structured output: JSON schemas, regular expressions and tool calls as constraints on the next token"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+attunellm-core.workspace = true
+# A schema's `pattern` and guided_regex, parsed as Rust's regex crate does.
+regex-syntax = "0.8"
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+attunellm-tokenizer.workspace = true

@@ -5,6 +5,15 @@
 #[error("tokenizer: {0}")]
 pub struct TokenizerError(pub String);
 
+/// What one token adds to a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenText {
+    /// These bytes; a character can be split over several tokens.
+    Bytes(Vec<u8>),
+    /// A token with a meaning of its own (end-of-sequence), by its name.
+    Special(String),
+}
+
 /// Anything that turns text into token ids and back. The engine depends only
 /// on this; the Hugging Face tokenizer is one adapter.
 pub trait TextTokenizer {
@@ -22,5 +31,14 @@ pub trait TextTokenizer {
     /// as `encode` for a tokenizer that adds none.
     fn encode_rendered(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
         self.encode(text)
+    }
+
+    /// What every token adds to a text, by id; None for an id without a
+    /// token. An error for a tokenizer whose tokens are not simply put one
+    /// after another.
+    fn token_texts(&self) -> Result<Vec<Option<TokenText>>, TokenizerError> {
+        Err(TokenizerError(
+            "this tokenizer does not tell its tokens' texts".into(),
+        ))
     }
 }

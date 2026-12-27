@@ -10,8 +10,8 @@ use std::sync::Arc;
 use attunellm_cli::server::chat::{ChatTemplate, Message};
 use attunellm_cli::server::{self, EngineFacts, EngineThread, LiveEngine, Served};
 use attunellm_core::{
-    BatchLanguageModel, Command, Event, LiveIo, SchedulerConfig, TextTokenizer, TokenizerError,
-    generate, logits_along, serve_live,
+    BatchLanguageModel, Command, Event, LiveIo, SchedulerConfig, TextTokenizer, TokenText,
+    TokenizerError, generate, logits_along, serve_live,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -43,6 +43,11 @@ impl TextTokenizer for Ascii {
                 }
             })
             .collect())
+    }
+    fn token_texts(&self) -> Result<Vec<Option<TokenText>>, TokenizerError> {
+        let texts = (0..96).map(|t| TokenText::Bytes(self.decode(&[t]).unwrap().into()));
+        let end = TokenText::Special("<end>".into());
+        Ok(texts.chain([end]).map(Some).collect())
     }
 }
 
@@ -92,7 +97,8 @@ impl LiveEngine for Tiny {
 }
 
 /// An engine that answers every request with the same text, then a stop
-/// token (96), and keeps the last prompt.
+/// token (96), and keeps the last prompt. An answer that breaks the form
+/// asked for ends in `#` where it does.
 struct Scripted {
     answer: String,
     prompt: Arc<std::sync::Mutex<String>>,
@@ -102,7 +108,7 @@ impl LiveEngine for Scripted {
     fn facts(&self) -> EngineFacts {
         EngineFacts {
             max_context: 10_000,
-            vocab_size: 97,
+            vocab_size: 97, // with the end token
             stop: Vec::new(),
             description: "scripted".into(),
         }
@@ -120,6 +126,18 @@ impl LiveEngine for Scripted {
                 *self.prompt.lock().unwrap() = Ascii.decode(&request.prompt).unwrap();
                 let mut tokens = Ascii.encode(&self.answer).unwrap();
                 tokens.push(96);
+                if let Some(form) = &request.sampling.constraint {
+                    let mut state = form.0.start();
+                    let broken = tokens.iter().position(|&t| {
+                        let ok = form.0.allowed(state)[t as usize / 64] >> (t % 64) & 1 == 1;
+                        state = form.0.next(state, t);
+                        !ok
+                    });
+                    if let Some(i) = broken {
+                        tokens.truncate(i);
+                        tokens.extend([3, 96]);
+                    }
+                }
                 tokens.truncate(request.max_new);
                 let sent = tokens.iter().all(|&token| {
                     io.emit(&Event::Token {
@@ -925,4 +943,157 @@ fn thinking_comes_apart_when_asked() {
     let message = &apart["choices"][0]["message"];
     assert_eq!(message["content"], "It is noon.");
     assert_eq!(message["reasoning_content"], "Let me see.");
+}
+
+fn ask_weather(more: Value) -> Value {
+    let mut body = json!({"model": "tiny", "tools": weather(),
+        "messages": [{"role": "user", "content": "Weather?"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    body
+}
+
+const CALL: &str =
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+#[test]
+fn a_forced_call_allows_nothing_but_calls() {
+    let named = json!({"type": "function", "function": {"name": "get_weather"}});
+    let twice = format!("{CALL}\n{CALL}");
+    let content = |answer: &str, more: Value| {
+        let (s, _) = scripted(TOOLS, answer);
+        let (status, body) = post(s.port, "/v1/chat/completions", ask_weather(more));
+        assert_eq!(status, 200, "{body}");
+        let m = &body["choices"][0]["message"];
+        let calls = m["tool_calls"].as_array().map_or(0, Vec::len);
+        (m["content"].clone(), calls)
+    };
+    for choice in [json!("required"), named.clone()] {
+        assert_eq!(
+            content(CALL, json!({"tool_choice": choice})),
+            (Value::Null, 1)
+        );
+        assert_eq!(
+            content("Hello", json!({"tool_choice": choice})),
+            (json!("#"), 0)
+        );
+    }
+    // The model may think first; several calls only where they are wanted.
+    let thought = format!("<think>\nParis, then.\n</think>\n\n{CALL}");
+    assert_eq!(
+        content(&thought, json!({"tool_choice": "required"})),
+        (Value::Null, 1)
+    );
+    assert_eq!(
+        content(&twice, json!({"tool_choice": "required"})),
+        (Value::Null, 2)
+    );
+    for one in [
+        json!({"tool_choice": named}),
+        json!({"tool_choice": "required", "parallel_tool_calls": false}),
+    ] {
+        assert_eq!(content(&twice, one).1, 1);
+    }
+}
+
+#[test]
+fn an_answer_of_a_form_may_be_a_call_instead() {
+    let form = json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x",
+        "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}}});
+    for (answer, content, calls) in [
+        ("{\"ok\": true}", json!("{\"ok\": true}"), 0),
+        (
+            "<think>\nsure\n</think>\n\n{\"ok\": true}",
+            json!("{\"ok\": true}"),
+            0,
+        ),
+        (CALL, Value::Null, 1),
+        ("{\"ok\": 1}", json!("{\"ok\": #"), 0),
+        ("Sure", json!("#"), 0),
+    ] {
+        let (s, _) = scripted(TOOLS, answer);
+        let (_, body) = post(s.port, "/v1/chat/completions", ask_weather(form.clone()));
+        let m = &body["choices"][0]["message"];
+        assert_eq!(m["content"], content, "{answer}");
+        assert_eq!(m["tool_calls"].as_array().map_or(0, Vec::len), calls);
+    }
+}
+
+/// The tiny model knows no JSON at all: every character that makes its
+/// answers valid is the form's doing. Greedy and sampled, whole and
+/// streamed, alone and beside a free request.
+#[test]
+fn a_model_that_knows_no_json_writes_what_the_schema_says() {
+    // `~` ends an answer: the last character but one.
+    let s = start(vec![94], 4);
+    let mut whole_ones = 0;
+    let schema = json!({"type": "object", "required": ["n", "s"], "properties": {
+        "n": {"type": "integer", "minimum": 10, "maximum": 99},
+        "s": {"type": "string", "pattern": "^[a-c]{2}$"}}});
+    let (_, free) = post(s.port, "/v1/completions", greedy("free", 20));
+    for seed in 0..12 {
+        let mut body = greedy("go", 60);
+        body["temperature"] = json!(if seed == 0 { 0.0 } else { 1.0 });
+        body["seed"] = json!(seed);
+        body["guided_json"] = schema.clone();
+        body["logprobs"] = json!(1);
+        let (whole, beside) = std::thread::scope(|t| {
+            let a = t.spawn(|| post(s.port, "/v1/completions", body.clone()).1);
+            let b = t.spawn(|| post(s.port, "/v1/completions", greedy("free", 20)).1);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(beside["choices"][0]["text"], free["choices"][0]["text"]);
+        let choice = &whole["choices"][0];
+        if choice["finish_reason"] == "length" {
+            continue; // spaces used the tiny model's 64 positions up
+        }
+        whole_ones += 1;
+        let text = choice["text"].as_str().unwrap();
+        let v: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert!((10..=99).contains(&v["n"].as_i64().unwrap()), "{text}");
+        assert!(
+            v["s"].as_str().unwrap().chars().all(|c| "abc".contains(c)),
+            "{text}"
+        );
+        body["stream"] = json!(true);
+        body.as_object_mut().unwrap().remove("logprobs");
+        let (_, raw) = http(s.port, "POST", "/v1/completions", &body.to_string());
+        let streamed: String = events(&raw)
+            .iter()
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .map(|c| c["choices"][0]["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(streamed, text);
+    }
+    assert!(whole_ones >= 6, "only {whole_ones} answers ended");
+    let mut choice = greedy("go", 20);
+    choice["guided_choice"] = json!(["yes", "no", "maybe"]);
+    let (_, body) = post(s.port, "/v1/completions", choice.clone());
+    let text = body["choices"][0]["text"].as_str().unwrap();
+    assert!(["yes", "no", "maybe"].contains(&text), "{text}");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    // A form that cannot be kept to is refused, not ignored.
+    choice["guided_choice"] = Value::Null;
+    choice["guided_json"] = json!({"type": "array", "uniqueItems": true});
+    let (status, body) = post(s.port, "/v1/completions", choice);
+    assert_eq!(status, 400);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("uniqueItems")
+    );
+}
+
+#[test]
+fn a_form_needs_a_token_that_ends_it() {
+    // None, and one the model has no logits for.
+    for stop in [Vec::new(), vec![96]] {
+        let s = start(stop, 1);
+        let mut body = greedy("go", 20);
+        body["guided_regex"] = json!("a+");
+        let (status, _) = post(s.port, "/v1/completions", body);
+        assert_eq!(status, 400);
+    }
 }
