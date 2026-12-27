@@ -111,7 +111,11 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         QuantCode::Blocks(_) => return None,
     };
     let group = m.group.min(m.cols);
-    if !group.is_multiple_of(CHUNK) || (m.block_rows == 1 && !m.cols.is_multiple_of(group)) {
+    // Flat groups: whole ones an output, or whole outputs a group. Else an
+    // output's values would need the scales of two.
+    let aligned =
+        m.block_rows > 1 || m.cols.is_multiple_of(m.group) || m.group.is_multiple_of(m.cols);
+    if !group.is_multiple_of(CHUNK) || !aligned {
         return None;
     }
     let scale = |r: usize, g: usize| {

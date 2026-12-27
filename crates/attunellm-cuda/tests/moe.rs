@@ -380,6 +380,15 @@ fn logits_off<B: Backend>(
     off
 }
 
+/// How far the GPU's logits are from the CPU's in the same precision.
+fn off_the_cpu(name: &str, precision: Precision, prompt: &[u32]) -> f32 {
+    let mut on_gpu = model(gpu(), name, precision);
+    let mut on_cpu = model(CpuBackend, name, precision);
+    logits_off(&mut on_gpu, prompt, &mut |pos, t| {
+        on_cpu.forward(t, pos).unwrap().to_vec()
+    })
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn tiny_mixtures_match_transformers() {
@@ -388,54 +397,58 @@ fn tiny_mixtures_match_transformers() {
     let cases: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(fixture(&["tiny_moe_ref.json"])).unwrap())
             .unwrap();
+    let mut wrong = Vec::new();
     for name in FAMILIES {
         let read = |key: &str| -> Vec<Vec<u32>> {
             serde_json::from_value(cases[name][key].clone()).unwrap()
         };
         let (prompts, greedy) = (read("prompts"), read("greedy_12"));
-        for (what, weights, limit) in [("f32", Dtype::F32, 2e-4), ("f16", Dtype::F16, 1e-2)] {
-            let mut m = model(
-                gpu(),
-                name,
-                Precision {
-                    weights,
-                    ..Precision::all(Dtype::F32)
-                },
-            );
-            let logits = load_f32(&refs, &registry, &format!("{name}_logits_0")).unwrap();
-            let off = logits_off(&mut m, &prompts[0], &mut |pos, _| {
-                logits[pos * VOCAB..(pos + 1) * VOCAB].to_vec()
-            });
-            println!("{name} {what}: logits within {off:.1e} of transformers");
-            assert!(off < limit, "{name} {what}: {off}");
+        let mut m = model(gpu(), name, Precision::all(Dtype::F32));
+        let logits = load_f32(&refs, &registry, &format!("{name}_logits_0")).unwrap();
+        let off = logits_off(&mut m, &prompts[0], &mut |pos, _| {
+            logits[pos * VOCAB..(pos + 1) * VOCAB].to_vec()
+        });
+        println!("{name} f32: logits within {off:.1e} of transformers");
+        if off >= 2e-4 {
+            wrong.push(format!("{name} f32: {off}"));
+        }
+        // Rounding these models' weights to f16 moves their logits by up to
+        // 0.12, so f16 is held to the CPU's with the same weights.
+        let halves = Precision {
+            weights: Dtype::F16,
+            ..Precision::all(Dtype::F32)
+        };
+        let off = off_the_cpu(name, halves, &prompts[0]);
+        println!("{name} f16: logits within {off:.1e} of the CPU's");
+        if off >= 2e-3 {
+            wrong.push(format!("{name} f16: {off}"));
         }
         let mut m = model(gpu(), name, Precision::all(Dtype::F32));
-        assert_eq!(
-            generate_batch(&mut m, &prompts, 12, &[]).unwrap(),
-            greedy,
-            "{name}"
-        );
+        if generate_batch(&mut m, &prompts, 12, &[]).unwrap() != greedy {
+            wrong.push(format!("{name}: other tokens"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// int8 experts, packed for the tensor cores, against the CPU's int8.
 #[test]
 #[ignore = "needs a GPU"]
 fn tiny_mixtures_in_int8_match_the_cpu() {
+    let mut wrong = Vec::new();
     for name in FAMILIES {
         let precision = Precision {
             weights: Dtype::I8,
             ..Precision::all(Dtype::F32)
         };
-        let mut on_gpu = model(gpu(), name, precision);
-        let mut on_cpu = model(CpuBackend, name, precision);
         let prompt: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % VOCAB as u32).collect();
-        let off = logits_off(&mut on_gpu, &prompt, &mut |pos, t| {
-            on_cpu.forward(t, pos).unwrap().to_vec()
-        });
+        let off = off_the_cpu(name, precision, &prompt);
         println!("{name} int8: logits within {off:.1e} of the CPU's");
-        assert!(off < 2e-2, "{name}: {off}");
+        if off >= 2e-2 {
+            wrong.push(format!("{name}: {off}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// Experts that do not all fit on the GPU: whatever tokens a step has and

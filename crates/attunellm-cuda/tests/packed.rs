@@ -163,6 +163,7 @@ fn every_code_reads_back_as_its_values() {
             (200, 384, 128, 128), // tiled blocks, partial below
             (96, 160, 160, 96),   // one scale for the whole matrix
             (65, 96, 1 << 20, 4096),
+            (65, 64, 128, 1), // a group is whole outputs
         ] {
             let m = random(code, rows, cols, group, block_rows);
             check(
@@ -213,6 +214,7 @@ fn shapes_the_kernel_cannot_read_are_left_as_they_are() {
     for (rows, cols, group, block_rows) in [
         (64, 200, 128, 128), // inputs not whole chunks
         (64, 160, 128, 1),   // groups running on into the next output
+        (64, 96, 128, 1),    // the same, an output shorter than a group
         (64, 64, 16, 1),     // scales finer than a chunk
     ] {
         assert!(pack(&random(QuantCode::U4, rows, cols, group, block_rows)).is_none());
