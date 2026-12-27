@@ -4,11 +4,14 @@
 //! The reference (JSON) holds, per prompt, its token ids and the 32 tokens
 //! transformers chose greedily, end-of-sequence or not. Set:
 //!
-//! - `ATTUNELLM_MODEL_DIR` – the model folder;
+//! - `ATTUNELLM_MODEL_DIR` – the model folder, or a `.gguf` file;
 //! - `ATTUNELLM_REF` – the reference file;
 //! - `ATTUNELLM_DEVICE` – `cpu` or `cuda` (default `cuda`);
 //! - `ATTUNELLM_PRECISION` – `f32` (default), `f16`, `int8` (int8 weights,
-//!   f16 cache) or `auto`.
+//!   f16 cache) or `auto`;
+//! - `ATTUNELLM_TEMPLATE_DIR` – the folder whose chat template to use
+//!   (default the model's): a quantized copy may carry an older template
+//!   than the model the reference was made with.
 //!
 //! With f32 every token must match transformers', all prompts served at
 //! once. With f16 the model reads transformers' own sequences one token at a
@@ -24,10 +27,10 @@
 //!
 //! `cargo test --release -p attunellm-cli --features cuda --test reference_model -- --ignored --nocapture`
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use attunellm_cli::server::chat::ChatTemplate;
-use attunellm_cli::{Device, Engine, GenOptions, Limits, PrecisionChoice};
+use attunellm_cli::{Device, Engine, GenOptions, Limits, PrecisionChoice, gguf_folder};
 use attunellm_core::{Dtype, MIN_AGREEMENT, Precision, TextTokenizer};
 use attunellm_tokenizer::HfTokenizer;
 
@@ -43,10 +46,17 @@ fn ids(v: &serde_json::Value) -> Vec<u32> {
         .collect()
 }
 
+/// The model's folder (a GGUF's built from its metadata).
+fn model_dir() -> PathBuf {
+    let dir = env("ATTUNELLM_MODEL_DIR").expect("set ATTUNELLM_MODEL_DIR");
+    gguf_folder(Path::new(&dir)).unwrap()
+}
+
 /// Each chat's prompt text and ids, through the folder's template and
 /// tokenizer, against the reference's.
 fn check_chat_prompts(dir: &Path, items: &[serde_json::Value]) {
-    let template = ChatTemplate::from_dir(dir).unwrap();
+    let template = env("ATTUNELLM_TEMPLATE_DIR").map_or(dir.to_path_buf(), PathBuf::from);
+    let template = ChatTemplate::from_dir(&template).unwrap();
     let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json")).unwrap();
     for (i, item) in items.iter().enumerate() {
         let text = template.render_json(&item["messages"]).unwrap();
@@ -63,20 +73,20 @@ fn check_chat_prompts(dir: &Path, items: &[serde_json::Value]) {
 #[test]
 #[ignore = "needs ATTUNELLM_MODEL_DIR and ATTUNELLM_REF (a --chat reference)"]
 fn the_chat_prompts_match_their_reference() {
-    let dir = env("ATTUNELLM_MODEL_DIR").expect("set ATTUNELLM_MODEL_DIR");
+    let dir = model_dir();
     let reference: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(env("ATTUNELLM_REF").expect("set ATTUNELLM_REF")).unwrap(),
     )
     .unwrap();
     let items = reference["items"].as_array().unwrap();
     assert!(items.iter().all(|i| i.get("messages").is_some()));
-    check_chat_prompts(Path::new(&dir), items);
+    check_chat_prompts(&dir, items);
 }
 
 #[test]
 #[ignore = "needs ATTUNELLM_MODEL_DIR and ATTUNELLM_REF (a reference from transformers)"]
 fn the_model_matches_its_reference() {
-    let dir = env("ATTUNELLM_MODEL_DIR").expect("set ATTUNELLM_MODEL_DIR");
+    let dir = model_dir();
     let reference: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(env("ATTUNELLM_REF").expect("set ATTUNELLM_REF")).unwrap(),
     )
@@ -104,7 +114,7 @@ fn the_model_matches_its_reference() {
         ..Limits::default()
     };
     if chat {
-        check_chat_prompts(Path::new(&dir), items);
+        check_chat_prompts(&dir, items);
     }
     let mut engine = Engine::open(&dir, limits, device).unwrap();
     // Exact only against a float32 reference.

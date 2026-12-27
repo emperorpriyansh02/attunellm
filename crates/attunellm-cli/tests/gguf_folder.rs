@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 
 use attunellm_cli::{Device, Engine, GenOptions, Limits, gguf_folder};
+use attunellm_core::TextTokenizer;
+use attunellm_tokenizer::HfTokenizer;
 
 fn fixture(name: &str) -> PathBuf {
     [
@@ -71,4 +73,31 @@ fn a_gguf_model_tokenizes_and_generates_on_the_cpu() {
         .complete_batch(&["!\"#".to_string()], &options)
         .unwrap();
     assert_eq!(done.completions[0].ids.len(), 4);
+}
+
+#[test]
+fn a_sentencepiece_gguf_tokenizes_as_sentencepiece_does() {
+    let reference: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("spm_ref.json")).unwrap()).unwrap();
+    for name in ["spm", "spm_plain"] {
+        let dir = gguf_folder(&fixture(&format!("{name}.gguf"))).unwrap();
+        let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        let expected = &reference[name];
+        for item in expected["texts"].as_array().unwrap() {
+            let text = item["text"].as_str().unwrap();
+            let ids: Vec<u32> = serde_json::from_value(item["ids"].clone()).unwrap();
+            assert_eq!(tokenizer.encode(text).unwrap(), ids, "{name}: {text:?}");
+            assert_eq!(tokenizer.decode_text(&ids).unwrap(), text, "{name}");
+        }
+        // The end of a turn stops a chat even where the file names only the
+        // end of a document.
+        let generation: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("generation_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            generation["eos_token_id"],
+            serde_json::json!([expected["eos"], expected["end_of_turn"]])
+        );
+    }
 }

@@ -473,8 +473,8 @@ fn stop_tokens(config: &serde_json::Value) -> Vec<u32> {
 /// `generation_config.json` built from the file's metadata and `model.gguf`
 /// linking to it; any other path as it is. A `tokenizer.json` (and
 /// `tokenizer_config.json`) beside the `.gguf` is used in place of the one
-/// built from its metadata: needed when that one cannot be built (a
-/// SentencePiece tokenizer).
+/// built from its metadata: needed when that one cannot be built (an
+/// unknown pre-tokenizer).
 pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
     let file = if path.is_file() && path.extension().is_some_and(|e| e == "gguf") {
         path.to_path_buf()

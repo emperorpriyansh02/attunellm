@@ -245,7 +245,7 @@ fn kv_heads(meta: &Value, arch: &str) -> Result<usize, WeightError> {
 pub struct HfFiles {
     pub config: Value,
     /// `None` when the GGUF's tokenizer is not one this adapter builds
-    /// (SentencePiece models, unknown pre-tokenizers): then a
+    /// (WordPiece and Unigram models, unknown pre-tokenizers): then a
     /// `tokenizer.json` must come from elsewhere.
     pub tokenizer: Option<Value>,
     pub tokenizer_config: Value,
@@ -336,7 +336,9 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
     let mut eos: Vec<u64> = [id("eos_token_id"), id("eot_token_id")]
         .into_iter()
         .flatten()
+        .chain(turn_ends(meta))
         .collect();
+    eos.sort_unstable();
     eos.dedup();
     let mut tokenizer_config = json!({
         "eos_token": token(id("eos_token_id")),
@@ -377,12 +379,186 @@ fn pre_tokenizer(pre: &str) -> Option<(&'static str, bool)> {
     })
 }
 
-/// A `tokenizer.json` for a byte-level BPE GGUF tokenizer (`gpt2`), or
-/// `None` for one this adapter does not build.
-fn tokenizer(meta: &Value) -> Result<Option<Value>, WeightError> {
-    if meta["tokenizer.ggml.model"].as_str() != Some("gpt2") {
-        return Ok(None);
+/// Tokens that end a chat turn, by their text: many files name only the end
+/// of a document as their end-of-sequence token (Gemma 2's do), and a chat
+/// would run on past its answer. llama.cpp knows them by their text too.
+const TURN_ENDS: [&str; 8] = [
+    "<|eot_id|>",
+    "<|im_end|>",
+    "<|end|>",
+    "<end_of_turn>",
+    "<turn|>",
+    "<|endoftext|>",
+    "<|eom_id|>",
+    "<EOT>",
+];
+
+fn turn_ends(meta: &Value) -> Vec<u64> {
+    let Some(tokens) = meta["tokenizer.ggml.tokens"].as_array() else {
+        return Vec::new();
+    };
+    (0u64..)
+        .zip(tokens)
+        .filter(|&(id, t)| {
+            token_type(meta, id as usize) == CONTROL
+                && t.as_str().is_some_and(|t| TURN_ENDS.contains(&t))
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+// llama.cpp's token types.
+const NORMAL: u64 = 1;
+const UNKNOWN: u64 = 2;
+const CONTROL: u64 = 3;
+const USER_DEFINED: u64 = 4;
+
+fn token_type(meta: &Value, id: usize) -> u64 {
+    meta["tokenizer.ggml.token_type"][id]
+        .as_u64()
+        .unwrap_or(NORMAL)
+}
+
+/// The post-processor that puts the start token first, when the file asks
+/// for one (`default` is what an absent key means for its model).
+fn start_token(meta: &Value, tokens: &[Value], default: bool) -> Option<Value> {
+    if !meta["tokenizer.ggml.add_bos_token"]
+        .as_bool()
+        .unwrap_or(default)
+    {
+        return None;
     }
+    let id = meta["tokenizer.ggml.bos_token_id"].as_u64()?;
+    let t = tokens.get(id as usize)?.as_str()?;
+    Some(json!({
+        "type": "TemplateProcessing",
+        "single": [{"SpecialToken": {"id": t, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+        "pair": [{"SpecialToken": {"id": t, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}},
+                 {"SpecialToken": {"id": t, "type_id": 1}}, {"Sequence": {"id": "B", "type_id": 1}}],
+        "special_tokens": {t: {"id": t, "ids": [id], "tokens": [t]}},
+    }))
+}
+
+/// A `tokenizer.json` from a GGUF's tokenizer, or `None` for one this
+/// adapter does not build.
+fn tokenizer(meta: &Value) -> Result<Option<Value>, WeightError> {
+    match meta["tokenizer.ggml.model"].as_str() {
+        Some("gpt2") => byte_level_bpe(meta),
+        Some("llama") => sentencepiece_bpe(meta).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// SentencePiece's BPE (`llama`: Llama 2, Mistral, Gemma). The file holds a
+/// score per piece and usually no merges: joining two neighbours is worth
+/// the score of the piece they make, so every way to split a piece in two
+/// is a merge, ranked by that piece's score.
+fn sentencepiece_bpe(meta: &Value) -> Result<Value, WeightError> {
+    const SPACE: &str = "\u{2581}";
+    let values = meta["tokenizer.ggml.tokens"]
+        .as_array()
+        .ok_or_else(|| malformed("no tokenizer.ggml.tokens"))?;
+    let tokens = values
+        .iter()
+        .map(|t| t.as_str())
+        .collect::<Option<Vec<&str>>>()
+        .ok_or_else(|| malformed("a token that is not text"))?;
+    let mut vocab = serde_json::Map::new();
+    let mut ids = std::collections::HashMap::new();
+    let mut added = Vec::new();
+    let mut unknown = None;
+    for (id, &t) in tokens.iter().enumerate() {
+        vocab.insert(t.to_string(), id.into());
+        let kind = token_type(meta, id);
+        match kind {
+            NORMAL => {
+                ids.insert(t, id);
+            }
+            UNKNOWN => unknown = Some(t),
+            _ => {}
+        }
+        if matches!(kind, UNKNOWN | CONTROL | USER_DEFINED) {
+            added.push(json!({
+                "id": id, "content": t, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": kind != USER_DEFINED,
+            }));
+        }
+    }
+    let merges: Vec<String> = match meta["tokenizer.ggml.merges"].as_array() {
+        Some(m) => m
+            .iter()
+            .map(|m| m.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| malformed("a merge that is not text"))?,
+        None => {
+            let scores = meta["tokenizer.ggml.scores"]
+                .as_array()
+                .filter(|s| s.len() == tokens.len())
+                .ok_or_else(|| malformed("no tokenizer.ggml.scores, one a token"))?;
+            let mut ranked = Vec::new();
+            for (id, &t) in tokens.iter().enumerate() {
+                if token_type(meta, id) != NORMAL {
+                    continue;
+                }
+                let score = scores[id]
+                    .as_f64()
+                    .ok_or_else(|| malformed("a score that is not a number"))?;
+                for (cut, _) in t.char_indices().skip(1) {
+                    let (l, r) = t.split_at(cut);
+                    if let (Some(&li), Some(&ri)) = (ids.get(l), ids.get(r)) {
+                        ranked.push((score, id, li, ri));
+                    }
+                }
+            }
+            // The best score first; for one score, the pieces' own order.
+            ranked.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then((a.1, a.2, a.3).cmp(&(b.1, b.2, b.3)))
+            });
+            ranked
+                .into_iter()
+                .map(|(_, _, l, r)| format!("{} {}", tokens[l], tokens[r]))
+                .collect()
+        }
+    };
+    // A space before the first word, and only there: not after a special
+    // token inside a chat, as transformers has it.
+    let space_first = meta["tokenizer.ggml.add_space_prefix"]
+        .as_bool()
+        .unwrap_or(true);
+    let mut decoders = vec![
+        json!({"type": "Replace", "pattern": {"String": SPACE}, "content": " "}),
+        json!({"type": "ByteFallback"}),
+        json!({"type": "Fuse"}),
+    ];
+    if space_first {
+        decoders.push(json!({"type": "Strip", "content": " ", "start": 1, "stop": 0}));
+    }
+    Ok(json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {
+            "type": "Metaspace", "replacement": SPACE,
+            "prepend_scheme": if space_first { "first" } else { "never" }, "split": false,
+        },
+        "post_processor": start_token(meta, values, true),
+        "decoder": {"type": "Sequence", "decoders": decoders},
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": unknown,
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": true, "byte_fallback": true, "ignore_merges": false,
+            "vocab": vocab,
+            "merges": merges,
+        },
+    }))
+}
+
+/// Byte-level BPE (`gpt2`: Qwen, Llama 3), or `None` when its split into
+/// words is not one this adapter knows.
+fn byte_level_bpe(meta: &Value) -> Result<Option<Value>, WeightError> {
     let Some((regex, nfc)) =
         pre_tokenizer(meta["tokenizer.ggml.pre"].as_str().unwrap_or("default"))
     else {
@@ -391,7 +567,6 @@ fn tokenizer(meta: &Value) -> Result<Option<Value>, WeightError> {
     let tokens = meta["tokenizer.ggml.tokens"]
         .as_array()
         .ok_or_else(|| malformed("no tokenizer.ggml.tokens"))?;
-    let types = meta["tokenizer.ggml.token_type"].as_array();
     let merges = meta["tokenizer.ggml.merges"]
         .as_array()
         .ok_or_else(|| malformed("no tokenizer.ggml.merges"))?;
@@ -402,40 +577,18 @@ fn tokenizer(meta: &Value) -> Result<Option<Value>, WeightError> {
             .as_str()
             .ok_or_else(|| malformed("a token that is not text"))?;
         vocab.insert(t.to_string(), id.into());
-        // 3: control (special), 4: user-defined (added, not special).
-        let kind = types
-            .and_then(|k| k.get(id))
-            .and_then(Value::as_u64)
-            .unwrap_or(1);
-        if kind == 3 || kind == 4 {
+        let kind = token_type(meta, id);
+        if kind == CONTROL || kind == USER_DEFINED {
             added.push(json!({
                 "id": id, "content": t, "single_word": false, "lstrip": false,
-                "rstrip": false, "normalized": false, "special": kind == 3,
+                "rstrip": false, "normalized": false, "special": kind == CONTROL,
             }));
         }
     }
     let byte_level = json!({
         "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false,
     });
-    let bos = meta["tokenizer.ggml.add_bos_token"]
-        .as_bool()
-        .unwrap_or(false)
-        .then(|| {
-            meta["tokenizer.ggml.bos_token_id"]
-                .as_u64()
-                .and_then(|i| tokens.get(i as usize)?.as_str().map(|t| (i, t.to_string())))
-        })
-        .flatten();
-    let post = match bos {
-        Some((id, t)) => json!({
-            "type": "TemplateProcessing",
-            "single": [{"SpecialToken": {"id": t, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
-            "pair": [{"SpecialToken": {"id": t, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}},
-                     {"SpecialToken": {"id": t, "type_id": 1}}, {"Sequence": {"id": "B", "type_id": 1}}],
-            "special_tokens": {t.clone(): {"id": t, "ids": [id], "tokens": [t]}},
-        }),
-        None => byte_level.clone(),
-    };
+    let post = start_token(meta, tokens, false).unwrap_or_else(|| byte_level.clone());
     Ok(Some(json!({
         "version": "1.0",
         "truncation": null,
