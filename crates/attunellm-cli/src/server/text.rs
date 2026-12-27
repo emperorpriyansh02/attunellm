@@ -147,7 +147,7 @@ impl TextStream {
                 let keep = self
                     .stops
                     .iter()
-                    .map(|s| partial_stop(&self.text, s))
+                    .map(|s| partial(&self.text, s))
                     .max()
                     .unwrap_or(0);
                 (self.text.len() - keep).max(self.sent)
@@ -185,7 +185,7 @@ pub fn token_text(tokenizer: &dyn TextTokenizer, id: u32) -> Result<String, Toke
 
 /// The length of the longest end of `text` that is the start of `stop`
 /// (and not all of it): text that may yet become `stop`.
-fn partial_stop(text: &str, stop: &str) -> usize {
+pub(super) fn partial(text: &str, stop: &str) -> usize {
     (1..stop.len())
         .rev()
         .find(|&k| stop.is_char_boundary(k) && text.ends_with(&stop[..k]))

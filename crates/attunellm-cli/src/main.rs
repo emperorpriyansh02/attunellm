@@ -86,6 +86,8 @@ options:
   --host H               serve: the address to listen on (default 127.0.0.1)
   --port P               serve: the port (default 8000)
   --served-model-name M  serve: the name clients use as `model` (default: the folder's name)
+  --separate-reasoning   serve: a chat model's thinking in `reasoning_content`, apart from
+                         its answer (a request's `separate_reasoning` wins)
   --audio FILE           transcribe: an audio file (repeatable)
   --language L           speech: the language spoken, as a code such as en or hi (default en)
   --task T               speech: transcribe (the default) or translate (into English)
@@ -144,6 +146,7 @@ struct Args {
     host: String,
     port: u16,
     served_name: Option<String>,
+    separate_reasoning: bool,
     audio: Vec<String>,
     language: Option<String>,
     task: Task,
@@ -202,6 +205,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         host: "127.0.0.1".to_string(),
         port: 8000,
         served_name: None,
+        separate_reasoning: false,
         audio: Vec::new(),
         language: None,
         task: Task::Transcribe,
@@ -240,6 +244,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--served-model-name" => {
                 a.served_name = Some(args.next().ok_or("--served-model-name needs a name")?);
             }
+            "--separate-reasoning" => a.separate_reasoning = true,
             "--model-dir" => a.dir = Some(args.next().ok_or("--model-dir needs a folder")?),
             "--prompt" => a.prompts.push(args.next().ok_or("--prompt needs text")?),
             "--device" => {
@@ -963,6 +968,7 @@ fn serve(a: &Args) -> Result<(), EngineError> {
         tokenizer: std::sync::Arc::new(tokenizer),
         chat,
         stop,
+        separate_reasoning: a.separate_reasoning,
     };
     let router = server::router(served, &engine);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(e.to_string()))?;

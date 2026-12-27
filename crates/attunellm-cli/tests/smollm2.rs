@@ -127,6 +127,7 @@ fn check_server(device: Device) {
         tokenizer: tokenizer.clone(),
         chat: server::chat::ChatTemplate::from_dir(&dir).unwrap(),
         stop,
+        separate_reasoning: false,
     };
     let router = server::router(served, &engine);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

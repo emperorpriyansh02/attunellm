@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::chat::Message;
 
@@ -112,6 +112,13 @@ pub struct CompletionBody {
 #[derive(Clone, Debug, Deserialize)]
 pub struct ChatBody {
     pub messages: Vec<ChatMessage>,
+    pub tools: Option<Vec<Value>>,
+    pub tool_choice: Option<Value>,
+    pub parallel_tool_calls: Option<bool>,
+    /// Values for the model's chat template, such as `enable_thinking`.
+    pub chat_template_kwargs: Option<Map<String, Value>>,
+    /// SGLang's: the model's thinking apart from its answer.
+    pub separate_reasoning: Option<bool>,
     #[serde(flatten)]
     pub common: Common,
 }
@@ -121,6 +128,31 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: Option<Content>,
+    pub tool_calls: Option<Vec<Value>>,
+    pub tool_call_id: Option<String>,
+    pub name: Option<String>,
+    #[serde(alias = "reasoning")]
+    pub reasoning_content: Option<String>,
+}
+
+/// Whether the model may, must or must not call a tool.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolChoice {
+    None,
+    Auto,
+    Required,
+    /// This one, by its name.
+    Named(String),
+}
+
+/// The tools of a request, checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolUse {
+    /// As the client wrote them; each has a function with a name.
+    pub tools: Vec<Value>,
+    pub choice: ToolChoice,
+    /// Whether one answer may hold several calls.
+    pub parallel: bool,
 }
 
 /// A message's content: text, or a list of parts of which only text is read.
@@ -176,8 +208,9 @@ const HARMLESS: [&str; 9] = [
     "spaces_between_special_tokens",
 ];
 
-/// OpenAI's, vLLM's and SGLang's options this engine does not have, which a
-/// client may still send switched off.
+/// OpenAI's, vLLM's and SGLang's options this engine does not have (or only
+/// chat has: `ChatBody` takes those first), which a client may still send
+/// switched off.
 const UNSUPPORTED: [&str; 37] = [
     "add_generation_prompt",
     "add_special_tokens",
@@ -348,7 +381,7 @@ impl Common {
             return refuse("suffix is not supported");
         }
         if self.tools.as_ref().is_some_and(|t| !t.is_null()) {
-            return refuse("tools are not supported");
+            return refuse("tools belong to the chat endpoint");
         }
         if let Some(f) = &self.response_format
             && f["type"].as_str().is_some_and(|t| t != "text")
@@ -430,7 +463,93 @@ impl CompletionBody {
     }
 }
 
+/// Names a template gets from the server, which a client's values must not
+/// replace.
+const TEMPLATE_OWN: [&str; 6] = [
+    "messages",
+    "tools",
+    "documents",
+    "add_generation_prompt",
+    "bos_token",
+    "eos_token",
+];
+
+/// A tool call from the history with its arguments, which OpenAI writes as a
+/// JSON text, as the object templates expect.
+fn past_call(call: &Value) -> Result<Value, BadRequest> {
+    let mut call = call.clone();
+    if !call["function"]["name"].is_string() {
+        return refuse("a message's tool_calls need a function with a name");
+    }
+    let arguments = &mut call["function"]["arguments"];
+    let object = match &*arguments {
+        Value::Null => Some(Map::new().into()),
+        Value::String(s) if s.trim().is_empty() => Some(Map::new().into()),
+        Value::String(s) => serde_json::from_str(s).ok(),
+        other => Some(other.clone()),
+    };
+    match object {
+        Some(o @ Value::Object(_)) => *arguments = o,
+        _ => return refuse("a tool call's arguments must be a JSON object"),
+    }
+    Ok(call)
+}
+
 impl ChatBody {
+    /// The tools and how they may be used; none when the list is empty.
+    pub fn tool_use(&self) -> Result<ToolUse, BadRequest> {
+        let tools = self.tools.clone().unwrap_or_default();
+        for t in &tools {
+            if t["type"] != "function" {
+                return refuse("only tools of type function are supported");
+            }
+            if t["function"]["name"].as_str().is_none_or(str::is_empty) {
+                return refuse("a tool needs a function with a name");
+            }
+            let schema = &t["function"]["parameters"];
+            if !schema.is_null() && !schema.is_object() {
+                return refuse("a tool's parameters must be a JSON schema object");
+            }
+        }
+        let choice = match self.tool_choice.as_ref().filter(|v| !v.is_null()) {
+            None if tools.is_empty() => ToolChoice::None,
+            None => ToolChoice::Auto,
+            Some(v) => match (v.as_str(), v["function"]["name"].as_str()) {
+                (Some("none"), _) => ToolChoice::None,
+                (Some("auto"), _) if tools.is_empty() => ToolChoice::None,
+                (Some("auto"), _) => ToolChoice::Auto,
+                (Some("required"), _) => ToolChoice::Required,
+                (None, Some(name)) if v["type"] == "function" => ToolChoice::Named(name.into()),
+                _ => {
+                    return refuse("tool_choice must be none, auto, required or a function's name");
+                }
+            },
+        };
+        match &choice {
+            ToolChoice::Required if tools.is_empty() => {
+                return refuse("tool_choice required needs tools");
+            }
+            ToolChoice::Named(name) if tools.iter().all(|t| t["function"]["name"] != **name) => {
+                return refuse(format!("tool_choice names `{name}`, which is not in tools"));
+            }
+            _ => {}
+        }
+        Ok(ToolUse {
+            tools,
+            choice,
+            parallel: self.parallel_tool_calls != Some(false),
+        })
+    }
+
+    /// The client's values for the chat template.
+    pub fn template_kwargs(&self) -> Result<Map<String, Value>, BadRequest> {
+        let kwargs = self.chat_template_kwargs.clone().unwrap_or_default();
+        match kwargs.keys().find(|k| TEMPLATE_OWN.contains(&k.as_str())) {
+            Some(k) => refuse(format!("chat_template_kwargs cannot set `{k}`")),
+            None => Ok(kwargs),
+        }
+    }
+
     /// The messages with their content as text.
     pub fn messages(&self) -> Result<Vec<Message>, BadRequest> {
         if self.messages.is_empty() {
@@ -460,9 +579,14 @@ impl ChatBody {
                         text
                     }
                 };
+                let calls = m.tool_calls.iter().flatten().map(past_call);
                 Ok(Message {
                     role: m.role.clone(),
                     content,
+                    tool_calls: calls.collect::<Result<_, _>>()?,
+                    tool_call_id: m.tool_call_id.clone(),
+                    name: m.name.clone(),
+                    reasoning_content: m.reasoning_content.clone(),
                 })
             })
             .collect()
@@ -472,6 +596,7 @@ impl ChatBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn completion(json: &str) -> CompletionBody {
         serde_json::from_str(json).unwrap()
@@ -586,6 +711,65 @@ mod tests {
                 "add_special_tokens": true, "tool_choice": "none", "best_of": 1}"#,
         );
         assert!(c.common.check(Kind::Completion).is_ok());
+    }
+
+    fn chat(body: Value) -> ChatBody {
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn tools_and_tool_choice_are_read() {
+        let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
+        let with = |choice: Value| {
+            chat(json!({"messages": [], "tools": [tool], "tool_choice": choice})).tool_use()
+        };
+        let choice = |v: Value| with(v).map(|u| u.choice);
+        assert_eq!(choice(Value::Null), Ok(ToolChoice::Auto));
+        assert_eq!(choice(json!("auto")), Ok(ToolChoice::Auto));
+        assert_eq!(choice(json!("none")), Ok(ToolChoice::None));
+        assert_eq!(choice(json!("required")), Ok(ToolChoice::Required));
+        let named = |n: &str| json!({"type": "function", "function": {"name": n}});
+        assert_eq!(choice(named("f")), Ok(ToolChoice::Named("f".into())));
+        assert!(choice(named("g")).is_err());
+        assert!(choice(json!("always")).is_err());
+        let none = chat(json!({"messages": [], "tools": [], "tool_choice": "auto"}));
+        assert_eq!(none.tool_use().unwrap().choice, ToolChoice::None);
+        for bad in [
+            json!({"messages": [], "tools": [{"type": "web_search"}]}),
+            json!({"messages": [], "tools": [{"type": "function", "function": {}}]}),
+            json!({"messages": [], "tools": [{"type": "function", "function": {"name": "f", "parameters": 1}}]}),
+            json!({"messages": [], "tool_choice": "required"}),
+        ] {
+            assert!(chat(bad.clone()).tool_use().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn past_calls_give_templates_their_arguments_as_objects() {
+        let with = |arguments: Value| {
+            chat(json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [
+                {"id": "1", "type": "function", "function": {"name": "f", "arguments": arguments}}]}]}))
+            .messages()
+        };
+        for arguments in [json!("{\"a\": 1}"), json!({"a": 1})] {
+            let m = with(arguments).unwrap();
+            assert_eq!(m[0].tool_calls[0]["function"]["arguments"], json!({"a": 1}));
+            assert_eq!(m[0].content, "");
+        }
+        assert_eq!(
+            with(json!("")).unwrap()[0].tool_calls[0]["function"]["arguments"],
+            json!({})
+        );
+        assert!(with(json!("[1]")).is_err());
+        assert!(with(json!("{")).is_err());
+    }
+
+    #[test]
+    fn template_values_cannot_replace_the_servers() {
+        let with = |v: Value| chat(json!({"messages": [], "chat_template_kwargs": v}));
+        let ok = with(json!({"enable_thinking": false})).template_kwargs();
+        assert_eq!(ok.unwrap()["enable_thinking"], false);
+        assert!(with(json!({"messages": []})).template_kwargs().is_err());
     }
 
     #[test]

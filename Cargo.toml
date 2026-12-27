@@ -21,4 +21,6 @@ attunellm-quant = { path = "crates/attunellm-quant" }
 attunellm-tokenizer = { path = "crates/attunellm-tokenizer" }
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Maps in the order they were written: a chat template writes a tool's
+# definition as the client sent it.
+serde_json = { version = "1", features = ["preserve_order"] }
