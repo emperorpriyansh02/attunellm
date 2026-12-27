@@ -679,7 +679,17 @@ fn load_router(
         router: r.get(&format!("{at}.gate.weight"), &[m.route.experts, d])?,
         experts: Vec::new(),
         shared_gate: optional(m.shared.is_some(), || {
-            r.get(&format!("{at}.shared_expert_gate.weight"), &[1, d])
+            let name = format!("{at}.shared_expert_gate.weight");
+            // GGUF drops dimensions of 1.
+            let flat = r
+                .source
+                .tensor_info(&format!("{}{name}", r.prefix))
+                .is_ok_and(|t| t.shape == [d]);
+            if flat {
+                r.get(&name, &[d])
+            } else {
+                r.get(&name, &[1, d])
+            }
         })?,
     })
 }

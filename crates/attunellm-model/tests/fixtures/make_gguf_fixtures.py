@@ -114,10 +114,9 @@ def metadata(writer, arch, c, n_layers):
     if experts:
         writer.add_expert_count(experts)
         writer.add_expert_used_count(c["num_experts_per_tok"])
-    if "moe_intermediate_size" in c:
+    # Files of 2024 leave the widths of Qwen 2's experts out.
+    if "moe_intermediate_size" in c and arch != "qwen2moe":
         writer.add_expert_feed_forward_length(c["moe_intermediate_size"])
-    if "shared_expert_intermediate_size" in c:
-        writer.add_expert_shared_feed_forward_length(c["shared_expert_intermediate_size"])
     writer.add_head_count(c["num_attention_heads"])
     writer.add_head_count_kv(c.get("num_key_value_heads", c["num_attention_heads"]))
     writer.add_layer_norm_rms_eps(c.get("rms_norm_eps", 1e-6))
@@ -161,6 +160,8 @@ def write(name, arch, config, tensors, types):
             g = permute(w, heads, kv)
         if arch.startswith("gemma") and hf.endswith("norm.weight"):
             g = w + 1.0
+        if hf.endswith("shared_expert_gate.weight"):
+            g = w[0]  # the converter drops dimensions of 1
         kind = "attn" if "self_attn" in hf else "ffn" if "mlp" in hf and not hf.endswith("gate.weight") else "output" if hf == "lm_head.weight" else None
         qtype = types.get(kind) if w.ndim >= 2 and kind is not None and not hf.endswith("norm.weight") else None
         if qtype is None:
@@ -177,7 +178,7 @@ def write(name, arch, config, tensors, types):
             back = unpermute(back, kv)
         if arch.startswith("gemma") and hf.endswith("norm.weight"):
             back = back - 1.0
-        back = np.ascontiguousarray(back.astype(np.float32))
+        back = np.ascontiguousarray(back.reshape(w.shape).astype(np.float32))
         if isinstance(names[hf], dict):
             ref.update({names[hf][e]: back[e].copy() for e in names[hf]})
         else:

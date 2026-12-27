@@ -311,21 +311,32 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
     }
     // Experts: Mixtral is a `llama` with them.
     if let Some(experts) = meta[&key("expert_count")].as_u64().filter(|&e| e > 0) {
-        let of = |k: &str| meta[&key(k)].as_u64();
-        let ff = config["intermediate_size"].clone();
+        // A width as the first layer that has the matrix does: older files
+        // leave the experts' out of their metadata.
+        let layers = config["num_hidden_layers"].as_u64().unwrap_or(0);
+        let width = |part: &str| {
+            let of = |l| weights.tensor_info(&format!("model.layers.{l}.mlp.{part}.weight"));
+            let info = (0..layers).find_map(|l| of(l).ok())?;
+            Some(Value::from(*info.shape.iter().rev().nth(1)?))
+        };
         if arch == "llama" {
             config["model_type"] = "mixtral".into();
         }
         config["num_experts"] = experts.into();
         config["num_experts_per_tok"] = number(meta, &key("expert_used_count"))?.into();
-        config["moe_intermediate_size"] =
-            of("expert_feed_forward_length").map_or(ff.clone(), Value::from);
-        config["shared_expert_intermediate_size"] =
-            of("expert_shared_feed_forward_length").map_or(ff, Value::from);
+        config["moe_intermediate_size"] = width("experts.up_proj")
+            .or_else(|| {
+                meta[&key("expert_feed_forward_length")]
+                    .as_u64()
+                    .map(Value::from)
+            })
+            .unwrap_or_else(|| config["intermediate_size"].clone());
+        if let Some(shared) = width("shared_expert.up_proj") {
+            config["shared_expert_intermediate_size"] = shared;
+        }
         // llama.cpp normalizes Qwen 3's kept probabilities and not Qwen 2's.
         config["norm_topk_prob"] = (arch != "qwen2moe").into();
         // The layers without a router are dense.
-        let layers = config["num_hidden_layers"].as_u64().unwrap_or(0);
         config["mlp_only_layers"] = (0..layers)
             .filter(|l| {
                 let router = format!("model.layers.{l}.mlp.gate.weight");

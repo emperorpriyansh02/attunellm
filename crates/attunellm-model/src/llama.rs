@@ -256,15 +256,14 @@ fn upload_moe_experts<B: Backend>(
         .iter()
         .map(|m| upload_matrix(b, &[&m.gate, &m.up], wd, hidden))
         .collect::<Result<Vec<_>, _>>()?;
-    let bytes = |all: &[B::Buffer]| all.iter().map(DeviceBuffer::bytes).sum::<usize>();
-    // A down projection is half as many values, stored the same way.
-    let both = bytes(&gate_up) / 2 * 3;
+    let down = |m: &Mlp<Matrix>| upload_matrix(b, &[&m.down], wd, m.down.len() / hidden);
+    let mut both = gate_up.iter().map(DeviceBuffer::bytes).sum::<usize>();
+    if let Some(first) = experts.first() {
+        both += down(first)?.bytes() * experts.len();
+    }
     let slots = slots.unwrap_or_else(|| expert_slots(free, both, experts.len(), layers));
     let gate_up = b.upload_experts(gate_up, slots)?;
-    let down = experts
-        .iter()
-        .map(|m| upload_matrix(b, &[&m.down], wd, m.down.len() / hidden))
-        .collect::<Result<Vec<_>, _>>()?;
+    let down = experts.iter().map(down).collect::<Result<Vec<_>, _>>()?;
     let down = b.upload_experts(down, slots)?;
     Ok((DeviceMlp { gate_up, down }, slots))
 }
