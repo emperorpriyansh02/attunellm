@@ -73,8 +73,9 @@ pub const LPM_WINDOW: usize = 128;
 /// yet to compute (SGLang's threshold).
 pub const SHARED_PREFIX_WAIT: usize = 32;
 
-/// `StatePlaces::min_tokens` unless set otherwise.
-pub const SNAPSHOT_TOKENS: usize = 128;
+/// `StatePlaces::min_tokens` unless set otherwise: less than a short question
+/// and its answer, or a chat of such turns reads some of them again each time.
+pub const SNAPSHOT_TOKENS: usize = 64;
 
 /// A chat template often writes the last few tokens of a prompt (the start of
 /// the answer) differently once the answer is part of the conversation, so
@@ -1630,6 +1631,31 @@ mod tests {
         for (prompt, cached) in later.iter().zip([0, 12]) {
             let got = answers(&mut m, &mut s, std::slice::from_ref(prompt));
             assert_eq!(got, [(alone(prompt), cached)]);
+        }
+    }
+
+    #[test]
+    fn a_chat_of_short_turns_leaves_a_snapshot_at_each() {
+        // A question of 17 tokens and an answer of 100, turn after turn, with
+        // the engine's own distance between snapshots.
+        let mut m = Counter::new(4, 4000).with_places(8);
+        let mut c = SchedulerConfig::for_model(&m);
+        c.max_context = 1000;
+        let mut s = Scheduler::new(c);
+        let mut chat: Vec<u32> = (0..200).map(|t| t % 50).collect();
+        for turn in 0..5 {
+            chat.extend((0..17).map(|k| 50 + (turn * 5 + k) % 40));
+            s.submit(request(0, chat.clone(), 100)).unwrap();
+            let (tokens, _, cached) = run_all_cached(&mut s, &mut m, 1).remove(0);
+            // All but the end of the last prompt, its answer and this question,
+            // or a few tokens more: from where the answer before it ended.
+            let fresh = 8 + 3 + 100 + 17 + 16;
+            assert!(
+                turn == 0 || cached + fresh >= chat.len(),
+                "turn {turn}: {cached} of {} cached",
+                chat.len()
+            );
+            chat.extend(tokens);
         }
     }
 
