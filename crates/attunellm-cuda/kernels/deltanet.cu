@@ -71,7 +71,8 @@ __global__ void conv1d_silu_kernel(const float* input, int in_width, int conv_di
 // decays the state and adds one outer product: with these kept apart, it
 // reads M once and writes k_dim + v_dim values, where rewriting M took most of
 // Qwen3.5's time (22 of 36 ms a step for 64 sequences of the 0.8B on a T4).
-// Every PENDING-th token, or when `scale` gets small, adds them to M.
+// Every PENDING-th token, a sequence's first, and any token when `scale` gets
+// small, adds them to M.
 //
 // A slot holds its heads' matrices, then each head's scale, number of pending
 // products, two spare values, and their k_c and w_c.
@@ -201,7 +202,9 @@ __global__ void delta_rule_token_kernel(const float* conv, const float* input, i
     const float delta = (v - now * rk * k_inv) * gates.beta;
     if (col) out[row * n_v_heads * v_dim + h * v_dim + j] = (now * rq + delta * part[2] * k_inv) * q_inv;
 
-    if (count + 1 < PENDING && now >= SCALE_MIN) {
+    // A sequence's first token writes the matrix: the slot still holds the
+    // one of the sequence before.
+    if (!fresh && count + 1 < PENDING && now >= SCALE_MIN) {
         for (int i = threadIdx.x; i < DK; i += blockDim.x) st.k[count * DK + i] = k[i] * k_inv;
         if (col) st.w[count * v_dim + j] = delta / now;
         if (threadIdx.x == 0) {
