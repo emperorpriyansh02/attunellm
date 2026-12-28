@@ -6,6 +6,7 @@
 //! ([`automaton`]).
 
 mod automaton;
+mod ebnf;
 mod grammar;
 mod schema;
 
@@ -50,6 +51,14 @@ pub enum Form {
     Regex(String),
     /// One of these texts.
     Choice(Vec<String>),
+    /// What the rule `root` of a grammar in GBNF describes.
+    Grammar(String),
+    /// Free text in which each `triggers` text must be the start of one of
+    /// these tags, whole.
+    Tags {
+        tags: Vec<Tag>,
+        triggers: Vec<String>,
+    },
     /// One or more calls of these tools (in OpenAI's shape), nothing else.
     Calls {
         style: CallStyle,
@@ -59,6 +68,14 @@ pub enum Form {
     },
     /// Any of these: calls, or an answer of its own form.
     Either(Vec<Form>),
+}
+
+/// `begin`, then JSON of `schema`, then `end`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tag {
+    pub begin: String,
+    pub schema: Value,
+    pub end: String,
 }
 
 /// What stands before the form.
@@ -123,6 +140,8 @@ fn body(g: &mut Grammar, form: &Form) -> Result<Seq, GrammarError> {
             }
             g.any_of(choices.iter().map(|c| text(c)))
         }
+        Form::Grammar(source) => ebnf::read(g, source)?,
+        Form::Tags { tags, triggers } => tagged(g, tags, triggers)?,
         Form::Calls {
             style,
             tools,
@@ -135,6 +154,43 @@ fn body(g: &mut Grammar, form: &Form) -> Result<Seq, GrammarError> {
         }
     })
 }
+
+fn tagged(g: &mut Grammar, tags: &[Tag], triggers: &[String]) -> Result<Seq, GrammarError> {
+    let refuse = |why: String| Err(GrammarError(why));
+    if triggers.is_empty() || triggers.iter().any(String::is_empty) {
+        return refuse("structural tags need triggers, with text".into());
+    }
+    for (i, a) in triggers.iter().enumerate() {
+        if triggers
+            .iter()
+            .skip(i + 1)
+            .any(|b| a.contains(b.as_str()) || b.contains(a.as_str()))
+        {
+            return refuse(format!("the trigger {a:?} and another overlap"));
+        }
+    }
+    let begins = |tag: &&Tag| triggers.iter().any(|t| tag.begin.starts_with(t.as_str()));
+    if let Some(tag) = tags.iter().find(|t| !begins(t)) {
+        return refuse(format!("no trigger begins the tag {:?}", tag.begin));
+    }
+    let mut rests = Vec::with_capacity(triggers.len());
+    for trigger in triggers {
+        let mut ways = Vec::new();
+        for tag in tags {
+            let Some(rest) = tag.begin.strip_prefix(trigger.as_str()) else {
+                continue;
+            };
+            let value = Schemas::new(g, &tag.schema, Style::Json, true).value(&tag.schema)?;
+            ways.push([text(rest), value, text(&tag.end)].concat());
+        }
+        if ways.is_empty() {
+            return refuse(format!("the trigger {trigger:?} begins no tag"));
+        }
+        rests.push((trigger.as_str(), g.any_of(ways)));
+    }
+    Ok(g.tagged(&rests))
+}
+
 fn calls(
     g: &mut Grammar,
     style: CallStyle,

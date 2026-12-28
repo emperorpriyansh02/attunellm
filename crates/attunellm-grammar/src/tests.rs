@@ -584,3 +584,126 @@ fn a_long_text_keeps_its_states_few() {
     assert!(a.accepts(text.as_bytes()));
     assert!(a.states() < 200, "{} states", a.states());
 }
+
+fn gbnf(source: &str) -> Automaton {
+    automaton(&Form::Grammar(source.into()), Before::Nothing)
+}
+
+#[test]
+fn a_grammar_of_the_clients_own() {
+    // vLLM's test_guided_generate grammar for SQL, written in GBNF.
+    let a = gbnf(
+        r#"root ::= select_statement
+        select_statement ::= "SELECT " column " from " table " where " condition
+        column ::= "col_1 " | "col_2 "
+        table ::= "table_1 " | "table_2 "
+        condition ::= column "= " number   # a comment
+        number ::= "1 " | "2 ""#,
+    );
+    check(
+        &a,
+        &["SELECT col_1  from table_1  where col_2 = 1 "],
+        &[
+            "",
+            "SELECT col_3  from table_1  where col_2 = 1 ",
+            "SELECT col_1 ",
+        ],
+    );
+    // Rules that hold themselves, sets, escapes, counts.
+    let a = gbnf(
+        r#"root ::= expr
+        expr ::= term (("+" | "-") term)*
+        term ::= [0-9]+ | "(" expr ")""#,
+    );
+    check(&a, &["1", "1+(2-34)", "((7))"], &["1+", "(1", "+1", ")"]);
+    let a = gbnf(r#"root ::= [^a-y"\\]{2,3} .? "\n\x41\u00e9" [\]-]"#);
+    check(
+        &a,
+        &["zz\nAé]", "AZ日\nAé-"],
+        &["z\nAé]", "za\nAé]", "\"z\nAé-", "zz\nAé"],
+    );
+    // An empty way, and names used before they are defined.
+    let a = gbnf("root ::= opt opt \"b\"\nopt ::= \"a\" |");
+    check(&a, &["b", "ab", "aab"], &["aaab", ""]);
+    assert!(walk(&a, 1, 50).is_some());
+}
+
+#[test]
+fn a_grammar_with_a_mistake_is_refused_in_words() {
+    for (source, why) in [
+        ("", "needs a rule `root`"),
+        ("a ::= \"x\"", "needs a rule `root`"),
+        ("root ::= b", "no rule `b`"),
+        (
+            "root ::= \"x\"\nroot ::= \"y\"",
+            "line 2: the rule `root` is there twice",
+        ),
+        ("root ::= (\"x\"", "a `)` is missing"),
+        ("root ::= \"x", "ends too soon"),
+        ("root ::= [z-a]", "runs backwards"),
+        ("root ::= []", "leave no character"),
+        ("root ::= \"x\"{3,2}", "below its minimum"),
+        ("root ::= \"x\"{99999999999}", "too big"),
+        ("root ::= \"\\q\"", "`\\q` is not known"),
+        ("start: \"x\"", "a rule (name ::= ...) was expected"),
+        // Begins with itself: at once, behind another, behind what may be empty.
+        ("root ::= root \"x\" | \"x\"", "may not begin with itself"),
+        (
+            "root ::= a\na ::= b \"x\"\nb ::= a | \"y\"",
+            "may not begin with itself",
+        ),
+        (
+            "root ::= \"x\"? root \"y\" | \"z\"",
+            "may not begin with itself",
+        ),
+    ] {
+        let e = grammar_of(&Form::Grammar(source.into()), Before::Nothing).unwrap_err();
+        assert!(e.0.contains(why), "{source:?}: {}", e.0);
+    }
+    let deep = format!("root ::= {}", "(".repeat(100_000));
+    assert!(grammar_of(&Form::Grammar(deep), Before::Nothing).is_err());
+    // These end: a loop of what may be empty, and a rule that ends in itself.
+    let a = gbnf(
+        "root ::= (\"a\"*)* tail\ntail ::= \"b\" tail | tail2\ntail2 ::= tail3 |\ntail3 ::= \"c\"",
+    );
+    check(&a, &["", "aab", "bbc"], &["ca"]);
+}
+
+#[test]
+fn tags_in_free_text_hold_what_their_schema_says() {
+    let tag = |name: &str, field: &str| Tag {
+        begin: format!("<function={name}>"),
+        schema: json!({"type": "object", "properties": {field: {"type": "integer"}},
+            "required": [field], "additionalProperties": false}),
+        end: "</function>".into(),
+    };
+    let form = |triggers: &[&str]| Form::Tags {
+        tags: vec![tag("f", "a"), tag("g", "b")],
+        triggers: triggers.iter().map(|t| t.to_string()).collect(),
+    };
+    let a = automaton(&form(&["<function="]), Before::Nothing);
+    check(
+        &a,
+        &[
+            "",
+            "no call < here <func",
+            "one: <function=f>{\"a\": 1}</function> done",
+            "<<function=g>{\"b\": 2}</function><function=f>{\"a\": 3}</function>",
+        ],
+        &[
+            "<function=h>",
+            "<function=f>{\"b\": 1}</function>",
+            "x <function=f>{\"a\": 1}",
+            "<function=f>{\"a\": 1}</function><function=",
+        ],
+    );
+    for (triggers, why) in [
+        (&[][..], "need triggers"),
+        (&["<other"], "no trigger begins"),
+        (&["<function=", "<func"], "overlap"),
+        (&["<function=", "<b"], "begins no tag"),
+    ] {
+        let e = grammar_of(&form(triggers), Before::Nothing).unwrap_err();
+        assert!(e.0.contains(why), "{}", e.0);
+    }
+}

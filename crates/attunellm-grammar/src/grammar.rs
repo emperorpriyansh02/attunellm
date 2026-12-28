@@ -167,6 +167,112 @@ impl Grammar {
         vec![Symbol::Rule(states[0])]
     }
 
+    /// Any text; where one of `tags`' triggers comes up in it, that tag's
+    /// rest must follow, and then text again. No trigger holds another.
+    pub fn tagged(&mut self, tags: &[(&str, Seq)]) -> Seq {
+        // A state for each start of a trigger: the text's last bytes.
+        let mut starts: Vec<&[u8]> = vec![b""];
+        for (trigger, _) in tags {
+            for i in 1..trigger.len() {
+                let start = &trigger.as_bytes()[..i];
+                if !starts.contains(&start) {
+                    starts.push(start);
+                }
+            }
+        }
+        let states: Vec<u32> = starts.iter().map(|_| self.declare()).collect();
+        for (i, start) in starts.iter().enumerate() {
+            let mut to = vec![Bytes::default(); starts.len()];
+            let mut ways = vec![Seq::new()];
+            for b in 0..=0xF4u8 {
+                let read = [start, &[b][..]].concat();
+                let tag = tags.iter().find(|t| read.ends_with(t.0.as_bytes()));
+                if let Some((_, rest)) = tag {
+                    let mut way = vec![Symbol::Byte(Bytes::range(b, b))];
+                    way.extend_from_slice(rest);
+                    way.push(Symbol::Rule(states[0]));
+                    ways.push(way);
+                    continue;
+                }
+                let next = (0..starts.len())
+                    .filter(|&k| read.ends_with(starts[k]))
+                    .max_by_key(|&k| starts[k].len());
+                let next = next.unwrap_or(0);
+                to[next] = to[next].or(Bytes::range(b, b));
+            }
+            let on = to
+                .into_iter()
+                .zip(&states)
+                .filter(|(set, _)| !set.is_empty());
+            ways.extend(on.map(|(set, &s)| vec![Symbol::Byte(set), Symbol::Rule(s)]));
+            self.define(states[i], ways);
+        }
+        vec![Symbol::Rule(states[0])]
+    }
+
+    /// One character from any of `ranges`.
+    pub fn char_in(&mut self, ranges: &[(char, char)]) -> Seq {
+        let mut ways = Vec::new();
+        for &(from, to) in ranges {
+            self.chars(from, to, false, &mut ways);
+        }
+        self.any_of(ways)
+    }
+
+    /// Whether some rule can come to itself without reading a byte and with
+    /// more to read after it: it would be entered for ever.
+    pub fn enters_itself(&self) -> bool {
+        let alternative = |start: u32| {
+            let all = &self.symbols[start as usize..];
+            &all[..all
+                .iter()
+                .position(|s| matches!(s, Symbol::End))
+                .unwrap_or(0)]
+        };
+        let n = self.rules.len();
+        let mut empty = vec![false; n];
+        let is_empty =
+            |empty: &[bool], s: &Symbol| matches!(s, Symbol::Rule(r) if empty[*r as usize]);
+        loop {
+            let before = empty.clone();
+            for (r, starts) in self.rules.iter().enumerate() {
+                empty[r] |=
+                    (starts.iter()).any(|&s| alternative(s).iter().all(|s| is_empty(&before, s)));
+            }
+            if empty == before {
+                break;
+            }
+        }
+        // The rules each may begin with, and whether more follows them.
+        let mut first: Vec<Vec<(usize, bool)>> = vec![Vec::new(); n];
+        for (r, starts) in self.rules.iter().enumerate() {
+            for &start in starts {
+                let all = alternative(start);
+                for (i, s) in all.iter().enumerate() {
+                    if let Symbol::Rule(q) = s {
+                        first[r].push((*q as usize, i + 1 < all.len()));
+                    }
+                    if !is_empty(&empty, s) {
+                        break;
+                    }
+                }
+            }
+        }
+        let reaches = |from: usize, to: usize| {
+            let (mut seen, mut todo) = (vec![false; n], vec![from]);
+            while let Some(r) = todo.pop() {
+                if r == to {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[r], true) {
+                    todo.extend(first[r].iter().map(|f| f.0));
+                }
+            }
+            false
+        };
+        (0..n).any(|r| first[r].iter().any(|&(q, more)| more && reaches(q, r)))
+    }
+
     /// The text a regular expression matches, all of it: `^` and `$` may
     /// stand at its ends. `json`: as it stands inside a JSON string.
     pub fn regex(&mut self, pattern: &str, json: bool) -> Result<Seq, GrammarError> {
