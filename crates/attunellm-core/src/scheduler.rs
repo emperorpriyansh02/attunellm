@@ -1634,6 +1634,44 @@ mod tests {
     }
 
     #[test]
+    fn many_chats_keep_the_snapshot_of_their_last_turn() {
+        // 32 chats after one start, of four turns, with two places each. The
+        // template ends a prompt with two tokens that are gone once the
+        // answer is part of the chat, so every turn's pages branch off just
+        // after the snapshot of the turn before. A step reads a few chats,
+        // which come in another order every turn.
+        let mut m = Counter::new(32, 2000).with_places(64);
+        m.max_tokens = 64;
+        let mut c = SchedulerConfig::for_model(&m);
+        c.max_context = 256;
+        c.states.as_mut().unwrap().min_tokens = 8;
+        let mut s = Scheduler::new(c);
+        let mut chats: Vec<Vec<u32>> = (0..32).map(|_| (0..40).collect()).collect();
+        for turn in 0..4 {
+            for (i, chat) in chats.iter_mut().enumerate() {
+                let i = i as u32;
+                chat.extend((0..14).map(|k| 41 + (i * 7 + turn * 3 + k * (i + 1)) % 50));
+            }
+            let order: Vec<usize> = (0..32)
+                .map(|k| (k * [1, 13, 21, 5][turn as usize] + 7) % 32)
+                .collect();
+            let prompts: Vec<Vec<u32>> = order
+                .iter()
+                .map(|&i| chats[i].iter().copied().chain([91, 92]).collect())
+                .collect();
+            let got = answers(&mut m, &mut s, &prompts);
+            let mut short = 0;
+            for (&i, (prompt, (tokens, cached))) in order.iter().zip(prompts.iter().zip(got)) {
+                // All but the last turn's end and answer and this message.
+                let fresh = 8 + 3 + 6 + 14 + 2;
+                short += usize::from(turn > 0 && cached + fresh < prompt.len());
+                chats[i].extend(tokens);
+            }
+            assert_eq!(short, 0, "chats of turn {turn} that lost their snapshot");
+        }
+    }
+
+    #[test]
     fn snapshots_give_the_right_tokens_whatever_is_evicted() {
         // Few slots, places and pages, and prompts with starts in common:
         // states are saved, replaced, restored and lost with their pages.

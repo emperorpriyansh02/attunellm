@@ -19,7 +19,7 @@
 //! places the model holds. A lookup then ends at the deepest node with a
 //! snapshot, and a new one takes the place of the least recently used, first
 //! among those a later one overtook: a conversation's earlier turns, which
-//! nothing else has branched off from.
+//! no other started from.
 //!
 //! With room for pages in the host's memory (`with_host_pages`), an evicted
 //! page goes there, and a lookup that finds it brings it back. It keeps its
@@ -44,6 +44,17 @@ pub enum PageMove {
 /// The root has no page; its children are the first pages of sequences.
 const ROOT: usize = 0;
 
+/// A snapshot of a recurrent model's state.
+#[derive(Clone, Copy, Debug)]
+struct Snapshot {
+    /// Which of the model's places holds it.
+    place: usize,
+    /// The clock tick of its last use.
+    used: u64,
+    /// The sequences that have started from it.
+    starts: usize,
+}
+
 #[derive(Debug)]
 struct Node {
     parent: usize,
@@ -58,9 +69,8 @@ struct Node {
     refs: usize,
     /// The clock tick of the last use, for least-recently-used eviction.
     last_used: u64,
-    /// Where the model holds its state after this page, if it does, and the
-    /// tick of that snapshot's last use.
-    state: Option<(usize, u64)>,
+    /// The snapshot of the state after this page, if it is kept.
+    state: Option<Snapshot>,
 }
 
 /// What a recurrent model can start from.
@@ -220,9 +230,10 @@ impl PrefixCache {
             n.last_used = self.clock;
             hit.pages.push(n.page);
         }
-        if let Some((place, used)) = &mut self.nodes[path[last]].state {
-            *used = self.clock;
-            hit.state = Some(*place);
+        if let Some(snapshot) = &mut self.nodes[path[last]].state {
+            snapshot.used = self.clock;
+            snapshot.starts += 1;
+            hit.state = Some(snapshot.place);
         }
         self.stats.hit_tokens += hit.pages.len() * self.page_size;
         hit
@@ -240,38 +251,54 @@ impl PrefixCache {
         let place = match self.free_states.as_mut()?.pop() {
             Some(place) => place,
             None => {
-                let used = |&n: &usize| self.nodes[n].state.map(|(_, used)| used);
+                let used = |&n: &usize| self.nodes[n].state.map(|s| s.used);
                 let kept: Vec<usize> = self
                     .live_nodes()
                     .filter(|&n| self.nodes[n].state.is_some())
                     .collect();
-                let goes = kept
-                    .iter()
-                    .chain([&id])
-                    .filter_map(|&n| self.overtaken_by(n))
+                let goes = self
+                    .overtaken(&kept, id)
+                    .into_iter()
                     .min_by_key(used)
                     .or_else(|| kept.iter().copied().min_by_key(used))?;
-                self.nodes[goes].state.take()?.0
+                self.nodes[goes].state.take()?.place
             }
         };
         self.clock += 1;
-        self.nodes[id].state = Some((place, self.clock));
+        self.nodes[id].state = Some(Snapshot {
+            place,
+            used: self.clock,
+            starts: 0,
+        });
         Some(place)
     }
 
-    /// The nearest snapshot before `id`, if nothing branches off from there
-    /// to `id`: who came that way went on to `id`.
-    fn overtaken_by(&self, id: usize) -> Option<usize> {
-        let mut at = id;
-        loop {
-            at = self.nodes[at].parent;
-            if at == ROOT || self.nodes[at].children.len() > 1 {
-                return None;
+    /// The snapshots of `kept` that the one now to be taken at `id`, or
+    /// another, overtook: a single one follows, no more than one sequence has
+    /// started there, and none is on another way from there now. Pages may
+    /// branch off all the same: a chat template that writes an answer
+    /// differently once it is part of the conversation leaves the pages of
+    /// that answer behind at every turn.
+    fn overtaken(&self, kept: &[usize], id: usize) -> Vec<usize> {
+        // Per snapshot with others after it: how many, and the last of them.
+        let mut next: HashMap<usize, (usize, usize)> = HashMap::new();
+        for &n in kept.iter().chain([&id]) {
+            let mut at = self.nodes[n].parent;
+            while at != ROOT && self.nodes[at].state.is_none() {
+                at = self.nodes[at].parent;
             }
-            if self.nodes[at].state.is_some() {
-                return Some(at);
+            if at != ROOT {
+                next.entry(at).or_insert((0, n)).0 += 1;
             }
         }
+        next.into_iter()
+            .filter(|&(n, (count, after))| {
+                count == 1
+                    && self.nodes[n].refs == self.nodes[after].refs
+                    && self.nodes[n].state.is_some_and(|s| s.starts <= 1)
+            })
+            .map(|(n, _)| n)
+            .collect()
     }
 
     /// The longest run of whole cached pages that `tokens` starts with. Takes
@@ -478,8 +505,8 @@ impl PrefixCache {
             state,
             ..
         } = std::mem::replace(&mut self.nodes[id], free_node());
-        if let (Some((place, _)), Some(free)) = (state, &mut self.free_states) {
-            free.push(place);
+        if let (Some(gone), Some(free)) = (state, &mut self.free_states) {
+            free.push(gone.place);
         }
         if let (Some(host), Some(free)) = (host, &mut self.free_host) {
             free.push(host);
@@ -688,6 +715,43 @@ mod tests {
         // None overtaken: the least recently used, the start's.
         let d = cache_sequence(&mut c, &[1, 2, 5, 5]);
         assert_eq!(c.save_state(d[1]), Some(0));
+    }
+
+    #[test]
+    fn a_start_that_several_took_is_not_overtaken() {
+        // A start shared by chats too short to leave a snapshot of their own,
+        // and one long chat after it: the long chat's does not replace it.
+        let mut c = PrefixCache::new(12, 2, true).with_states(0..2);
+        let a = cache_sequence(&mut c, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(c.save_state(a[0]), Some(0));
+        for t in [7, 8] {
+            for p in c.lookup_state(&[1, 2, t, t]).pages {
+                c.release(p);
+            }
+        }
+        assert_eq!(c.save_state(a[2]), Some(1));
+        let b = cache_sequence(&mut c, &[8, 8]);
+        c.lookup_state(&[1, 2, 9, 9]);
+        assert_eq!(c.save_state(b[0]), Some(1), "the long chat's is older");
+        assert_eq!(c.match_len(&[1, 2, 9, 9]), 2);
+    }
+
+    #[test]
+    fn a_snapshot_with_a_sequence_on_another_way_from_it_stays() {
+        for reading in [true, false] {
+            let mut c = PrefixCache::new(12, 2, true).with_states(0..2);
+            let a = cache_sequence(&mut c, &[1, 2, 3, 4]);
+            assert_eq!(c.save_state(a[0]), Some(0));
+            assert_eq!(c.save_state(a[1]), Some(1));
+            // Another starts from the first, and has no snapshot yet.
+            let hit = c.lookup_state(&[1, 2, 5, 5]);
+            if !reading {
+                c.release(hit.pages[0]);
+            }
+            let b = cache_sequence(&mut c, &[7, 7]);
+            let goes = if reading { 1 } else { 0 };
+            assert_eq!(c.save_state(b[0]), Some(goes), "reading: {reading}");
+        }
     }
 
     #[test]
