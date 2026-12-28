@@ -17,7 +17,9 @@
 //! its layers had there. For such a model some nodes also have a snapshot of
 //! it (as Marconi keeps them, Pan et al. 2024), in one of a fixed number of
 //! places the model holds. A lookup then ends at the deepest node with a
-//! snapshot, and a new one takes the place of the least recently used.
+//! snapshot, and a new one takes the place of the least recently used, first
+//! among those a later one overtook: a conversation's earlier turns, which
+//! nothing else has branched off from.
 //!
 //! With room for pages in the host's memory (`with_host_pages`), an evicted
 //! page goes there, and a lookup that finds it brings it back. It keeps its
@@ -227,8 +229,9 @@ impl PrefixCache {
     }
 
     /// A place for the state after the cached page `page`, which the caller
-    /// then fills: a free one, or the least recently used snapshot's. `None`
-    /// if the page is not cached or has one already.
+    /// then fills: a free one, or that of the least recently used snapshot,
+    /// of those overtaken if there are any. `None` if the page is not cached
+    /// or has one already.
     pub fn save_state(&mut self, page: u32) -> Option<usize> {
         let id = self.owner[page as usize]?;
         if self.nodes[id].state.is_some() {
@@ -237,16 +240,38 @@ impl PrefixCache {
         let place = match self.free_states.as_mut()?.pop() {
             Some(place) => place,
             None => {
-                let oldest = self
+                let used = |&n: &usize| self.nodes[n].state.map(|(_, used)| used);
+                let kept: Vec<usize> = self
                     .live_nodes()
                     .filter(|&n| self.nodes[n].state.is_some())
-                    .min_by_key(|&n| self.nodes[n].state.map(|(_, used)| used))?;
-                self.nodes[oldest].state.take()?.0
+                    .collect();
+                let goes = kept
+                    .iter()
+                    .chain([&id])
+                    .filter_map(|&n| self.overtaken_by(n))
+                    .min_by_key(used)
+                    .or_else(|| kept.iter().copied().min_by_key(used))?;
+                self.nodes[goes].state.take()?.0
             }
         };
         self.clock += 1;
         self.nodes[id].state = Some((place, self.clock));
         Some(place)
+    }
+
+    /// The nearest snapshot before `id`, if nothing branches off from there
+    /// to `id`: who came that way went on to `id`.
+    fn overtaken_by(&self, id: usize) -> Option<usize> {
+        let mut at = id;
+        loop {
+            at = self.nodes[at].parent;
+            if at == ROOT || self.nodes[at].children.len() > 1 {
+                return None;
+            }
+            if self.nodes[at].state.is_some() {
+                return Some(at);
+            }
+        }
     }
 
     /// The longest run of whole cached pages that `tokens` starts with. Takes
@@ -642,6 +667,27 @@ mod tests {
         assert_eq!(c.save_state(pages[3]), Some(11));
         assert_eq!(c.match_len(&tokens), 8);
         assert_eq!(c.match_len(&tokens[..2]), 0);
+    }
+
+    #[test]
+    fn a_snapshot_a_later_one_overtook_goes_first() {
+        // Two chats after one start, a snapshot where they part and one each.
+        let mut c = PrefixCache::new(12, 2, true).with_states(0..3);
+        let a = cache_sequence(&mut c, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let b = cache_sequence(&mut c, &[1, 2, 9, 9, 9, 8]);
+        assert_eq!(c.save_state(a[0]), Some(0));
+        assert_eq!(c.save_state(a[1]), Some(1));
+        assert_eq!(c.save_state(b[1]), Some(2));
+        // The first chat goes on: its own snapshot makes way, though the
+        // start's is older; then the second's does.
+        assert_eq!(c.save_state(a[3]), Some(1));
+        assert_eq!(c.save_state(b[2]), Some(2));
+        assert_eq!(c.match_len(&[1, 2, 3, 4, 5, 6, 7, 8]), 8);
+        assert_eq!(c.match_len(&[1, 2, 9, 9, 9, 8]), 6);
+        assert_eq!(c.match_len(&[1, 2, 0, 0]), 2);
+        // None overtaken: the least recently used, the start's.
+        let d = cache_sequence(&mut c, &[1, 2, 5, 5]);
+        assert_eq!(c.save_state(d[1]), Some(0));
     }
 
     #[test]
