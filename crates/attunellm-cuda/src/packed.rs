@@ -13,12 +13,10 @@
 //! Scales, and zeros or mins (`bias`), are f16, one per output and group of inputs,
 //! 16 bytes a lane: those of its 8 outputs.
 //!
-//! f16 weights have another order, which cuBLAS can read as well: it takes the
-//! long prompts, and unpacking the whole model for each step of one cost up to
-//! a fifth of the step. The outputs, padded with zeros to whole tiles, are cut
-//! into bands of `BAND`; a band is a column-major matrix, the weights of one
-//! input for all its outputs, then the next input's. A tile's share of 32
-//! inputs is 32 runs of 128 bytes.
+//! f16 weights stay plain rows, padded with rows of zeros to whole tiles:
+//! cuBLAS multiplies long prompts by the whole matrix in one call, which on an
+//! L4 takes three quarters of the time it does in pieces, and the kernels for
+//! fewer rows read a tile's rows through shared memory.
 
 use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
 
@@ -26,10 +24,6 @@ use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f1
 pub const TILE: usize = 64;
 pub const CHUNK: usize = 32;
 const HALF: usize = 16;
-
-/// Outputs a band of f16 weights has: enough for cuBLAS to fill the GPU with
-/// one, few enough that neighbouring tiles read the same pages of memory.
-pub const BAND: usize = 2048;
 
 /// How the kernel turns a packed code into a weight (its `P_*` codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,8 +72,7 @@ pub struct PackedLayout {
     pub code: PackedCode,
     pub rows: usize,
     pub cols: usize,
-    /// Inputs a scale covers, a multiple of `CHUNK`; of f16 weights, the
-    /// outputs a band has.
+    /// Inputs a scale covers, a multiple of `CHUNK`.
     pub group: usize,
     pub scales_at: usize,
     pub bias_at: Option<usize>,
@@ -115,37 +108,22 @@ pub fn pack_f16(data: &[f32], cols: usize) -> Option<(PackedLayout, Vec<u16>)> {
     }
     let rows = data.len() / cols;
     let mut halves = vec![0u16; rows.next_multiple_of(TILE) * cols];
-    // The threads share a band's inputs, as a matrix may be one band.
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let share = cols.div_ceil(workers).next_multiple_of(CHUNK);
-    for (band, from) in halves.chunks_mut(BAND * cols).zip(data.chunks(BAND * cols)) {
-        let stride = band.len() / cols;
-        std::thread::scope(|s| {
-            for (part, first) in band
-                .chunks_mut(share * stride)
-                .zip((0..cols).step_by(share))
-            {
-                s.spawn(move || {
-                    // Some inputs at a time, whose places stay in the cache.
-                    for (some, at) in part
-                        .chunks_mut(CHUNK * stride)
-                        .zip((first..).step_by(CHUNK))
-                    {
-                        for (n, row) in from.chunks_exact(cols).enumerate() {
-                            for (k, &x) in row[at..].iter().take(some.len() / stride).enumerate() {
-                                some[k * stride + n] = f32_to_f16(x);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-    }
+    let share = rows.div_ceil(workers) * cols;
+    std::thread::scope(|s| {
+        for (part, from) in halves.chunks_mut(share).zip(data.chunks(share)) {
+            s.spawn(move || {
+                for (h, &x) in part.iter_mut().zip(from) {
+                    *h = f32_to_f16(x);
+                }
+            });
+        }
+    });
     let layout = PackedLayout {
         code: PackedCode::F16,
         rows,
         cols,
-        group: BAND,
+        group: cols,
         scales_at: 2 * halves.len(),
         bias_at: None,
     };

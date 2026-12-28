@@ -6,7 +6,7 @@
 mod packed;
 
 use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
-use packed::{BAND, CHUNK, PackedCode, PackedLayout, TILE, pack, pack_f16};
+use packed::{CHUNK, PackedCode, PackedLayout, TILE, pack, pack_f16};
 
 struct Noise(u64);
 impl Noise {
@@ -125,20 +125,6 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
     w
 }
 
-/// f16 weights as cuBLAS reads them: a column-major matrix a band, `lda` its
-/// outputs padded to whole tiles.
-fn as_cublas_reads_it(l: &PackedLayout, halves: &[u16]) -> Vec<f32> {
-    let padded = l.rows.next_multiple_of(TILE);
-    assert_eq!(halves.len(), padded * l.cols);
-    let mut w = Vec::with_capacity(halves.len());
-    for n in 0..padded {
-        let first = n / l.group * l.group;
-        let lda = l.group.min(padded - first);
-        w.extend((0..l.cols).map(|k| f16_to_f32(halves[first * l.cols + k * lda + n - first])));
-    }
-    w
-}
-
 fn check(what: &str, m: &QuantMatrix, relative: f32) {
     let (layout, bytes) = pack(m).unwrap_or_else(|| panic!("{what}: not packed"));
     assert_eq!(bytes.len() % 16, 0, "{what}");
@@ -198,8 +184,7 @@ fn f16_weights_read_back_as_they_are() {
         (65, 96),
         (1300, 128),
         (200, 4096),
-        (BAND, 32),
-        (2 * BAND + 70, 160),
+        (2118, 160),
     ] {
         let mut n = Noise(5 + rows as u64);
         let w: Vec<f32> = (0..rows * cols)
@@ -207,7 +192,8 @@ fn f16_weights_read_back_as_they_are() {
             .collect();
         let (layout, halves) = pack_f16(&w, cols).unwrap();
         assert_eq!((layout.rows, layout.cols), (rows, cols));
-        let got = as_cublas_reads_it(&layout, &halves);
+        assert_eq!(halves.len(), rows.next_multiple_of(TILE) * cols);
+        let got: Vec<f32> = halves.iter().map(|&h| f16_to_f32(h)).collect();
         assert_eq!(got[..w.len()], w[..], "{rows}x{cols}");
         assert!(got[w.len()..].iter().all(|v| *v == 0.0), "{rows}x{cols}");
     }

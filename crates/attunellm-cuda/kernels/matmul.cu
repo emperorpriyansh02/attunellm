@@ -783,13 +783,12 @@ int plain_weights(int cols, int outs, size_t* chunk_outs, __half** out) {
 }
 
 int gemm_halves(const __half* w, const __half* x, const Outputs& out, size_t o0, int rows, int cols, int outs,
-                int stride, int band) {
+                int stride) {
     if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
     const float alpha = 1.0f, beta = 0.0f;
     void* to = static_cast<char*>(out.at) + o0 * (out.half ? sizeof(__half) : sizeof(float));
     const cublasStatus_t s =
-        cublasGemmEx(blas, band > 0 ? CUBLAS_OP_N : CUBLAS_OP_T, CUBLAS_OP_N, outs, rows, cols, &alpha, w,
-                     CUDA_R_16F, band > 0 ? band : cols, x, CUDA_R_16F,
+        cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outs, rows, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F,
                      cols, &beta, to, out.half ? CUDA_R_16F : CUDA_R_32F, stride, CUBLAS_COMPUTE_32F,
                      CUBLAS_GEMM_DEFAULT);
     return s == CUBLAS_STATUS_SUCCESS ? launch_status() : ATL_CUBLAS_ERROR + s;

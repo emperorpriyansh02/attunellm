@@ -190,16 +190,6 @@ unsafe extern "C" {
         rows: i32,
         out: *mut f32,
     ) -> i32;
-    #[allow(clippy::too_many_arguments)]
-    pub fn atl_gather_rows_p(
-        table: *const c_void,
-        band: i32,
-        outs: i32,
-        row_len: i32,
-        ids: *const u32,
-        rows: i32,
-        out: *mut f32,
-    ) -> i32;
     pub fn atl_mul(x: *mut f32, y: *const f32, n: i32) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_mix_rows(
