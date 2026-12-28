@@ -191,7 +191,7 @@ async fn answer(st: Arc<SpeechState>, form: Multipart, task: Task) -> Result<Res
         loop {
             match rx.recv().await {
                 Some(FromEngine::Token(t, _)) => tokens.push(t),
-                Some(FromEngine::Done) => break,
+                Some(FromEngine::Done(_)) => break,
                 Some(FromEngine::Error(e)) => return Err(ApiError::internal(e)),
                 None => return Err(ApiError::internal("the engine has stopped")),
             }

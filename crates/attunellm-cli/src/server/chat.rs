@@ -26,7 +26,7 @@ use super::python;
 /// `format` for the UTC time `secs` after the epoch, as Python's strftime
 /// writes it for the codes chat templates use: %Y %y %m %d %e %H %M %S %b
 /// %B %a %A %j %%.
-fn strftime(format: &str, secs: u64) -> String {
+pub(super) fn strftime(format: &str, secs: u64) -> String {
     const MONTHS: [&str; 12] = [
         "January",
         "February",

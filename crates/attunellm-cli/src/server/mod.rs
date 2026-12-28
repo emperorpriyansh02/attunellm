@@ -1,5 +1,7 @@
-//! The OpenAI-compatible HTTP server: `/v1/completions`,
-//! `/v1/chat/completions` (both streamed or not), `/v1/models` and `/health`.
+//! The HTTP server. OpenAI's API: `/v1/completions`, `/v1/chat/completions`
+//! and `/v1/responses`; Anthropic's: `/v1/messages`; Ollama's: `/api/chat`
+//! and `/api/generate`; all streamed or not. Every chat, whoever's words it
+//! came in, becomes a `ChatBody` and takes one way through the engine.
 //!
 //! One engine thread owns the model (device buffers are not `Send`) and runs
 //! the core's `serve_live` loop. HTTP handlers run on tokio: they check the
@@ -9,11 +11,15 @@
 //! that disconnects drops its channel; the engine notices at the request's
 //! next token and aborts it, freeing its pages.
 
+mod answer;
+mod anthropic;
 pub mod chat;
 pub mod embeddings;
 mod form;
+mod ollama;
 pub mod openai;
 mod python;
+mod responses;
 pub mod speech;
 pub mod text;
 pub mod tools;
@@ -30,8 +36,8 @@ use attunellm_core::{
     Command, Event, GenerateError, LiveIo, Request, SamplingParams, TextTokenizer, TokenLogprobs,
 };
 use attunellm_grammar::{Before, Form};
-use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
@@ -42,8 +48,10 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use chat::ChatTemplate;
-use openai::{BadRequest, ChatBody, CompletionBody, Generation, Kind, Prompt, ToolChoice};
+use chat::{ChatTemplate, Message};
+use openai::{
+    BadRequest, ChatBody, CompletionBody, Defaults, Generation, KeepLast, Kind, Prompt, ToolChoice,
+};
 use text::{TextStream, token_text};
 use tools::{AnswerParser, Part, Reading, Thinking, ToolFormat};
 
@@ -80,7 +88,8 @@ enum ToEngine {
 #[derive(Debug)]
 enum FromEngine {
     Token(u32, Option<TokenLogprobs>),
-    Done,
+    /// The prompt's tokens that came from the cache.
+    Done(usize),
     Error(String),
 }
 
@@ -145,9 +154,11 @@ impl LiveIo for ChannelIo {
                 }
                 sent
             }
-            Event::Finished { id, .. } => {
+            Event::Finished {
+                id, cached_tokens, ..
+            } => {
                 if let Some(out) = self.outs.remove(id) {
-                    let _ = out.send(FromEngine::Done);
+                    let _ = out.send(FromEngine::Done(*cached_tokens));
                 }
                 true
             }
@@ -234,6 +245,8 @@ pub struct Served {
     /// Chat answers give the model's thinking in `reasoning_content`, unless
     /// a request says otherwise.
     pub separate_reasoning: bool,
+    /// What requests get where they say nothing.
+    pub defaults: Defaults,
 }
 
 struct AppState {
@@ -243,6 +256,8 @@ struct AppState {
     vocab_size: usize,
     next_id: AtomicUsize,
     forms: form::Forms,
+    /// Chats that `/v1/responses` may go on with.
+    responses: responses::Kept,
     created: u64,
 }
 
@@ -323,6 +338,7 @@ pub fn router(served: Served, engine: &EngineThread) -> Router {
         vocab_size: engine.facts.vocab_size,
         next_id: AtomicUsize::new(0),
         forms: form::Forms::default(),
+        responses: responses::Kept::default(),
         created: now(),
     });
     Router::new()
@@ -330,6 +346,20 @@ pub fn router(served: Served, engine: &EngineThread) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(responses::create))
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+        .route("/tokenize", post(tokenize))
+        .route("/detokenize", post(detokenize))
+        .route("/", get(|| async { "attunellm is running" }))
+        .route("/api/chat", post(ollama::chat))
+        .route("/api/generate", post(ollama::generate))
+        .route("/api/tags", get(ollama::tags))
+        .route("/api/ps", get(ollama::tags))
+        .route("/api/show", post(ollama::show))
+        .route("/api/version", get(ollama::version))
+        // Long chats and their files are more than axum's 2 MB.
+        .layer(DefaultBodyLimit::max(64 << 20))
         .with_state(state)
 }
 
@@ -426,6 +456,12 @@ fn start(
             .map_err(|e| ApiError::bad(e.to_string()))?,
             Prompt::Ids(ids) => ids.clone(),
         };
+        let keep = match spec.keep_last {
+            None => ids.len(),
+            Some(KeepLast::Tokens(n)) => n,
+            Some(KeepLast::WhatFits) => st.max_context - reserve(st, &spec),
+        };
+        let ids = ids[ids.len().saturating_sub(keep)..].to_vec();
         if ids.is_empty() {
             return Err(ApiError::bad("the prompt has no tokens"));
         }
@@ -437,6 +473,7 @@ fn start(
         }
         let room = st.max_context.saturating_sub(ids.len());
         let max_tokens = match (spec.max_tokens, kind) {
+            (Some(n), _) if spec.up_to => n.min(room),
             (Some(n), _) => n,
             (None, Kind::Chat) => room,
             (None, Kind::Completion) => 16.min(room),
@@ -492,6 +529,7 @@ fn start(
                     .map_or_else(|| random_seed(id), |s| s.wrapping_add(choice as u64)),
                 stop_loops: false,
                 constraint: constraint.clone(),
+                min_new: spec.min_tokens,
             };
             let (tx, rx) = unbounded_channel();
             let request = Request {
@@ -521,6 +559,17 @@ fn start(
         jobs,
         prompt_tokens,
     })
+}
+
+/// The room to leave after a prompt that is cut to fit, for its answer.
+fn reserve(st: &AppState, spec: &Generation) -> usize {
+    let some = (st.max_context / 4).max(1);
+    let wanted = match spec.max_tokens {
+        Some(n) if spec.up_to => n.min(some),
+        Some(n) => n,
+        None => some,
+    };
+    wanted.min(st.max_context - 1)
 }
 
 /// A seed for a request that brought none: different every time.
@@ -569,11 +618,19 @@ type Scored = Vec<(u32, TokenLogprobs)>;
 /// and a token can wait for the rest of a character).
 enum Piece {
     Text(String, Scored),
-    End {
-        finish: Finish,
-        completion_tokens: usize,
-        rest: Scored,
-    },
+    End(Ended, Scored),
+}
+
+/// How an answer ended.
+struct Ended {
+    finish: Finish,
+    /// Its tokens.
+    tokens: usize,
+    /// The prompt's that came from the cache; None where a stop string ended
+    /// the answer before the engine could say.
+    cached: Option<usize>,
+    /// The stop string that ended it.
+    stop: Option<String>,
 }
 
 /// Reads a job's tokens and turns them into text pieces, ending with `End`.
@@ -599,9 +656,12 @@ async fn drive(
                 .reading
                 .as_ref()
                 .is_some_and(|r| r.needs_special_tokens()),
-    );
+    )
+    .include_stop(job.spec.include_stop)
+    .min_tokens(job.spec.min_tokens);
     let mut tokens = 0;
     let mut finish = Finish::Length;
+    let mut cached = None;
     let mut scored = Scored::new();
     let bad = |e: attunellm_core::TokenizerError| ApiError::internal(e.to_string());
     loop {
@@ -624,7 +684,10 @@ async fn drive(
                     break;
                 }
             }
-            Some(FromEngine::Done) => break,
+            Some(FromEngine::Done(n)) => {
+                cached = Some(n);
+                break;
+            }
             Some(FromEngine::Error(e)) => return Err(ApiError::bad(e)),
             None => return Err(ApiError::internal("the engine stopped")),
         }
@@ -633,16 +696,31 @@ async fn drive(
     if !rest.is_empty() && !on_piece(Piece::Text(rest, std::mem::take(&mut scored))) {
         return Ok(());
     }
-    on_piece(Piece::End {
+    let stop = text.stop().map(String::from);
+    if stop.is_some() {
+        finish = Finish::Stop;
+    }
+    let ended = Ended {
         finish,
-        completion_tokens: tokens,
-        rest: scored,
-    });
+        tokens,
+        cached,
+        stop,
+    };
+    on_piece(Piece::End(ended, scored));
     Ok(())
 }
 
-fn usage(prompt: usize, completion: usize) -> Value {
-    json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion})
+/// `ends`: each answer's tokens and those of its prompt from the cache.
+fn usage(prompt: usize, ends: &[(usize, Option<usize>)]) -> Value {
+    let completion: usize = ends.iter().map(|e| e.0).sum();
+    let mut usage = json!({
+        "prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+    });
+    // With several answers a prompt would count more than once.
+    if let [(_, Some(cached))] = ends {
+        usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
+    }
+    usage
 }
 
 /// Log-probabilities in each endpoint's own layout.
@@ -717,8 +795,9 @@ async fn completions(
     State(st): State<Arc<AppState>>,
     parsed: Result<Json<CompletionBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let b = body(parsed)?;
+    let mut b = body(parsed)?;
     st.serves(b.common.model.as_deref())?;
+    b.common.fill(&st.served.defaults);
     let spec = b.common.check(Kind::Completion)?;
     let jobs = start(
         &st,
@@ -735,10 +814,11 @@ async fn completions(
 /// their form. A form in `spec` becomes one that also lets the model call
 /// its tools, or, where a call is asked for, one of calls alone.
 fn chat_prompt(
-    served: &Served,
+    st: &AppState,
     b: &ChatBody,
     spec: &mut Generation,
 ) -> Result<(String, Option<Reading>, Before), ApiError> {
+    let served = &st.served;
     let source = served.chat.source();
     let usage = b.tool_use()?;
     let mut messages = b.messages()?;
@@ -785,11 +865,22 @@ fn chat_prompt(
         messages = tools::plain_messages(&messages, &offered);
         &[]
     };
-    let messages = serde_json::to_value(messages).map_err(|e| ApiError::internal(e.to_string()))?;
-    let prompt = served
-        .chat
-        .render_with(&messages, in_template, &b.template_kwargs()?)
-        .map_err(ApiError::bad)?;
+    let kwargs = b.template_kwargs()?;
+    let render = |messages: &[Message]| {
+        let messages =
+            serde_json::to_value(messages).map_err(|e| ApiError::internal(e.to_string()))?;
+        let prompt = served.chat.render_with(&messages, in_template, &kwargs);
+        prompt.map_err(ApiError::bad)
+    };
+    let prompt = if b.trims()? {
+        let room = st.max_context - reserve(st, spec);
+        latest_that_fit(&messages, render, |prompt| {
+            let ids = served.tokenizer.encode_rendered(prompt);
+            Ok(ids.map_err(|e| ApiError::bad(e.to_string()))?.len() <= room)
+        })?
+    } else {
+        render(&messages)?
+    };
     // A thought before an answer of some form is not part of that answer.
     let separate = b
         .separate_reasoning
@@ -807,23 +898,107 @@ fn chat_prompt(
     Ok((prompt, reading, before))
 }
 
+/// The prompt of `messages`, without its oldest where it does not `fit`: the
+/// system's stay, and what is left begins with a user's. The last user's
+/// message and all after it always stay.
+fn latest_that_fit(
+    messages: &[Message],
+    render: impl Fn(&[Message]) -> Result<String, ApiError>,
+    fits: impl Fn(&str) -> Result<bool, ApiError>,
+) -> Result<String, ApiError> {
+    let whole = render(messages)?;
+    if fits(&whole)? {
+        return Ok(whole);
+    }
+    let users = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "user");
+    let starts: Vec<usize> = users.map(|(i, _)| i).collect();
+    let Some(&last) = starts.last() else {
+        return Ok(whole);
+    };
+    let from = |start: usize| {
+        let system = messages[..start].iter().filter(|m| m.role == "system");
+        let kept: Vec<Message> = system.chain(&messages[start..]).cloned().collect();
+        render(&kept)
+    };
+    // The first start that fits; a later one makes a shorter prompt.
+    let (mut low, mut high, mut best) = (0, starts.len(), None);
+    while low < high {
+        let middle = (low + high) / 2;
+        let prompt = from(starts[middle])?;
+        if fits(&prompt)? {
+            (high, best) = (middle, Some(prompt));
+        } else {
+            low = middle + 1;
+        }
+    }
+    best.map_or_else(|| from(last), Ok)
+}
+
+/// A chat's answers under way in the engine. `up_to`: its `max_tokens` is
+/// only a limit.
+fn start_chat(st: &AppState, mut b: ChatBody, up_to: bool) -> Result<Jobs, ApiError> {
+    b.common.fill(&st.served.defaults);
+    let mut spec = b.common.check(Kind::Chat)?;
+    spec.up_to = up_to;
+    let (prompt, reading, before) = chat_prompt(st, &b, &mut spec)?;
+    let prompts = [Prompt::Text(prompt)];
+    start(st, &prompts, spec, Kind::Chat, reading, before)
+}
+
 async fn chat_completions(
     State(st): State<Arc<AppState>>,
     parsed: Result<Json<ChatBody>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let b = body(parsed)?;
     st.serves(b.common.model.as_deref())?;
-    let mut spec = b.common.check(Kind::Chat)?;
-    let (prompt, reading, before) = chat_prompt(&st.served, &b, &mut spec)?;
-    let jobs = start(
-        &st,
-        &[Prompt::Text(prompt)],
-        spec,
-        Kind::Chat,
-        reading,
-        before,
-    )?;
+    let jobs = start_chat(&st, b, false)?;
     respond(st, jobs, Kind::Chat).await
+}
+
+/// vLLM's: a prompt's or a chat's tokens.
+async fn tokenize(
+    State(st): State<Arc<AppState>>,
+    parsed: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let b = body(parsed)?;
+    st.serves(b["model"].as_str())?;
+    let tokenizer = &st.served.tokenizer;
+    let ids = match b["prompt"].as_str() {
+        Some(text) => tokenizer.encode(text),
+        None if b["messages"].is_array() => {
+            let chat = answer::chat_body(b)?;
+            let mut spec = chat.common.check(Kind::Chat)?;
+            tokenizer.encode_rendered(&chat_prompt(&st, &chat, &mut spec)?.0)
+        }
+        None => return Err(ApiError::bad("give a `prompt` or `messages`")),
+    };
+    let ids = ids.map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(
+        json!({"count": ids.len(), "max_model_len": st.max_context, "tokens": ids}),
+    ))
+}
+
+/// vLLM's: the text of tokens.
+async fn detokenize(
+    State(st): State<Arc<AppState>>,
+    parsed: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let b = body(parsed)?;
+    st.serves(b["model"].as_str())?;
+    let ids: Vec<u32> = serde_json::from_value(b["tokens"].clone())
+        .map_err(|_| ApiError::bad("tokens must be a list of token ids"))?;
+    if let Some(t) = ids.iter().find(|&&t| t as usize >= st.vocab_size) {
+        return Err(ApiError::bad(format!(
+            "token {t} is outside the vocabulary of {}",
+            st.vocab_size
+        )));
+    }
+    let text = st.served.tokenizer.decode(&ids);
+    let text = text.map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(json!({"prompt": text})))
 }
 
 /// What every object of one response repeats: whole, or chunks of a stream.
@@ -897,14 +1072,14 @@ impl CallIds {
 }
 
 /// One whole answer: its `choices` entry and how many tokens it has.
-async fn collect(st: &AppState, job: Job, kind: Kind) -> Result<(Value, usize), ApiError> {
+async fn collect(st: &AppState, job: Job, kind: Kind) -> Result<(Value, Ended), ApiError> {
     let index = job.index;
     let mut writer = LogprobWriter {
         kind,
         top: job.spec.logprobs,
         offset: 0,
     };
-    let (mut text, mut scored, mut end) = (String::new(), Scored::new(), (Finish::Length, 0));
+    let (mut text, mut scored, mut end) = (String::new(), Scored::new(), None);
     let mut parser = job.reading.as_deref().cloned().map(AnswerParser::new);
     let ids = CallIds::new(&job);
     let mut parts = Vec::new();
@@ -917,23 +1092,20 @@ async fn collect(st: &AppState, job: Job, kind: Kind) -> Result<(Value, usize), 
                 }
                 scored.extend(s);
             }
-            Piece::End {
-                finish,
-                completion_tokens,
-                rest,
-            } => {
+            Piece::End(ended, rest) => {
                 scored.extend(rest);
-                end = (finish, completion_tokens);
+                end = Some(ended);
             }
         }
         true
     })
     .await?;
+    let mut end = end.ok_or_else(|| ApiError::internal("the answer has no end"))?;
     let logprobs = writer.write(st, &scored)?;
     let (mut reasoning, mut calls) = (String::new(), Vec::new());
     if let Some(p) = &mut parser {
         p.finish(&mut parts);
-        end.0 = end.0.with_calls(p.calls());
+        end.finish = end.finish.with_calls(p.calls());
     }
     for part in parts {
         match part {
@@ -943,7 +1115,8 @@ async fn collect(st: &AppState, job: Job, kind: Kind) -> Result<(Value, usize), 
             Part::Arguments { index, text } => calls[index].1.push_str(&text),
         }
     }
-    let mut choice = json!({"index": index, "logprobs": logprobs, "finish_reason": end.0.name()});
+    let mut choice =
+        json!({"index": index, "logprobs": logprobs, "finish_reason": end.finish.name()});
     match kind {
         Kind::Completion => choice["text"] = json!(text),
         Kind::Chat => {
@@ -963,7 +1136,7 @@ async fn collect(st: &AppState, job: Job, kind: Kind) -> Result<(Value, usize), 
             choice["message"] = message;
         }
     }
-    Ok((choice, end.1))
+    Ok((choice, end))
 }
 
 async fn respond(st: Arc<AppState>, jobs: Jobs, kind: Kind) -> Result<Response, ApiError> {
@@ -974,22 +1147,22 @@ async fn respond(st: Arc<AppState>, jobs: Jobs, kind: Kind) -> Result<Response, 
     let head = Head::new(&st, kind, first.id, false);
     // An error in one drops the others, and the engine aborts them.
     let answers = try_join_all(jobs.jobs.into_iter().map(|j| collect(&st, j, kind))).await?;
-    let completion = answers.iter().map(|a| a.1).sum();
+    let ends: Vec<_> = answers.iter().map(|a| (a.1.tokens, a.1.cached)).collect();
     let choices = answers.into_iter().map(|a| a.0).collect();
-    let usage = usage(jobs.prompt_tokens, completion);
+    let usage = usage(jobs.prompt_tokens, &ends);
     Ok(Json(head.object(choices, Some(usage))).into_response())
 }
 
 /// Sends one answer's chunks as they come: for chat the role first, then one
-/// per piece of text, then one with the finish reason. Returns its tokens,
-/// or None once the client has left.
+/// per piece of text, then one with the finish reason. Returns its tokens and
+/// those of its prompt from the cache, or None once the client has left.
 async fn stream_one(
     st: &AppState,
     job: Job,
     kind: Kind,
     head: &Head,
     tx: &UnboundedSender<SseEvent>,
-) -> Result<Option<usize>, ApiError> {
+) -> Result<Option<(usize, Option<usize>)>, ApiError> {
     let index = job.index;
     let mut writer = LogprobWriter {
         kind,
@@ -1040,15 +1213,9 @@ async fn stream_one(
                     return true; // held back: its tokens go with the next part
                 }
             }
-            (
-                Piece::End {
-                    finish: end,
-                    completion_tokens,
-                    rest,
-                },
-                p,
-            ) => {
-                tokens = Some(completion_tokens);
+            (Piece::End(ended, rest), p) => {
+                let end = ended.finish;
+                tokens = Some((ended.tokens, ended.cached));
                 scored.extend(rest);
                 finish = Some(match p {
                     Some(p) => {
@@ -1096,10 +1263,10 @@ fn stream(st: Arc<AppState>, jobs: Jobs, kind: Kind) -> Response {
         let all = jobs.jobs.into_iter();
         let result = try_join_all(all.map(|j| stream_one(&st, j, kind, &head, &tx))).await;
         let last = match result {
-            Ok(tokens) => match tokens.into_iter().sum::<Option<usize>>() {
+            Ok(ends) => match ends.into_iter().collect::<Option<Vec<_>>>() {
                 None => return, // the client left
-                Some(n) if include_usage => {
-                    Some(head.object(Vec::new(), Some(usage(jobs.prompt_tokens, n))))
+                Some(ends) if include_usage => {
+                    Some(head.object(Vec::new(), Some(usage(jobs.prompt_tokens, &ends))))
                 }
                 Some(_) => None,
             },

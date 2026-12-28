@@ -50,3 +50,16 @@ pub fn keep_allowed(logits: &[f32], allowed: &[u64], out: &mut Vec<f32>) {
         }
     }
 }
+
+/// Minus infinity for each of `tokens` in `logits`, unless that leaves none.
+pub fn drop_tokens(logits: &mut [f32], tokens: &[u32]) {
+    let others = (logits.iter().enumerate())
+        .any(|(t, &l)| l > f32::NEG_INFINITY && !tokens.contains(&(t as u32)));
+    if others {
+        for &t in tokens {
+            if let Some(l) = logits.get_mut(t as usize) {
+                *l = f32::NEG_INFINITY;
+            }
+        }
+    }
+}

@@ -198,6 +198,7 @@ fn run(engine: EngineThread, template: &str, stop_ids: Vec<u32>) -> Running {
         chat: ChatTemplate::new(template, "", "", true).unwrap(),
         stop: stop_ids,
         separate_reasoning: false,
+        defaults: Default::default(),
     };
     let router = server::router(served, &engine);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -309,7 +310,8 @@ fn a_completion_is_the_models_greedy_text() {
     assert_eq!(body["choices"][0]["finish_reason"], "length");
     assert_eq!(
         body["usage"],
-        json!({"prompt_tokens": 12, "completion_tokens": 12, "total_tokens": 24})
+        json!({"prompt_tokens": 12, "completion_tokens": 12, "total_tokens": 24,
+            "prompt_tokens_details": {"cached_tokens": 0}})
     );
 }
 
@@ -1096,4 +1098,516 @@ fn a_form_needs_a_token_that_ends_it() {
         let (status, _) = post(s.port, "/v1/completions", body);
         assert_eq!(status, 400);
     }
+}
+
+/// A stream's named events.
+fn named_events(body: &str) -> Vec<(String, Value)> {
+    body.split("\n\n")
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let (name, data) = e.split_once('\n').unwrap();
+            let data = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+            (name.strip_prefix("event: ").unwrap().to_string(), data)
+        })
+        .collect()
+}
+
+/// A thought, then a call.
+const THINKS: &str = "Look it up.\n</think>\n\nI look.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+fn claudes() -> Value {
+    json!({"model": "tiny", "max_tokens": 50_000, "system": [{"type": "text", "text": "Be brief."}],
+        "thinking": {"type": "enabled", "budget_tokens": 1024}, "metadata": {"user_id": "x"},
+        "tools": [{"name": "get_weather", "description": "The weather", "input_schema":
+            {"type": "object", "properties": {"city": {"type": "string"}}}}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Weather?"}]}]})
+}
+
+#[test]
+fn anthropics_messages_think_call_and_take_results() {
+    let (s, prompt) = scripted(TOOLS, THINKS);
+    let (status, m) = post(s.port, "/v1/messages", claudes());
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(
+        (&m["type"], &m["role"], &m["stop_reason"]),
+        (&json!("message"), &json!("assistant"), &json!("tool_use"))
+    );
+    let content = m["content"].as_array().unwrap();
+    assert_eq!(content[0]["thinking"], "Look it up.");
+    assert_eq!(content[1], json!({"type": "text", "text": "I look."}));
+    assert_eq!(content[2]["input"], json!({"city": "Paris"}));
+    let asked = prompt.lock().unwrap().clone();
+    assert!(asked.contains("system:Be brief.\nuser:Weather?\nassistant:<think>\n"));
+    let count = |v: &Value| v["usage"]["input_tokens"].as_u64().unwrap() as usize;
+    assert_eq!(count(&m), asked.len()); // a token is a character here
+
+    // Counting gives the same without an answer.
+    let (_, counted) = post(s.port, "/v1/messages/count_tokens", claudes());
+    assert_eq!(counted, json!({"input_tokens": asked.len()}));
+
+    // The answer as it came goes back, with the call's result.
+    let mut next = claudes();
+    let history = next["messages"].as_array_mut().unwrap();
+    history.push(json!({"role": "assistant", "content": content}));
+    history.push(json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": content[2]["id"], "content": [{"type": "text", "text": "sunny"}]},
+        {"type": "text", "text": "And?"}]}));
+    let (status, m) = post(s.port, "/v1/messages", next);
+    assert_eq!(status, 200, "{m}");
+    assert!(prompt.lock().unwrap().contains(
+        "assistant:I look.<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>\n\
+         tool:sunny\nuser:And?\n"
+    ));
+
+    // Its errors have its shape.
+    let mut bad = claudes();
+    bad["tools"][0]["type"] = json!("web_search_20250305");
+    let (status, e) = post(s.port, "/v1/messages", bad);
+    assert_eq!((status, &e["type"]), (400, &json!("error")));
+    assert_eq!(e["error"]["type"], "invalid_request_error");
+    let mut other = claudes();
+    other["model"] = json!("another");
+    let (status, e) = post(s.port, "/v1/messages", other);
+    assert_eq!(
+        (status, &e["error"]["type"]),
+        (404, &json!("not_found_error"))
+    );
+}
+
+#[test]
+fn anthropics_stream_adds_up_to_the_whole_message() {
+    let (s, _) = scripted(TOOLS, THINKS);
+    let (_, whole) = post(s.port, "/v1/messages", claudes());
+    let mut body = claudes();
+    body["stream"] = json!(true);
+    let (_, raw) = http(s.port, "POST", "/v1/messages", &body.to_string());
+    let mut blocks: Vec<Value> = Vec::new();
+    let (mut input, mut open, mut end) = (String::new(), false, Value::Null);
+    let all = named_events(&raw);
+    assert_eq!(all[0].0, "message_start");
+    assert_eq!(all.last().unwrap().0, "message_stop");
+    for (name, e) in &all {
+        assert_eq!(e["type"], **name);
+        match name.as_str() {
+            "content_block_start" => {
+                assert!(!open && e["index"] == blocks.len());
+                blocks.push(e["content_block"].clone());
+                open = true;
+            }
+            "content_block_delta" => {
+                assert!(open && e["index"] == blocks.len() - 1);
+                let (d, block) = (&e["delta"], blocks.last_mut().unwrap());
+                let (kind, field) = match d["type"].as_str().unwrap() {
+                    "text_delta" => ("text", "text"),
+                    "thinking_delta" => ("thinking", "thinking"),
+                    "input_json_delta" => {
+                        input += d["partial_json"].as_str().unwrap();
+                        continue;
+                    }
+                    other => panic!("{other}"),
+                };
+                assert_eq!(block["type"], kind);
+                let more = block[field].as_str().unwrap().to_string() + d[field].as_str().unwrap();
+                block[field] = json!(more);
+            }
+            "content_block_stop" => open = false,
+            "message_delta" => end = e.clone(),
+            _ => {}
+        }
+    }
+    blocks[2]["input"] = serde_json::from_str(&input).unwrap();
+    for (b, w) in blocks.iter().zip(whole["content"].as_array().unwrap()) {
+        let mut w = w.clone();
+        if b["type"] == "tool_use" {
+            w["id"] = b["id"].clone(); // each answer's call has its own
+        }
+        assert_eq!(*b, w);
+    }
+    assert_eq!(end["delta"]["stop_reason"], "tool_use");
+    assert_eq!(
+        end["usage"]["output_tokens"],
+        whole["usage"]["output_tokens"]
+    );
+}
+
+#[test]
+fn anthropics_says_what_ended_an_answer() {
+    let (s, prompt) = scripted(TOOLS, "One, two, three.");
+    let ask = |more: Value| {
+        let mut body = json!({"model": "tiny", "max_tokens": 100,
+            "messages": [{"role": "user", "content": "Count"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let (status, m) = post(s.port, "/v1/messages", body);
+        assert_eq!(status, 200, "{m}");
+        let text = m["content"][0]["text"].as_str().unwrap_or("").to_string();
+        (text, m["stop_reason"].clone(), m["stop_sequence"].clone())
+    };
+    assert_eq!(
+        ask(json!({})),
+        ("One, two, three.".into(), json!("end_turn"), Value::Null)
+    );
+    // Not asked to think, a model that can is told not to.
+    assert!(!prompt.lock().unwrap().contains("<think>"));
+    assert_eq!(
+        ask(json!({"stop_sequences": ["zzz", ", th"]})),
+        ("One, two".into(), json!("stop_sequence"), json!(", th"))
+    );
+    assert_eq!(
+        ask(json!({"max_tokens": 3})),
+        ("One".into(), json!("max_tokens"), Value::Null)
+    );
+}
+
+/// A body's lines, each JSON.
+fn lines(body: &str) -> Vec<Value> {
+    let lines = body.lines().filter(|l| !l.is_empty());
+    lines.map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn ollamas_chat_streams_lines_and_whole_calls() {
+    let (s, prompt) = scripted(TOOLS, THINKS);
+    let mut ask = json!({"model": "tiny:latest", "tools": weather(), "think": true, "keep_alive": "5m",
+        "options": {"num_ctx": 4096, "num_predict": -1, "temperature": 0},
+        "messages": [{"role": "user", "content": "Weather?"}]});
+    // As its command line's clients: streamed, though not asked to.
+    let (status, raw) = http(s.port, "POST", "/api/chat", &ask.to_string());
+    assert_eq!(status, 200, "{raw}");
+    let all = lines(&raw);
+    let join = |field: &str| -> String {
+        let texts = all.iter().filter_map(|l| l["message"][field].as_str());
+        texts.collect()
+    };
+    assert_eq!(
+        (join("thinking").as_str(), join("content").as_str()),
+        ("Look it up.", "I look.")
+    );
+    let last = all.last().unwrap();
+    assert_eq!(
+        (&last["done"], &last["done_reason"]),
+        (&json!(true), &json!("stop"))
+    );
+    assert_eq!(last["prompt_eval_count"], prompt.lock().unwrap().len());
+    assert!(all[..all.len() - 1].iter().all(|l| l["done"] == false));
+    let calls: Vec<&Value> = (all.iter())
+        .filter_map(|l| l["message"]["tool_calls"].as_array())
+        .flatten()
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["function"]["arguments"], json!({"city": "Paris"}));
+
+    ask["stream"] = json!(false);
+    let (_, whole) = post(s.port, "/api/chat", ask.clone());
+    let m = &whole["message"];
+    assert_eq!(
+        (
+            &m["content"],
+            &m["thinking"],
+            &m["tool_calls"][0]["function"]
+        ),
+        (
+            &json!("I look."),
+            &json!("Look it up."),
+            &calls[0]["function"]
+        )
+    );
+    // What it wrote goes back, with the result by the tool's name.
+    let history = ask["messages"].as_array_mut().unwrap();
+    history.push(m.clone());
+    history.push(json!({"role": "tool", "tool_name": "get_weather", "content": "sunny"}));
+    let (status, e) = post(s.port, "/api/chat", ask);
+    assert_eq!(status, 200, "{e}");
+    assert!(
+        prompt
+            .lock()
+            .unwrap()
+            .contains("</tool_call>\ntool:sunny\n")
+    );
+}
+
+#[test]
+fn ollamas_generate_and_its_questions_about_the_model() {
+    let (s, prompt) = scripted(TOOLS, "{\"a\": 1}");
+    let ask = |more: Value| {
+        let mut body = json!({"model": "tiny", "prompt": "Go", "stream": false});
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        post(s.port, "/api/generate", body)
+    };
+    let (status, r) = ask(json!({"system": "Be brief."}));
+    assert_eq!((status, &r["response"]), (200, &json!("{\"a\": 1}")));
+    assert_eq!(
+        *prompt.lock().unwrap(),
+        "system:Be brief.\nuser:Go\nassistant:"
+    );
+    let (_, r) = ask(json!({"raw": true, "options": {"num_predict": 3}}));
+    assert_eq!(
+        (&r["response"], &r["done_reason"]),
+        (&json!("{\"a"), &json!("length"))
+    );
+    assert_eq!(*prompt.lock().unwrap(), "Go");
+    // A form: the answer keeps to this one and breaks that one.
+    let form = |kind: &str| {
+        json!({"format": {"type": "object", "properties": {"a": {"type": kind}},
+        "required": ["a"], "additionalProperties": false}})
+    };
+    assert_eq!(ask(form("integer")).1["response"], "{\"a\": 1}");
+    assert_eq!(ask(form("string")).1["response"], "{\"a\": #");
+    assert_eq!(ask(json!({"format": "json"})).1["response"], "{\"a\": 1}");
+    assert_eq!(ask(json!({"prompt": ""})).1["done_reason"], "load");
+
+    let (status, e) = ask(json!({"model": "llama3"}));
+    assert_eq!(
+        (status, &e["error"]),
+        (404, &json!("model 'llama3' not found"))
+    );
+    assert_eq!(ask(json!({"options": {"mirostat": 2}})).0, 400);
+    assert_eq!(ask(json!({"suffix": "end"})).0, 400);
+
+    let get = |path: &str| {
+        let (status, body) = http(s.port, "GET", path, "");
+        assert_eq!(status, 200, "{path}");
+        body
+    };
+    let tags: Value = serde_json::from_str(&get("/api/tags")).unwrap();
+    assert_eq!(tags["models"][0]["name"], "tiny");
+    let version: Value = serde_json::from_str(&get("/api/version")).unwrap();
+    assert!(version["version"].is_string());
+    let (_, shown) = post(s.port, "/api/show", json!({"model": "tiny"}));
+    assert_eq!(
+        shown["capabilities"],
+        json!(["completion", "tools", "thinking"])
+    );
+}
+
+#[test]
+fn responses_are_items_and_go_on_by_id() {
+    let (s, prompt) = scripted(TOOLS, THINKS);
+    let tool = json!({"type": "function", "name": "get_weather", "description": "The weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}});
+    let ask = json!({"model": "tiny", "instructions": "Be brief.", "input": "Weather?",
+        "tools": [tool], "reasoning": {"effort": "low"}});
+    let (status, r) = post(s.port, "/v1/responses", ask.clone());
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(
+        (&r["object"], &r["status"]),
+        (&json!("response"), &json!("completed"))
+    );
+    let output = r["output"].as_array().unwrap();
+    let kinds: Vec<&str> = output.iter().map(|i| i["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["reasoning", "message", "function_call"]);
+    assert_eq!(output[1]["content"][0]["text"], "I look.");
+    assert_eq!(output[2]["arguments"], "{\"city\": \"Paris\"}");
+    assert_eq!(r["usage"]["output_tokens_details"]["reasoning_tokens"], 11);
+    assert!(
+        prompt
+            .lock()
+            .unwrap()
+            .contains("system:Be brief.\nuser:Weather?\nassistant:<think>")
+    );
+
+    // On from it by its id, with the call's result alone; and the same with
+    // the whole of it written out.
+    let result =
+        json!({"type": "function_call_output", "call_id": output[2]["call_id"], "output": "sunny"});
+    let mut by_id = ask.clone();
+    by_id["previous_response_id"] = r["id"].clone();
+    by_id["input"] = json!([result]);
+    let (status, next) = post(s.port, "/v1/responses", by_id);
+    assert_eq!(status, 200, "{next}");
+    let first = prompt.lock().unwrap().clone();
+    assert!(
+        first.contains("user:Weather?\nassistant:I look.<tool_call>"),
+        "{first}"
+    );
+    assert!(first.contains("tool:sunny\n"));
+    let mut written = ask.clone();
+    let mut items =
+        vec![json!({"role": "user", "content": [{"type": "input_text", "text": "Weather?"}]})];
+    items.extend(output.iter().cloned());
+    items.push(result);
+    written["input"] = json!(items);
+    assert_eq!(post(s.port, "/v1/responses", written).0, 200);
+    assert_eq!(*prompt.lock().unwrap(), first);
+
+    // Not kept when told so; a tool not here is refused.
+    let mut unkept = ask.clone();
+    unkept["store"] = json!(false);
+    let (_, r) = post(s.port, "/v1/responses", unkept);
+    let mut after = ask.clone();
+    after["previous_response_id"] = r["id"].clone();
+    assert_eq!(post(s.port, "/v1/responses", after).0, 404);
+    let mut search = ask;
+    search["tools"] = json!([{"type": "web_search"}]);
+    assert_eq!(post(s.port, "/v1/responses", search).0, 400);
+}
+
+#[test]
+fn a_streamed_response_adds_up_to_its_last_event() {
+    let (s, _) = scripted(TOOLS, THINKS);
+    let body = json!({"model": "tiny", "input": "Weather?", "stream": true, "reasoning": {"effort": "low"},
+        "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]});
+    let (_, raw) = http(s.port, "POST", "/v1/responses", &body.to_string());
+    let all = named_events(&raw);
+    let mut texts: Vec<String> = Vec::new();
+    let mut open = Vec::new();
+    for (i, (name, e)) in all.iter().enumerate() {
+        assert_eq!(
+            (&e["type"], &e["sequence_number"]),
+            (&json!(name), &json!(i))
+        );
+        match name.as_str() {
+            "response.output_item.added" => {
+                assert_eq!(e["output_index"], texts.len());
+                texts.push(String::new());
+                open.push(e["item"]["id"].clone());
+            }
+            n if n.ends_with(".delta") => {
+                assert_eq!(e["item_id"], *open.last().unwrap());
+                *texts.last_mut().unwrap() += e["delta"].as_str().unwrap();
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(all[0].0, "response.created");
+    let (name, last) = all.last().unwrap();
+    assert_eq!(name, "response.completed");
+    let output = last["response"]["output"].as_array().unwrap();
+    let whole: Vec<&Value> = (output.iter())
+        .map(|i| match i["type"].as_str() {
+            Some("function_call") => &i["arguments"],
+            _ => &i["content"][0]["text"],
+        })
+        .collect();
+    assert_eq!(json!(texts), json!(whole));
+    assert_eq!(texts, ["Look it up.", "I look.", "{\"city\": \"Paris\"}"]);
+}
+
+#[test]
+fn a_chat_too_long_loses_its_oldest_messages_when_asked() {
+    // The tiny model has 64 positions, SHORT's prompt two and a line end
+    // more than each message.
+    let s = start(Vec::new(), 2);
+    let turn = |i: usize| {
+        [
+            json!({"role": "user", "content": format!("question {i}")}),
+            json!({"role": "assistant", "content": format!("answer {i}")}),
+        ]
+    };
+    let mut messages = vec![json!({"role": "system", "content": "short"})];
+    messages.extend((0..5).flat_map(turn));
+    messages.push(json!({"role": "user", "content": "last"}));
+    let mut body =
+        json!({"model": "tiny", "messages": messages, "max_tokens": 8, "temperature": 0});
+    assert_eq!(post(s.port, "/v1/chat/completions", body.clone()).0, 400);
+    body["truncation"] = json!("auto");
+    let (status, r) = post(s.port, "/v1/chat/completions", body.clone());
+    assert_eq!(status, 200, "{r}");
+    // The system's message, the last question, and the one turn that fits.
+    let left = "s:short\nu:question 4\na:answer 4\nu:last\na:";
+    assert_eq!(r["usage"]["prompt_tokens"], left.len());
+    assert_eq!(r["choices"][0]["message"]["content"], expected(left, 8).1);
+    // Ollama does so unless told not to.
+    let mut ollama = json!({"model": "tiny", "messages": body["messages"], "stream": false,
+        "options": {"temperature": 0, "num_predict": 8}});
+    let (_, r) = post(s.port, "/api/chat", ollama.clone());
+    assert_eq!(r["message"]["content"], expected(left, 8).1);
+    ollama["truncate"] = json!(false);
+    assert_eq!(post(s.port, "/api/chat", ollama).0, 400);
+    // vLLM's way for one prompt: its last tokens.
+    let long = "abcdefgh".repeat(10);
+    let mut body = greedy(&long, 8);
+    body["truncate_prompt_tokens"] = json!(10);
+    let (_, r) = post(s.port, "/v1/completions", body.clone());
+    assert_eq!(r["choices"][0]["text"], expected(&long[70..], 8).1);
+    body["truncate_prompt_tokens"] = json!(-1);
+    let (_, r) = post(s.port, "/v1/completions", body);
+    assert_eq!(r["usage"]["prompt_tokens"], 64 - 8);
+}
+
+#[test]
+fn no_answer_ends_before_min_tokens() {
+    let (ids, text) = expected("ab", 12);
+    let s = start(vec![ids[2]], 2);
+    let ask = |more: Value| {
+        let mut body = greedy("ab", 12);
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let (status, r) = post(s.port, "/v1/completions", body);
+        assert_eq!(status, 200, "{r}");
+        let tokens = r["usage"]["completion_tokens"].as_u64().unwrap();
+        (
+            r["choices"][0]["text"].as_str().unwrap().to_string(),
+            tokens,
+        )
+    };
+    let end = ids.iter().position(|&t| t == ids[2]).unwrap() as u64 + 1;
+    assert_eq!(ask(json!({})).1, end);
+    let (longer, tokens) = ask(json!({"min_tokens": 6}));
+    assert!(tokens >= 6);
+    assert!(!longer[..5].contains(char_of(ids[2] as usize).as_str()));
+    // Stop strings count only after that as well, and may stay in the text.
+    let stop = &text[1..2];
+    let (kept, _) =
+        ask(json!({"stop": stop, "include_stop_str_in_output": true, "ignore_eos": true}));
+    assert_eq!(kept, text[..text.find(stop).unwrap() + 1]);
+    let (_, tokens) = ask(json!({"stop": stop, "min_tokens": 5, "ignore_eos": true}));
+    assert!(tokens > 5);
+    let mut bad = greedy("ab", 3);
+    bad["min_tokens"] = json!(4);
+    assert_eq!(post(s.port, "/v1/completions", bad).0, 400);
+}
+
+#[test]
+fn a_grammar_or_tags_of_the_clients_own_bind_the_answer() {
+    let (s, _) = scripted(TOOLS, "yes: <n>12</n> ok");
+    let ask = |more: Value| {
+        let mut body = json!({"model": "tiny", "messages": [{"role": "user", "content": "?"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let (status, r) = post(s.port, "/v1/chat/completions", body);
+        let text = r["choices"][0]["message"]["content"].as_str();
+        (status, text.unwrap_or_default().to_string())
+    };
+    let all = "yes: <n>12</n> ok";
+    let good = "root ::= (\"yes\" | \"no\") \": <n>\" [0-9]+ \"</n>\" .*";
+    assert_eq!(ask(json!({"guided_grammar": good})), (200, all.into()));
+    assert_eq!(ask(json!({"ebnf": good})).1, all);
+    let bad = json!({"structured_outputs": {"grammar": "root ::= \"yes: <n>\" [0-1]+"}});
+    assert_eq!(ask(bad).1, "yes: <n>1#");
+    assert_eq!(ask(json!({"guided_grammar": "root ::= nothing"})).0, 400);
+    let tags = |kind: &str| {
+        json!({"response_format": {"type": "structural_tag", "triggers": ["<n>"],
+        "structures": [{"begin": "<n>", "schema": {"type": kind}, "end": "</n>"}]}})
+    };
+    assert_eq!(ask(tags("integer")).1, all);
+    assert_eq!(ask(tags("string")).1, "yes: <n>#");
+}
+
+#[test]
+fn text_and_tokens_change_into_each_other() {
+    let s = start(Vec::new(), 2);
+    let (_, r) = post(
+        s.port,
+        "/tokenize",
+        json!({"model": "tiny", "prompt": "abc"}),
+    );
+    assert_eq!(
+        r,
+        json!({"count": 3, "max_model_len": 64, "tokens": [65, 66, 67]})
+    );
+    let (_, r) = post(
+        s.port,
+        "/tokenize",
+        json!({"messages": [{"role": "user", "content": "hi"}]}),
+    );
+    assert_eq!(r["count"], "u:hi\na:".len());
+    let (_, r) = post(s.port, "/detokenize", json!({"tokens": [65, 66, 67]}));
+    assert_eq!(r, json!({"prompt": "abc"}));
+    assert_eq!(post(s.port, "/detokenize", json!({"tokens": [96]})).0, 400);
 }

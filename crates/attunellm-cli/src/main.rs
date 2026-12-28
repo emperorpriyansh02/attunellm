@@ -969,6 +969,7 @@ fn serve(a: &Args) -> Result<(), EngineError> {
         chat,
         stop,
         separate_reasoning: a.separate_reasoning,
+        defaults: server::openai::Defaults::of_dir(&dir).map_err(fail)?,
     };
     let router = server::router(served, &engine);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(e.to_string()))?;

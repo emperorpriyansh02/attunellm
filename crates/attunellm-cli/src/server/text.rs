@@ -34,7 +34,14 @@ pub struct TextStream {
     stops: Vec<String>,
     /// The longest stop string, in bytes: how far back a new one can start.
     hold: usize,
-    stopped: bool,
+    /// The stop string that ended it.
+    stopped: Option<usize>,
+    /// Leave the stop string in the text.
+    include_stop: bool,
+    /// Tokens before which no stop string counts, and where in `text` the
+    /// search for one begins.
+    min_tokens: usize,
+    search_from: usize,
 }
 
 impl TextStream {
@@ -65,7 +72,10 @@ impl TextStream {
             sent: 0,
             stops,
             hold,
-            stopped: false,
+            stopped: None,
+            include_stop: false,
+            min_tokens: 0,
+            search_from: 0,
         }
     }
 
@@ -76,19 +86,36 @@ impl TextStream {
         self
     }
 
+    /// The same stream, with the stop string that ends it in its text.
+    pub fn include_stop(mut self, include: bool) -> Self {
+        self.include_stop = include;
+        self
+    }
+
+    /// The same stream, whose first `n` tokens no stop string ends.
+    pub fn min_tokens(mut self, n: usize) -> Self {
+        self.min_tokens = n;
+        self
+    }
+
     fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
         decode(self.tokenizer.as_ref(), ids, self.skip_special)
     }
 
     /// True once a stop string has appeared: nothing more comes out.
     pub fn stopped(&self) -> bool {
-        self.stopped
+        self.stopped.is_some()
+    }
+
+    /// The stop string that ended it, if one did.
+    pub fn stop(&self) -> Option<&str> {
+        self.stopped.map(|i| self.stops[i].as_str())
     }
 
     /// Adds one token and returns the text that is now certain, possibly
     /// empty.
     pub fn push(&mut self, token: u32) -> Result<String, TokenizerError> {
-        if self.stopped {
+        if self.stopped() {
             return Ok(String::new());
         }
         self.ids.push(token);
@@ -107,12 +134,16 @@ impl TextStream {
             self.prefix = self.read;
             self.read = self.ids.len();
         }
+        if self.min_tokens > 0 {
+            self.min_tokens -= 1;
+            self.search_from = self.text.len();
+        }
         Ok(self.release(false))
     }
 
     /// Ends the stream: whatever was held back, up to a stop string.
     pub fn finish(&mut self) -> Result<String, TokenizerError> {
-        if !self.stopped && self.read < self.ids.len() {
+        if !self.stopped() && self.read < self.ids.len() {
             // Tokens that never made a whole character: take what they make.
             let before = self.decode(&self.ids[self.prefix..self.read])?;
             let after = self.decode(&self.ids[self.prefix..])?;
@@ -127,27 +158,33 @@ impl TextStream {
     /// Hands out the text that can no longer become part of a stop string;
     /// all of it when `all`.
     fn release(&mut self, all: bool) -> String {
-        if self.stopped {
+        if self.stopped() {
             return String::new();
         }
         // A stop string can only start within `hold` bytes before what is new.
-        let from = floor_char(&self.text, self.sent.saturating_sub(self.hold));
+        let from =
+            floor_char(&self.text, self.sent.saturating_sub(self.hold)).max(self.search_from);
         let found = self
             .stops
             .iter()
-            .filter_map(|s| self.text[from..].find(s.as_str()).map(|at| from + at))
+            .enumerate()
+            .filter_map(|(i, s)| self.text[from..].find(s.as_str()).map(|at| (from + at, i)))
             .min();
         let end = match found {
-            Some(at) => {
-                self.stopped = true;
-                at
+            Some((at, i)) => {
+                self.stopped = Some(i);
+                at + if self.include_stop {
+                    self.stops[i].len()
+                } else {
+                    0
+                }
             }
             None if all => self.text.len(),
             None => {
                 let keep = self
                     .stops
                     .iter()
-                    .map(|s| partial(&self.text, s))
+                    .map(|s| partial(&self.text[self.search_from..], s))
                     .max()
                     .unwrap_or(0);
                 (self.text.len() - keep).max(self.sent)

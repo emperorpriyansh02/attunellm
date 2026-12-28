@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use attunellm_grammar::Form;
+use attunellm_grammar::{Form, Tag};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -98,6 +98,12 @@ pub struct Common {
     pub tools: Option<Value>,
     pub response_format: Option<Value>,
     pub skip_special_tokens: Option<bool>,
+    /// vLLM's; SGLang calls it `min_new_tokens`.
+    #[serde(alias = "min_new_tokens")]
+    pub min_tokens: Option<usize>,
+    pub include_stop_str_in_output: Option<bool>,
+    /// vLLM's: keep the prompt's last tokens, this many; -1: as many as fit.
+    pub truncate_prompt_tokens: Option<i64>,
     /// Every other field, so that none is ignored unseen.
     #[serde(flatten)]
     pub other: HashMap<String, Value>,
@@ -120,6 +126,11 @@ pub struct ChatBody {
     pub chat_template_kwargs: Option<Map<String, Value>>,
     /// SGLang's: the model's thinking apart from its answer.
     pub separate_reasoning: Option<bool>,
+    /// `none` turns a thinking model's thoughts off; what others mean is
+    /// for the model's template to say.
+    pub reasoning_effort: Option<String>,
+    /// `auto`: a chat longer than the context loses its oldest messages.
+    pub truncation: Option<String>,
     #[serde(flatten)]
     pub common: Common,
 }
@@ -196,6 +207,43 @@ pub struct Generation {
     pub skip_special_tokens: bool,
     /// What the answer must look like.
     pub form: Option<Form>,
+    /// No end before this many tokens.
+    pub min_tokens: usize,
+    /// The stop string that ends the text stays in it.
+    pub include_stop: bool,
+    pub keep_last: Option<KeepLast>,
+    /// `max_tokens` is a limit, not a wish: less is fine where the context
+    /// leaves less.
+    pub up_to: bool,
+}
+
+/// How much of a prompt that is too long is kept: its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KeepLast {
+    Tokens(usize),
+    WhatFits,
+}
+
+/// What a request gets where it says nothing: the values the model's makers
+/// chose (`generation_config.json`), as vLLM and SGLang do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+pub struct Defaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i64>,
+    pub min_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+}
+
+impl Defaults {
+    /// Those of the model in `dir`; none without the file.
+    pub fn of_dir(dir: &std::path::Path) -> Result<Self, String> {
+        let path = dir.join("generation_config.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Ok(Self::default());
+        };
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
 }
 
 /// Fields that change nothing in an answer: read, and left alone.
@@ -214,7 +262,7 @@ const HARMLESS: [&str; 9] = [
 /// OpenAI's, vLLM's and SGLang's options this engine does not have (or only
 /// chat has: `ChatBody` takes those first), which a client may still send
 /// switched off.
-const UNSUPPORTED: [&str; 37] = [
+const UNSUPPORTED: [&str; 34] = [
     "add_generation_prompt",
     "add_special_tokens",
     "allowed_token_ids",
@@ -230,18 +278,16 @@ const UNSUPPORTED: [&str; 37] = [
     "guided_grammar",
     "guided_json",
     "guided_regex",
-    "include_stop_str_in_output",
     "json_schema",
     "kv_transfer_params",
     "length_penalty",
     "logits_processors",
     "lora_path",
-    "min_new_tokens",
-    "min_tokens",
     "no_stop_trim",
     "priority",
     "prompt_logprobs",
     "reasoning_effort",
+    "truncation",
     "regex",
     "return_token_ids",
     "return_tokens_as_token_ids",
@@ -250,7 +296,6 @@ const UNSUPPORTED: [&str; 37] = [
     "stream_reasoning",
     "structured_outputs",
     "tool_choice",
-    "truncate_prompt_tokens",
     "use_beam_search",
 ];
 
@@ -343,8 +388,10 @@ fn refuse<T>(message: impl Into<String>) -> Result<T, BadRequest> {
 }
 
 /// vLLM's and SGLang's own fields for a structured answer.
-const FORMS: [&str; 6] = [
+const FORMS: [&str; 8] = [
+    "ebnf",
     "guided_choice",
+    "guided_grammar",
     "guided_json",
     "guided_regex",
     "json_schema",
@@ -369,6 +416,14 @@ fn form_named(name: &str, v: &Value) -> Result<Form, BadRequest> {
         }),
         "json_object" => Form::JsonObject,
         "regex" => Form::Regex(text(v)?),
+        "grammar" | "ebnf" => Form::Grammar(text(v)?),
+        "structural_tag" => match v {
+            Value::String(s) => match serde_json::from_str(s) {
+                Ok(tags) => structural_tags(&tags)?,
+                Err(e) => return refuse(format!("structural_tag is not JSON: {e}")),
+            },
+            tags => structural_tags(tags)?,
+        },
         "choice" => match v.as_array() {
             Some(list) => Form::Choice(list.iter().map(text).collect::<Result<_, _>>()?),
             None => return refuse("choice must be a list of texts"),
@@ -377,7 +432,45 @@ fn form_named(name: &str, v: &Value) -> Result<Form, BadRequest> {
     })
 }
 
+/// SGLang's and vLLM's `{"structures": [{"begin", "schema", "end"}],
+/// "triggers": [...]}`.
+fn structural_tags(v: &Value) -> Result<Form, BadRequest> {
+    let (Some(structures), Some(triggers)) = (v["structures"].as_array(), v["triggers"].as_array())
+    else {
+        return refuse("structural tags need `structures` and `triggers`");
+    };
+    let text = |v: &Value, what: &str| match v.as_str() {
+        Some(s) => Ok(s.to_string()),
+        None => refuse(format!("a structural tag's {what} must be a text")),
+    };
+    let tag = |s: &Value| {
+        Ok(Tag {
+            begin: text(&s["begin"], "begin")?,
+            schema: match &s["schema"] {
+                Value::Null => Value::Bool(true), // any JSON
+                schema => schema.clone(),
+            },
+            end: text(&s["end"], "end")?,
+        })
+    };
+    Ok(Form::Tags {
+        tags: structures.iter().map(tag).collect::<Result<_, _>>()?,
+        triggers: (triggers.iter())
+            .map(|t| text(t, "trigger"))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
 impl Common {
+    /// The model's values for what the request leaves open.
+    pub fn fill(&mut self, d: &Defaults) {
+        self.temperature = self.temperature.or(d.temperature);
+        self.top_p = self.top_p.or(d.top_p);
+        self.top_k = self.top_k.or(d.top_k);
+        self.min_p = self.min_p.or(d.min_p);
+        self.repetition_penalty = self.repetition_penalty.or(d.repetition_penalty);
+    }
+
     /// The form asked for, in OpenAI's, vLLM's or SGLang's words.
     fn form(&self) -> Result<Option<Form>, BadRequest> {
         let mut forms = Vec::new();
@@ -391,8 +484,11 @@ impl Common {
                     }
                     schema => forms.push(form_named("json", schema)?),
                 },
+                Some("structural_tag") => forms.push(structural_tags(f)?),
                 _ => {
-                    return refuse("response_format must be text, json_object or json_schema");
+                    return refuse(
+                        "response_format must be text, json_object, json_schema or structural_tag",
+                    );
                 }
             }
         }
@@ -499,6 +595,19 @@ impl Common {
         if max_tokens == Some(0) {
             return refuse("max_tokens must be at least 1");
         }
+        let min_tokens = self.min_tokens.unwrap_or(0);
+        if max_tokens.is_some_and(|m| m < min_tokens) {
+            return refuse("min_tokens must not be above max_tokens");
+        }
+        let keep_last = match self.truncate_prompt_tokens {
+            None => None,
+            Some(-1) => Some(KeepLast::WhatFits),
+            Some(n) if n > 0 => Some(KeepLast::Tokens(n as usize)),
+            Some(_) => return refuse("truncate_prompt_tokens must be above 0, or -1"),
+        };
+        if keep_last.is_some() && echo {
+            return refuse("echo cannot be combined with truncate_prompt_tokens");
+        }
         let stop = match &self.stop {
             None => Vec::new(),
             Some(OneOrMany::One(s)) => vec![s.clone()],
@@ -525,6 +634,10 @@ impl Common {
             echo,
             skip_special_tokens: self.skip_special_tokens.unwrap_or(true),
             form,
+            min_tokens,
+            include_stop: self.include_stop_str_in_output == Some(true),
+            keep_last,
+            up_to: false,
         })
     }
 }
@@ -625,10 +738,27 @@ impl ChatBody {
 
     /// The client's values for the chat template.
     pub fn template_kwargs(&self) -> Result<Map<String, Value>, BadRequest> {
-        let kwargs = self.chat_template_kwargs.clone().unwrap_or_default();
+        let mut kwargs = self.chat_template_kwargs.clone().unwrap_or_default();
+        if let Some(effort) = &self.reasoning_effort {
+            // Qwen's and SmolLM3's templates know a switch, others a level.
+            let thinks = effort != "none";
+            (kwargs.entry("enable_thinking")).or_insert(Value::Bool(thinks));
+            if thinks {
+                (kwargs.entry("reasoning_effort")).or_insert(effort.clone().into());
+            }
+        }
         match kwargs.keys().find(|k| TEMPLATE_OWN.contains(&k.as_str())) {
             Some(k) => refuse(format!("chat_template_kwargs cannot set `{k}`")),
             None => Ok(kwargs),
+        }
+    }
+
+    /// Whether a chat too long for the context may lose its oldest messages.
+    pub fn trims(&self) -> Result<bool, BadRequest> {
+        match self.truncation.as_deref() {
+            None | Some("disabled") => Ok(false),
+            Some("auto") => Ok(true),
+            Some(_) => refuse("truncation must be auto or disabled"),
         }
     }
 
@@ -767,9 +897,10 @@ mod tests {
             r#"{"prompt": "x", "logit_bias": [5]}"#,
             r#"{"prompt": "x", "stream_options": {"include_usage": true}}"#,
             r#"{"prompt": "x", "stream": true, "stream_options": {"continuous_usage_stats": true}}"#,
-            r#"{"prompt": "x", "min_tokens": 5}"#,
-            r#"{"prompt": "x", "guided_grammar": "root ::= x"}"#,
-            r#"{"prompt": "x", "structured_outputs": {"grammar": "root ::= x"}}"#,
+            r#"{"prompt": "x", "min_tokens": 5, "max_tokens": 4}"#,
+            r#"{"prompt": "x", "truncate_prompt_tokens": 0}"#,
+            r#"{"prompt": "x", "guided_grammar": 5}"#,
+            r#"{"prompt": "x", "structured_outputs": {"lark": "start: x"}}"#,
             r#"{"prompt": "x", "structured_outputs": {"json_object": true, "regex": "a"}}"#,
             r#"{"prompt": "x", "response_format": {"type": "json_schema"}}"#,
             r#"{"prompt": "x", "response_format": {"type": "structural_tag"}}"#,

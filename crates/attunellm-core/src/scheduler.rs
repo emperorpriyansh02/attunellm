@@ -29,7 +29,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::batch::{BatchLanguageModel, Media, SeqChunk};
-use crate::constraint::keep_allowed;
+use crate::constraint::{drop_tokens, keep_allowed};
 use crate::generate::{GenerateError, argmax};
 use crate::kv::{PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
@@ -222,6 +222,11 @@ impl Sequence {
 
     fn generated(&self) -> &[u32] {
         &self.tokens[self.prompt_len..]
+    }
+
+    /// Whether its next token may not end it yet.
+    fn must_go_on(&self) -> bool {
+        self.generated().len() < self.sampling.min_new
     }
 
     fn is_finished(&self) -> bool {
@@ -765,7 +770,7 @@ impl Scheduler {
             .collect();
         let samples = self.plan.iter().any(|&(i, n)| {
             let s = &running[i];
-            n == s.remaining() && s.sampling.needs_logits()
+            n == s.remaining() && (s.sampling.needs_logits() || s.must_go_on())
         });
         self.next.clear();
         self.next_logprobs.clear();
@@ -784,12 +789,24 @@ impl Scheduler {
                 continue;
             }
             let form = s.sampling.constraint.as_ref().map(|c| &c.0);
+            let go_on = s.must_go_on();
             let from = match form {
                 Some(form) => {
                     keep_allowed(row, &form.allowed(s.form), &mut self.kept);
                     &self.kept
                 }
+                None if go_on => {
+                    self.kept.clear();
+                    self.kept.extend_from_slice(row);
+                    &self.kept
+                }
                 None => row,
+            };
+            let from = if go_on {
+                drop_tokens(&mut self.kept, &s.stop);
+                &self.kept
+            } else {
+                from
             };
             let token = if s.sampling.is_greedy() {
                 argmax(from)

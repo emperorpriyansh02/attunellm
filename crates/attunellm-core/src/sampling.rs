@@ -39,6 +39,9 @@ pub struct SamplingParams {
     pub stop_loops: bool,
     /// The form the new tokens must follow; None leaves them free.
     pub constraint: Option<SharedConstraint>,
+    /// The request's stop tokens may come only after this many new ones,
+    /// where its form leaves another way.
+    pub min_new: usize,
 }
 
 impl Default for SamplingParams {
@@ -56,6 +59,7 @@ impl Default for SamplingParams {
             seed: 0,
             stop_loops: false,
             constraint: None,
+            min_new: 0,
         }
     }
 }

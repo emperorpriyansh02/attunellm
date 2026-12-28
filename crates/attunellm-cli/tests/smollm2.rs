@@ -128,6 +128,7 @@ fn check_server(device: Device) {
         chat: server::chat::ChatTemplate::from_dir(&dir).unwrap(),
         stop,
         separate_reasoning: false,
+        defaults: Default::default(),
     };
     let router = server::router(served, &engine);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
