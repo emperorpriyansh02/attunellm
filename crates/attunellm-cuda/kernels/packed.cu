@@ -640,7 +640,7 @@ constexpr int P_BLAS_ROWS = 1024;
 constexpr int P_BLAS_COLS = 1 << 17;
 
 template <int C>
-int matmul_p_blas(const PMat& m, const __half* xh, float* out, int rows, int cols, int outs) {
+int matmul_p_blas(const PMat& m, const __half* xh, const Outputs& out, int rows, int cols, int outs) {
     size_t chunk = 0;
     __half* plain = nullptr;
     int e = plain_weights(cols, outs, &chunk, &plain);
@@ -650,25 +650,29 @@ int matmul_p_blas(const PMat& m, const __half* xh, float* out, int rows, int col
         unpack_kernel<C><<<(some + P_OUTS - 1) / P_OUTS, UNPACK_WARPS * WARP, 0, g_stream>>>(m, plain, cols, outs,
                                                                                             o0 / P_OUTS);
         e = launch_status();
-        if (e == 0) e = gemm_halves(plain, xh, out + o0, rows, cols, some, outs);
+        if (e == 0) e = gemm_halves(plain, xh, out, o0, rows, cols, some, outs);
         if (e != 0) return e;
     }
     return 0;
 }
 
 template <int C>
-int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int outs) {
+int matmul_p(const PMat& m, const Inputs& x, const Outputs& to, int rows, int cols, int outs) {
+    // Rows so wide that not one tile of them fits stay with the kernels here.
+    const bool by_blas = rows >= P_BLAS_ROWS && cols <= P_BLAS_COLS;
+    if (to.half && !by_blas) return cudaErrorInvalidValue;
+    float* out = to.floats();
     if constexpr (C == P_F16) {
-        if (rows == 1) launch_f16_rows<1>(m, x, out, rows, cols, outs);
-        else if (rows == 2) launch_f16_rows<2>(m, x, out, rows, cols, outs);
-        else if (rows <= 4) launch_f16_rows<4>(m, x, out, rows, cols, outs);
+        if (rows <= 4 && x.half) return cudaErrorInvalidValue;
+        if (rows == 1) launch_f16_rows<1>(m, x.floats(), out, rows, cols, outs);
+        else if (rows == 2) launch_f16_rows<2>(m, x.floats(), out, rows, cols, outs);
+        else if (rows <= 4) launch_f16_rows<4>(m, x.floats(), out, rows, cols, outs);
         if (rows <= 4) return launch_status();
     }
     const __half* xh = nullptr;
     const int e = half_activations(x, rows, cols, &xh);
     if (e != 0) return e;
-    // Rows so wide that not one tile of them fits stay with the kernels here.
-    if (rows >= P_BLAS_ROWS && cols <= P_BLAS_COLS) return matmul_p_blas<C>(m, xh, out, rows, cols, outs);
+    if (by_blas) return matmul_p_blas<C>(m, xh, to, rows, cols, outs);
     // Bigger blocks read and unpack the weights and the activations fewer
     // times, which on a card at its power limit is speed, while they fill the
     // GPU: two blocks a multiprocessor where the inputs are read by one team,
@@ -706,7 +710,7 @@ int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int 
 template <int C>
 int matmul_p_experts(const PMat& m, const PExperts& e, int n_tiles, const float* x, float* out, int cols, int outs) {
     const __half* xh = nullptr;
-    const int s = half_activations(x, e.pairs, cols, &xh);
+    const int s = half_activations({x, false}, e.pairs, cols, &xh);
     if (s != 0) return s;
     const dim3 blocks(m.tiles, n_tiles);
     // One scale over 4 chunks: one multiplication by it for all of them.
@@ -739,22 +743,24 @@ int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales
     }
 }
 
-int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group, const float* x,
-                 float* out, int rows, int cols, int outs) {
+int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group, const void* x,
+                 int x_half, void* out, int out_half, int rows, int cols, int outs) {
     if (rows == 0 || outs == 0) return 0;
     if (group <= 0 || group % P_CHUNK != 0 || cols % P_CHUNK != 0) return cudaErrorInvalidValue;
     const PMat m{static_cast<const int4*>(codes), static_cast<const int4*>(scales), static_cast<const int4*>(bias),
                  group, (cols + group - 1) / group, (outs + P_OUTS - 1) / P_OUTS};
+    const Inputs in{x, x_half != 0};
+    const Outputs to{out, out_half != 0};
     switch (code) {
-        case P_U4: return matmul_p<P_U4>(m, x, out, rows, cols, outs);
-        case P_U8: return matmul_p<P_U8>(m, x, out, rows, cols, outs);
-        case P_I8: return matmul_p<P_I8>(m, x, out, rows, cols, outs);
-        case P_F8: return matmul_p<P_F8>(m, x, out, rows, cols, outs);
-        case P_U4MIN: return matmul_p<P_U4MIN>(m, x, out, rows, cols, outs);
-        case P_I8HALVES: return matmul_p<P_I8HALVES>(m, x, out, rows, cols, outs);
-        case P_U8MIN: return matmul_p<P_U8MIN>(m, x, out, rows, cols, outs);
-        case P_U4HALVES: return matmul_p<P_U4HALVES>(m, x, out, rows, cols, outs);
-        case P_F16: return matmul_p<P_F16>(m, x, out, rows, cols, outs);
+        case P_U4: return matmul_p<P_U4>(m, in, to, rows, cols, outs);
+        case P_U8: return matmul_p<P_U8>(m, in, to, rows, cols, outs);
+        case P_I8: return matmul_p<P_I8>(m, in, to, rows, cols, outs);
+        case P_F8: return matmul_p<P_F8>(m, in, to, rows, cols, outs);
+        case P_U4MIN: return matmul_p<P_U4MIN>(m, in, to, rows, cols, outs);
+        case P_I8HALVES: return matmul_p<P_I8HALVES>(m, in, to, rows, cols, outs);
+        case P_U8MIN: return matmul_p<P_U8MIN>(m, in, to, rows, cols, outs);
+        case P_U4HALVES: return matmul_p<P_U4HALVES>(m, in, to, rows, cols, outs);
+        case P_F16: return matmul_p<P_F16>(m, in, to, rows, cols, outs);
         default: return cudaErrorNotSupported;
     }
 }

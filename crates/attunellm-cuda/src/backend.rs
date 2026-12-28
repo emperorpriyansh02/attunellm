@@ -132,10 +132,10 @@ impl CudaBackend {
         &self,
         w: &CudaBuffer,
         p: &PackedLayout,
-        x: &CudaBuffer,
+        (x, x_half): (&CudaBuffer, i32),
         rows: usize,
         cols: usize,
-        out: &mut CudaBuffer,
+        (out, out_half): (&mut CudaBuffer, i32),
     ) -> Result<(), BackendError> {
         let op = "matmul";
         let outs = p.rows;
@@ -163,9 +163,9 @@ impl CudaBackend {
             }
         };
         let bias = p.bias_at.map_or(std::ptr::null(), |at| w.raw_at(at));
-        let bytes = w.bytes() + rows * (cols + outs) * 4;
-        // SAFETY: `w` holds what `p` describes, `x` rows × cols floats and
-        // `out` rows × outs (`matmul` checked them and their types).
+        let bytes = w.bytes() + rows * (cols * x.dtype().bytes() + outs * out.dtype().bytes());
+        // SAFETY: `w` holds what `p` describes, `x` rows × cols values and
+        // `out` rows × outs, each of the type said (`matmul` checked them).
         self.timed(label, [rows, outs, cols], bytes, || {
             check(unsafe {
                 ffi::atl_matmul_p(
@@ -174,8 +174,10 @@ impl CudaBackend {
                     w.raw_at(p.scales_at),
                     bias,
                     group,
-                    x.as_ptr(),
-                    out.as_mut_ptr(),
+                    x.raw(),
+                    x_half,
+                    out.raw_mut(),
+                    out_half,
                     r,
                     c,
                     o,
@@ -247,6 +249,27 @@ fn f32s(op: &'static str, bufs: &[&CudaBuffer]) -> Result<(), BackendError> {
             ),
         }),
         None => Ok(()),
+    }
+}
+
+/// The most rows whose activations the matmuls read as floats (`W16_ROWS` and
+/// `Q_ROWS` in matmul.cu, and packed.cu's f16 rows).
+const FLOAT_ROWS: usize = 4;
+
+/// Packed weights go to cuBLAS from this many rows, of up to so many inputs
+/// (`P_BLAS_ROWS` and `P_BLAS_COLS` in packed.cu).
+const GEMM_ROWS: usize = 1024;
+const GEMM_COLS: usize = 1 << 17;
+
+/// Activations as floats or halves: 1 for halves, as the kernels are told.
+fn half_or_float(op: &'static str, b: &CudaBuffer) -> Result<i32, BackendError> {
+    match b.dtype() {
+        Dtype::F32 => Ok(0),
+        Dtype::F16 => Ok(1),
+        other => Err(BackendError::Shape {
+            op,
+            detail: format!("activations stored as {}", other.name()),
+        }),
     }
 }
 
@@ -729,10 +752,11 @@ impl Backend for CudaBackend {
     ) -> Result<(), BackendError> {
         let op = "add_rms_norm";
         check_rows(op, rows, weight.len(), &[x.len(), y.len(), out.len()])?;
-        f32s(op, &[x, y, weight, out])?;
+        f32s(op, &[x, y, weight])?;
+        let out_half = half_or_float(op, out)?;
         let (n, r) = (int(op, weight.len())?, int(op, rows)?);
-        // SAFETY: `x`, `y` and `out` hold `rows` rows of `n` floats (checked
-        // above); `x` and `out` are distinct buffers, as `&mut` proves.
+        // SAFETY: `x`, `y` and `out` hold `rows` rows of `n` values, `out` of
+        // the type said (checked above); `x` and `out` are distinct buffers, as `&mut` proves.
         self.timed(
             "add_rms_norm",
             [rows, weight.len(), 0],
@@ -744,7 +768,8 @@ impl Backend for CudaBackend {
                         y.as_ptr(),
                         weight.as_ptr(),
                         eps,
-                        out.as_mut_ptr(),
+                        out.raw_mut(),
+                        out_half,
                         n,
                         r,
                     )
@@ -763,7 +788,15 @@ impl Backend for CudaBackend {
     ) -> Result<(), BackendError> {
         let outs = check_matmul(w.len(), x.len(), out.len(), rows, cols)?;
         let op = "matmul";
-        f32s(op, &[x, out])?;
+        let (x_half, out_half) = (half_or_float(op, x)?, half_or_float(op, out)?);
+        if (x_half == 1 && !self.matmul_takes_halves(w, rows))
+            || (out_half == 1 && !self.matmul_gives_halves(w, rows))
+        {
+            return Err(BackendError::Shape {
+                op,
+                detail: format!("{rows} rows by {} weights as halves", w.dtype().name()),
+            });
+        }
         if w.experts().is_some() {
             return Err(BackendError::Shape {
                 op,
@@ -771,11 +804,11 @@ impl Backend for CudaBackend {
             });
         }
         if let Some(Quant::Packed(p)) = w.quant() {
-            return self.matmul_packed(w, &p, x, rows, cols, out);
+            return self.matmul_packed(w, &p, (x, x_half), rows, cols, (out, out_half));
         }
         let (r, c, o) = (int(op, rows)?, int(op, cols)?, int(op, outs)?);
         // Weights once, activations in and out: what the profile divides by.
-        let bytes = w.bytes() + rows * (cols + outs) * 4;
+        let bytes = w.bytes() + rows * (cols * x.dtype().bytes() + outs * out.dtype().bytes());
         let shape = [rows, outs, cols];
         match w.dtype() {
             // SAFETY: `w` holds outs × cols floats, `x` rows × cols and `out`
@@ -788,7 +821,16 @@ impl Backend for CudaBackend {
                 // SAFETY: as above, with `w` holding outs × cols halves.
                 self.timed("matmul f16", shape, bytes, || {
                     check(unsafe {
-                        ffi::atl_matmul_w16(w.raw(), x.as_ptr(), out.as_mut_ptr(), r, c, o)
+                        ffi::atl_matmul_w16(
+                            w.raw(),
+                            x.raw(),
+                            x_half,
+                            out.raw_mut(),
+                            out_half,
+                            r,
+                            c,
+                            o,
+                        )
                     })
                 })
             }
@@ -828,7 +870,8 @@ impl Backend for CudaBackend {
                             zeros,
                             group,
                             block_rows,
-                            x.as_ptr(),
+                            x.raw(),
+                            x_half,
                             out.as_mut_ptr(),
                             r,
                             c,
@@ -838,6 +881,26 @@ impl Backend for CudaBackend {
                 })
             }
         }
+    }
+
+    /// The kernels of a few rows read floats; the tensor cores read halves.
+    fn matmul_takes_halves(&self, w: &CudaBuffer, rows: usize) -> bool {
+        match w.quant() {
+            Some(Quant::Packed(p)) => p.code != PackedCode::F16 || rows > FLOAT_ROWS,
+            _ => w.dtype() != Dtype::F32 && rows > FLOAT_ROWS,
+        }
+    }
+
+    /// cuBLAS writes halves; the kernels of this crate write floats.
+    fn matmul_gives_halves(&self, w: &CudaBuffer, rows: usize) -> bool {
+        match w.quant() {
+            Some(Quant::Packed(p)) => rows >= GEMM_ROWS && p.cols <= GEMM_COLS,
+            _ => w.dtype() == Dtype::F16 && rows > FLOAT_ROWS,
+        }
+    }
+
+    fn store_as(&self, scratch: &mut CudaBuffer, dtype: Dtype) -> Result<(), BackendError> {
+        scratch.store_as(dtype)
     }
 
     /// Quantized experts stay packed for the tensor cores; a format or shape
@@ -2079,13 +2142,20 @@ impl Backend for CudaBackend {
     ) -> Result<(), BackendError> {
         let op = "geglu";
         check_swiglu(gate_up.len(), ff, rows, out.len())?;
-        f32s(op, &[gate_up, out])?;
+        let (in_half, out_half) = (half_or_float(op, gate_up)?, half_or_float(op, out)?);
         int(op, rows * ff * 2)?;
         let (f, r) = (int(op, ff)?, int(op, rows)?);
         // SAFETY: `gate_up` holds `rows` rows of 2 × ff and `out` rows of ff.
-        self.timed(op, [rows, ff, 0], rows * ff * 12, || {
-            check(unsafe { ffi::atl_geglu(gate_up.as_ptr(), f, r, out.as_mut_ptr()) })
-        })
+        self.timed(
+            op,
+            [rows, ff, 0],
+            rows * ff * (2 * gate_up.dtype().bytes() + out.dtype().bytes()),
+            || {
+                check(unsafe {
+                    ffi::atl_geglu(gate_up.raw(), in_half, f, r, out.raw_mut(), out_half)
+                })
+            },
+        )
     }
 
     fn swiglu(
@@ -2097,13 +2167,20 @@ impl Backend for CudaBackend {
     ) -> Result<(), BackendError> {
         let op = "swiglu";
         check_swiglu(gate_up.len(), ff, rows, out.len())?;
-        f32s(op, &[gate_up, out])?;
+        let (in_half, out_half) = (half_or_float(op, gate_up)?, half_or_float(op, out)?);
         int(op, rows * ff * 2)?;
         let (f, r) = (int(op, ff)?, int(op, rows)?);
         // SAFETY: `gate_up` holds `rows` rows of 2 × ff and `out` rows of ff.
-        self.timed(op, [rows, ff, 0], rows * ff * 12, || {
-            check(unsafe { ffi::atl_swiglu(gate_up.as_ptr(), f, r, out.as_mut_ptr()) })
-        })
+        self.timed(
+            op,
+            [rows, ff, 0],
+            rows * ff * (2 * gate_up.dtype().bytes() + out.dtype().bytes()),
+            || {
+                check(unsafe {
+                    ffi::atl_swiglu(gate_up.raw(), in_half, f, r, out.raw_mut(), out_half)
+                })
+            },
+        )
     }
 
     fn add_in_place(

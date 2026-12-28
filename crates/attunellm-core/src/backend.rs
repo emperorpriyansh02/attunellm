@@ -985,6 +985,28 @@ pub trait Backend {
         out: &mut Self::Buffer,
     ) -> Result<(), BackendError>;
 
+    /// Whether `matmul` by `w` reads the activations of `rows` rows as f16,
+    /// however they come: then `add_rms_norm`, `swiglu` and `geglu` can write
+    /// them so (`store_as`), with the same result for half the memory traffic.
+    fn matmul_takes_halves(&self, _w: &Self::Buffer, _rows: usize) -> bool {
+        false
+    }
+
+    /// Whether `matmul` by `w` can write `rows` rows as f16, which `swiglu`
+    /// and `geglu` read too.
+    fn matmul_gives_halves(&self, _w: &Self::Buffer, _rows: usize) -> bool {
+        false
+    }
+
+    /// A scratch buffer allocated as f32 holds values of `dtype` from now on;
+    /// what it held is lost, unless that is what it holds already.
+    fn store_as(&self, _scratch: &mut Self::Buffer, dtype: Dtype) -> Result<(), BackendError> {
+        match dtype {
+            Dtype::F32 => Ok(()),
+            other => Err(unsupported(other)),
+        }
+    }
+
     /// Rotates row `r` of `x` (`n_heads` heads) by position `positions[r]`,
     /// for every position in use.
     fn rope(

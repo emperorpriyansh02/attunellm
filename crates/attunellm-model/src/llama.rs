@@ -154,6 +154,20 @@ enum DeviceMixer<T> {
     },
 }
 
+impl<T> DeviceMixer<T> {
+    /// Whether every matmul of its input takes f16 activations.
+    fn takes_halves<B: Backend<Buffer = T>>(&self, b: &B, rows: usize) -> bool {
+        match self {
+            DeviceMixer::Attention {
+                wqkv, w_out_gate, ..
+            } => std::iter::once(wqkv)
+                .chain(w_out_gate)
+                .all(|w| b.matmul_takes_halves(w, rows)),
+            DeviceMixer::Linear { w_in, .. } => b.matmul_takes_halves(w_in, rows),
+        }
+    }
+}
+
 /// Scratch for the Gated DeltaNet layers, one row per token.
 struct LinearScratch<T> {
     /// The stacked input projections.
@@ -1348,6 +1362,12 @@ impl<B: Backend> Llama<B> {
         } else if let Some(first) = layers.first() {
             b.rms_norm(&self.x, &first.attn_norm, eps, n, &mut self.xb)?;
         }
+        // Activations that go straight into a matmul of f16 are written as
+        // f16 where the backend can; each buffer is back to f32 once read.
+        let halves = |yes| if yes { Dtype::F16 } else { Dtype::F32 };
+        for scratch in [&mut self.xb, &mut self.gate_up, &mut self.ffn] {
+            b.store_as(scratch, Dtype::F32)?; // after a step that failed
+        }
         for (l, layer) in layers.iter().enumerate() {
             // Gemma 3n: predict every stream, then run the layer on stream
             // 0's prediction, with LAuReL beside it.
@@ -1401,6 +1421,7 @@ impl<B: Backend> Llama<B> {
                     if let (Some(w), Some(gate)) = (w_out_gate, &mut self.gate) {
                         b.matmul(w, &self.xb, n, d, gate)?;
                     }
+                    b.store_as(&mut self.xb, Dtype::F32)?;
                     let (k_cache, v_cache) = self.cache.layer_mut(*cache_layer);
                     let prep = QkvPrep {
                         bias: bqkv.as_ref(),
@@ -1515,6 +1536,7 @@ impl<B: Backend> Llama<B> {
                         ));
                     };
                     b.matmul(w_in, &self.xb, n, d, &mut s.input)?;
+                    b.store_as(&mut self.xb, Dtype::F32)?;
                     b.conv1d_silu(
                         &s.input,
                         net,
@@ -1558,6 +1580,9 @@ impl<B: Backend> Llama<B> {
                 b.rms_norm(&self.x, &layer.mlp_norm, eps, n, &mut self.xb)?;
             } else {
                 // x += attention; xb = norm(x), in one kernel.
+                let only_mlp = layer.mlp.as_ref().filter(|_| layer.moe.is_none());
+                let takes = only_mlp.is_some_and(|m| b.matmul_takes_halves(&m.gate_up, n));
+                b.store_as(&mut self.xb, halves(takes))?;
                 b.add_rms_norm(&mut self.x, out, &layer.mlp_norm, eps, n, &mut self.xb)?;
             }
             // Feed-forward block: SwiGLU, or GeGLU (Gemma); its output goes
@@ -1568,7 +1593,15 @@ impl<B: Backend> Llama<B> {
             };
             if let Some(mlp) = &layer.mlp {
                 let ff = c.intermediate_of(l);
+                // Gemma's values can be too large for f16.
+                let plain = c.mlp_activation == MlpActivation::Silu && layer.sparsity.is_none();
+                let gives = plain && b.matmul_gives_halves(&mlp.gate_up, n);
+                b.store_as(&mut self.gate_up, halves(gives))?;
+                b.store_as(&mut self.ffn, halves(b.matmul_takes_halves(&mlp.down, n)))?;
                 b.matmul(&mlp.gate_up, &self.xb, n, d, &mut self.gate_up)?;
+                if layer.moe.is_none() {
+                    b.store_as(&mut self.xb, Dtype::F32)?;
+                }
                 if let Some(multiplier) = layer.sparsity {
                     // Gemma 3n: each row's gate cut at mean + multiplier · std.
                     b.gaussian_topk(&mut self.gate_up, n, ff, 2 * ff, multiplier)?;
@@ -1685,6 +1718,7 @@ impl<B: Backend> Llama<B> {
             if layer.ple.is_none() && layer.scalar.is_none() {
                 match layers.get(l + 1) {
                     Some(next) => {
+                        b.store_as(&mut self.xb, halves(next.mixer.takes_halves(b, n)))?;
                         b.add_rms_norm(&mut self.x, out, &next.attn_norm, eps, n, &mut self.xb)?
                     }
                     None => b.add_in_place(&mut self.x, out, n * d)?,

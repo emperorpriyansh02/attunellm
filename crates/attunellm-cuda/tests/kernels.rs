@@ -684,6 +684,108 @@ fn packed_weights_give_a_prompt_what_they_give_its_rows() {
     }
 }
 
+/// `rows` rows of `n` halves, read back as floats.
+fn halves_down(g: &CudaBackend, b: &CudaBuffer, rows: usize, n: usize) -> Vec<f32> {
+    let ids: Vec<u32> = (0..rows as u32).collect();
+    let mut out = g.alloc(rows * n).unwrap();
+    g.gather_rows(b, n, &indices(g, &ids, rows as u32).0, &mut out)
+        .unwrap();
+    down(g, &out, rows * n)
+}
+
+/// What the matmul rounds to f16 as it reads may be written as f16 in the
+/// first place: the same bits. Its own output as f16 is cuBLAS's f32 output
+/// rounded, but for the last place.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn activations_written_as_f16_give_what_those_rounded_on_the_way_give() {
+    let g = gpu();
+    let halved = |n: usize| {
+        let mut b = g.alloc(n).unwrap();
+        g.store_as(&mut b, Dtype::F16).unwrap();
+        b
+    };
+    let rounded = |v: Vec<f32>| -> Vec<f32> { v.into_iter().map(round_to_f16).collect() };
+    // 256 values a row, and 2 x 383 (not in fours) behind the activations.
+    for (rows, ff) in [(5, 256), (64, 256), (1030, 256), (70, 383)] {
+        let gate_up = data(rows * 2 * ff, 31);
+        for silu in [true, false] {
+            let act = |from: &CudaBuffer, to: &mut CudaBuffer| match silu {
+                true => g.swiglu(from, ff, rows, to).unwrap(),
+                false => g.geglu(from, ff, rows, to).unwrap(),
+            };
+            let (mut plain, mut half) = (g.alloc(rows * ff).unwrap(), halved(rows * ff));
+            act(&up(&g, &gate_up), &mut plain);
+            act(&up(&g, &gate_up), &mut half);
+            let want = rounded(down(&g, &plain, rows * ff));
+            assert_eq!(halves_down(&g, &half, rows, ff), want, "{rows}x{ff}");
+            // And from halves: as from the floats they stand for.
+            let from = g.upload_as(&gate_up, Dtype::F16).unwrap();
+            act(&up(&g, &rounded(gate_up.clone())), &mut plain);
+            act(&from, &mut half);
+            let want = rounded(down(&g, &plain, rows * ff));
+            assert_eq!(halves_down(&g, &half, rows, ff), want, "{rows}x{ff}");
+        }
+        let (x, y, w) = (data(rows * ff, 4), data(rows * ff, 8), data(ff, 5));
+        let (mut plain, mut half) = (g.alloc(rows * ff).unwrap(), halved(rows * ff));
+        for out in [&mut plain, &mut half] {
+            g.add_rms_norm(&mut up(&g, &x), &up(&g, &y), &up(&g, &w), 1e-5, rows, out)
+                .unwrap();
+        }
+        let want = rounded(down(&g, &plain, rows * ff));
+        assert_eq!(halves_down(&g, &half, rows, ff), want, "{rows}x{ff}");
+    }
+    for (outs, cols) in [(200, 256), (577, 1536)] {
+        let mut weights = vec![
+            (
+                "f16 packed".to_string(),
+                g.upload_matrix(&data(outs * cols, 21), cols, Dtype::F16)
+                    .unwrap(),
+            ),
+            (
+                "f16".to_string(),
+                g.upload_as(&data(outs * cols, 21), Dtype::F16).unwrap(),
+            ),
+            (
+                "int8 flat".to_string(),
+                g.upload_as(&data(outs * cols, 21), Dtype::I8).unwrap(),
+            ),
+        ];
+        for code in g.quant_codes() {
+            let m = match code {
+                QuantCode::Blocks(f) => random_blocks(f, outs, cols, 22),
+                _ => random_quant(code, (outs, cols), (128, 1), 22),
+            };
+            weights.push((code.name(), g.upload_quant(&m, Dtype::F16).unwrap()));
+        }
+        for rows in [1, 4, 5, 64, 300, 1030] {
+            let x = data(rows * cols, 23);
+            let (floats, half) = (up(&g, &x), g.upload_as(&x, Dtype::F16).unwrap());
+            for (name, w) in &weights {
+                let what = format!("{name}, {rows} rows, {outs}x{cols}");
+                let mut plain = g.alloc(rows * outs).unwrap();
+                g.matmul(w, &floats, rows, cols, &mut plain).unwrap();
+                let plain = down(&g, &plain, rows * outs);
+                let mut out = g.alloc(rows * outs).unwrap();
+                let ran = g.matmul(w, &half, rows, cols, &mut out);
+                assert_eq!(ran.is_ok(), g.matmul_takes_halves(w, rows), "{what}");
+                if ran.is_ok() {
+                    assert_eq!(down(&g, &out, rows * outs), plain, "{what}");
+                }
+                let mut out = halved(rows * outs);
+                let ran = g.matmul(w, &floats, rows, cols, &mut out);
+                assert_eq!(ran.is_ok(), g.matmul_gives_halves(w, rows), "{what}");
+                if ran.is_ok() {
+                    let got = halves_down(&g, &out, rows, outs);
+                    assert_scaled(&what, &got, &plain, 1e-3);
+                }
+            }
+        }
+    }
+    // Any other use of a buffer of halves is refused, not misread.
+    assert!(g.download(&halved(8), &mut [0.0; 8]).is_err());
+}
+
 /// Not a check: how long a step's matmul takes with f16, int8, 4-bit and
 /// GGUF weights, for the row counts a server sees (decoding 1 to 256
 /// sequences, prompts of 512 to 2048), at an 8B model's widths. Printed for the

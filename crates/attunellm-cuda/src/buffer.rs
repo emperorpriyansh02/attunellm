@@ -422,6 +422,28 @@ impl CudaBuffer {
         self.ptr.cast()
     }
 
+    /// Holds values of `dtype` from now on, if it has room for as many.
+    pub(crate) fn store_as(&mut self, dtype: Dtype) -> Result<(), BackendError> {
+        if self.dtype == dtype {
+            return Ok(());
+        }
+        let plain = |d| matches!(d, Dtype::F32 | Dtype::F16);
+        if !plain(self.dtype) || !plain(dtype) || self.len * dtype.bytes() > self.bytes {
+            return Err(BackendError::Shape {
+                op: "store_as",
+                detail: format!(
+                    "{} {} values in {} bytes as {}",
+                    self.len,
+                    self.dtype.name(),
+                    self.bytes,
+                    dtype.name()
+                ),
+            });
+        }
+        self.dtype = dtype;
+        Ok(())
+    }
+
     /// The device address whatever the storage type, for kernels told the type.
     pub(crate) fn raw(&self) -> *const c_void {
         self.ptr

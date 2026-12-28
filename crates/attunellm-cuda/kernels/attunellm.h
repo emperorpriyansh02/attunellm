@@ -74,8 +74,11 @@ int atl_match_magnitude(float* x, const float* target, int rows, int width, floa
 int atl_gaussian_topk(float* x, int rows, int cols, int stride, float multiplier);
 int atl_rms_norm(const float* x, const float* weight, float eps, float* out, int n, int rows);
 int atl_matmul(const float* w, const float* x, float* out, int rows, int cols, int outs);
-// The same with half-precision weights (`w` holds outs × cols halves).
-int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols, int outs);
+// The same with half-precision weights (`w` holds outs × cols halves). Here
+// and below `x_half` and `out_half` say that `x` and `out` are halves, not
+// floats: `x` in steps of more than 4 rows, `out` where cuBLAS multiplies
+// (here more than 4 rows; atl_matmul_p from 1,024 rows of up to 131,072).
+int atl_matmul_w16(const void* w, const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs);
 // The same with quantized weights (QuantMatrix in attunellm-core): `code` 0 is
 // int8, 1 uint4 (two a byte), 2 uint8, 3 fp8 e4m3; value (o, c) is
 // (code - zero) * scale with one scale (f16, or f32 for fp8) and zero (a byte,
@@ -85,13 +88,13 @@ int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols
 // stores them, row after row (scales, zeros, group, block_rows unused). A
 // code this build does not read gives cudaErrorNotSupported.
 int atl_matmul_q(int code, const void* codes, const void* scales, const void* zeros, int group,
-                 int block_rows, const float* x, float* out, int rows, int cols, int outs);
+                 int block_rows, const void* x, int x_half, float* out, int rows, int cols, int outs);
 // The same with weights packed for the tensor cores (src/packed.rs): `code`
 // is a PackedCode, `group` the inputs a scale covers, `bias` null for int8
 // and fp8. Activations are rounded to f16. f16 weights have no scales, and
 // up to 4 rows by them keep f32 activations.
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group,
-                 const float* x, float* out, int rows, int cols, int outs);
+                 const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs);
 // A quantized matrix (as atl_matmul_q reads it) as outs × cols halves.
 int atl_dequantize(int code, const void* codes, const void* scales, const void* zeros, int group, int block_rows,
                    int cols, int outs, void* out);
@@ -136,9 +139,10 @@ int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales
 int atl_combine_experts(const float* y, int width, int rows, int top_k, const float* weights,
                         const unsigned int* pair_of, const float* shared, const float* gate,
                         float* out);
-// x += y, then out = RMSNorm(x), for `rows` rows of n.
-int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, float* out, int n,
-                     int rows);
+// x += y, then out = RMSNorm(x), for `rows` rows of n; `out` halves if
+// out_half, else floats.
+int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, void* out, int out_half,
+                     int n, int rows);
 int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions, int rows,
              float theta);
 int atl_silu_mul(const float* gate, const float* up, float* out, int n);
@@ -277,10 +281,11 @@ int atl_gated_delta_rule(const float* conv, const float* input, int in_width, in
 int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_at,
                        int n_v_heads, int v_dim, const float* weight, float eps, int rows,
                        float* out);
-// Rows of fused gate|up, ff each: out = silu(gate) * up.
-int atl_swiglu(const float* gate_up, int ff, int rows, float* out);
+// Rows of fused gate|up, ff each: out = silu(gate) * up; either side halves
+// if in_half or out_half, else floats.
+int atl_swiglu(const void* gate_up, int in_half, int ff, int rows, void* out, int out_half);
 // The same with GELU (tanh form) for the gate: out = gelu_tanh(gate) * up.
-int atl_geglu(const float* gate_up, int ff, int rows, float* out);
+int atl_geglu(const void* gate_up, int in_half, int ff, int rows, void* out, int out_half);
 
 // Profiling: atl_profile(1) starts recording an event at each mark on the
 // engine's stream; atl_profile_mark gives its index (-1 when off);

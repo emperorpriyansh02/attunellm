@@ -326,19 +326,28 @@ static int rope_write_kv(const float* qkv, const float* bias, const float* q_nor
 
 // The residual add and the next RMSNorm in one pass: x += y, then out =
 // RMSNorm(x). One block per row; each thread adds, writes back and squares
-// its own values, so x is read and written once.
+// its own values, so x is read and written once. `out` is floats or halves.
+__device__ __forceinline__ void store4(float* at, float4 v) { *reinterpret_cast<float4*>(at) = v; }
+__device__ __forceinline__ void store4(__half* at, float4 v) {
+    __half2* to = reinterpret_cast<__half2*>(at);
+    to[0] = __floats2half2_rn(v.x, v.y);
+    to[1] = __floats2half2_rn(v.z, v.w);
+}
+__device__ __forceinline__ void store1(float* at, float v) { *at = v; }
+__device__ __forceinline__ void store1(__half* at, float v) { *at = __float2half_rn(v); }
+
+template <class Out>
 __global__ void add_rms_norm_kernel(float* x, const float* y, const float* weight, float eps,
-                                    float* out, int n, bool wide) {
+                                    Out* out, int n, bool wide) {
     float* xr = x + static_cast<size_t>(blockIdx.x) * n;
     const float* yr = y + static_cast<size_t>(blockIdx.x) * n;
-    float* or_ = out + static_cast<size_t>(blockIdx.x) * n;
+    Out* or_ = out + static_cast<size_t>(blockIdx.x) * n;
     float sum = 0.0f;
     if (wide) {
         // Four values a load: a single row is bound by its loads' latency.
         float4* x4 = reinterpret_cast<float4*>(xr);
         const float4* y4 = reinterpret_cast<const float4*>(yr);
         const float4* w4 = reinterpret_cast<const float4*>(weight);
-        float4* o4 = reinterpret_cast<float4*>(or_);
         for (int i = threadIdx.x; i < n / 4; i += blockDim.x) {
             const float4 a = x4[i], b = y4[i];
             const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
@@ -348,7 +357,7 @@ __global__ void add_rms_norm_kernel(float* x, const float* y, const float* weigh
         const float s = 1.0f / sqrtf(block_sum(sum) / n + eps);
         for (int i = threadIdx.x; i < n / 4; i += blockDim.x) {
             const float4 v = x4[i], w = w4[i];
-            o4[i] = make_float4(v.x * s * w.x, v.y * s * w.y, v.z * s * w.z, v.w * s * w.w);
+            store4(or_ + 4 * i, make_float4(v.x * s * w.x, v.y * s * w.y, v.z * s * w.z, v.w * s * w.w));
         }
         return;
     }
@@ -359,7 +368,7 @@ __global__ void add_rms_norm_kernel(float* x, const float* y, const float* weigh
     }
     float mean_square = block_sum(sum) / n;
     float scale = 1.0f / sqrtf(mean_square + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) or_[i] = xr[i] * scale * weight[i];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) store1(or_ + i, xr[i] * scale * weight[i]);
 }
 
 // Whether (a, ia) beats (b, ib) for argmax: larger wins, the lower index wins
@@ -560,11 +569,15 @@ int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int*
     return launch_status();
 }
 
-int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, float* out, int n,
-                     int rows) {
+int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, void* out, int out_half,
+                     int n, int rows) {
     if (n == 0 || rows == 0) return 0;
     const bool wide = n % 4 == 0 && on_16_bytes(x) && on_16_bytes(y) && on_16_bytes(weight) && on_16_bytes(out);
-    add_rms_norm_kernel<<<rows, BLOCK, 0, g_stream>>>(x, y, weight, eps, out, n, wide);
+    if (out_half) {
+        add_rms_norm_kernel<<<rows, BLOCK, 0, g_stream>>>(x, y, weight, eps, static_cast<__half*>(out), n, wide);
+    } else {
+        add_rms_norm_kernel<<<rows, BLOCK, 0, g_stream>>>(x, y, weight, eps, static_cast<float*>(out), n, wide);
+    }
     return launch_status();
 }
 

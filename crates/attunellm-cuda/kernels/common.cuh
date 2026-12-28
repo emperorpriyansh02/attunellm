@@ -89,16 +89,32 @@ __host__ __device__ inline bool on_16_bytes(const void* p) { return reinterpret_
 // The status of the kernel just launched: 0, or why it could not start.
 inline int launch_status() { return static_cast<int>(cudaGetLastError()); }
 
-// `rows` rows of activations rounded to f16, in a scratch buffer that the
-// next call reuses (matmul.cu). Returns a status.
-int half_activations(const float* x, int rows, int cols, const __half** out);
+// A matmul's activations: floats, or halves already (then never for a kernel
+// of a few rows, which reads floats).
+struct Inputs {
+    const void* at;
+    bool half;
+    const float* floats() const { return static_cast<const float*>(at); }
+};
+
+// Where a matmul writes: floats, or halves (cuBLAS's paths only).
+struct Outputs {
+    void* at;
+    bool half;
+    float* floats() const { return static_cast<float*>(at); }
+};
+
+// `rows` rows of activations as f16: where they are, or rounded into a
+// scratch buffer that the next call reuses (matmul.cu). Returns a status.
+int half_activations(const Inputs& x, int rows, int cols, const __half** out);
 
 // For the paths that multiply plain halves by cuBLAS, some output rows at a
 // time: how many rows of `cols` weights at once, with room for them that the
-// next call reuses; and out[r * stride + o] = w[o] · x[r] for `outs` of them
-// (matmul.cu). Both return a status.
+// next call reuses; and out[r * stride + o0 + o] = w[o] · x[r] for `outs` of
+// them (matmul.cu). Both return a status.
 int plain_weights(int cols, int outs, size_t* chunk_outs, __half** out);
-int gemm_halves(const __half* w, const __half* x, float* out, int rows, int cols, int outs, int stride);
+int gemm_halves(const __half* w, const __half* x, const Outputs& out, size_t o0, int rows, int cols, int outs,
+                int stride);
 
 // Room for `n` floats that the next call reuses, and the rows' queries spread
 // in place, keys and values stored in cache slot slots[r] from rows of floats,

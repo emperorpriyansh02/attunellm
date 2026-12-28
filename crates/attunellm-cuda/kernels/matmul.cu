@@ -261,35 +261,34 @@ int atl_reserve_scratch(size_t inputs, size_t cached) {
     return e != 0 || cached == 0 ? e : int8_cache_scratch(cached, &kv);
 }
 
-int half_activations(const float* x, int rows, int cols, const __half** out) {
+int half_activations(const Inputs& x, int rows, int cols, const __half** out) {
+    if (x.half) {
+        *out = static_cast<const __half*>(x.at);
+        return 0;
+    }
     size_t n = static_cast<size_t>(rows) * cols;
     int e = reserve_half_scratch(n);
     if (e != 0) return e;
-    to_half_kernel<<<blocks_for(rows * cols), BLOCK, 0, g_stream>>>(x, half_scratch, n);
+    to_half_kernel<<<blocks_for(rows * cols), BLOCK, 0, g_stream>>>(x.floats(), half_scratch, n);
     *out = half_scratch;
     return launch_status();
 }
 
-int atl_matmul_w16(const void* w, const float* x, float* out, int rows, int cols, int outs) {
+int atl_matmul_w16(const void* w, const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs) {
     if (rows == 0 || outs == 0) return 0;
     const __half* wh = static_cast<const __half*>(w);
-    if (rows == 1) return launch_w16<1>(wh, x, out, rows, cols, outs);
-    if (rows == 2) return launch_w16<2>(wh, x, out, rows, cols, outs);
-    if (rows <= W16_ROWS) return launch_w16<W16_ROWS>(wh, x, out, rows, cols, outs);
-    if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
-    size_t n = static_cast<size_t>(rows) * cols;
-    int e = reserve_half_scratch(n);
-    if (e != 0) return e;
-    to_half_kernel<<<blocks_for(rows * cols), BLOCK, 0, g_stream>>>(x, half_scratch, n);
-    e = launch_status();
-    if (e != 0) return e;
+    const Inputs in{x, x_half != 0};
+    const Outputs to{out, out_half != 0};
+    if (rows <= W16_ROWS) {
+        if (in.half || to.half) return cudaErrorInvalidValue;
+        if (rows == 1) return launch_w16<1>(wh, in.floats(), to.floats(), rows, cols, outs);
+        if (rows == 2) return launch_w16<2>(wh, in.floats(), to.floats(), rows, cols, outs);
+        return launch_w16<W16_ROWS>(wh, in.floats(), to.floats(), rows, cols, outs);
+    }
+    const __half* xh = nullptr;
+    const int e = half_activations(in, rows, cols, &xh);
     // The same transposition as atl_matmul's SGEMM.
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    cublasStatus_t s = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outs, rows, cols, &alpha, w,
-                                    CUDA_R_16F, cols, half_scratch, CUDA_R_16F, cols, &beta, out,
-                                    CUDA_R_32F, outs, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-    return s == CUBLAS_STATUS_SUCCESS ? launch_status() : ATL_CUBLAS_ERROR + s;
+    return e != 0 ? e : gemm_halves(wh, xh, to, 0, rows, cols, outs, outs);
 }
 
 // Quantized weights (QuantMatrix in attunellm-core): int8 made at load, and
@@ -732,22 +731,19 @@ __global__ void __launch_bounds__(K2_WARPS * WARP)
 
 // Activations to f16 once, then the kernel with the tile that fits `rows`.
 template <class Tile>
-static int launch_k2(typename Tile::Params p, const float* x, float* out, int rows, int cols, int outs) {
-    size_t n = static_cast<size_t>(rows) * cols;
-    int e = reserve_half_scratch(n);
-    if (e != 0) return e;
-    to_half_kernel<<<blocks_for(rows * cols), BLOCK, 0, g_stream>>>(x, half_scratch, n);
-    e = launch_status();
+static int launch_k2(typename Tile::Params p, const Inputs& x, float* out, int rows, int cols, int outs) {
+    const __half* xh = nullptr;
+    const int e = half_activations(x, rows, cols, &xh);
     if (e != 0) return e;
     if (rows <= 16) {
         matmul_k2_kernel<Tile, 1, 64><<<dim3((outs + 63) / 64), K2_WARPS * WARP, 0, g_stream>>>(
-            p, half_scratch, out, rows, cols, outs);
+            p, xh, out, rows, cols, outs);
     } else if (rows <= 32) {
         matmul_k2_kernel<Tile, 2, 64><<<dim3((outs + 63) / 64), K2_WARPS * WARP, 0, g_stream>>>(
-            p, half_scratch, out, rows, cols, outs);
+            p, xh, out, rows, cols, outs);
     } else {
         matmul_k2_kernel<Tile, 4, 32><<<dim3((outs + 31) / 32, (rows + 63) / 64), K2_WARPS * WARP, 0,
-                                        g_stream>>>(p, half_scratch, out, rows, cols, outs);
+                                        g_stream>>>(p, xh, out, rows, cols, outs);
     }
     return launch_status();
 }
@@ -786,17 +782,22 @@ int plain_weights(int cols, int outs, size_t* chunk_outs, __half** out) {
     return 0;
 }
 
-int gemm_halves(const __half* w, const __half* x, float* out, int rows, int cols, int outs, int stride) {
+int gemm_halves(const __half* w, const __half* x, const Outputs& out, size_t o0, int rows, int cols, int outs,
+                int stride) {
     if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
     const float alpha = 1.0f, beta = 0.0f;
+    void* to = static_cast<char*>(out.at) + o0 * (out.half ? sizeof(__half) : sizeof(float));
     const cublasStatus_t s =
         cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outs, rows, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F,
-                     cols, &beta, out, CUDA_R_32F, stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                     cols, &beta, to, out.half ? CUDA_R_16F : CUDA_R_32F, stride, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT);
     return s == CUBLAS_STATUS_SUCCESS ? launch_status() : ATL_CUBLAS_ERROR + s;
 }
 
 template <int C>
-static int matmul_q(const QMat& m, const float* x, float* out, int rows, int cols, int outs) {
+static int matmul_q(const QMat& m, const Inputs& in, float* out, int rows, int cols, int outs) {
+    if (in.half && rows <= Q_ROWS) return cudaErrorInvalidValue;
+    const float* x = in.floats();
     constexpr int V = QVals<C>::N;
     // Whole 16-byte loads, each inside one block.
     bool fast = cols % V == 0 && m.group % V == 0;
@@ -811,9 +812,9 @@ static int matmul_q(const QMat& m, const float* x, float* out, int rows, int col
     if (rows == 2) return launch_q<C, 2>(m, x, out, rows, cols, outs, fast);
     if (rows <= Q_ROWS) return launch_q<C, Q_ROWS>(m, x, out, rows, cols, outs, fast);
     if (rows <= Q_MMA_ROWS && fast && cols % K2_BK == 0)
-        return launch_k2<ScaledTile<C>>({m, cols, outs}, x, out, rows, cols, outs);
+        return launch_k2<ScaledTile<C>>({m, cols, outs}, in, out, rows, cols, outs);
     const __half* xh = nullptr;
-    int e = half_activations(x, rows, cols, &xh);
+    int e = half_activations(in, rows, cols, &xh);
     if (e != 0) return e;
     size_t chunk_outs = 0;
     __half* plain = nullptr;
@@ -828,7 +829,7 @@ static int matmul_q(const QMat& m, const float* x, float* out, int rows, int col
         if (e != 0) return e;
         // As atl_matmul_w16's GEMM, for outputs [o0, o0 + mo): column-major
         // out (outs × rows) from row o0, leading dimension outs.
-        e = gemm_halves(plain, xh, out + o0, rows, cols, static_cast<int>(mo), outs);
+        e = gemm_halves(plain, xh, {out, false}, o0, rows, cols, static_cast<int>(mo), outs);
         if (e != 0) return e;
     }
     return launch_status();
@@ -1261,7 +1262,9 @@ __global__ void dequant_g_kernel(const unsigned char* codes, size_t o0, int cols
 }
 
 template <int T>
-static int matmul_g(const unsigned char* codes, const float* x, float* out, int rows, int cols, int outs) {
+static int matmul_g(const unsigned char* codes, const Inputs& in, float* out, int rows, int cols, int outs) {
+    if (in.half && rows <= Q_ROWS) return cudaErrorInvalidValue;
+    const float* x = in.floats();
     if (cols % 8 != 0) return cudaErrorInvalidValue;  // GGUF rows are whole blocks
     // Q4_K, Q5_K, Q6_K: the unit kernel (VT only names a kernel that exists).
     constexpr bool UNITS = T == 12 || T == 13 || T == 14;
@@ -1275,43 +1278,24 @@ static int matmul_g(const unsigned char* codes, const float* x, float* out, int 
     if (rows == 2) return launch_g<T, 2>(codes, x, out, rows, cols, outs);
     if (rows <= Q_ROWS) return launch_g<T, Q_ROWS>(codes, x, out, rows, cols, outs);
     if (rows <= Q_MMA_ROWS && cols % K2_BK == 0)
-        return launch_k2<BlockTile<T>>({codes, cols, outs}, x, out, rows, cols, outs);
-    if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
-    size_t n = static_cast<size_t>(rows) * cols;
-    int e = reserve_half_scratch(n);
+        return launch_k2<BlockTile<T>>({codes, cols, outs}, in, out, rows, cols, outs);
+    const __half* xh = nullptr;
+    int e = half_activations(in, rows, cols, &xh);
     if (e != 0) return e;
-    size_t chunk_outs = Q_CHUNK / cols > 0 ? Q_CHUNK / cols : 1;
-    if (chunk_outs > static_cast<size_t>(outs)) chunk_outs = outs;
-    size_t chunk = chunk_outs * cols;
-    if (chunk > q_scratch_len) {
-        cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
-        cudaError_t ce = cudaStreamIsCapturing(g_stream, &capturing);
-        if (ce != cudaSuccess) return ce;
-        if (capturing != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
-        __half* grown = nullptr;
-        ce = cudaMalloc(&grown, chunk * sizeof(__half));
-        if (ce != cudaSuccess) return ce;
-        q_scratch = grown;  // the old one is kept: graphs may replay into it
-        q_scratch_len = chunk;
-    }
-    to_half_kernel<<<blocks_for(rows * cols), BLOCK, 0, g_stream>>>(x, half_scratch, n);
-    e = launch_status();
+    size_t chunk_outs = 0;
+    __half* plain = nullptr;
+    e = plain_weights(cols, outs, &chunk_outs, &plain);
     if (e != 0) return e;
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
     for (size_t o0 = 0; o0 < static_cast<size_t>(outs); o0 += chunk_outs) {
         size_t mo = outs - o0 < chunk_outs ? outs - o0 : chunk_outs;
         size_t vals = mo * cols;
         size_t threads = vals / 8;
         dequant_g_kernel<T><<<blocks_for(static_cast<int>(threads < (1u << 30) ? threads : (1u << 30))),
-                              BLOCK, 0, g_stream>>>(codes, o0, cols, vals, q_scratch);
+                              BLOCK, 0, g_stream>>>(codes, o0, cols, vals, plain);
         e = launch_status();
         if (e != 0) return e;
-        cublasStatus_t s = cublasGemmEx(
-            blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(mo), rows, cols, &alpha, q_scratch,
-            CUDA_R_16F, cols, half_scratch, CUDA_R_16F, cols, &beta, out + o0, CUDA_R_32F, outs,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        if (s != CUBLAS_STATUS_SUCCESS) return ATL_CUBLAS_ERROR + s;
+        e = gemm_halves(plain, xh, {out, false}, o0, rows, cols, static_cast<int>(mo), outs);
+        if (e != 0) return e;
     }
     return launch_status();
 }
@@ -1361,31 +1345,32 @@ int atl_dequantize(int code, const void* codes, const void* scales, const void* 
 }
 
 int atl_matmul_q(int code, const void* codes, const void* scales, const void* zeros, int group,
-                 int block_rows, const float* x, float* out, int rows, int cols, int outs) {
+                 int block_rows, const void* x, int x_half, float* out, int rows, int cols, int outs) {
     if (rows == 0 || outs == 0) return 0;
     if (code < 100 && (group <= 0 || block_rows <= 0)) return cudaErrorInvalidValue;
+    const Inputs in{x, x_half != 0};
     QMat m{static_cast<const unsigned char*>(codes), scales,
            static_cast<const unsigned char*>(zeros), group, block_rows, (cols + group - 1) / group};
     switch (code) {
         case Q_I8:
-            return matmul_q<Q_I8>(m, x, out, rows, cols, outs);
+            return matmul_q<Q_I8>(m, in, out, rows, cols, outs);
         case Q_U4:
-            return matmul_q<Q_U4>(m, x, out, rows, cols, outs);
+            return matmul_q<Q_U4>(m, in, out, rows, cols, outs);
         case Q_U8:
-            return matmul_q<Q_U8>(m, x, out, rows, cols, outs);
+            return matmul_q<Q_U8>(m, in, out, rows, cols, outs);
         case Q_F8:
-            return matmul_q<Q_F8>(m, x, out, rows, cols, outs);
+            return matmul_q<Q_F8>(m, in, out, rows, cols, outs);
         // GGUF blocks: 100 + the ggml type.
-        case 102: return matmul_g<2>(m.codes, x, out, rows, cols, outs);
-        case 103: return matmul_g<3>(m.codes, x, out, rows, cols, outs);
-        case 106: return matmul_g<6>(m.codes, x, out, rows, cols, outs);
-        case 107: return matmul_g<7>(m.codes, x, out, rows, cols, outs);
-        case 108: return matmul_g<8>(m.codes, x, out, rows, cols, outs);
-        case 110: return matmul_g<10>(m.codes, x, out, rows, cols, outs);
-        case 111: return matmul_g<11>(m.codes, x, out, rows, cols, outs);
-        case 112: return matmul_g<12>(m.codes, x, out, rows, cols, outs);
-        case 113: return matmul_g<13>(m.codes, x, out, rows, cols, outs);
-        case 114: return matmul_g<14>(m.codes, x, out, rows, cols, outs);
+        case 102: return matmul_g<2>(m.codes, in, out, rows, cols, outs);
+        case 103: return matmul_g<3>(m.codes, in, out, rows, cols, outs);
+        case 106: return matmul_g<6>(m.codes, in, out, rows, cols, outs);
+        case 107: return matmul_g<7>(m.codes, in, out, rows, cols, outs);
+        case 108: return matmul_g<8>(m.codes, in, out, rows, cols, outs);
+        case 110: return matmul_g<10>(m.codes, in, out, rows, cols, outs);
+        case 111: return matmul_g<11>(m.codes, in, out, rows, cols, outs);
+        case 112: return matmul_g<12>(m.codes, in, out, rows, cols, outs);
+        case 113: return matmul_g<13>(m.codes, in, out, rows, cols, outs);
+        case 114: return matmul_g<14>(m.codes, in, out, rows, cols, outs);
         default:
             return cudaErrorNotSupported;
     }

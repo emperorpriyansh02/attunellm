@@ -56,10 +56,13 @@ unsafe extern "C" {
     pub fn atl_graph_end(out: *mut *mut c_void) -> i32;
     pub fn atl_graph_launch(exec: *mut c_void) -> i32;
     pub fn atl_graph_free(exec: *mut c_void) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub fn atl_matmul_w16(
         w: *const c_void,
-        x: *const f32,
-        out: *mut f32,
+        x: *const c_void,
+        x_half: i32,
+        out: *mut c_void,
+        out_half: i32,
         rows: i32,
         cols: i32,
         outs: i32,
@@ -72,7 +75,8 @@ unsafe extern "C" {
         zeros: *const c_void,
         group: i32,
         block_rows: i32,
-        x: *const f32,
+        x: *const c_void,
+        x_half: i32,
         out: *mut f32,
         rows: i32,
         cols: i32,
@@ -85,8 +89,10 @@ unsafe extern "C" {
         scales: *const c_void,
         bias: *const c_void,
         group: i32,
-        x: *const f32,
-        out: *mut f32,
+        x: *const c_void,
+        x_half: i32,
+        out: *mut c_void,
+        out_half: i32,
         rows: i32,
         cols: i32,
         outs: i32,
@@ -158,12 +164,14 @@ unsafe extern "C" {
         gate: *const f32,
         out: *mut f32,
     ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub fn atl_add_rms_norm(
         x: *mut f32,
         y: *const f32,
         weight: *const f32,
         eps: f32,
-        out: *mut f32,
+        out: *mut c_void,
+        out_half: i32,
         n: i32,
         rows: i32,
     ) -> i32;
@@ -485,8 +493,22 @@ unsafe extern "C" {
         rows: i32,
         out: *mut f32,
     ) -> i32;
-    pub fn atl_swiglu(gate_up: *const f32, ff: i32, rows: i32, out: *mut f32) -> i32;
-    pub fn atl_geglu(gate_up: *const f32, ff: i32, rows: i32, out: *mut f32) -> i32;
+    pub fn atl_swiglu(
+        gate_up: *const c_void,
+        in_half: i32,
+        ff: i32,
+        rows: i32,
+        out: *mut c_void,
+        out_half: i32,
+    ) -> i32;
+    pub fn atl_geglu(
+        gate_up: *const c_void,
+        in_half: i32,
+        ff: i32,
+        rows: i32,
+        out: *mut c_void,
+        out_half: i32,
+    ) -> i32;
     pub fn atl_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
     pub fn atl_profile(on: i32) -> i32;
     pub fn atl_profile_mark(index: *mut i32) -> i32;
