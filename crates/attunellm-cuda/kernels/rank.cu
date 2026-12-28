@@ -31,6 +31,14 @@ __device__ __forceinline__ int bin_of(float max, float x) {
     return below < static_cast<float>(BINS) ? static_cast<int>(below) : BINS;
 }
 
+__global__ void edit_logits_kernel(float* logits, const atl_logit_edit* edits, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const atl_logit_edit e = edits[i];
+    const float x = logits[e.at] + e.bias;
+    logits[e.at] = (x > 0.0f ? x / e.repetition : x * e.repetition) - e.minus;
+}
+
 // One block a row, three times over it: its best token, then the weights and
 // how many tokens each step below holds, then those of the steps that fit.
 __global__ void rank_rows_kernel(const float* logits, int vocab, const atl_rank_ask* asks, const unsigned int* masks,
@@ -107,8 +115,8 @@ size_t scratch_len = 0;
 
 }  // namespace
 
-int atl_rank_rows(const float* logits, int vocab, int rows, const atl_rank_ask* host_asks, const void* host_masks,
-                  int masks, atl_rank_head* host_heads, atl_candidate* host_lists) {
+int atl_rank_rows(float* logits, int vocab, int rows, const atl_rank_ask* host_asks, const void* host_masks, int masks,
+                  const atl_logit_edit* host_edits, int edits, atl_rank_head* host_heads, atl_candidate* host_lists) {
     if (rows == 0) return 0;
     const int words = (vocab + 63) / 64 * 2;  // of 32 bits, from masks of 64
     const auto part = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
@@ -116,7 +124,8 @@ int atl_rank_rows(const float* logits, int vocab, int rows, const atl_rank_ask* 
     const size_t lists_len = rows * sizeof(atl_candidate) * ATL_LISTED;
     const size_t asks_len = rows * sizeof(atl_rank_ask);
     const size_t masks_len = static_cast<size_t>(masks) * words * sizeof(unsigned int);
-    const size_t need = part(heads_len) + part(lists_len) + part(asks_len) + part(masks_len);
+    const size_t edits_len = edits * sizeof(atl_logit_edit);
+    const size_t need = part(heads_len) + part(lists_len) + part(asks_len) + part(masks_len) + part(edits_len);
     cudaError_t e = cudaSuccess;
     if (need > scratch_len) {
         // No graph holds it, so the old one can go once the stream is done.
@@ -139,6 +148,12 @@ int atl_rank_rows(const float* logits, int vocab, int rows, const atl_rank_ask* 
     if (e == cudaSuccess && masks > 0)
         e = cudaMemcpyAsync(bits, host_masks, masks_len, cudaMemcpyHostToDevice, g_stream);
     if (e != cudaSuccess) return e;
+    if (edits > 0) {
+        auto* changes = reinterpret_cast<atl_logit_edit*>(reinterpret_cast<char*>(bits) + part(masks_len));
+        e = cudaMemcpyAsync(changes, host_edits, edits_len, cudaMemcpyHostToDevice, g_stream);
+        if (e != cudaSuccess) return e;
+        edit_logits_kernel<<<blocks_for(edits), BLOCK, 0, g_stream>>>(logits, changes, edits);
+    }
     rank_rows_kernel<<<rows, BLOCK, 0, g_stream>>>(logits, vocab, asks, bits, words, heads, lists);
     const int status = launch_status();
     if (status != 0) return status;

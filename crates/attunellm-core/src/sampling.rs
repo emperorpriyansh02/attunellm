@@ -6,7 +6,7 @@
 
 use crate::constraint::SharedConstraint;
 use crate::generate::argmax;
-use crate::rank::{Candidate, LISTED, NO_MASK, RankAsk, RankHead, rank_row};
+use crate::rank::{Candidate, LISTED, LogitEdit, NO_MASK, RankAsk, RankHead, rank_row};
 
 /// How one request picks its tokens. The default is greedy decoding.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,12 +108,13 @@ impl SamplingParams {
     }
 
     /// True when a row's `RankHead` and list can be enough to pick the
-    /// token: nothing changes single logits, and none is reported.
+    /// token: no log-probabilities to report, which are of the whole row.
     pub fn ranks(&self) -> bool {
-        self.keeps_logits() && self.logprobs.is_none()
+        self.logprobs.is_none()
     }
 
-    fn keeps_logits(&self) -> bool {
+    /// True when no penalty or bias changes a logit.
+    pub fn keeps_logits(&self) -> bool {
         self.repetition_penalty == 1.0
             && self.presence_penalty == 0.0
             && self.frequency_penalty == 0.0
@@ -213,12 +214,12 @@ pub enum Pick {
 pub struct Sampler {
     /// (score, token) for every token still in the running.
     candidates: Vec<(f32, u32)>,
-    /// Which tokens the repetition penalty has already been applied to.
-    penalized: Vec<bool>,
-    /// How often each token is among the new ones, and which were counted
-    /// (to clear them without a pass over the vocabulary).
-    counts: Vec<u32>,
-    counted: Vec<u32>,
+    /// While `edits` runs, one more than where a token's edit is among those
+    /// it has made; 0 for tokens without.
+    edit_of: Vec<u32>,
+    /// `sample`'s own edits, and the row they were made in.
+    edits: Vec<LogitEdit>,
+    edited: Vec<f32>,
     /// `sample`'s own list of a row's best tokens.
     list: Vec<Candidate>,
 }
@@ -243,21 +244,31 @@ impl Sampler {
             return argmax(logits);
         }
         if params.keeps_logits() {
-            let mut list = std::mem::take(&mut self.list);
-            list.resize(LISTED, Candidate::default());
-            let sharpness = RankAsk::new(params.temperature, NO_MASK).sharpness;
-            let head = rank_row(logits, sharpness, None, &mut list);
-            let pick = self.pick(&head, &list[..head.listed as usize], params, rng);
-            self.list = list;
-            match pick {
-                Pick::Token(token) => return token,
-                Pick::Unlisted(point) => {
-                    return self.sample_unlisted(logits, &head, params.temperature, point);
-                }
-                Pick::Whole => {}
-            }
+            return self.draw(logits, params, rng);
         }
-        let total = self.filter(logits, params, history, prompt_len);
+        self.edit(logits, params, history, prompt_len);
+        let row = std::mem::take(&mut self.edited);
+        let token = self.draw(&row, params, rng);
+        self.edited = row;
+        token
+    }
+
+    /// `sample` from a row whose penalties and biases are in its logits.
+    pub fn draw(&mut self, logits: &[f32], params: &SamplingParams, rng: &mut Rng) -> u32 {
+        let mut list = std::mem::take(&mut self.list);
+        list.resize(LISTED, Candidate::default());
+        let sharpness = RankAsk::new(params.temperature, NO_MASK).sharpness;
+        let head = rank_row(logits, sharpness, None, &mut list);
+        let pick = self.pick(&head, &list[..head.listed as usize], params, rng);
+        self.list = list;
+        match pick {
+            Pick::Token(token) => return token,
+            Pick::Unlisted(point) => {
+                return self.sample_unlisted(logits, &head, params.temperature, point);
+            }
+            Pick::Whole => {}
+        }
+        let total = self.filter(logits, params);
         // Draw: walk the weights until they pass a random point in [0, total).
         let mut point = rng.next_f32() * total;
         for c in &self.candidates {
@@ -269,8 +280,79 @@ impl Sampler {
         self.candidates[self.candidates.len() - 1].1
     }
 
+    /// Adds to `out` what `params` changes in the logits of row `row`, of a
+    /// vocabulary of `vocab`: each token with a bias, in the history (the
+    /// repetition penalty) or among its new tokens (the other two), once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edits(
+        &mut self,
+        params: &SamplingParams,
+        history: &[u32],
+        prompt_len: usize,
+        vocab: usize,
+        row: usize,
+        out: &mut Vec<LogitEdit>,
+    ) {
+        let from = out.len();
+        if self.edit_of.len() < vocab {
+            self.edit_of.resize(vocab, 0);
+        }
+        let edit_of = &mut self.edit_of;
+        let mut change = |t: u32, f: &dyn Fn(&mut LogitEdit)| {
+            if t as usize >= vocab {
+                return;
+            }
+            let at = &mut edit_of[t as usize];
+            if *at == 0 {
+                out.push(LogitEdit::new((row * vocab) as u32 + t));
+                *at = (out.len() - from) as u32;
+            }
+            f(&mut out[from + *at as usize - 1]);
+        };
+        for &(t, bias) in &params.logit_bias {
+            change(t, &|e| e.bias += bias);
+        }
+        if params.repetition_penalty != 1.0 {
+            for &t in history {
+                change(t, &|e| e.repetition = params.repetition_penalty);
+            }
+        }
+        let (presence, frequency) = (params.presence_penalty, params.frequency_penalty);
+        if presence != 0.0 || frequency != 0.0 {
+            for &t in &history[prompt_len.min(history.len())..] {
+                change(t, &|e| e.minus += 1.0); // for now: how often it came
+            }
+        }
+        for e in &mut out[from..] {
+            if e.minus > 0.0 {
+                e.minus = frequency * e.minus + presence;
+            }
+            self.edit_of[e.at as usize - row * vocab] = 0;
+        }
+    }
+
+    /// `logits` with those edits made, into `edited`.
+    fn edit(
+        &mut self,
+        logits: &[f32],
+        params: &SamplingParams,
+        history: &[u32],
+        prompt_len: usize,
+    ) {
+        let mut edits = std::mem::take(&mut self.edits);
+        edits.clear();
+        self.edits(params, history, prompt_len, logits.len(), 0, &mut edits);
+        self.edited.clear();
+        self.edited.extend_from_slice(logits);
+        for e in &edits {
+            let x = &mut self.edited[e.at as usize];
+            *x = e.apply(*x);
+        }
+        self.edits = edits;
+    }
+
     /// The next token from a row's most likely ones, drawn with the
-    /// probabilities `sample` draws with, for `params` that `ranks()`.
+    /// probabilities `draw` draws with.
     /// `rng` moves on unless the answer is `Whole`.
     pub fn pick(
         &mut self,
@@ -282,7 +364,7 @@ impl Sampler {
         if head.possible == 0 || !head.max.is_finite() || !head.total.is_finite() {
             return Pick::Whole;
         }
-        if params.is_greedy() {
+        if params.temperature <= 0.0 {
             return Pick::Token(head.best);
         }
         // Whether every token that may be drawn is among the candidates, and
@@ -379,20 +461,17 @@ impl Sampler {
         history: &[u32],
         prompt_len: usize,
     ) -> &[(f32, u32)] {
-        self.filter(logits, params, history, prompt_len);
+        self.edit(logits, params, history, prompt_len);
+        let row = std::mem::take(&mut self.edited);
+        self.filter(&row, params);
+        self.edited = row;
         &self.candidates
     }
 
     /// Leaves in `candidates` the tokens that may be drawn with their
-    /// weights, and returns their total: penalties, then temperature
-    /// (0: the best token alone), min-p, top-k and top-p.
-    fn filter(
-        &mut self,
-        logits: &[f32],
-        params: &SamplingParams,
-        history: &[u32],
-        prompt_len: usize,
-    ) -> f32 {
+    /// weights, and returns their total: temperature (0: the best token
+    /// alone), then min-p, top-k and top-p.
+    fn filter(&mut self, logits: &[f32], params: &SamplingParams) -> f32 {
         // Every token, NaN counted as impossible.
         self.candidates.clear();
         self.candidates.extend(
@@ -400,17 +479,6 @@ impl Sampler {
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| (if v.is_nan() { f32::NEG_INFINITY } else { v }, i as u32)),
-        );
-        for &(t, bias) in &params.logit_bias {
-            if let Some(c) = self.candidates.get_mut(t as usize) {
-                c.0 += bias;
-            }
-        }
-        self.penalize(history, params.repetition_penalty);
-        self.penalize_new(
-            &history[prompt_len.min(history.len())..],
-            params.presence_penalty,
-            params.frequency_penalty,
         );
         if params.temperature <= 0.0 {
             let best = self.best();
@@ -476,54 +544,6 @@ impl Sampler {
         }
     }
 
-    /// Hugging Face's repetition penalty: each token in `history` once, a
-    /// positive score divided by `penalty`, a negative one multiplied.
-    fn penalize(&mut self, history: &[u32], penalty: f32) {
-        if penalty == 1.0 {
-            return;
-        }
-        self.penalized.clear();
-        self.penalized.resize(self.candidates.len(), false);
-        for &t in history {
-            let t = t as usize;
-            if t < self.candidates.len() && !self.penalized[t] {
-                self.penalized[t] = true;
-                let score = &mut self.candidates[t].0;
-                *score = if *score > 0.0 {
-                    *score / penalty
-                } else {
-                    *score * penalty
-                };
-            }
-        }
-    }
-
-    /// OpenAI's penalties over the new tokens: `presence` once for each
-    /// token among them, `frequency` for each time it is.
-    fn penalize_new(&mut self, new: &[u32], presence: f32, frequency: f32) {
-        if presence == 0.0 && frequency == 0.0 {
-            return;
-        }
-        let vocab = self.candidates.len();
-        if self.counts.len() < vocab {
-            self.counts.resize(vocab, 0);
-        }
-        for &t in new {
-            let t = t as usize;
-            if t < vocab {
-                if self.counts[t] == 0 {
-                    self.counted.push(t as u32);
-                }
-                self.counts[t] += 1;
-            }
-        }
-        for &t in &self.counted {
-            let n = std::mem::take(&mut self.counts[t as usize]);
-            self.candidates[t as usize].0 -= frequency * n as f32 + presence;
-        }
-        self.counted.clear();
-    }
-
     /// The candidate with the highest score; on a tie the lower token id.
     fn best(&self) -> u32 {
         let mut best = self.candidates[0];
@@ -544,6 +564,34 @@ fn most_likely_first(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One edit a token, whatever asks for it, and none left for the next row.
+    #[test]
+    fn edits_gather_what_changes_each_logit() {
+        let params = SamplingParams {
+            repetition_penalty: 2.0,
+            presence_penalty: 1.0,
+            frequency_penalty: -1.0,
+            logit_bias: vec![(5, 3.0), (99, 1.0)],
+            ..SamplingParams::default()
+        };
+        let (mut s, mut out) = (Sampler::new(), Vec::new());
+        for row in 0..2 {
+            // Prompt 4 5; new 5 6 6 6.
+            s.edits(&params, &[4, 5, 5, 6, 6, 6], 2, 10, row, &mut out);
+        }
+        let edit = |at, bias, minus| LogitEdit {
+            at,
+            bias,
+            repetition: 2.0,
+            minus,
+        };
+        let first = [edit(5, 3.0, 0.0), edit(4, 0.0, 0.0), edit(6, 0.0, -2.0)];
+        let second = first.map(|e| LogitEdit { at: e.at + 10, ..e });
+        assert_eq!(out, [first, second].concat());
+        assert_eq!(first[0].apply(1.0), 2.0); // (1 + 3) / 2
+        assert_eq!(first[2].apply(-1.0), 0.0); // -1 * 2 + 2
+    }
 
     /// How often `pick` (or what it asks for) draws each token of `logits`.
     fn shares(logits: &[f32], params: &SamplingParams, room: usize) -> (Vec<f32>, usize) {

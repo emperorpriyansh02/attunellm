@@ -18,10 +18,9 @@ use attunellm_core::moe::{
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
-    Dtype, ExpertPicks, HostIndices, LISTED, MoeRoute, NO_MASK, PagedAttention, QkvLayout, QkvPrep,
-    QuantCode, QuantMatrix, RankAsk, Ranked, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows,
-    mask_words, rank_row, round_head_to_int4, round_head_to_int8, round_to_f16, round_to_i8,
-    spread_head,
+    Dtype, ExpertPicks, HostIndices, LISTED, MoeRoute, PagedAttention, QkvLayout, QkvPrep,
+    QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows,
+    rank_row, round_head_to_int4, round_head_to_int8, round_to_f16, round_to_i8, spread_head,
 };
 
 use crate::activation::gelu;
@@ -1013,21 +1012,22 @@ impl Backend for CpuBackend {
 
     fn rank_rows(
         &self,
-        logits: &Vec<f32>,
+        logits: &mut Vec<f32>,
         vocab: usize,
-        asks: &[RankAsk],
-        masks: &[u64],
+        plan: &RankPlan,
         out: &mut Ranked,
     ) -> Result<(), BackendError> {
-        check_rank(logits.len(), vocab, asks, masks)?;
-        out.resize(asks.len());
-        let words = mask_words(vocab);
-        for (r, ask) in asks.iter().enumerate() {
-            let mask = (ask.mask != NO_MASK).then(|| &masks[ask.mask as usize * words..][..words]);
+        check_rank(logits.len(), vocab, plan)?;
+        for e in &plan.edits {
+            let x = &mut logits[e.at as usize];
+            *x = e.apply(*x);
+        }
+        out.resize(plan.asks.len());
+        for (r, ask) in plan.asks.iter().enumerate() {
             out.heads[r] = rank_row(
                 &logits[r * vocab..][..vocab],
                 ask.sharpness,
-                mask,
+                plan.mask(r, vocab),
                 &mut out.lists[r * LISTED..][..LISTED],
             );
         }

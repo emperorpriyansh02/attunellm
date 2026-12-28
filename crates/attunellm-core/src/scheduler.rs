@@ -33,7 +33,7 @@ use crate::constraint::{drop_tokens, keep_allowed};
 use crate::generate::{GenerateError, argmax};
 use crate::kv::{PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
-use crate::rank::{NO_MASK, RankAsk, Ranked, mask_words};
+use crate::rank::{NO_MASK, RankAsk, RankPlan, Ranked, mask_words};
 use crate::sampling::loop_length;
 use crate::sampling::{Pick, Rng, Sampler, SamplingParams, TokenLogprobs, token_logprobs};
 
@@ -376,10 +376,9 @@ pub struct Scheduler {
     /// A constrained request's logits, the tokens its form rules out at
     /// minus infinity.
     kept: Vec<f32>,
-    /// What each planned sequence asks of its row, the masks it may name,
-    /// the forms those came from, and the answers.
-    asks: Vec<RankAsk>,
-    masks: Vec<u64>,
+    /// What each planned sequence asks of its row, the forms its masks came
+    /// from, and the answers.
+    rank: RankPlan,
     masked: Vec<(Arc<[u64]>, u32)>,
     ranked: Ranked,
     events: Vec<Event>,
@@ -409,8 +408,7 @@ impl Scheduler {
             next_logprobs: Vec::new(),
             sampler: Sampler::new(),
             kept: Vec::new(),
-            asks: Vec::with_capacity(config.max_batch),
-            masks: Vec::new(),
+            rank: RankPlan::default(),
             masked: Vec::new(),
             ranked: Ranked::default(),
             events: Vec::new(),
@@ -872,20 +870,26 @@ impl Scheduler {
             .collect();
         let mut logits = false;
         let mut ranks = false;
-        self.asks.clear();
-        self.masks.clear();
+        self.rank.clear();
         self.masked.clear();
-        let words = mask_words(model.vocab_size());
-        for &(i, n) in &self.plan {
+        let vocab = model.vocab_size();
+        for (k, &(i, n)) in self.plan.iter().enumerate() {
             let s = &running[i];
             let picks = n == s.remaining();
             logits |= picks && (s.sampling.needs_logits() || s.must_go_on());
             let mut mask = NO_MASK;
             if picks && s.sampling.ranks() {
                 ranks = true;
-                mask = s.mask(words, &mut self.masks, &mut self.masked);
+                mask = s.mask(mask_words(vocab), &mut self.rank.masks, &mut self.masked);
+                if !s.sampling.keeps_logits() {
+                    let (sampling, to) = (&s.sampling, &mut self.rank.edits);
+                    self.sampler
+                        .edits(sampling, &s.tokens, s.prompt_len, vocab, k, to);
+                }
             }
-            self.asks.push(RankAsk::new(s.sampling.temperature, mask));
+            self.rank
+                .asks
+                .push(RankAsk::new(s.sampling.temperature, mask));
         }
         self.next.clear();
         self.next_logprobs.clear();
@@ -895,8 +899,7 @@ impl Scheduler {
         }
         // Most tokens are settled by a short list of each row's best; the
         // rest take their whole row.
-        let ranked =
-            ranks && model.step_ranked(&chunks, &self.asks, &self.masks, &mut self.ranked)?;
+        let ranked = ranks && model.step_ranked(&chunks, &self.rank, &mut self.ranked)?;
         if ranked {
             for (k, &(i, n)) in self.plan.iter().enumerate() {
                 let s = &mut self.running[i];
@@ -906,23 +909,23 @@ impl Scheduler {
                     continue;
                 }
                 let head = &self.ranked.heads[k];
-                let pick = if s.sampling.ranks() {
+                let (token, logprobs) = if s.sampling.ranks() {
                     let list = self.ranked.list(k);
-                    self.sampler.pick(head, list, &s.sampling, &mut s.rng)
+                    let token = match self.sampler.pick(head, list, &s.sampling, &mut s.rng) {
+                        Pick::Token(token) => token,
+                        Pick::Whole => {
+                            let row = s.may_take(model.row_logits(k)?, &mut self.kept);
+                            self.sampler.draw(row, &s.sampling, &mut s.rng)
+                        }
+                        Pick::Unlisted(point) => {
+                            let row = s.may_take(model.row_logits(k)?, &mut self.kept);
+                            let t = s.sampling.temperature;
+                            self.sampler.sample_unlisted(row, head, t, point)
+                        }
+                    };
+                    (token, None)
                 } else {
-                    Pick::Whole
-                };
-                let (token, logprobs) = match pick {
-                    Pick::Token(token) => (token, None),
-                    Pick::Whole => {
-                        let row = model.row_logits(k)?;
-                        s.pick_from(row, &mut self.sampler, &mut self.kept)
-                    }
-                    Pick::Unlisted(point) => {
-                        let row = s.may_take(model.row_logits(k)?, &mut self.kept);
-                        let t = s.sampling.temperature;
-                        (self.sampler.sample_unlisted(row, head, t, point), None)
-                    }
+                    s.pick_from(model.row_logits(k)?, &mut self.sampler, &mut self.kept)
                 };
                 s.follow(token);
                 self.next.push(token);
@@ -1113,6 +1116,37 @@ mod tests {
             (
                 SamplingParams {
                     frequency_penalty: 1.5,
+                    ..greedy()
+                },
+                false,
+            ),
+            (
+                SamplingParams {
+                    presence_penalty: 1.0,
+                    frequency_penalty: -1.0,
+                    ..greedy()
+                },
+                false,
+            ),
+            (
+                SamplingParams {
+                    repetition_penalty: 1.4,
+                    constraint: form(),
+                    ..greedy()
+                },
+                false,
+            ),
+            (
+                SamplingParams {
+                    logit_bias: vec![(12, 9.0), (47, -100.0)],
+                    ..greedy()
+                },
+                false,
+            ),
+            (
+                SamplingParams {
+                    frequency_penalty: 1.5,
+                    logprobs: Some(1),
                     ..greedy()
                 },
                 true,

@@ -30,7 +30,7 @@ use std::sync::Arc;
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
     EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, KernelCheck, LanguageModel, PageMove,
-    PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RankAsk, Ranked, RowMix, SPAN,
+    PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RankPlan, Ranked, RowMix, SPAN,
     SeqChunk, WeightSource, attention_tiles, int8_cache_fits, pool, worst_head,
 };
 use attunellm_quant::DequantRegistry;
@@ -1858,24 +1858,26 @@ impl<B: Backend> Llama<B> {
         self.download_logits(n)
     }
 
-    /// One step: what `asks` wants of each chunk's logits, a row each.
+    /// One step: what `plan` asks of each chunk's logits.
     pub fn step_ranked(
         &mut self,
         chunks: &[SeqChunk<'_>],
-        asks: &[RankAsk],
-        masks: &[u64],
+        plan: &RankPlan,
         out: &mut Ranked,
     ) -> Result<(), ModelError> {
         let n = self.run(chunks, None)?;
-        if asks.len() != n {
-            return Err(ModelError::Batch(format!("{} asks of {n}", asks.len())));
+        if plan.asks.len() != n {
+            return Err(ModelError::Batch(format!(
+                "{} asks of {n}",
+                plan.asks.len()
+            )));
         }
         self.backend
-            .rank_rows(&self.logits, self.config.vocab_size, asks, masks, out)?;
+            .rank_rows(&mut self.logits, self.config.vocab_size, plan, out)?;
         Ok(())
     }
 
-    /// Row `row` of the last step's logits.
+    /// Row `row` of the last step's logits, with any edits made in them.
     pub fn row_logits(&mut self, row: usize) -> Result<&[f32], ModelError> {
         let vocab = self.config.vocab_size;
         let one = match &mut self.one_row {
@@ -2329,11 +2331,10 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
     fn step_ranked(
         &mut self,
         chunks: &[SeqChunk<'_>],
-        asks: &[RankAsk],
-        masks: &[u64],
+        plan: &RankPlan,
         out: &mut Ranked,
     ) -> Result<bool, GenerateError> {
-        Llama::step_ranked(self, chunks, asks, masks, out)?;
+        Llama::step_ranked(self, chunks, plan, out)?;
         Ok(true)
     }
 

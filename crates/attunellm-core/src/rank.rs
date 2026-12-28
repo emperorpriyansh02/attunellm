@@ -35,6 +35,66 @@ impl RankAsk {
     }
 }
 
+/// A change to one logit before its row is ranked: OpenAI's bias, then
+/// Hugging Face's repetition penalty (1 for none; a positive logit divided
+/// by it, a negative one multiplied), then what OpenAI's presence and
+/// frequency penalties take off.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogitEdit {
+    /// The logit's place: its row times the vocabulary, plus its token.
+    pub at: u32,
+    pub bias: f32,
+    pub repetition: f32,
+    pub minus: f32,
+}
+
+impl LogitEdit {
+    pub fn new(at: u32) -> Self {
+        Self {
+            at,
+            bias: 0.0,
+            repetition: 1.0,
+            minus: 0.0,
+        }
+    }
+
+    pub fn apply(&self, logit: f32) -> f32 {
+        let x = logit + self.bias;
+        let x = if x > 0.0 {
+            x / self.repetition
+        } else {
+            x * self.repetition
+        };
+        x - self.minus
+    }
+}
+
+/// What to do with a step's rows, kept from step to step.
+#[derive(Clone, Debug, Default)]
+pub struct RankPlan {
+    /// One a row, in order.
+    pub asks: Vec<RankAsk>,
+    /// The masks one after another, each of `mask_words(vocab)`.
+    pub masks: Vec<u64>,
+    /// Made in the logits themselves, each place at most once.
+    pub edits: Vec<LogitEdit>,
+}
+
+impl RankPlan {
+    pub fn clear(&mut self) {
+        self.asks.clear();
+        self.masks.clear();
+        self.edits.clear();
+    }
+
+    /// The mask ask `row` names.
+    pub fn mask(&self, row: usize, vocab: usize) -> Option<&[u64]> {
+        let (at, words) = (self.asks[row].mask, mask_words(vocab));
+        (at != NO_MASK).then(|| &self.masks[at as usize * words..][..words])
+    }
+}
+
 /// A row's best token and what its list leaves out. Only tokens the row may
 /// take count, NaN and minus infinity as impossible.
 #[repr(C)]

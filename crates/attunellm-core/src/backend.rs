@@ -16,7 +16,7 @@ use crate::half::Dtype;
 use crate::kv_int8::{INT4_GROUP, int8_cache_fits};
 use crate::moe::{ExpertPicks, MoeRoute};
 use crate::quant::{QuantCode, QuantMatrix};
-use crate::rank::{NO_MASK, RankAsk, Ranked, mask_words};
+use crate::rank::{NO_MASK, RankPlan, Ranked, mask_words};
 
 /// What can go wrong on a device.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1612,15 +1612,13 @@ pub trait Backend {
         out: &mut Self::Indices,
     ) -> Result<(), BackendError>;
 
-    /// For each of the first `asks.len()` rows of `logits` (`vocab` long),
-    /// what `rank_row` gives, into `out`; the masks one after another, each
-    /// of `mask_words(vocab)`.
+    /// Makes `plan`'s edits in `logits` (rows of `vocab`), then gives for
+    /// each of its asks, a row each from the first, what `rank_row` does.
     fn rank_rows(
         &self,
-        logits: &Self::Buffer,
+        logits: &mut Self::Buffer,
         vocab: usize,
-        asks: &[RankAsk],
-        masks: &[u64],
+        plan: &RankPlan,
         out: &mut Ranked,
     ) -> Result<(), BackendError>;
 }
@@ -2244,21 +2242,21 @@ pub fn check_argmax(
     }
 }
 
-/// `logits` holds a row of `vocab` per ask, token ids fit an index, and
-/// every ask's mask is among `masks`.
-pub fn check_rank(
-    logits: usize,
-    vocab: usize,
-    asks: &[RankAsk],
-    masks: &[u64],
-) -> Result<(), BackendError> {
-    check_argmax(logits, vocab, asks.len(), asks.len())?;
-    let held = masks.len() / mask_words(vocab);
-    match asks
-        .iter()
-        .find(|a| a.mask != NO_MASK && a.mask as usize >= held)
-    {
-        Some(a) => Err(shape("rank_rows", format!("mask {} of {held}", a.mask))),
+/// `logits` holds a row of `vocab` per ask, token ids fit an index, every
+/// ask's mask is among the plan's, and every edit is in one of the rows.
+pub fn check_rank(logits: usize, vocab: usize, plan: &RankPlan) -> Result<(), BackendError> {
+    let (op, asks) = ("rank_rows", plan.asks.len());
+    check_argmax(logits, vocab, asks, asks)?;
+    let held = plan.masks.len() / mask_words(vocab);
+    let stray = |m: u32| m != NO_MASK && m as usize >= held;
+    if let Some(a) = plan.asks.iter().find(|a| stray(a.mask)) {
+        return Err(shape(op, format!("mask {} of {held}", a.mask)));
+    }
+    match plan.edits.iter().find(|e| e.at as usize >= asks * vocab) {
+        Some(e) => Err(shape(
+            op,
+            format!("an edit at {} of {}", e.at, asks * vocab),
+        )),
         None => Ok(()),
     }
 }

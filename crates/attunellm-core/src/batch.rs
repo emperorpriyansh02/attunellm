@@ -10,7 +10,7 @@ use crate::backend::AttentionKernel;
 use crate::generate::GenerateError;
 use crate::half::Precision;
 use crate::prefix::PageMove;
-use crate::rank::{RankAsk, Ranked};
+use crate::rank::{RankPlan, Ranked};
 use crate::sampling::SamplingParams;
 use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
 use crate::tune::{AttentionPlan, KernelCheck};
@@ -74,20 +74,19 @@ pub trait BatchLanguageModel {
     fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError>;
 
     /// Like `step_logits`, but only the most likely tokens of each row come
-    /// back, as `asks` (one a chunk) and `masks` have it: see
+    /// back, as `plan` (an ask a chunk) has it: see
     /// `Backend::rank_rows`. False, having done nothing, for a model that
     /// cannot.
     fn step_ranked(
         &mut self,
         _chunks: &[SeqChunk<'_>],
-        _asks: &[RankAsk],
-        _masks: &[u64],
+        _plan: &RankPlan,
         _out: &mut Ranked,
     ) -> Result<bool, GenerateError> {
         Ok(false)
     }
 
-    /// Row `row` of the last `step_ranked`'s logits.
+    /// Row `row` of the last `step_ranked`'s logits, the plan's edits made.
     fn row_logits(&mut self, _row: usize) -> Result<&[f32], GenerateError> {
         Err(GenerateError::Model(
             "this model ranks no logits".to_string(),
@@ -440,20 +439,22 @@ pub(crate) mod tests {
         fn step_ranked(
             &mut self,
             chunks: &[SeqChunk<'_>],
-            asks: &[RankAsk],
-            masks: &[u64],
+            plan: &RankPlan,
             out: &mut Ranked,
         ) -> Result<bool, GenerateError> {
-            use crate::rank::{LISTED, NO_MASK, mask_words, rank_row};
+            use crate::rank::{LISTED, rank_row};
             if !self.ranks {
                 return Ok(false);
             }
             self.step_logits(chunks)?;
-            assert_eq!(asks.len(), chunks.len());
-            out.resize(asks.len());
-            let words = mask_words(self.vocab);
-            for (r, a) in asks.iter().enumerate() {
-                let mask = (a.mask != NO_MASK).then(|| &masks[a.mask as usize * words..][..words]);
+            assert_eq!(plan.asks.len(), chunks.len());
+            out.resize(plan.asks.len());
+            for e in &plan.edits {
+                let x = &mut self.logits[e.at as usize];
+                *x = e.apply(*x);
+            }
+            for (r, a) in plan.asks.iter().enumerate() {
+                let mask = plan.mask(r, self.vocab);
                 out.heads[r] = rank_row(
                     &self.logits[r * self.vocab..][..self.vocab],
                     a.sharpness,

@@ -19,7 +19,7 @@ use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, chec
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
     DeviceIndices, Dtype, ExpertPicks, LISTED, MAX_MIX, MoeRoute, NumberFormat, PagedAttention,
-    QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankAsk, Ranked, RelPosAttention, RowMix, SPAN,
+    QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention, RowMix, SPAN,
     TILE_FIELDS, check_mix_rows, f32_to_f16, mask_words,
 };
 
@@ -2304,32 +2304,34 @@ impl Backend for CudaBackend {
 
     fn rank_rows(
         &self,
-        logits: &CudaBuffer,
+        logits: &mut CudaBuffer,
         vocab: usize,
-        asks: &[RankAsk],
-        masks: &[u64],
+        plan: &RankPlan,
         out: &mut Ranked,
     ) -> Result<(), BackendError> {
         const { assert!(LISTED == 512, "ATL_LISTED") };
-        check_rank(logits.len(), vocab, asks, masks)?;
+        check_rank(logits.len(), vocab, plan)?;
         f32s("rank_rows", &[logits])?;
         let op = "rank_rows";
-        let rows = asks.len();
-        let held = masks.len() / mask_words(vocab);
-        let (v, r, m) = (int(op, vocab)?, int(op, rows)?, int(op, held)?);
+        let rows = plan.asks.len();
+        let held = plan.masks.len() / mask_words(vocab);
+        let (v, r) = (int(op, vocab)?, int(op, rows)?);
+        let (m, e) = (int(op, held)?, int(op, plan.edits.len())?);
         out.resize(rows);
         // SAFETY: `logits` holds a row of `vocab` per ask, every ask's mask
-        // is one of the `held` in `masks` (checked above), and `out` has a
-        // head and LISTED places a row.
+        // is one of the `held` in `masks`, every edit is in those rows (checked
+        // above), and `out` has a head and LISTED places a row.
         self.timed("rank", [rows, vocab, 0], rows * vocab * 4, || {
             check(unsafe {
                 ffi::atl_rank_rows(
-                    logits.as_ptr(),
+                    logits.as_mut_ptr(),
                     v,
                     r,
-                    asks.as_ptr(),
-                    masks.as_ptr(),
+                    plan.asks.as_ptr(),
+                    plan.masks.as_ptr(),
                     m,
+                    plan.edits.as_ptr(),
+                    e,
                     out.heads.as_mut_ptr(),
                     out.lists.as_mut_ptr(),
                 )

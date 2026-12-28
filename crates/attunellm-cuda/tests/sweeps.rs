@@ -13,8 +13,9 @@
 #![cfg(feature = "cuda")]
 
 use attunellm_core::{
-    Activation, AttentionKernel, Backend, Dtype, HostIndices, NO_MASK, PagedAttention, QkvLayout,
-    QkvPrep, RankAsk, RankHead, Ranked, ScoreRules, attention_tiles, mask_words, round_to_f16,
+    Activation, AttentionKernel, Backend, Dtype, HostIndices, LogitEdit, NO_MASK, PagedAttention,
+    QkvLayout, QkvPrep, RankAsk, RankHead, RankPlan, Ranked, ScoreRules, attention_tiles,
+    mask_words, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -1123,9 +1124,20 @@ fn rank_sweep_matches_the_cpu() {
                     (row[6], row[8]) = (30.0, 30.0);
                 }
             }
-            c.rank_rows(&logits, vocab, &asks, &masks, &mut cr).unwrap();
-            g.rank_rows(&up(&g, &logits), vocab, &asks, &masks, &mut gr)
-                .unwrap();
+            // Every 11th token of every 3rd row, but never one place twice.
+            let edits = (0..rows * vocab)
+                .filter(|at| at / vocab % 3 == 1 && at % vocab % 11 == 0)
+                .map(|at| LogitEdit {
+                    at: at as u32,
+                    bias: rng.data(1, 4.0)[0],
+                    repetition: 1.3,
+                    minus: 0.7,
+                })
+                .collect();
+            let plan = RankPlan { asks, masks, edits };
+            let mut on_gpu = up(&g, &logits);
+            g.rank_rows(&mut on_gpu, vocab, &plan, &mut gr).unwrap();
+            c.rank_rows(&mut logits, vocab, &plan, &mut cr).unwrap();
             for r in 0..rows {
                 let (a, b) = (gr.heads[r], cr.heads[r]);
                 let exact = |h: RankHead| (h.max, h.best, h.possible, h.listed, h.reach);
