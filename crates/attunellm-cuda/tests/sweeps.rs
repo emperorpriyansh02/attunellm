@@ -452,9 +452,13 @@ fn attention_on_served_shapes_covers_every_workload_and_page_size() {
     sweep.finish();
 }
 
-/// The error an int8 cache may show against the CPU's: where the two round a
-/// value near the middle of two codes differently, a step of 1/127.
-const INT8_TOL: f32 = 5e-3;
+/// How far one output may be from the CPU's with an int8 cache: a step of its
+/// codes for the sweep's values of up to 2, as the two may round a value near
+/// the middle of two codes differently and a row may read one key alone.
+const INT8_TOL: f32 = 2.0 / 127.0;
+
+/// And all outputs on average: such values are few.
+const INT8_MEAN_TOL: f32 = 5e-4;
 
 /// An int8 cache written by `rope_write_kv`, its pages then moved, and read
 /// by every kernel for one sequence of prompt rows: against the CPU's, and
@@ -582,6 +586,13 @@ fn an_int8_cache_written_moved_and_read_matches_the_cpu() {
                 let got = down(&g, &out, q_len);
                 let what = || format!("{}, {shape}", kernel.name());
                 sweep.check(what, &got, &want, INT8_TOL);
+                let off: f32 = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).sum();
+                let mean = off / q_len as f32;
+                sweep.check_eq(
+                    || format!("{}, {mean:.1e} off on average", what()),
+                    mean < INT8_MEAN_TOL,
+                    true,
+                );
                 match &first {
                     // The reference kernel comes first.
                     Some(r) => sweep.check(|| format!("{} vs reference", what()), &got, r, TOL),
