@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
-use attunellm_core::BackendError;
+use attunellm_core::{BackendError, Candidate, RankAsk, RankHead};
 
 /// `atl_expert_cache` of attunellm.h: a mixture's experts when only some of
 /// them fit on the device.
@@ -281,6 +281,16 @@ unsafe extern "C" {
         scale: f32,
     ) -> i32;
     pub fn atl_argmax_rows(logits: *const f32, vocab: i32, rows: i32, out: *mut u32) -> i32;
+    pub fn atl_rank_rows(
+        logits: *const f32,
+        vocab: i32,
+        rows: i32,
+        host_asks: *const RankAsk,
+        host_masks: *const u64,
+        masks: i32,
+        host_heads: *mut RankHead,
+        host_lists: *mut Candidate,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_rope_write_kv(
         qkv: *const f32,

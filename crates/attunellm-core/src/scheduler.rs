@@ -33,8 +33,9 @@ use crate::constraint::{drop_tokens, keep_allowed};
 use crate::generate::{GenerateError, argmax};
 use crate::kv::{PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
+use crate::rank::{NO_MASK, RankAsk, Ranked, mask_words};
 use crate::sampling::loop_length;
-use crate::sampling::{Rng, Sampler, SamplingParams, TokenLogprobs, token_logprobs};
+use crate::sampling::{Pick, Rng, Sampler, SamplingParams, TokenLogprobs, token_logprobs};
 
 /// One request for text.
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +230,97 @@ impl Sequence {
         self.generated().len() < self.sampling.min_new
     }
 
+    /// The tokens it may take next, as one of `masks` (of `words` each);
+    /// `NO_MASK` for any. `masked` holds the forms' own among them, so that
+    /// requests at the same place of the same form share one.
+    fn mask(&self, words: usize, masks: &mut Vec<u64>, masked: &mut Vec<(Arc<[u64]>, u32)>) -> u32 {
+        let form = self.sampling.constraint.as_ref();
+        let allowed = form.map(|c| c.0.allowed(self.form));
+        let go_on = self.must_go_on();
+        if allowed.is_none() && !go_on {
+            return NO_MASK;
+        }
+        if let (Some(a), false) = (&allowed, go_on)
+            && let Some((_, at)) = masked.iter().find(|(m, _)| Arc::ptr_eq(m, a))
+        {
+            return *at;
+        }
+        let from = masks.len();
+        let at = (from / words) as u32;
+        match &allowed {
+            Some(a) => masks.extend(a.iter().take(words)),
+            None => masks.resize(from + words, u64::MAX),
+        }
+        masks.resize(from + words, 0);
+        if go_on {
+            // As `drop_tokens`: unless that leaves none.
+            let mask = &mut masks[from..];
+            let others = (mask.iter().enumerate()).any(|(w, &bits)| {
+                let stops = (self.stop.iter())
+                    .filter(|&&t| t as usize / 64 == w)
+                    .fold(0u64, |b, t| b | 1 << (t % 64));
+                bits & !stops != 0
+            });
+            for &t in self.stop.iter().filter(|_| others) {
+                if let Some(bits) = mask.get_mut(t as usize / 64) {
+                    *bits &= !(1 << (t % 64));
+                }
+            }
+        } else if let Some(a) = allowed {
+            masked.push((a, at));
+        }
+        at
+    }
+
+    /// `row` with minus infinity for the tokens it may not take next.
+    fn may_take<'a>(&self, row: &'a [f32], kept: &'a mut Vec<f32>) -> &'a [f32] {
+        let go_on = self.must_go_on();
+        match &self.sampling.constraint {
+            Some(c) => keep_allowed(row, &c.0.allowed(self.form), kept),
+            None if go_on => {
+                kept.clear();
+                kept.extend_from_slice(row);
+            }
+            None => return row,
+        }
+        if go_on {
+            drop_tokens(kept, &self.stop);
+        }
+        kept
+    }
+
+    /// The next token from its whole row of logits, and its
+    /// log-probabilities if it asked: the model's own, whatever its form
+    /// allowed.
+    fn pick_from(
+        &mut self,
+        row: &[f32],
+        sampler: &mut Sampler,
+        kept: &mut Vec<f32>,
+    ) -> (u32, Option<TokenLogprobs>) {
+        let from = self.may_take(row, kept);
+        let token = if self.sampling.is_greedy() {
+            argmax(from)
+        } else {
+            sampler.sample(
+                from,
+                &self.sampling,
+                &self.tokens,
+                self.prompt_len,
+                &mut self.rng,
+            )
+        };
+        let top = self.sampling.logprobs;
+        (token, top.map(|top| token_logprobs(row, token, top)))
+    }
+
+    /// Moves its form on past `token`.
+    fn follow(&mut self, token: u32) {
+        if let Some(form) = &self.sampling.constraint {
+            self.form = form.0.next(self.form, token);
+        }
+    }
+
     fn is_finished(&self) -> bool {
         let new = self.generated();
         new.len() >= self.max_new
@@ -284,6 +376,12 @@ pub struct Scheduler {
     /// A constrained request's logits, the tokens its form rules out at
     /// minus infinity.
     kept: Vec<f32>,
+    /// What each planned sequence asks of its row, the masks it may name,
+    /// the forms those came from, and the answers.
+    asks: Vec<RankAsk>,
+    masks: Vec<u64>,
+    masked: Vec<(Arc<[u64]>, u32)>,
+    ranked: Ranked,
     events: Vec<Event>,
     /// Requests left waiting this step because a running sequence computes
     /// their start (`SHARED_PREFIX_WAIT`).
@@ -311,6 +409,10 @@ impl Scheduler {
             next_logprobs: Vec::new(),
             sampler: Sampler::new(),
             kept: Vec::new(),
+            asks: Vec::with_capacity(config.max_batch),
+            masks: Vec::new(),
+            masked: Vec::new(),
+            ranked: Ranked::default(),
             events: Vec::new(),
             deferred: Vec::with_capacity(LPM_WINDOW),
             config,
@@ -768,14 +870,64 @@ impl Scheduler {
                 }
             })
             .collect();
-        let samples = self.plan.iter().any(|&(i, n)| {
+        let mut logits = false;
+        let mut ranks = false;
+        self.asks.clear();
+        self.masks.clear();
+        self.masked.clear();
+        let words = mask_words(model.vocab_size());
+        for &(i, n) in &self.plan {
             let s = &running[i];
-            n == s.remaining() && (s.sampling.needs_logits() || s.must_go_on())
-        });
+            let picks = n == s.remaining();
+            logits |= picks && (s.sampling.needs_logits() || s.must_go_on());
+            let mut mask = NO_MASK;
+            if picks && s.sampling.ranks() {
+                ranks = true;
+                mask = s.mask(words, &mut self.masks, &mut self.masked);
+            }
+            self.asks.push(RankAsk::new(s.sampling.temperature, mask));
+        }
         self.next.clear();
         self.next_logprobs.clear();
-        if !samples {
+        if !logits {
             self.next.extend_from_slice(model.step(&chunks)?);
+            return Ok(());
+        }
+        // Most tokens are settled by a short list of each row's best; the
+        // rest take their whole row.
+        let ranked =
+            ranks && model.step_ranked(&chunks, &self.asks, &self.masks, &mut self.ranked)?;
+        if ranked {
+            for (k, &(i, n)) in self.plan.iter().enumerate() {
+                let s = &mut self.running[i];
+                if n < s.remaining() {
+                    self.next.push(0);
+                    self.next_logprobs.push(None);
+                    continue;
+                }
+                let head = &self.ranked.heads[k];
+                let pick = if s.sampling.ranks() {
+                    let list = self.ranked.list(k);
+                    self.sampler.pick(head, list, &s.sampling, &mut s.rng)
+                } else {
+                    Pick::Whole
+                };
+                let (token, logprobs) = match pick {
+                    Pick::Token(token) => (token, None),
+                    Pick::Whole => {
+                        let row = model.row_logits(k)?;
+                        s.pick_from(row, &mut self.sampler, &mut self.kept)
+                    }
+                    Pick::Unlisted(point) => {
+                        let row = s.may_take(model.row_logits(k)?, &mut self.kept);
+                        let t = s.sampling.temperature;
+                        (self.sampler.sample_unlisted(row, head, t, point), None)
+                    }
+                };
+                s.follow(token);
+                self.next.push(token);
+                self.next_logprobs.push(logprobs);
+            }
             return Ok(());
         }
         let logits = model.step_logits(&chunks)?;
@@ -788,40 +940,10 @@ impl Scheduler {
                 self.next_logprobs.push(None);
                 continue;
             }
-            let form = s.sampling.constraint.as_ref().map(|c| &c.0);
-            let go_on = s.must_go_on();
-            let from = match form {
-                Some(form) => {
-                    keep_allowed(row, &form.allowed(s.form), &mut self.kept);
-                    &self.kept
-                }
-                None if go_on => {
-                    self.kept.clear();
-                    self.kept.extend_from_slice(row);
-                    &self.kept
-                }
-                None => row,
-            };
-            let from = if go_on {
-                drop_tokens(&mut self.kept, &s.stop);
-                &self.kept
-            } else {
-                from
-            };
-            let token = if s.sampling.is_greedy() {
-                argmax(from)
-            } else {
-                self.sampler
-                    .sample(from, &s.sampling, &s.tokens, s.prompt_len, &mut s.rng)
-            };
-            if let Some(form) = form {
-                s.form = form.next(s.form, token);
-            }
+            let (token, logprobs) = s.pick_from(row, &mut self.sampler, &mut self.kept);
+            s.follow(token);
             self.next.push(token);
-            // The model's own, whatever its form allowed.
-            let top = s.sampling.logprobs;
-            self.next_logprobs
-                .push(top.map(|top| token_logprobs(row, token, top)));
+            self.next_logprobs.push(logprobs);
         }
         Ok(())
     }
@@ -940,6 +1062,95 @@ mod tests {
                 }
             }
             assert_eq!(preempted > 0, pages < 64, "{pages} pages");
+        }
+    }
+
+    /// A model that ranks its logits gives what one that sends them all
+    /// does, and whole rows only to requests that need them.
+    #[test]
+    fn a_model_that_ranks_its_logits_gives_the_same_tokens() {
+        let form = || Some(crate::constraint::SharedConstraint(Arc::new(Tens)));
+        let greedy = SamplingParams::default;
+        let kinds: Vec<(SamplingParams, bool)> = vec![
+            (greedy(), false),
+            (
+                SamplingParams {
+                    constraint: form(),
+                    ..greedy()
+                },
+                false,
+            ),
+            (
+                SamplingParams {
+                    min_new: 6,
+                    ..greedy()
+                },
+                false,
+            ),
+            (
+                SamplingParams {
+                    constraint: form(),
+                    min_new: 3,
+                    ..greedy()
+                },
+                false,
+            ),
+            (
+                SamplingParams {
+                    logprobs: Some(2),
+                    ..greedy()
+                },
+                true,
+            ),
+            (
+                SamplingParams {
+                    constraint: form(),
+                    logprobs: Some(1),
+                    ..greedy()
+                },
+                true,
+            ),
+            (
+                SamplingParams {
+                    frequency_penalty: 1.5,
+                    ..greedy()
+                },
+                true,
+            ),
+            // One token to draw from, whatever the order of the draw.
+            (
+                SamplingParams {
+                    temperature: 0.8,
+                    top_k: 1,
+                    ..greedy()
+                },
+                false,
+            ),
+        ];
+        let run = |ranks: bool, picked: &[&SamplingParams]| {
+            let mut m = Counter::new(8, 64);
+            (m.spread, m.ranks) = (true, ranks);
+            let mut s = Scheduler::new(config(&m, false, Policy::Fcfs));
+            for (id, sampling) in picked.iter().enumerate() {
+                let mut r = request(id, vec![40 + id as u32; 5], 9);
+                r.stop = (90..100).collect();
+                r.sampling = (*sampling).clone();
+                s.submit(r).unwrap();
+            }
+            let mut events = Vec::new();
+            while !s.is_idle() {
+                events.extend(s.step(&mut m).unwrap().iter().cloned());
+            }
+            (events, m.whole_rows)
+        };
+        let all: Vec<&SamplingParams> = kinds.iter().map(|k| &k.0).collect();
+        let (events, whole) = run(true, &all);
+        assert_eq!(events, run(false, &all).0);
+        assert!(whole > 0);
+        for (sampling, needs_rows) in &kinds {
+            let (events, whole) = run(true, &[&greedy(), sampling]);
+            assert_eq!(events, run(false, &[&greedy(), sampling]).0);
+            assert_eq!(whole > 0, *needs_rows, "{sampling:?}");
         }
     }
 

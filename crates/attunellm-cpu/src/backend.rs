@@ -9,17 +9,19 @@ use attunellm_core::backend::{
     check_copy_within, check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d,
     check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
     check_indices, check_int8_cache, check_layer_norm, check_lstm_cell, check_matmul,
-    check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
-    check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv, int4_is_a_cache,
+    check_paged_attention, check_rank, check_rel_pos_attention, check_rope, check_rope_write_kv,
+    check_rows, check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
+    int4_is_a_cache,
 };
 use attunellm_core::moe::{
     check_combine, check_matmul_experts, check_route, check_upload_experts, group_experts,
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
-    Dtype, ExpertPicks, HostIndices, MoeRoute, PagedAttention, QkvLayout, QkvPrep, QuantCode,
-    QuantMatrix, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows, round_head_to_int4,
-    round_head_to_int8, round_to_f16, round_to_i8, spread_head,
+    Dtype, ExpertPicks, HostIndices, LISTED, MoeRoute, NO_MASK, PagedAttention, QkvLayout, QkvPrep,
+    QuantCode, QuantMatrix, RankAsk, Ranked, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows,
+    mask_words, rank_row, round_head_to_int4, round_head_to_int8, round_to_f16, round_to_i8,
+    spread_head,
 };
 
 use crate::activation::gelu;
@@ -1006,6 +1008,29 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         let limit = check_argmax(logits.len(), vocab, rows, out.capacity())?;
         batch::argmax_rows(logits, vocab, rows, out.write(rows, limit));
+        Ok(())
+    }
+
+    fn rank_rows(
+        &self,
+        logits: &Vec<f32>,
+        vocab: usize,
+        asks: &[RankAsk],
+        masks: &[u64],
+        out: &mut Ranked,
+    ) -> Result<(), BackendError> {
+        check_rank(logits.len(), vocab, asks, masks)?;
+        out.resize(asks.len());
+        let words = mask_words(vocab);
+        for (r, ask) in asks.iter().enumerate() {
+            let mask = (ask.mask != NO_MASK).then(|| &masks[ask.mask as usize * words..][..words]);
+            out.heads[r] = rank_row(
+                &logits[r * vocab..][..vocab],
+                ask.sharpness,
+                mask,
+                &mut out.lists[r * LISTED..][..LISTED],
+            );
+        }
         Ok(())
     }
 }

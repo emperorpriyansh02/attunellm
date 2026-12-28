@@ -16,6 +16,7 @@ use crate::half::Dtype;
 use crate::kv_int8::{INT4_GROUP, int8_cache_fits};
 use crate::moe::{ExpertPicks, MoeRoute};
 use crate::quant::{QuantCode, QuantMatrix};
+use crate::rank::{NO_MASK, RankAsk, Ranked, mask_words};
 
 /// What can go wrong on a device.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1610,6 +1611,18 @@ pub trait Backend {
         rows: usize,
         out: &mut Self::Indices,
     ) -> Result<(), BackendError>;
+
+    /// For each of the first `asks.len()` rows of `logits` (`vocab` long),
+    /// what `rank_row` gives, into `out`; the masks one after another, each
+    /// of `mask_words(vocab)`.
+    fn rank_rows(
+        &self,
+        logits: &Self::Buffer,
+        vocab: usize,
+        asks: &[RankAsk],
+        masks: &[u64],
+        out: &mut Ranked,
+    ) -> Result<(), BackendError>;
 }
 
 fn unsupported(dtype: Dtype) -> BackendError {
@@ -2228,6 +2241,25 @@ pub fn check_argmax(
             op,
             format!("a vocabulary of {vocab} cannot be indexed"),
         )),
+    }
+}
+
+/// `logits` holds a row of `vocab` per ask, token ids fit an index, and
+/// every ask's mask is among `masks`.
+pub fn check_rank(
+    logits: usize,
+    vocab: usize,
+    asks: &[RankAsk],
+    masks: &[u64],
+) -> Result<(), BackendError> {
+    check_argmax(logits, vocab, asks.len(), asks.len())?;
+    let held = masks.len() / mask_words(vocab);
+    match asks
+        .iter()
+        .find(|a| a.mask != NO_MASK && a.mask as usize >= held)
+    {
+        Some(a) => Err(shape("rank_rows", format!("mask {} of {held}", a.mask))),
+        None => Ok(()),
     }
 }
 

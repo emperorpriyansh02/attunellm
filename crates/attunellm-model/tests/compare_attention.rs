@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, BatchLanguageModel, Dtype, LAYER_LIMIT, PagedAttention,
-    Precision, QkvLayout, QkvPrep, SeqChunk, TuneSpec, tune_attention,
+    Precision, QkvLayout, QkvPrep, RankAsk, Ranked, SeqChunk, TuneSpec, tune_attention,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -146,6 +146,16 @@ impl Backend for Faulty {
         out: &mut Self::Indices,
     ) -> Result<(), BackendError> {
         CpuBackend.argmax_rows(logits, vocab, rows, out)
+    }
+    fn rank_rows(
+        &self,
+        logits: &Self::Buffer,
+        vocab: usize,
+        asks: &[RankAsk],
+        masks: &[u64],
+        out: &mut Ranked,
+    ) -> Result<(), BackendError> {
+        CpuBackend.rank_rows(logits, vocab, asks, masks, out)
     }
     fn rope_write_kv(
         &self,

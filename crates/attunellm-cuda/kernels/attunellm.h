@@ -162,6 +162,30 @@ int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache
 // Soft-capping in place: x = cap * tanh(x / cap) for the first n values.
 int atl_softcap(float* x, int n, float cap);
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
+// The most likely tokens of `rows` rows of logits, as attunellm_core::rank
+// defines them (RankAsk, RankHead and Candidate, in this order): a head and
+// ATL_LISTED places a row. The asks, the `masks` masks (of a bit a token, in
+// words of 64) and the answers are in the host's memory.
+#define ATL_LISTED 512
+#define ATL_NO_MASK 0xFFFFFFFFu
+typedef struct {
+    float sharpness;
+    unsigned int mask;
+} atl_rank_ask;
+typedef struct {
+    float max;
+    unsigned int best;
+    float total;
+    unsigned int possible;
+    unsigned int listed;
+    float reach;
+} atl_rank_head;
+typedef struct {
+    float logit;
+    unsigned int token;
+} atl_candidate;
+int atl_rank_rows(const float* logits, int vocab, int rows, const atl_rank_ask* host_asks, const void* host_masks,
+                  int masks, atl_rank_head* host_heads, atl_candidate* host_lists);
 // Rows of fused q|k|v: plus `bias` (may be null), each query and key head
 // RMS-normed with q_norm / k_norm (both null, or both head_dim long; then
 // head_dim must be 32 to 256 in steps of 32), rotated over its first

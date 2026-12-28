@@ -6,6 +6,7 @@
 
 use crate::constraint::SharedConstraint;
 use crate::generate::argmax;
+use crate::rank::{Candidate, LISTED, NO_MASK, RankAsk, RankHead, rank_row};
 
 /// How one request picks its tokens. The default is greedy decoding.
 #[derive(Clone, Debug, PartialEq)]
@@ -103,8 +104,17 @@ impl SamplingParams {
     /// True when the plain argmax of the logits is the answer, so the model
     /// can pick the token itself (on the GPU) without sending the logits back.
     pub fn is_greedy(&self) -> bool {
-        self.temperature <= 0.0
-            && self.repetition_penalty == 1.0
+        self.temperature <= 0.0 && self.keeps_logits()
+    }
+
+    /// True when a row's `RankHead` and list can be enough to pick the
+    /// token: nothing changes single logits, and none is reported.
+    pub fn ranks(&self) -> bool {
+        self.keeps_logits() && self.logprobs.is_none()
+    }
+
+    fn keeps_logits(&self) -> bool {
+        self.repetition_penalty == 1.0
             && self.presence_penalty == 0.0
             && self.frequency_penalty == 0.0
             && self.logit_bias.is_empty()
@@ -186,6 +196,17 @@ impl Rng {
     }
 }
 
+/// What `Sampler::pick` makes of a row's list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    Token(u32),
+    /// The list does not settle it: `sample` from the whole row.
+    Whole,
+    /// The draw fell on a token not listed, at this point among the weights
+    /// of those: `sample_unlisted` from the whole row.
+    Unlisted(f32),
+}
+
 /// Picks tokens from logits. Holds its working memory, so picking a token
 /// allocates nothing once it has seen the vocabulary size.
 #[derive(Debug, Default)]
@@ -198,6 +219,8 @@ pub struct Sampler {
     /// (to clear them without a pass over the vocabulary).
     counts: Vec<u32>,
     counted: Vec<u32>,
+    /// `sample`'s own list of a row's best tokens.
+    list: Vec<Candidate>,
 }
 
 impl Sampler {
@@ -206,7 +229,8 @@ impl Sampler {
     }
 
     /// The next token after `history` (the prompt, then the `prompt_len`..
-    /// new tokens so far), from its `logits`.
+    /// new tokens so far), from its `logits`: the one `pick` and
+    /// `sample_unlisted` give the same `rng`, where they give one.
     pub fn sample(
         &mut self,
         logits: &[f32],
@@ -218,6 +242,21 @@ impl Sampler {
         if params.is_greedy() {
             return argmax(logits);
         }
+        if params.keeps_logits() {
+            let mut list = std::mem::take(&mut self.list);
+            list.resize(LISTED, Candidate::default());
+            let sharpness = RankAsk::new(params.temperature, NO_MASK).sharpness;
+            let head = rank_row(logits, sharpness, None, &mut list);
+            let pick = self.pick(&head, &list[..head.listed as usize], params, rng);
+            self.list = list;
+            match pick {
+                Pick::Token(token) => return token,
+                Pick::Unlisted(point) => {
+                    return self.sample_unlisted(logits, &head, params.temperature, point);
+                }
+                Pick::Whole => {}
+            }
+        }
         let total = self.filter(logits, params, history, prompt_len);
         // Draw: walk the weights until they pass a random point in [0, total).
         let mut point = rng.next_f32() * total;
@@ -228,6 +267,107 @@ impl Sampler {
             point -= c.0;
         }
         self.candidates[self.candidates.len() - 1].1
+    }
+
+    /// The next token from a row's most likely ones, drawn with the
+    /// probabilities `sample` draws with, for `params` that `ranks()`.
+    /// `rng` moves on unless the answer is `Whole`.
+    pub fn pick(
+        &mut self,
+        head: &RankHead,
+        list: &[Candidate],
+        params: &SamplingParams,
+        rng: &mut Rng,
+    ) -> Pick {
+        if head.possible == 0 || !head.max.is_finite() || !head.total.is_finite() {
+            return Pick::Whole;
+        }
+        if params.is_greedy() {
+            return Pick::Token(head.best);
+        }
+        // Whether every token that may be drawn is among the candidates, and
+        // the weight of all that may be.
+        let mut all = list.len() == head.possible as usize;
+        let mut total = head.total;
+        self.candidates.clear();
+        self.candidates
+            .extend(list.iter().map(|c| (c.logit, c.token)));
+        // Lists come in no order: the draw needs one, the same every time.
+        self.candidates.sort_unstable_by(most_likely_first);
+        if params.top_k > 0 && params.top_k < head.possible as usize {
+            if params.top_k > list.len() {
+                return Pick::Whole;
+            }
+            self.candidates.truncate(params.top_k);
+            all = true;
+        }
+        for c in &mut self.candidates {
+            c.0 = ((c.0 - head.max) / params.temperature).exp();
+        }
+        if params.min_p > 0.0 {
+            if !all && (-head.reach / params.temperature).exp() >= params.min_p {
+                return Pick::Whole;
+            }
+            self.candidates.retain(|c| c.0 >= params.min_p);
+            all = true;
+        }
+        let mut listed: f32 = self.candidates.iter().map(|c| c.0).sum();
+        if all {
+            total = listed;
+        }
+        if params.top_p < 1.0 {
+            let target = params.top_p * total;
+            if !all && listed < target {
+                return Pick::Whole;
+            }
+            let mut kept = 0.0;
+            let run = self.candidates.iter().position(|c| {
+                kept += c.0;
+                kept >= target
+            });
+            if let Some(last) = run {
+                self.candidates.truncate(last + 1);
+                listed = kept;
+            }
+            (total, all) = (listed, true);
+        }
+        let mut point = rng.next_f32() * total;
+        for c in &self.candidates {
+            if point < c.0 {
+                return Pick::Token(c.1);
+            }
+            point -= c.0;
+        }
+        match self.candidates.last() {
+            Some(c) if all => Pick::Token(c.1),
+            _ => Pick::Unlisted(point),
+        }
+    }
+
+    /// The token at `point` among the weights of those not listed, from all
+    /// of the row's `logits` (minus infinity for those it may not take).
+    pub fn sample_unlisted(
+        &self,
+        logits: &[f32],
+        head: &RankHead,
+        temperature: f32,
+        mut point: f32,
+    ) -> u32 {
+        let mut last = head.best;
+        for (t, &x) in logits.iter().enumerate() {
+            // As `rank_row` lists them.
+            if x > f32::NEG_INFINITY && head.max - x >= head.reach {
+                let weight = ((x - head.max) / temperature).exp();
+                if weight > 0.0 {
+                    last = t as u32;
+                    if point < weight {
+                        break;
+                    }
+                    point -= weight;
+                }
+            }
+        }
+        last
     }
 
     /// What `sample` draws from: (weight, token) of every token it may
@@ -404,6 +544,83 @@ fn most_likely_first(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How often `pick` (or what it asks for) draws each token of `logits`.
+    fn shares(logits: &[f32], params: &SamplingParams, room: usize) -> (Vec<f32>, usize) {
+        let mut list = vec![Candidate::default(); room];
+        let ask = crate::rank::RankAsk::new(params.temperature, 0);
+        let head = crate::rank::rank_row(logits, ask.sharpness, None, &mut list);
+        list.truncate(head.listed as usize);
+        let (mut s, mut rng) = (Sampler::new(), Rng::new(7));
+        let (mut counts, mut whole, n) = (vec![0.0; logits.len()], 0, 200_000);
+        for _ in 0..n {
+            let token = match s.pick(&head, &list, params, &mut rng) {
+                Pick::Token(t) => t,
+                Pick::Unlisted(point) => {
+                    s.sample_unlisted(logits, &head, params.temperature, point)
+                }
+                Pick::Whole => {
+                    whole += 1;
+                    s.sample(logits, params, &[], 0, &mut rng)
+                }
+            };
+            counts[token as usize] += 1.0 / n as f32;
+        }
+        (counts, whole)
+    }
+
+    /// A list, long or short, gives the odds the whole row does.
+    #[test]
+    fn a_pick_from_a_list_has_the_odds_of_the_whole_row() {
+        let logits = [1.0, 3.0, 2.5, 0.0, 2.9, f32::NAN, -1.0, 2.5, -40.0, 1.9];
+        for (temperature, top_k, top_p, min_p) in [
+            (1.0, 0, 1.0, 0.0),
+            (2.0, 0, 1.0, 0.0),
+            (0.7, 0, 0.8, 0.0),
+            (1.5, 3, 1.0, 0.0),
+            (1.5, 5, 0.7, 0.0),
+            (1.0, 0, 1.0, 0.3),
+            (1.0, 4, 0.9, 0.1),
+        ] {
+            let params = SamplingParams {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                ..Default::default()
+            };
+            let mut s = Sampler::new();
+            let mut want = vec![0.0; logits.len()];
+            let odds = s.distribution(&logits, &params, &[], 0).to_vec();
+            let total: f32 = odds.iter().map(|c| c.0).sum();
+            for (w, t) in odds {
+                want[t as usize] = w / total;
+            }
+            for room in [2, 4, 100] {
+                let (got, whole) = shares(&logits, &params, room);
+                for (t, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!((g - w).abs() < 0.006, "{params:?} {room}: {t} {g} {w}");
+                }
+                assert!(room < 100 || whole == 0, "{params:?}: {whole} whole rows");
+            }
+        }
+    }
+
+    #[test]
+    fn a_greedy_pick_is_the_best_token() {
+        let head = RankHead {
+            max: 2.0,
+            best: 9,
+            total: 700.0,
+            possible: 700,
+            ..Default::default()
+        };
+        let (mut s, mut rng) = (Sampler::new(), Rng::new(1));
+        let greedy = SamplingParams::default();
+        assert_eq!(s.pick(&head, &[], &greedy, &mut rng), Pick::Token(9));
+        let none = RankHead::default();
+        assert_eq!(s.pick(&none, &[], &greedy, &mut rng), Pick::Whole);
+    }
 
     #[test]
     fn loops_are_found_and_cut_as_hima_does() {

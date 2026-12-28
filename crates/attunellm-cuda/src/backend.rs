@@ -12,15 +12,15 @@ use attunellm_core::backend::{
     check_copy_within, check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d,
     check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
     check_indices, check_layer_norm, check_lstm_cell, check_matmul, check_paged_attention,
-    check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
-    check_sigmoid_mul, check_swiglu, check_write_kv, int4_is_a_cache,
+    check_rank, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
+    check_scatter, check_sigmoid_mul, check_swiglu, check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, check_upload_experts};
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, ExpertPicks, MAX_MIX, MoeRoute, NumberFormat, PagedAttention, QkvLayout,
-    QkvPrep, QuantCode, QuantMatrix, RelPosAttention, RowMix, SPAN, TILE_FIELDS, check_mix_rows,
-    f32_to_f16,
+    DeviceIndices, Dtype, ExpertPicks, LISTED, MAX_MIX, MoeRoute, NumberFormat, PagedAttention,
+    QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankAsk, Ranked, RelPosAttention, RowMix, SPAN,
+    TILE_FIELDS, check_mix_rows, f32_to_f16, mask_words,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
@@ -2300,5 +2300,40 @@ impl Backend for CudaBackend {
         // Each result is an index into a row, so below `vocab`.
         out.set_in_use(rows, limit);
         Ok(())
+    }
+
+    fn rank_rows(
+        &self,
+        logits: &CudaBuffer,
+        vocab: usize,
+        asks: &[RankAsk],
+        masks: &[u64],
+        out: &mut Ranked,
+    ) -> Result<(), BackendError> {
+        const { assert!(LISTED == 512, "ATL_LISTED") };
+        check_rank(logits.len(), vocab, asks, masks)?;
+        f32s("rank_rows", &[logits])?;
+        let op = "rank_rows";
+        let rows = asks.len();
+        let held = masks.len() / mask_words(vocab);
+        let (v, r, m) = (int(op, vocab)?, int(op, rows)?, int(op, held)?);
+        out.resize(rows);
+        // SAFETY: `logits` holds a row of `vocab` per ask, every ask's mask
+        // is one of the `held` in `masks` (checked above), and `out` has a
+        // head and LISTED places a row.
+        self.timed("rank", [rows, vocab, 0], rows * vocab * 4, || {
+            check(unsafe {
+                ffi::atl_rank_rows(
+                    logits.as_ptr(),
+                    v,
+                    r,
+                    asks.as_ptr(),
+                    masks.as_ptr(),
+                    m,
+                    out.heads.as_mut_ptr(),
+                    out.lists.as_mut_ptr(),
+                )
+            })
+        })
     }
 }

@@ -19,6 +19,7 @@ pub mod moe;
 pub mod precision;
 pub mod prefix;
 pub mod quant;
+pub mod rank;
 pub mod sampling;
 pub mod scheduler;
 pub mod serve;
@@ -49,6 +50,7 @@ pub use moe::{EXPERT_TILE, ExpertPicks, MAX_TOP_K, MoeRoute, TILE_FIELDS};
 pub use precision::{MIN_AGREEMENT, PrecisionCheck, compare_logits, logits_along};
 pub use prefix::{CacheStats, PageMove, PrefixCache, StateHit};
 pub use quant::{I8_GROUP, QuantCode, QuantMatrix, f8e4m3_to_f32, round_to_i8};
+pub use rank::{Candidate, LISTED, NO_MASK, RankAsk, RankHead, Ranked, mask_words, rank_row};
 pub use sampling::{
     Rng, Sampler, SamplingParams, TokenLogprobs, cut_loop, loop_length, token_logprobs,
 };

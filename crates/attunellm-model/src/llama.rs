@@ -30,8 +30,8 @@ use std::sync::Arc;
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
     EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, KernelCheck, LanguageModel, PageMove,
-    PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RowMix, SPAN, SeqChunk, WeightSource,
-    attention_tiles, int8_cache_fits, pool, worst_head,
+    PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RankAsk, Ranked, RowMix, SPAN,
+    SeqChunk, WeightSource, attention_tiles, int8_cache_fits, pool, worst_head,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -397,6 +397,8 @@ pub struct Llama<B: Backend> {
     last: B::Buffer,
     last_normed: B::Buffer,
     logits: B::Buffer,
+    /// A row of them on its way to the host, once one was asked for.
+    one_row: Option<B::Buffer>,
     // One step's indices on the backend.
     ids: B::Indices,
     positions: B::Indices,
@@ -936,6 +938,7 @@ impl<B: Backend> Llama<B> {
             rec_states,
             last,
             last_normed,
+            one_row: None,
             logits,
             ids: b.alloc_indices(rows)?,
             positions: b.alloc_indices(rows)?,
@@ -1855,6 +1858,36 @@ impl<B: Backend> Llama<B> {
         self.download_logits(n)
     }
 
+    /// One step: what `asks` wants of each chunk's logits, a row each.
+    pub fn step_ranked(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        asks: &[RankAsk],
+        masks: &[u64],
+        out: &mut Ranked,
+    ) -> Result<(), ModelError> {
+        let n = self.run(chunks, None)?;
+        if asks.len() != n {
+            return Err(ModelError::Batch(format!("{} asks of {n}", asks.len())));
+        }
+        self.backend
+            .rank_rows(&self.logits, self.config.vocab_size, asks, masks, out)?;
+        Ok(())
+    }
+
+    /// Row `row` of the last step's logits.
+    pub fn row_logits(&mut self, row: usize) -> Result<&[f32], ModelError> {
+        let vocab = self.config.vocab_size;
+        let one = match &mut self.one_row {
+            Some(one) => one,
+            none => none.insert(self.backend.alloc(vocab)?),
+        };
+        self.backend
+            .copy(&self.logits, row * vocab, one, 0, vocab)?;
+        self.backend.download(one, &mut self.host.logits[..vocab])?;
+        Ok(&self.host.logits[..vocab])
+    }
+
     fn download_logits(&mut self, n: usize) -> Result<&[f32], ModelError> {
         let len = n * self.config.vocab_size;
         self.backend
@@ -2291,6 +2324,21 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError> {
         Ok(Llama::step_logits(self, chunks)?)
+    }
+
+    fn step_ranked(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        asks: &[RankAsk],
+        masks: &[u64],
+        out: &mut Ranked,
+    ) -> Result<bool, GenerateError> {
+        Llama::step_ranked(self, chunks, asks, masks, out)?;
+        Ok(true)
+    }
+
+    fn row_logits(&mut self, row: usize) -> Result<&[f32], GenerateError> {
+        Ok(Llama::row_logits(self, row)?)
     }
 
     fn recurrent(&self) -> bool {

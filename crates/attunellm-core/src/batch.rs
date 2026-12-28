@@ -10,6 +10,7 @@ use crate::backend::AttentionKernel;
 use crate::generate::GenerateError;
 use crate::half::Precision;
 use crate::prefix::PageMove;
+use crate::rank::{RankAsk, Ranked};
 use crate::sampling::SamplingParams;
 use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
 use crate::tune::{AttentionPlan, KernelCheck};
@@ -71,6 +72,27 @@ pub trait BatchLanguageModel {
     /// Like `step`, but returns each chunk's logits for the position after
     /// its last token: one row of `vocab_size` per chunk.
     fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError>;
+
+    /// Like `step_logits`, but only the most likely tokens of each row come
+    /// back, as `asks` (one a chunk) and `masks` have it: see
+    /// `Backend::rank_rows`. False, having done nothing, for a model that
+    /// cannot.
+    fn step_ranked(
+        &mut self,
+        _chunks: &[SeqChunk<'_>],
+        _asks: &[RankAsk],
+        _masks: &[u64],
+        _out: &mut Ranked,
+    ) -> Result<bool, GenerateError> {
+        Ok(false)
+    }
+
+    /// Row `row` of the last `step_ranked`'s logits.
+    fn row_logits(&mut self, _row: usize) -> Result<&[f32], GenerateError> {
+        Err(GenerateError::Model(
+            "this model ranks no logits".to_string(),
+        ))
+    }
 
     /// The most chunks carrying media in one step (each runs the model's
     /// encoder): unlimited for a model that takes none.
@@ -249,6 +271,9 @@ pub(crate) mod tests {
         /// chunk's last token and position, so sampling has real choices and
         /// a sequence's logits depend on nothing else in the batch.
         pub spread: bool,
+        /// It ranks its logits, and how many whole rows were asked for since.
+        pub ranks: bool,
+        pub whole_rows: usize,
         /// With a KV cache, each page slot's token: every chunk writes its
         /// tokens there and predicts from every token before it (read back
         /// through its pages), so a page holding the wrong tokens shows. The
@@ -277,6 +302,8 @@ pub(crate) mod tests {
                 max_media: usize::MAX,
                 media_steps: Vec::new(),
                 spread: false,
+                ranks: false,
+                whole_rows: 0,
                 kv: None,
                 out: Vec::new(),
                 logits: Vec::new(),
@@ -409,6 +436,36 @@ pub(crate) mod tests {
         fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
             self.run(chunks);
             Ok(&self.out)
+        }
+        fn step_ranked(
+            &mut self,
+            chunks: &[SeqChunk<'_>],
+            asks: &[RankAsk],
+            masks: &[u64],
+            out: &mut Ranked,
+        ) -> Result<bool, GenerateError> {
+            use crate::rank::{LISTED, NO_MASK, mask_words, rank_row};
+            if !self.ranks {
+                return Ok(false);
+            }
+            self.step_logits(chunks)?;
+            assert_eq!(asks.len(), chunks.len());
+            out.resize(asks.len());
+            let words = mask_words(self.vocab);
+            for (r, a) in asks.iter().enumerate() {
+                let mask = (a.mask != NO_MASK).then(|| &masks[a.mask as usize * words..][..words]);
+                out.heads[r] = rank_row(
+                    &self.logits[r * self.vocab..][..self.vocab],
+                    a.sharpness,
+                    mask,
+                    &mut out.lists[r * LISTED..][..LISTED],
+                );
+            }
+            Ok(true)
+        }
+        fn row_logits(&mut self, row: usize) -> Result<&[f32], GenerateError> {
+            self.whole_rows += 1;
+            Ok(&self.logits[row * self.vocab..][..self.vocab])
         }
         fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError> {
             self.run(chunks);

@@ -13,8 +13,8 @@
 #![cfg(feature = "cuda")]
 
 use attunellm_core::{
-    Activation, AttentionKernel, Backend, Dtype, HostIndices, PagedAttention, QkvLayout, QkvPrep,
-    ScoreRules, attention_tiles, round_to_f16,
+    Activation, AttentionKernel, Backend, Dtype, HostIndices, NO_MASK, PagedAttention, QkvLayout,
+    QkvPrep, RankAsk, RankHead, Ranked, ScoreRules, attention_tiles, mask_words, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -1079,6 +1079,68 @@ fn argmax_sweep_matches_the_cpu() {
                 got,
                 ci.values().to_vec(),
             );
+        }
+    }
+    sweep.finish();
+}
+
+/// The most likely tokens of each row: vocabularies on and off a mask's
+/// words, rows with masks, ties, NaN, nothing allowed and too much alike.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn rank_sweep_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    let mut sweep = Sweep::new("rank");
+    let mut rng = Rng(29);
+    let (mut gr, mut cr) = (Ranked::default(), Ranked::default());
+    for vocab in [1, 2, 63, 64, 65, 4_099, 49_152, 151_936, 262_144] {
+        for rows in [1, 7, 64] {
+            let mut logits = rng.data(rows * vocab, 12.0);
+            let words = mask_words(vocab);
+            // Masks of every 2nd, 65th and 7th token, and of none.
+            let masks: Vec<u64> = (0..4 * words)
+                .map(|w| {
+                    let (mask, from) = (w / words, w % words * 64);
+                    let every = [2, 65, 7, usize::MAX][mask];
+                    (0..64)
+                        .filter(|b| mask < 3 && (from + b) % every == 0 && from + b < vocab)
+                        .fold(0, |bits, b| bits | 1 << b)
+                })
+                .collect();
+            let asks: Vec<RankAsk> = (0..rows)
+                .map(|r| {
+                    let mask = if r % 5 == 4 { NO_MASK } else { r as u32 % 5 };
+                    RankAsk::new([0.0, 0.7, 1.0, 2.5][r / 5 % 4], mask)
+                })
+                .collect();
+            for (r, row) in logits.chunks_exact_mut(vocab).enumerate() {
+                if r % 6 == 5 {
+                    row.fill(1.5); // more alike than a list holds
+                }
+                if vocab > 8 {
+                    row[2] = f32::NAN;
+                    row[4] = f32::NEG_INFINITY;
+                    (row[6], row[8]) = (30.0, 30.0);
+                }
+            }
+            c.rank_rows(&logits, vocab, &asks, &masks, &mut cr).unwrap();
+            g.rank_rows(&up(&g, &logits), vocab, &asks, &masks, &mut gr)
+                .unwrap();
+            for r in 0..rows {
+                let (a, b) = (gr.heads[r], cr.heads[r]);
+                let exact = |h: RankHead| (h.max, h.best, h.possible, h.listed, h.reach);
+                let name = |what: &str| format!("{what} of row {r}, {rows}x{vocab}");
+                sweep.check_eq(|| name("head"), exact(a), exact(b));
+                let near = (a.total - b.total).abs() <= 1e-4 * b.total;
+                sweep.check_eq(|| name("total"), near, true);
+                let sorted = |k: &Ranked| {
+                    let mut list: Vec<(u32, f32)> =
+                        k.list(r).iter().map(|c| (c.token, c.logit)).collect();
+                    list.sort_unstable_by_key(|c| c.0);
+                    list
+                };
+                sweep.check_eq(|| name("list"), sorted(&gr), sorted(&cr));
+            }
         }
     }
     sweep.finish();
