@@ -38,8 +38,10 @@ was built for and how to rebuild.
 Run the GPU tests first: each kernel is checked against the CPU, so they show the GPU gives the same answers.
 
 ```bash
-cargo test --release --workspace --features attunellm-cli/cuda,attunellm-cuda/cuda -- --include-ignored --test-threads=1
+cargo test --release -p attunellm-cuda --features cuda --no-fail-fast -- --ignored --test-threads=1
 ```
+
+The other crates' ignored tests compare whole models with files on disk (`ATTUNELLM_MODEL_DIR`) and do not use the GPU.
 
 Keep `--test-threads=1`: the kernels share one stream and one scratch buffer, as the engine uses the GPU from one thread. Tests side by side overwrite each other's inputs and fail falsely.
 
