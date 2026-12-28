@@ -10,8 +10,8 @@ use std::sync::Arc;
 use attunellm_cli::server::chat::{ChatTemplate, Message};
 use attunellm_cli::server::{self, EngineFacts, EngineThread, LiveEngine, Served};
 use attunellm_core::{
-    BatchLanguageModel, Command, Event, LiveIo, SchedulerConfig, TextTokenizer, TokenText,
-    TokenizerError, generate, logits_along, serve_live,
+    BatchLanguageModel, Command, Event, GenerateError, LiveIo, SchedulerConfig, TextTokenizer,
+    TokenText, TokenizerError, generate, logits_along, serve_live,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -153,6 +153,35 @@ impl LiveEngine for Scripted {
                         preemptions: 0,
                         cached_tokens: 0,
                     });
+                }
+            }
+        }
+    }
+}
+
+/// An engine whose every step fails.
+struct Broken;
+
+impl LiveEngine for Broken {
+    fn facts(&self) -> EngineFacts {
+        EngineFacts {
+            max_context: 64,
+            vocab_size: 96,
+            stop: Vec::new(),
+            description: "broken".into(),
+        }
+    }
+    fn serve(&mut self, io: &mut dyn LiveIo) {
+        let mut commands = Vec::new();
+        loop {
+            io.receive(true, &mut commands);
+            for command in commands.drain(..) {
+                match command {
+                    Command::Submit(r) => {
+                        io.fail(&[r.id], GenerateError::Model("the device fell over".into()))
+                    }
+                    Command::Abort(_) => {}
+                    Command::Stop => return,
                 }
             }
         }
@@ -458,6 +487,18 @@ fn bad_requests_get_openai_errors() {
     );
     let (status, _) = http(s.port, "POST", "/v1/completions", "{not json");
     assert_eq!(status, 400);
+}
+
+#[test]
+fn a_failing_engine_is_not_the_clients_fault() {
+    let engine = EngineThread::start(|| Ok(Box::new(Broken) as Box<dyn LiveEngine>)).unwrap();
+    let s = run(engine, "", Vec::new());
+    for _ in 0..2 {
+        let (status, err) = post(s.port, "/v1/completions", greedy("ab", 4));
+        assert_eq!(status, 500, "{err}");
+        let message = err["error"]["message"].as_str().unwrap();
+        assert!(message.contains("the device fell over"), "{err}");
+    }
 }
 
 #[test]

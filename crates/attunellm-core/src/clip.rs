@@ -214,6 +214,9 @@ mod tests {
         fn reject(&mut self, id: usize, _error: GenerateError) {
             self.rejected.push(id);
         }
+        fn fail(&mut self, ids: &[usize], _error: GenerateError) {
+            self.rejected.extend(ids);
+        }
     }
 
     #[test]

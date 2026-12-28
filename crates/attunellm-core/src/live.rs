@@ -32,12 +32,17 @@ pub trait LiveIo {
     /// request any more; the loop then aborts it.
     fn emit(&mut self, event: &Event) -> bool;
 
-    /// Request `id` was refused or failed; nothing more comes for it.
+    /// Request `id` was refused: it can never be served as it was asked.
+    /// Nothing more comes for it.
     fn reject(&mut self, id: usize, error: GenerateError);
+
+    /// A step failed, and with it every open request: the engine's fault,
+    /// not theirs. Nothing more comes for them.
+    fn fail(&mut self, ids: &[usize], error: GenerateError);
 }
 
 /// Serves commands from `io` on `model` until a `Stop` comes. A request the
-/// scheduler refuses is rejected alone; a failed step rejects every open
+/// scheduler refuses is rejected alone; a failed step fails every open
 /// request with its error and starts again from an empty scheduler, so one
 /// bad step does not end the server.
 pub fn serve_live(
@@ -78,9 +83,7 @@ pub fn serve_live(
                 }
             }
             Err(e) => {
-                for id in scheduler.open_ids().collect::<Vec<_>>() {
-                    io.reject(id, e.clone());
-                }
+                io.fail(&scheduler.open_ids().collect::<Vec<_>>(), e);
                 scheduler = Scheduler::new(config);
             }
         }
@@ -104,6 +107,7 @@ mod tests {
         waited: usize,
         events: Vec<Event>,
         rejected: Vec<(usize, GenerateError)>,
+        failed: Vec<usize>,
         /// Requests whose listener has gone.
         deaf: Vec<usize>,
     }
@@ -128,6 +132,9 @@ mod tests {
         }
         fn reject(&mut self, id: usize, error: GenerateError) {
             self.rejected.push((id, error));
+        }
+        fn fail(&mut self, ids: &[usize], _: GenerateError) {
+            self.failed.extend(ids);
         }
     }
 
@@ -251,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_step_rejects_the_open_requests_and_the_server_goes_on() {
+    fn a_failed_step_fails_the_open_requests_and_the_server_goes_on() {
         let mut m = Failing {
             inner: Counter::new(4, 16),
             ok: 1,
@@ -262,8 +269,8 @@ mod tests {
             .push_back(vec![submit(0, vec![10], 5), submit(1, vec![20], 5)]);
         io.batches.push_back(vec![]); // the second step fails
         serve_live(&mut m, config, &mut io);
-        let ids: Vec<usize> = io.rejected.iter().map(|r| r.0).collect();
-        assert_eq!(ids, vec![0, 1]);
+        assert_eq!(io.failed, vec![0, 1]);
+        assert!(io.rejected.is_empty());
         assert_eq!(tokens_of(&io.events, 0), vec![11]);
         m.ok = 10;
         let mut io = Script::default();

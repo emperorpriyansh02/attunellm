@@ -23,6 +23,7 @@ import os
 import random
 import re
 import time
+import urllib.error
 import urllib.request
 
 LETTERS = "ABCD"
@@ -32,8 +33,12 @@ def ask(url, model, prompt, max_tokens, stop):
     body = {"model": model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0, "stop": stop}
     req = urllib.request.Request(url + "/v1/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=900) as r:
-        reply = json.load(r)
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            reply = json.load(r)
+    except urllib.error.HTTPError as e:  # one failure is an answer missed, not the end
+        print("FAILED", e.code, e.read()[:500], flush=True)
+        return "", 0
     return reply["choices"][0]["text"], reply.get("usage", {}).get("completion_tokens", 0)
 
 

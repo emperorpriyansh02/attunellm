@@ -90,7 +90,10 @@ enum FromEngine {
     Token(u32, Option<TokenLogprobs>),
     /// The prompt's tokens that came from the cache.
     Done(usize),
-    Error(String),
+    /// The request can not be served as it was asked.
+    Refused(String),
+    /// The engine failed while serving it.
+    Failed(String),
 }
 
 /// The engine thread's end of the channels.
@@ -167,7 +170,16 @@ impl LiveIo for ChannelIo {
 
     fn reject(&mut self, id: usize, error: GenerateError) {
         if let Some(out) = self.outs.remove(&id) {
-            let _ = out.send(FromEngine::Error(error.to_string()));
+            let _ = out.send(FromEngine::Refused(error.to_string()));
+        }
+    }
+
+    fn fail(&mut self, ids: &[usize], error: GenerateError) {
+        eprintln!("a step failed, and {} requests with it: {error}", ids.len());
+        for id in ids {
+            if let Some(out) = self.outs.remove(id) {
+                let _ = out.send(FromEngine::Failed(error.to_string()));
+            }
         }
     }
 }
@@ -688,7 +700,8 @@ async fn drive(
                 cached = Some(n);
                 break;
             }
-            Some(FromEngine::Error(e)) => return Err(ApiError::bad(e)),
+            Some(FromEngine::Refused(e)) => return Err(ApiError::bad(e)),
+            Some(FromEngine::Failed(e)) => return Err(ApiError::internal(e)),
             None => return Err(ApiError::internal("the engine stopped")),
         }
     }
