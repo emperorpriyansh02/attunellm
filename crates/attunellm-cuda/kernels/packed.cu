@@ -269,7 +269,7 @@ __device__ __forceinline__ void p_many(const PMat& m, const __half* __restrict__
 template <int C, int MT, int NW, int KW>
 __global__ void __launch_bounds__(NW * KW * WARP)
     matmul_p_kernel(PMat m, const __half* __restrict__ x, float* __restrict__ out, int rows, int cols, int outs) {
-    p_many<C, MT, NW, KW>(m, x, out, rows, cols, outs, blockIdx.x * NW, blockIdx.y * 16 * MT);
+    p_many<C, MT, NW, KW>(m, x, out, rows, cols, outs, blockIdx.y * NW, blockIdx.x * 16 * MT);
 }
 
 // Register r of output tile `sub`: two codes as the f16s that count from
@@ -568,7 +568,11 @@ __global__ void __launch_bounds__(KW * WARP)
 
 template <int C, int MT, int NW, int KW>
 void launch_shape(const PMat& m, const __half* x, float* out, int rows, int cols, int outs) {
-    const dim3 blocks((m.tiles + NW - 1) / NW, (rows + 16 * MT - 1) / (16 * MT));
+    // Blocks start in order of x: those that read the same weights run side
+    // by side and find them in the L2 cache. The other way round, a matrix
+    // larger than the cache is read from memory once for every 16 MT rows
+    // (22016 x 2048 f16 weights for 256 rows: 4 times 90 MB, 1.3 of 1.6 ms).
+    const dim3 blocks((rows + 16 * MT - 1) / (16 * MT), (m.tiles + NW - 1) / NW);
     matmul_p_kernel<C, MT, NW, KW><<<blocks, NW * KW * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
 }
 
