@@ -1433,13 +1433,18 @@ mod tests {
         // A backend with the reference only (the CPU) keeps it.
         let cpu = AttentionPlan::default_for(&[AttentionKernel::Reference], &shape(64, Dtype::F16));
         assert_eq!(cpu, AttentionPlan::only(AttentionKernel::Reference));
-        // A head of 256 is too wide for the tiled and tensor-prefill kernels;
-        // tensor-decode takes it.
+        // A head of 256 (Qwen3.5) is too wide for the tiled kernel, not for
+        // those of the tensor cores; one of 512 is too wide for these too.
         let wide = AttentionPlan::default_for(&all, &shape(256, Dtype::F16));
         assert_eq!(
             (wide.prefill, wide.decode),
-            (AttentionKernel::Reference, AttentionKernel::TensorDecode)
+            (
+                AttentionKernel::TensorPrefill,
+                AttentionKernel::TensorDecode
+            )
         );
+        let wider = AttentionPlan::default_for(&all, &shape(512, Dtype::F16));
+        assert_eq!(wider.prefill, AttentionKernel::Reference);
     }
 
     #[test]
