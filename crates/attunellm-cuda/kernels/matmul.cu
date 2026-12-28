@@ -255,6 +255,12 @@ static int reserve_half_scratch(size_t n) {
     return 0;
 }
 
+int atl_reserve_scratch(size_t inputs, size_t cached) {
+    const int e = reserve_half_scratch(inputs);
+    float* kv = nullptr;
+    return e != 0 || cached == 0 ? e : int8_cache_scratch(cached, &kv);
+}
+
 int half_activations(const float* x, int rows, int cols, const __half** out) {
     size_t n = static_cast<size_t>(rows) * cols;
     int e = reserve_half_scratch(n);

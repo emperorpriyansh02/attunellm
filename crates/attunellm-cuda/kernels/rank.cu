@@ -32,11 +32,11 @@ __device__ __forceinline__ int bin_of(float max, float x) {
 }
 
 __global__ void edit_logits_kernel(float* logits, const atl_logit_edit* edits, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const atl_logit_edit e = edits[i];
-    const float x = logits[e.at] + e.bias;
-    logits[e.at] = (x > 0.0f ? x / e.repetition : x * e.repetition) - e.minus;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const atl_logit_edit e = edits[i];
+        const float x = logits[e.at] + e.bias;
+        logits[e.at] = (x > 0.0f ? x / e.repetition : x * e.repetition) - e.minus;
+    }
 }
 
 // One block a row, three times over it: its best token, then the weights and

@@ -793,6 +793,14 @@ pub trait Backend {
         None
     }
 
+    /// Makes room now for what the kernels keep to themselves: the inputs of
+    /// a matrix product of `inputs` values, and `cached` keys and values on
+    /// their way into a quantized cache. A model asks before the KV cache
+    /// takes the memory that is left; a backend that needs none does nothing.
+    fn reserve_scratch(&self, _inputs: usize, _cached: usize) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// The storage types this backend can hold weights and the KV cache in.
     fn dtypes(&self) -> Vec<Dtype> {
         vec![Dtype::F32]
@@ -1499,7 +1507,8 @@ pub trait Backend {
     }
 
     /// The causal depthwise convolution of a Gated DeltaNet layer, then
-    /// SiLU. For each chunk in `spans` (`SPAN` values each), over its rows of
+    /// SiLU. For each chunk in `spans` (`SPAN` values each; together they are
+    /// the step's `rows` rows), over its rows of
     /// `input` (`net.in_width()` long, the first `net.conv_dim()` read):
     /// `out[t][c] = silu(Σ_j weight[c][j] · x[t - K + 1 + j][c])`, where
     /// inputs before the chunk come from the slot's `state` (zeros when the
@@ -1513,6 +1522,7 @@ pub trait Backend {
         _net: DeltaNet,
         _weight: &Self::Buffer,
         _spans: &Self::Indices,
+        _rows: usize,
         _state: &mut Self::Buffer,
         _out: &mut Self::Buffer,
     ) -> Result<(), BackendError> {

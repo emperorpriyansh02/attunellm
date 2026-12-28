@@ -37,6 +37,7 @@ unsafe extern "C" {
     pub fn atl_download(host_dst: *mut f32, src: *const f32, n: usize) -> i32;
     pub fn atl_copy(dst: *mut f32, src: *const f32, n: usize) -> i32;
     pub fn atl_copy_bytes(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn atl_reserve_scratch(inputs: usize, cached: usize) -> i32;
     pub fn atl_alloc_host(out: *mut *mut c_void, bytes: usize) -> i32;
     pub fn atl_free_host(p: *mut c_void) -> i32;
     pub fn atl_expert_overflow(bytes: usize) -> i32;
@@ -448,6 +449,7 @@ unsafe extern "C" {
         n_spans: i32,
         slots: i32,
         max_rows: i32,
+        one_token: i32,
         state: *mut f32,
         out: *mut f32,
     ) -> i32;

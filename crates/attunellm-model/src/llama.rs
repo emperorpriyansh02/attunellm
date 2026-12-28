@@ -857,6 +857,26 @@ impl<B: Backend> Llama<B> {
             }),
             None => None,
         };
+        // What the kernels would otherwise allocate at the first full step,
+        // when the KV cache has taken the rest: the widest matrix product's
+        // inputs, and a step's keys and values on their way to a quantized
+        // cache.
+        let widest = [
+            c.hidden_size,
+            c.max_intermediate(),
+            c.max_q_dim(),
+            net.map_or(0, |net| net.value_dim()),
+        ];
+        let pairs = c.moe.map_or(0, |m| {
+            m.route.pairs(rows) * c.hidden_size.max(m.intermediate)
+        });
+        let inputs = (rows * widest.into_iter().max().unwrap_or(0)).max(pairs);
+        let cached = match precision.kv_cache {
+            Dtype::I8 | Dtype::I4 => 2 * rows * c.max_kv_dim(),
+            _ => 0,
+        };
+        let halves = wd != Dtype::F32;
+        b.reserve_scratch(if halves { inputs } else { 0 }, cached)?;
         // Recurrent state for as many sequences as fit in half of what is
         // left; the KV cache takes the rest.
         let (slots, places, conv_states, rec_states) = match net {
@@ -1460,6 +1480,7 @@ impl<B: Backend> Llama<B> {
                         net,
                         conv,
                         &self.spans,
+                        n,
                         &mut self.conv_states[*state],
                         &mut s.conv,
                     )?;

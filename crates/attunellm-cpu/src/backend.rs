@@ -845,11 +845,11 @@ impl Backend for CpuBackend {
         net: DeltaNet,
         weight: &Vec<f32>,
         spans: &HostIndices,
+        rows: usize,
         state: &mut Vec<f32>,
         out: &mut Vec<f32>,
     ) -> Result<(), BackendError> {
         let spans = spans.values();
-        let rows = check_spans("conv1d_silu", spans, usize::MAX, usize::MAX)?;
         let slots = check_conv1d(net, input.len(), weight.len(), state.len(), rows, out.len())?;
         check_spans("conv1d_silu", spans, slots, rows)?;
         deltanet::conv1d_silu(input, net, weight, spans, state, out);

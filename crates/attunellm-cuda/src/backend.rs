@@ -338,6 +338,11 @@ impl Backend for CudaBackend {
         CudaBuffer::alloc(len, Dtype::F32)
     }
 
+    fn reserve_scratch(&self, inputs: usize, cached: usize) -> Result<(), BackendError> {
+        // SAFETY: allocates and keeps what it allocates.
+        check(unsafe { ffi::atl_reserve_scratch(inputs, cached) })
+    }
+
     fn free_memory(&self) -> Option<usize> {
         let (mut free, mut total) = (0usize, 0usize);
         // SAFETY: writes two size_t values.
@@ -1901,31 +1906,26 @@ impl Backend for CudaBackend {
         net: DeltaNet,
         weight: &CudaBuffer,
         spans: &CudaIndices,
+        rows: usize,
         state: &mut CudaBuffer,
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
         let op = "conv1d_silu";
         f32s(op, &[input, weight, state, out])?;
         // The spans' values are on the device: the kernel clamps every chunk
-        // to the rows both buffers hold and skips a slot beyond the state.
-        let max_rows = (input.len() / net.in_width().max(1)).min(out.len() / net.conv_dim().max(1));
-        let slots = check_conv1d(
-            net,
-            input.len(),
-            weight.len(),
-            state.len(),
-            max_rows,
-            out.len(),
-        )?;
+        // to `rows` and skips a slot beyond the state.
+        let slots = check_conv1d(net, input.len(), weight.len(), state.len(), rows, out.len())?;
         let n_spans = spans.count() / SPAN;
         let (w, c, k) = (
             int(op, net.in_width())?,
             int(op, net.conv_dim())?,
             int(op, net.conv_kernel)?,
         );
-        let (n, sl, mr) = (int(op, n_spans)?, int(op, slots)?, int(op, max_rows)?);
-        let bytes = max_rows * net.conv_dim() * 8;
-        // SAFETY: the kernel reads rows below `max_rows` of `input` and
+        let (n, sl, mr) = (int(op, n_spans)?, int(op, slots)?, int(op, rows)?);
+        // Chunks have at least a row each: as many as rows are one each.
+        let one_token = n_spans == rows;
+        let bytes = rows * net.conv_dim() * 8;
+        // SAFETY: the kernel reads rows below `rows` of `input` and
         // writes those of `out`, and only slots below `slots` of `state`,
         // whose sizes were checked above.
         self.timed(op, [n_spans, net.conv_dim(), 0], bytes, || {
@@ -1940,6 +1940,7 @@ impl Backend for CudaBackend {
                     n,
                     sl,
                     mr,
+                    one_token as i32,
                     state.as_mut_ptr(),
                     out.as_mut_ptr(),
                 )

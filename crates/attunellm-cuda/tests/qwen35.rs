@@ -123,15 +123,15 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
             .map(|x| 3.0 * x)
             .collect();
         let gi = up(&g, &input);
-        let (gsp, csp) = indices(&g, spans, 16);
+        let (gsp, csp) = indices(&g, spans, 512);
         let mut cconv = vec![0.0; rows * net.conv_dim()];
         let mut gconv = g.alloc(rows * net.conv_dim()).unwrap();
-        c.conv1d_silu(&input, net, &weight, &csp, &mut cs.0, &mut cconv)
+        let used: usize = spans.chunks_exact(SPAN).map(|s| s[1] as usize).sum();
+        c.conv1d_silu(&input, net, &weight, &csp, used, &mut cs.0, &mut cconv)
             .unwrap();
-        g.conv1d_silu(&gi, net, &gw, &gsp, &mut gs.0, &mut gconv)
+        g.conv1d_silu(&gi, net, &gw, &gsp, used, &mut gs.0, &mut gconv)
             .unwrap();
         let what = format!("{net:?}, step {k}");
-        let used: usize = spans.chunks_exact(SPAN).map(|s| s[1] as usize).sum();
         let n = used * net.conv_dim();
         assert_close(
             &format!("{what}: conv"),

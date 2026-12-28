@@ -257,10 +257,10 @@ int atl_rel_pos_attention(const float* qkv, const float* p, const float* u, cons
 // Causal depthwise convolution (kernel taps per channel) and SiLU over the
 // first conv_dim values of each row; state: slots x conv_dim x (kernel - 1).
 // Chunks are clamped to max_rows rows; a chunk naming a slot beyond `slots`
-// is skipped.
+// is skipped. With `one_token` every chunk is one row.
 int atl_conv1d_silu(const float* input, int in_width, int conv_dim, int kernel,
                     const float* weight, const unsigned int* spans, int n_spans, int slots,
-                    int max_rows, float* state, float* out);
+                    int max_rows, int one_token, float* state, float* out);
 // The gated delta rule per value head, token by token; state: slots of
 // n_v_heads k_dim x v_dim matrices and what is pending on them
 // (src/deltanet.rs). k_dim 16 to 128 in steps of 16, v_dim <= 1024. With

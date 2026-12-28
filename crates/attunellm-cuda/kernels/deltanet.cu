@@ -357,26 +357,49 @@ __global__ void delta_rule_run_kernel(const float* conv, const float* input, int
         // added once every block of the head has read it.
         const float scale = fresh ? 0.0f : st.head[0];
         const int count = fresh ? 0 : min(static_cast<int>(st.head[1]), PENDING);
-        for (int i = me; i < DK * COLS; i += RUN_THREADS) {
-            const int d = i / COLS;
-            const int j = j0 + i % COLS;
-            float sum = 0.0f;
-            if (!fresh && j < v_dim) {
-                sum = st.m[static_cast<size_t>(d) * v_dim + j];
-                for (int c = 0; c < count; ++c) sum += st.k[c * DK + d] * st.w[c * v_dim + j];
+        const int c0 = me % COLS;
+        const int j = j0 + c0;
+        const bool kept = !fresh && j < v_dim;
+        float w[PENDING];
+#pragma unroll
+        for (int c = 0; c < PENDING; ++c) w[c] = kept && c < count ? st.w[c * v_dim + j] : 0.0f;
+        constexpr int AT_ONCE = 4;
+        constexpr int ROWS = RUN_THREADS / COLS;  // of the matrix, a thread each
+        for (int d0 = me / COLS; d0 < DK; d0 += AT_ONCE * ROWS) {
+            float sum[AT_ONCE];
+#pragma unroll
+            for (int a = 0; a < AT_ONCE; ++a) {
+                const int d = d0 + a * ROWS;
+                sum[a] = kept && d < DK ? st.m[static_cast<size_t>(d) * v_dim + j] : 0.0f;
             }
-            S[d][i % COLS] = scale * sum;
+            if (kept && count > 0) {
+#pragma unroll
+                for (int a = 0; a < AT_ONCE; ++a) {
+                    const int d = d0 + a * ROWS;
+#pragma unroll
+                    for (int c = 0; c < PENDING; ++c)
+                        if (c < count && d < DK) sum[a] += st.k[c * DK + d] * w[c];
+                }
+            }
+#pragma unroll
+            for (int a = 0; a < AT_ONCE; ++a)
+                if (d0 + a * ROWS < DK) S[d0 + a * ROWS][c0] = scale * sum[a];
         }
     }
     for (int t0 = 0; t0 < n; t0 += RUN) {
         // Tokens past the chunk's end change nothing: no key, no beta.
         const int m = min(RUN, n - t0);
         const size_t row0 = static_cast<size_t>(s[0]) + t0;
-        for (int i = me; i < DK * 2 * RUN; i += RUN_THREADS) {
-            const int x = i / DK;
-            const int d = i % DK;
-            const int t = x % RUN;
-            X[d][x] = t < m ? conv[(row0 + t) * conv_dim + (x < RUN ? key_dim : 0) + kh * DK + d] : 0.0f;
+        if (me < DK) {
+            // Every read is on its way before the first is waited for.
+            float in[2 * RUN];
+#pragma unroll
+            for (int x = 0; x < 2 * RUN; ++x) {
+                const int t = x % RUN;
+                in[x] = t < m ? conv[(row0 + t) * conv_dim + (x < RUN ? key_dim : 0) + kh * DK + me] : 0.0f;
+            }
+#pragma unroll
+            for (int x = 0; x < 2 * RUN; ++x) X[me][x] = in[x];
         }
         if (me < RUN) {
             beta[me] = 0.0f;
@@ -509,13 +532,13 @@ __global__ void delta_rule_run_kernel(const float* conv, const float* input, int
 // After `delta_rule_run_kernel`: nothing is pending on its chunks' heads.
 __global__ void settle_kernel(const unsigned int* spans, int n_spans, int slots, int n_v_heads, int k_dim, int v_dim,
                               float* state) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_spans * n_v_heads) return;
-    const unsigned int* s = spans + 4 * (i / n_v_heads);
-    if (static_cast<int>(s[2]) >= slots || s[1] < 2) return;
-    const HeadState st(state, static_cast<int>(s[2]), i % n_v_heads, n_v_heads, k_dim, v_dim);
-    st.head[0] = 1.0f;
-    st.head[1] = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_spans * n_v_heads; i += gridDim.x * blockDim.x) {
+        const unsigned int* s = spans + 4 * (i / n_v_heads);
+        if (static_cast<int>(s[2]) >= slots || s[1] < 2) continue;
+        const HeadState st(state, static_cast<int>(s[2]), i % n_v_heads, n_v_heads, k_dim, v_dim);
+        st.head[0] = 1.0f;
+        st.head[1] = 0.0f;
+    }
 }
 
 // One warp per (row, value head).
@@ -546,12 +569,12 @@ int atl_sigmoid_mul(float* x, const float* gate, int n) {
 
 int atl_conv1d_silu(const float* input, int in_width, int conv_dim, int kernel,
                     const float* weight, const unsigned int* spans, int n_spans, int slots,
-                    int max_rows, float* state, float* out) {
+                    int max_rows, int one_token, float* state, float* out) {
     if (kernel < 2 || kernel > MAX_KERNEL) return static_cast<int>(cudaErrorInvalidValue);
     if (n_spans == 0 || conv_dim == 0) return 0;
     const int across = blocks_for(conv_dim);
     const dim3 grid(across, n_spans);
-    if (n_spans == max_rows) {  // a token each
+    if (one_token) {
         conv1d_silu_kernel<<<grid, BLOCK, 0, g_stream>>>(input, in_width, conv_dim, kernel, weight,
                                                          spans, slots, max_rows, state, out);
         return launch_status();
