@@ -643,9 +643,50 @@ fn gguf_blocks_match_the_cpu_for_every_format_the_gpu_reads() {
     }
 }
 
+/// A prompt's rows go to cuBLAS with the packed weights unpacked, some rows of
+/// them at a time: the first 64 rows get what the packed kernels, checked
+/// against the CPU above, give them alone.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn packed_weights_give_a_prompt_what_they_give_its_rows() {
+    let g = gpu();
+    let (rows, few) = (1030, 64);
+    // A last tile in part, and more weights than are unpacked at once.
+    for (outs, cols) in [(200, 256), (577, 1536), (70_000, 256)] {
+        let mut weights = vec![(
+            "f16".to_string(),
+            g.upload_matrix(&data(outs * cols, 21), cols, Dtype::F16)
+                .unwrap(),
+        )];
+        for code in g.quant_codes() {
+            let m = match code {
+                // Q2_K is not packed.
+                QuantCode::Blocks(NumberFormat::Q2_K) => continue,
+                QuantCode::Blocks(f) => random_blocks(f, outs, cols, 22),
+                _ => random_quant(code, (outs, cols), (128, 1), 22),
+            };
+            weights.push((code.name(), g.upload_quant(&m, Dtype::F16).unwrap()));
+        }
+        let x = data(rows * cols, 23);
+        for (name, w) in &weights {
+            let mut all = g.alloc(rows * outs).unwrap();
+            g.matmul(w, &up(&g, &x), rows, cols, &mut all).unwrap();
+            let mut some = g.alloc(few * outs).unwrap();
+            g.matmul(w, &up(&g, &x[..few * cols]), few, cols, &mut some)
+                .unwrap();
+            assert_scaled(
+                &format!("{name} matmul, {outs}x{cols}"),
+                &down(&g, &all, few * outs),
+                &down(&g, &some, few * outs),
+                1e-3,
+            );
+        }
+    }
+}
+
 /// Not a check: how long a step's matmul takes with f16, int8, 4-bit and
 /// GGUF weights, for the row counts a server sees (decoding 1 to 256
-/// sequences, a prompt of 512), at an 8B model's widths. Printed for the
+/// sequences, prompts of 512 to 2048), at an 8B model's widths. Printed for the
 /// build log.
 #[test]
 #[ignore = "needs a CUDA GPU"]
@@ -711,7 +752,7 @@ fn quantized_and_f16_matmul_times() {
                 .unwrap(),
             ),
         ];
-        for rows in [1, 2, 4, 5, 8, 16, 32, 64, 256, 512] {
+        for rows in [1, 2, 4, 5, 8, 16, 32, 64, 256, 512, 768, 1024, 2048] {
             let x = up(&g, &data(rows * cols, 13));
             let mut out = g.alloc(rows * outs).unwrap();
             let mut probe = vec![0.0; 1];

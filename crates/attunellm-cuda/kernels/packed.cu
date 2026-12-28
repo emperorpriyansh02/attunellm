@@ -521,6 +521,46 @@ __global__ void __launch_bounds__(KW * WARP)
     out[static_cast<size_t>(r) * outs + o] = s;
 }
 
+// Tiles from `tile0` on as plain rows of f16 weights, a tile a block: each
+// warp takes every UNPACK_WARPS-th chunk through shared memory.
+constexpr int UNPACK_WARPS = 4;
+
+template <int C>
+__global__ void __launch_bounds__(UNPACK_WARPS * WARP)
+    unpack_kernel(PMat m, __half* __restrict__ out, int cols, int outs, int tile0) {
+    __shared__ __align__(16) __half smem[UNPACK_WARPS][P_OUTS][P_CHUNK];
+    const int lane = threadIdx.x % WARP;
+    const int warp = threadIdx.x / WARP;
+    const int tile = tile0 + blockIdx.x;
+    const int chunks = cols / P_CHUNK;
+    __half(*s)[P_CHUNK] = smem[warp];
+    for (int chunk = warp; chunk < chunks; chunk += UNPACK_WARPS) {
+        PChunk<C> now;
+        now.fetch(m, chunks, tile, chunk, lane);
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int j = 0; j < P_OUTS / 8; ++j) {
+                const __half2 scale =
+                    PCode<C>::SCALE ? p_both(PCode<C>::HALVES && h == 1 ? now.bias : now.scale, j) : __half2{};
+                const __half2 bias = PCode<C>::BIAS ? p_both(now.bias, j) : scale;
+                // Outputs 8 j + lane / 4, inputs 2 (lane % 4) and + 1, then + 8.
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+                    *reinterpret_cast<__half2*>(&s[8 * j + lane / 4][P_CHUNK / 2 * h + 8 * r + 2 * (lane % 4)]) =
+                        p_weights<C>(now.raw + h * PCode<C>::LOADS, j, r, scale, bias);
+            }
+        __syncwarp();
+        for (int i = lane; i < P_OUTS * (P_CHUNK / 8); i += WARP) {
+            const int o = i / (P_CHUNK / 8), at = i % (P_CHUNK / 8) * 8;
+            if (tile * P_OUTS + o < outs)
+                *reinterpret_cast<int4*>(out + static_cast<size_t>(blockIdx.x * P_OUTS + o) * cols + chunk * P_CHUNK + at) =
+                    *reinterpret_cast<const int4*>(&s[o][at]);
+        }
+        __syncwarp();
+    }
+}
+
 // Rows `ids` of a packed f16 matrix, as floats: an embedding table the
 // output layer multiplies by too.
 __global__ void gather_rows_p_kernel(const __half* table, int cols, const unsigned int* ids, int rows, float* out) {
@@ -594,6 +634,28 @@ void launch_f16_rows(const PMat& m, const float* x, float* out, int rows, int co
         matmul_p_f16_rows_kernel<R, 8><<<m.tiles, 8 * WARP, 0, g_stream>>>(m.codes, x, out, rows, cols, outs);
 }
 
+// Rows from which cuBLAS, which reuses the weights it reads for more rows,
+// earns the time to unpack them (a prompt's chunk, not decoding).
+constexpr int P_BLAS_ROWS = 1024;
+constexpr int P_BLAS_COLS = 1 << 17;
+
+template <int C>
+int matmul_p_blas(const PMat& m, const __half* xh, float* out, int rows, int cols, int outs) {
+    size_t chunk = 0;
+    __half* plain = nullptr;
+    int e = plain_weights(cols, outs, &chunk, &plain);
+    if (e != 0) return e;
+    for (int o0 = 0; o0 < outs; o0 += static_cast<int>(chunk)) {
+        const int some = min(static_cast<int>(chunk), outs - o0);
+        unpack_kernel<C><<<(some + P_OUTS - 1) / P_OUTS, UNPACK_WARPS * WARP, 0, g_stream>>>(m, plain, cols, outs,
+                                                                                            o0 / P_OUTS);
+        e = launch_status();
+        if (e == 0) e = gemm_halves(plain, xh, out + o0, rows, cols, some, outs);
+        if (e != 0) return e;
+    }
+    return 0;
+}
+
 template <int C>
 int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int outs) {
     if constexpr (C == P_F16) {
@@ -605,6 +667,8 @@ int matmul_p(const PMat& m, const float* x, float* out, int rows, int cols, int 
     const __half* xh = nullptr;
     const int e = half_activations(x, rows, cols, &xh);
     if (e != 0) return e;
+    // Rows so wide that not one tile of them fits stay with the kernels here.
+    if (rows >= P_BLAS_ROWS && cols <= P_BLAS_COLS) return matmul_p_blas<C>(m, xh, out, rows, cols, outs);
     // Bigger blocks read and unpack the weights and the activations fewer
     // times, which on a card at its power limit is speed, while they fill the
     // GPU: two blocks a multiprocessor where the inputs are read by one team,

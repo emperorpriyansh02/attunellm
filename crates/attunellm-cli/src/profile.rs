@@ -40,7 +40,10 @@ pub struct ProfileReport {
     pub batch: usize,
     pub context: usize,
     pub steps: usize,
-    /// Wall milliseconds per decode step with graphs, and without.
+    /// Whether the steps read whole prompts of `context` tokens in, not a
+    /// token a sequence.
+    pub prompts: bool,
+    /// Wall milliseconds per step with graphs (decoding only), and without.
     pub step_ms_graphs: f64,
     pub step_ms_plain: f64,
     /// Wall milliseconds per step while every op was timed (the events add
@@ -55,13 +58,15 @@ pub struct ProfileReport {
 /// Loads the model on the GPU as `limits` say (auto precision means f16
 /// here: the profile does not check it), tunes attention for this shape,
 /// and profiles `steps` decode steps of `batch` sequences that already
-/// hold `context` tokens.
+/// hold `context` tokens, or with `prompts` steps that each read in the
+/// prompts of `batch` sequences, `context` tokens long.
 pub fn profile_decode(
     dir: &Path,
     limits: Limits,
     batch: usize,
     context: usize,
     steps: usize,
+    prompts: bool,
 ) -> Result<ProfileReport, EngineError> {
     let config = LlamaConfig::from_json(&read(&dir.join("config.json"))?)?;
     let file = attunellm_loader::open_model_weights(dir)?;
@@ -97,10 +102,11 @@ pub fn profile_decode(
     let plan = tune_attention(&mut model, &spec)?.plan;
 
     model.set_graphs(true);
-    let step_ms_graphs = decode(&mut model, batch, context, steps, false)?.0;
+    let run = if prompts { prefill } else { decode };
+    let step_ms_graphs = run(&mut model, batch, context, steps, false)?.0;
     model.set_graphs(false);
-    let step_ms_plain = decode(&mut model, batch, context, steps, false)?.0;
-    let (step_ms_timed, times) = decode(&mut model, batch, context, steps, true)?;
+    let step_ms_plain = run(&mut model, batch, context, steps, false)?.0;
+    let (step_ms_timed, times) = run(&mut model, batch, context, steps, true)?;
     model.set_graphs(true);
 
     let mut rows: HashMap<(&'static str, [usize; 3]), (usize, f64, usize)> = HashMap::new();
@@ -134,12 +140,67 @@ pub fn profile_decode(
         batch,
         context,
         steps,
+        prompts,
         step_ms_graphs,
         step_ms_plain,
         step_ms_timed,
         busy_ms,
         ops,
     })
+}
+
+/// Reads `batch` prompts of `context` tokens in at once, 2 times to warm up
+/// and `steps` more: what `decode` returns, for those.
+fn prefill(
+    model: &mut Llama<CudaBackend>,
+    batch: usize,
+    context: usize,
+    steps: usize,
+    timed: bool,
+) -> Result<(f64, Vec<OpTime>), EngineError> {
+    const WARM: usize = 2;
+    let ps = attunellm_core::BatchLanguageModel::page_size(model);
+    let vocab = model.config().vocab_size as u32;
+    let mut pool = PagePool::new(attunellm_core::BatchLanguageModel::total_pages(model));
+    let mut seqs: Vec<SeqPages> = (0..batch).map(|_| SeqPages::new()).collect();
+    for s in &mut seqs {
+        if !s.ensure(context - 1, ps, &mut pool) {
+            return Err(ModelError::Batch(format!(
+                "{batch} prompts of {context} tokens do not fit the KV cache"
+            ))
+            .into());
+        }
+    }
+    let prompt: Vec<u32> = (0..context as u32).map(|i| (i * 7 + 3) % vocab).collect();
+    let chunks: Vec<SeqChunk<'_>> = (seqs.iter().enumerate())
+        .map(|(slot, s)| SeqChunk {
+            tokens: &prompt,
+            pos: 0,
+            pages: s.pages(),
+            slot,
+            media: None,
+            prompt_len: context,
+        })
+        .collect();
+    let mut wall = 0.0;
+    for k in 0..WARM + steps {
+        if k == WARM && timed {
+            model.backend().profile_start()?;
+        }
+        let start = Instant::now();
+        model.step(&chunks)?;
+        if k >= WARM {
+            wall += start.elapsed().as_secs_f64();
+        }
+    }
+    let times = if timed {
+        let t = model.backend().profile_take()?;
+        model.backend().profile_stop()?;
+        t
+    } else {
+        Vec::new()
+    };
+    Ok((wall * 1e3 / steps as f64, times))
 }
 
 /// Fills `batch` sequences with `context` tokens, warms up with 4 decode

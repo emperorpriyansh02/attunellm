@@ -758,6 +758,37 @@ __global__ void dequant_q_kernel(QMat m, size_t o0, int cols, size_t n, __half* 
 static __half* q_scratch = nullptr;
 static size_t q_scratch_len = 0;
 
+// Whole output rows of `cols` weights as plain halves, at most Q_CHUNK of
+// them (at least one row): how many, and the scratch they go to.
+int plain_weights(int cols, int outs, size_t* chunk_outs, __half** out) {
+    *chunk_outs = min(max(Q_CHUNK / cols, static_cast<size_t>(1)), static_cast<size_t>(outs));
+    // Whole tiles of the packed weights, which are 64 outputs.
+    if (*chunk_outs < static_cast<size_t>(outs) && *chunk_outs >= 64) *chunk_outs -= *chunk_outs % 64;
+    const size_t chunk = *chunk_outs * cols;
+    if (chunk > q_scratch_len) {
+        cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+        cudaError_t e = cudaStreamIsCapturing(g_stream, &capturing);
+        if (e != cudaSuccess) return e;
+        if (capturing != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
+        __half* grown = nullptr;
+        e = cudaMalloc(&grown, chunk * sizeof(__half));
+        if (e != cudaSuccess) return e;
+        q_scratch = grown;  // the old one is kept: graphs may replay into it
+        q_scratch_len = chunk;
+    }
+    *out = q_scratch;
+    return 0;
+}
+
+int gemm_halves(const __half* w, const __half* x, float* out, int rows, int cols, int outs, int stride) {
+    if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t s =
+        cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outs, rows, cols, &alpha, w, CUDA_R_16F, cols, x, CUDA_R_16F,
+                     cols, &beta, out, CUDA_R_32F, stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    return s == CUBLAS_STATUS_SUCCESS ? launch_status() : ATL_CUBLAS_ERROR + s;
+}
+
 template <int C>
 static int matmul_q(const QMat& m, const float* x, float* out, int rows, int cols, int outs) {
     constexpr int V = QVals<C>::N;
@@ -775,44 +806,24 @@ static int matmul_q(const QMat& m, const float* x, float* out, int rows, int col
     if (rows <= Q_ROWS) return launch_q<C, Q_ROWS>(m, x, out, rows, cols, outs, fast);
     if (rows <= Q_MMA_ROWS && fast && cols % K2_BK == 0)
         return launch_k2<ScaledTile<C>>({m, cols, outs}, x, out, rows, cols, outs);
-    if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
-    size_t n = static_cast<size_t>(rows) * cols;
-    int e = reserve_half_scratch(n);
+    const __half* xh = nullptr;
+    int e = half_activations(x, rows, cols, &xh);
     if (e != 0) return e;
-    // The chunk: whole output rows, at most Q_CHUNK values (at least one row).
-    size_t chunk_outs = Q_CHUNK / cols > 0 ? Q_CHUNK / cols : 1;
-    if (chunk_outs > static_cast<size_t>(outs)) chunk_outs = outs;
-    size_t chunk = chunk_outs * cols;
-    if (chunk > q_scratch_len) {
-        cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
-        cudaError_t ce = cudaStreamIsCapturing(g_stream, &capturing);
-        if (ce != cudaSuccess) return ce;
-        if (capturing != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
-        __half* grown = nullptr;
-        ce = cudaMalloc(&grown, chunk * sizeof(__half));
-        if (ce != cudaSuccess) return ce;
-        q_scratch = grown;  // the old one is kept: graphs may replay into it
-        q_scratch_len = chunk;
-    }
-    to_half_kernel<<<blocks_for(rows * cols), BLOCK, 0, g_stream>>>(x, half_scratch, n);
-    e = launch_status();
+    size_t chunk_outs = 0;
+    __half* plain = nullptr;
+    e = plain_weights(cols, outs, &chunk_outs, &plain);
     if (e != 0) return e;
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
     for (size_t o0 = 0; o0 < static_cast<size_t>(outs); o0 += chunk_outs) {
         size_t mo = outs - o0 < chunk_outs ? outs - o0 : chunk_outs;
         size_t vals = mo * cols;
         dequant_q_kernel<C><<<blocks_for(static_cast<int>(vals < (1u << 30) ? vals : (1u << 30))),
-                              BLOCK, 0, g_stream>>>(m, o0, cols, vals, q_scratch);
+                              BLOCK, 0, g_stream>>>(m, o0, cols, vals, plain);
         e = launch_status();
         if (e != 0) return e;
         // As atl_matmul_w16's GEMM, for outputs [o0, o0 + mo): column-major
         // out (outs × rows) from row o0, leading dimension outs.
-        cublasStatus_t s = cublasGemmEx(
-            blas, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(mo), rows, cols, &alpha, q_scratch,
-            CUDA_R_16F, cols, half_scratch, CUDA_R_16F, cols, &beta, out + o0, CUDA_R_32F, outs,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        if (s != CUBLAS_STATUS_SUCCESS) return ATL_CUBLAS_ERROR + s;
+        e = gemm_halves(plain, xh, out + o0, rows, cols, static_cast<int>(mo), outs);
+        if (e != 0) return e;
     }
     return launch_status();
 }

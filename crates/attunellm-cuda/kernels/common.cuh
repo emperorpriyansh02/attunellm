@@ -93,6 +93,13 @@ inline int launch_status() { return static_cast<int>(cudaGetLastError()); }
 // next call reuses (matmul.cu). Returns a status.
 int half_activations(const float* x, int rows, int cols, const __half** out);
 
+// For the paths that multiply plain halves by cuBLAS, some output rows at a
+// time: how many rows of `cols` weights at once, with room for them that the
+// next call reuses; and out[r * stride + o] = w[o] · x[r] for `outs` of them
+// (matmul.cu). Both return a status.
+int plain_weights(int cols, int outs, size_t* chunk_outs, __half** out);
+int gemm_halves(const __half* w, const __half* x, float* out, int rows, int cols, int outs, int stride);
+
 // Room for `n` floats that the next call reuses, and the rows' queries spread
 // in place, keys and values stored in cache slot slots[r] from rows of floats,
 // the values as int8 or int4 (kv_int8.cu). All return a status.
