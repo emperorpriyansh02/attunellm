@@ -250,13 +250,14 @@ fn f32s(op: &'static str, bufs: &[&CudaBuffer]) -> Result<(), BackendError> {
     }
 }
 
-/// Both caches must be stored as `dtype`, which the kernel is told.
+/// Both caches must be stored as `dtype`: what the kernel is told of it, its
+/// type and where the scales start (0 without).
 fn caches_are(
     op: &'static str,
     dtype: Dtype,
     k: &CudaBuffer,
     v: &CudaBuffer,
-) -> Result<i32, BackendError> {
+) -> Result<(i32, usize), BackendError> {
     if k.dtype() != dtype || v.dtype() != dtype {
         return Err(BackendError::Shape {
             op,
@@ -268,13 +269,33 @@ fn caches_are(
             ),
         });
     }
-    if dtype == Dtype::I8 {
-        return Err(BackendError::Shape {
+    match (dtype, k.cache(), v.cache()) {
+        (Dtype::F32, ..) => Ok((0, 0)),
+        (Dtype::F16, ..) => Ok((1, 0)),
+        (Dtype::I8, Some(k), Some(v)) if k == v => Ok((2, k.scales_at)),
+        (Dtype::I8, ..) => Err(BackendError::Shape {
             op,
-            detail: "an int8 KV cache: int8 is for weights only".to_string(),
-        });
+            detail: "int8 caches of one layout are needed (alloc_cache)".to_string(),
+        }),
     }
-    Ok((dtype == Dtype::F16) as i32)
+}
+
+/// An int8 cache's heads must be the layer's.
+fn cache_heads_are(
+    op: &'static str,
+    cache: &CudaBuffer,
+    head_dim: usize,
+) -> Result<(), BackendError> {
+    match cache.cache() {
+        Some(c) if c.head_dim != head_dim => Err(BackendError::Shape {
+            op,
+            detail: format!(
+                "an int8 cache of heads of {} values, not {head_dim}",
+                c.head_dim
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// The ggml type of a GGUF block format the kernels read.
@@ -354,6 +375,19 @@ impl Backend for CudaBackend {
 
     fn alloc_as(&self, len: usize, dtype: Dtype) -> Result<CudaBuffer, BackendError> {
         CudaBuffer::alloc(len, dtype)
+    }
+
+    fn alloc_cache(
+        &self,
+        slots: usize,
+        heads: usize,
+        head_dim: usize,
+        dtype: Dtype,
+    ) -> Result<CudaBuffer, BackendError> {
+        match dtype {
+            Dtype::I8 => CudaBuffer::alloc_int8_cache(slots * heads, head_dim),
+            _ => self.alloc_as(slots * heads * head_dim, dtype),
+        }
     }
 
     fn upload_as(&self, data: &[f32], dtype: Dtype) -> Result<CudaBuffer, BackendError> {
@@ -493,6 +527,31 @@ impl Backend for CudaBackend {
         len: usize,
     ) -> Result<(), BackendError> {
         check_copy_within(buf.len(), src_at, dst_at, len)?;
+        if let Some(c) = buf.cache() {
+            // Whole heads: their codes, then their scales.
+            if [src_at, dst_at, len].iter().any(|n| n % c.head_dim != 0) {
+                return Err(BackendError::Shape {
+                    op: "copy_within",
+                    detail: format!("part of a head of {} values", c.head_dim),
+                });
+            }
+            let word = size_of::<f32>();
+            let scale = |at: usize| c.scales_at + at / c.head_dim * word;
+            for (from, to, bytes) in [
+                (src_at, dst_at, len),
+                (scale(src_at), scale(dst_at), len / c.head_dim * word),
+            ] {
+                if bytes > 0 {
+                    // SAFETY: both ranges of heads lie inside the buffer and
+                    // do not overlap (check_copy_within), so neither do
+                    // their scales.
+                    check(unsafe {
+                        ffi::atl_copy_bytes(buf.raw_at(to).cast_mut(), buf.raw_at(from), bytes)
+                    })?;
+                }
+            }
+            return Ok(());
+        }
         if buf.quant().is_some() {
             return Err(BackendError::Shape {
                 op: "copy_within",
@@ -1044,7 +1103,17 @@ impl Backend for CudaBackend {
         cache_dtype: Dtype,
     ) -> Result<(), BackendError> {
         let op = "rope_write_kv";
-        let half = caches_are(op, cache_dtype, k_cache, v_cache)?;
+        let (kv_type, scales_at) = caches_are(op, cache_dtype, k_cache, v_cache)?;
+        cache_heads_are(op, k_cache, layout.head_dim)?;
+        if cache_dtype == Dtype::I8 && !(32..=512).contains(&layout.head_dim) {
+            return Err(BackendError::Shape {
+                op,
+                detail: format!(
+                    "an int8 KV cache needs heads of 32 to 512 values, not {}",
+                    layout.head_dim
+                ),
+            });
+        }
         f32s(op, &[qkv, q])?;
         let extras: Vec<&CudaBuffer> = [prep.bias, prep.q_norm, prep.k_norm, prep.inv_freq]
             .into_iter()
@@ -1143,7 +1212,8 @@ impl Backend for CudaBackend {
                     q.as_mut_ptr(),
                     k_cache.raw_mut(),
                     v_cache.raw_mut(),
-                    half,
+                    kv_type,
+                    scales_at,
                 )
             })
         })
@@ -1995,7 +2065,13 @@ impl Backend for CudaBackend {
         cache_dtype: Dtype,
     ) -> Result<(), BackendError> {
         let rows = slots.count();
-        let half = caches_are("write_kv", cache_dtype, k_cache, v_cache)?;
+        let (kv_type, _) = caches_are("write_kv", cache_dtype, k_cache, v_cache)?;
+        if cache_dtype == Dtype::I8 {
+            return Err(BackendError::Shape {
+                op: "write_kv",
+                detail: "an int8 cache is written by heads: rope_write_kv".to_string(),
+            });
+        }
         f32s("write_kv", &[k, v])?;
         check_write_kv(
             k.len(),
@@ -2025,7 +2101,7 @@ impl Backend for CudaBackend {
                         r,
                         k_cache.raw_mut(),
                         v_cache.raw_mut(),
-                        half,
+                        kv_type,
                     )
                 })
             },
@@ -2045,7 +2121,8 @@ impl Backend for CudaBackend {
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
         let batch = seq_lens.count();
-        let half = caches_are("paged_attention", p.kv_dtype, k_cache, v_cache)?;
+        let (kv_type, scales_at) = caches_are("paged_attention", p.kv_dtype, k_cache, v_cache)?;
+        cache_heads_are("paged_attention", k_cache, p.head_dim)?;
         f32s("paged_attention", &[q, scores, out])?;
         check_paged_attention(
             q.len(),
@@ -2126,7 +2203,8 @@ impl Backend for CudaBackend {
                         splits,
                         n_tiles,
                         tile_rows,
-                        half,
+                        kv_type,
+                        scales_at,
                         window,
                         p.rules.softcap,
                         p.rules.scale,

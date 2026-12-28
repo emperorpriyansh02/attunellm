@@ -73,6 +73,10 @@ pub fn profile_decode(
         PrecisionChoice::Auto => Precision::all(Dtype::F16),
         PrecisionChoice::Fixed(p) => p,
     };
+    let precision = Precision {
+        kv_cache: limits.kv_cache.unwrap_or(precision.kv_cache),
+        ..precision
+    };
     let backend = CudaBackend::new()?;
     let device = attunellm_core::Backend::name(&backend);
     let layout = crate::Limits {

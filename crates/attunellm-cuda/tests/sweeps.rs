@@ -315,7 +315,7 @@ fn attention_case(
             match dtype {
                 Dtype::F32 => x.to_vec(),
                 Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                Dtype::I8 => unreachable!("int8 is for weights only"),
+                Dtype::I8 => unreachable!("int8 caches are written by heads: their own sweep"),
             }
         };
         let (k, v) = (stored(&k), stored(&v));
@@ -445,6 +445,147 @@ fn attention_on_served_shapes_covers_every_workload_and_page_size() {
                         rules,
                         &mut rng,
                     );
+                }
+            }
+        }
+    }
+    sweep.finish();
+}
+
+/// The error an int8 cache may show against the CPU's: where the two round a
+/// value near the middle of two codes differently, a step of 1/127.
+const INT8_TOL: f32 = 5e-3;
+
+/// An int8 cache written by `rope_write_kv`, its pages then moved, and read
+/// by every kernel for one sequence of prompt rows: against the CPU's, and
+/// every kernel closely against the GPU's own reference kernel.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn an_int8_cache_written_moved_and_read_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    let mut sweep = Sweep::new("int8 cache");
+    let mut rng = Rng(127);
+    let (page_size, max_pages) = (16, 5);
+    for head_dim in [32, 64, 128, 256, 512] {
+        for (n_heads, n_kv_heads) in [(4, 4), (8, 2), (8, 1)] {
+            let l = QkvLayout {
+                n_heads,
+                n_kv_heads,
+                head_dim,
+            };
+            // One sequence of 75 tokens, written at once into pages 0 to 4,
+            // which are then copied to scattered ones.
+            let rows = 75;
+            let positions: Vec<u32> = (0..rows as u32).collect();
+            let own: [u32; 5] = [9, 6, 11, 5, 8];
+            let slots_total = 12 * page_size;
+            let mut qkv = rng.data(rows * l.width(), 2.0);
+            // A few places of every key head far larger than the rest.
+            for row in qkv.chunks_exact_mut(l.width()) {
+                for head in row[l.q_dim()..l.q_dim() + l.kv_dim()].chunks_exact_mut(head_dim) {
+                    head[3] *= 20.0;
+                }
+            }
+            let (gp, cp) = indices(&g, &positions, 128);
+            let (gs, cs) = indices(&g, &positions, slots_total as u32);
+            let mut gq = g.alloc(rows * l.q_dim()).unwrap();
+            let cache = || g.alloc_cache(slots_total, n_kv_heads, head_dim, Dtype::I8);
+            let (mut gk, mut gv) = (cache().unwrap(), cache().unwrap());
+            g.rope_write_kv(
+                &up(&g, &qkv),
+                l,
+                QkvPrep::none(),
+                &gp,
+                1e4,
+                &gs,
+                &mut gq,
+                &mut gk,
+                &mut gv,
+                Dtype::I8,
+            )
+            .unwrap();
+            let mut cq = vec![0.0; rows * l.q_dim()];
+            let len = slots_total * l.kv_dim();
+            let (mut ck, mut cv) = (vec![0.0; len], vec![0.0; len]);
+            c.rope_write_kv(
+                &qkv,
+                l,
+                QkvPrep::none(),
+                &cp,
+                1e4,
+                &cs,
+                &mut cq,
+                &mut ck,
+                &mut cv,
+                Dtype::I8,
+            )
+            .unwrap();
+            let shape = format!("{n_heads}/{n_kv_heads} heads of {head_dim}");
+            let q_len = rows * l.q_dim();
+            sweep.check(
+                || format!("queries spread, {shape}"),
+                &down(&g, &gq, q_len),
+                &cq,
+                rope_tolerance(&positions),
+            );
+            let page = page_size * l.kv_dim();
+            for (from, &to) in own.iter().enumerate() {
+                let (from, to) = (from * page, to as usize * page);
+                g.copy_within(&mut gk, from, to, page).unwrap();
+                g.copy_within(&mut gv, from, to, page).unwrap();
+                c.copy_within(&mut ck, from, to, page).unwrap();
+                c.copy_within(&mut cv, from, to, page).unwrap();
+            }
+            assert!(g.copy_within(&mut gk, 1, page, head_dim).is_err());
+            let table = own.repeat(rows);
+            let lens: Vec<u32> = (1..=rows as u32).collect();
+            let (gt, ct) = indices(&g, &table, 12);
+            let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
+            let mut p = PagedAttention {
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                page_size,
+                max_pages,
+                kernel: AttentionKernel::Reference,
+                kv_dtype: Dtype::I8,
+                rules: ScoreRules::default(),
+            };
+            let mut want = vec![0.0; q_len];
+            let mut cpu_scores = vec![0.0; p.scratch(rows).unwrap()];
+            let no_tiles = c.alloc_indices(0).unwrap();
+            c.paged_attention(
+                &cq,
+                &ck,
+                &cv,
+                &p,
+                &ct,
+                &cl,
+                &no_tiles,
+                &mut cpu_scores,
+                &mut want,
+            )
+            .unwrap();
+            let mut first: Option<Vec<f32>> = None;
+            for kernel in g.attention_kernels() {
+                p.kernel = kernel;
+                if !p.supported() {
+                    continue;
+                }
+                let mut tile_values = Vec::new();
+                attention_tiles([rows], p.tile_rows(), &mut tile_values);
+                let (gtiles, _) = indices(&g, &tile_values, rows as u32 + 1);
+                let mut scores = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
+                let mut out = g.alloc(q_len).unwrap();
+                g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gtiles, &mut scores, &mut out)
+                    .unwrap();
+                let got = down(&g, &out, q_len);
+                let what = || format!("{}, {shape}", kernel.name());
+                sweep.check(what, &got, &want, INT8_TOL);
+                match &first {
+                    // The reference kernel comes first.
+                    Some(r) => sweep.check(|| format!("{} vs reference", what()), &got, r, TOL),
+                    None => first = Some(got),
                 }
             }
         }

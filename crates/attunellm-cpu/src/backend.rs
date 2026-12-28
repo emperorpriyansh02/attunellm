@@ -8,9 +8,9 @@ use attunellm_core::backend::{
     check_argmax, check_bias_add, check_bounds, check_channel_norm, check_conv1d, check_copy,
     check_copy_within, check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d,
     check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
-    check_indices, check_layer_norm, check_lstm_cell, check_matmul, check_paged_attention,
-    check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows, check_scatter,
-    check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
+    check_indices, check_int8_cache, check_layer_norm, check_lstm_cell, check_matmul,
+    check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
+    check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
 };
 use attunellm_core::moe::{
     check_combine, check_matmul_experts, check_route, check_upload_experts, group_experts,
@@ -18,7 +18,8 @@ use attunellm_core::moe::{
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
     Dtype, ExpertPicks, HostIndices, MoeRoute, PagedAttention, QkvLayout, QkvPrep, QuantCode,
-    QuantMatrix, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows, round_to_f16, round_to_i8,
+    QuantMatrix, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows, round_head_to_int8,
+    round_to_f16, round_to_i8, spread_head,
 };
 
 use crate::activation::gelu;
@@ -338,6 +339,9 @@ impl Backend for CpuBackend {
             v_cache.len(),
         )?;
         let (qd, kvd, hd) = (layout.q_dim(), layout.kv_dim(), layout.head_dim);
+        if cache_dtype == Dtype::I8 {
+            check_int8_cache("rope_write_kv", hd)?;
+        }
         let (rotary, pairs) = (prep.rotary(hd), prep.pairs(hd));
         // RoPE's frequencies: YaRN's table, or theta's.
         let freqs: Vec<f32> = match prep.inv_freq {
@@ -404,9 +408,18 @@ impl Backend for CpuBackend {
             if prep.v_norm {
                 norm_heads(v, Some(&ones));
             }
-            if cache_dtype == Dtype::F16 {
-                for x in k.iter_mut().chain(v.iter_mut()) {
-                    *x = round_to_f16(*x);
+            match cache_dtype {
+                Dtype::F32 => {}
+                Dtype::F16 => {
+                    for x in k.iter_mut().chain(v.iter_mut()) {
+                        *x = round_to_f16(*x);
+                    }
+                }
+                Dtype::I8 => {
+                    qr.chunks_exact_mut(hd).for_each(spread_head);
+                    k.chunks_exact_mut(hd).for_each(spread_head);
+                    k.chunks_exact_mut(hd).for_each(round_head_to_int8);
+                    v.chunks_exact_mut(hd).for_each(round_head_to_int8);
                 }
             }
         }
@@ -896,6 +909,12 @@ impl Backend for CpuBackend {
         v_cache: &mut Vec<f32>,
         cache_dtype: Dtype,
     ) -> Result<(), BackendError> {
+        if cache_dtype == Dtype::I8 {
+            return Err(BackendError::Shape {
+                op: "write_kv",
+                detail: "an int8 cache is written by heads: rope_write_kv".to_string(),
+            });
+        }
         check_write_kv(
             k.len(),
             v.len(),

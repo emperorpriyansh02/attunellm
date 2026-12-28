@@ -95,6 +95,8 @@ pub struct Limits {
     pub policy: Policy,
     pub attention: AttentionChoice,
     pub precision: PrecisionChoice,
+    /// How the KV cache is stored, if not as `precision` has it.
+    pub kv_cache: Option<Dtype>,
     pub graphs: bool,
 }
 
@@ -127,7 +129,7 @@ impl std::str::FromStr for PrecisionChoice {
             return Ok(PrecisionChoice::Auto);
         }
         match Dtype::from_name(s) {
-            // int8 is for weights; their cache is f16.
+            // int8 weights; their cache is f16 unless --kv-cache says.
             Some(Dtype::I8) => Ok(PrecisionChoice::Fixed(Precision::int8())),
             Some(d) => Ok(PrecisionChoice::Fixed(Precision::all(d))),
             None => Err(format!(
@@ -209,6 +211,7 @@ impl Default for Limits {
             policy: Policy::LongestPrefix,
             attention: AttentionChoice::Auto,
             precision: PrecisionChoice::Auto,
+            kv_cache: None,
             graphs: true,
         }
     }
@@ -329,6 +332,7 @@ fn build_on<B: Backend + Clone + 'static>(
     config: LlamaConfig,
     layout: KvLayout,
     choice: PrecisionChoice,
+    kv_cache: Option<Dtype>,
     probes: &[Vec<u32>],
 ) -> Result<Built, EngineError> {
     let name = backend.name();
@@ -342,11 +346,17 @@ fn build_on<B: Backend + Clone + 'static>(
         }
         Ok::<_, ModelError>(model)
     };
-    let half = Precision::all(Dtype::F16);
+    // The cache as asked for, whatever the weights; only the model to check
+    // against is all f32.
+    let with_cache = |p: Precision| Precision {
+        kv_cache: kv_cache.unwrap_or(p.kv_cache),
+        ..p
+    };
+    let half = with_cache(Precision::all(Dtype::F16));
     let full = Precision::all(Dtype::F32);
     let fixed = match choice {
-        PrecisionChoice::Fixed(p) => Some(p),
-        PrecisionChoice::Auto if !backend.dtypes().contains(&Dtype::F16) => Some(full),
+        PrecisionChoice::Fixed(p) => Some(with_cache(p)),
+        PrecisionChoice::Auto if !backend.dtypes().contains(&Dtype::F16) => Some(with_cache(full)),
         PrecisionChoice::Auto => None,
     };
     if let Some(precision) = fixed {
@@ -374,7 +384,12 @@ fn build_on<B: Backend + Clone + 'static>(
             f16_bytes as f64 / 1e9,
             free as f64 / 1e9
         );
-        return Ok((Box::new(build(Precision::int8())?), name, None, Some(note)));
+        return Ok((
+            Box::new(build(with_cache(Precision::int8()))?),
+            name,
+            None,
+            Some(note),
+        ));
     }
     // The check needs the f32 model on the device; a bigger model than fits
     // (a 4B model on a 15 GB GPU) gets f16 unchecked, and says so.
@@ -414,7 +429,7 @@ fn build_on<B: Backend + Clone + 'static>(
         Ok((Box::new(model), name, Some(check), None))
     } else {
         drop(model);
-        Ok((Box::new(build(full)?), name, Some(check), None))
+        Ok((Box::new(build(with_cache(full))?), name, Some(check), None))
     }
 }
 
@@ -424,10 +439,11 @@ fn build_on_cuda(
     config: LlamaConfig,
     layout: KvLayout,
     choice: PrecisionChoice,
+    kv_cache: Option<Dtype>,
     probes: &[Vec<u32>],
 ) -> Result<Built, EngineError> {
     let backend = attunellm_cuda::CudaBackend::new()?;
-    build_on(backend, weights, config, layout, choice, probes)
+    build_on(backend, weights, config, layout, choice, kv_cache, probes)
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -436,6 +452,7 @@ fn build_on_cuda(
     _: LlamaConfig,
     _: KvLayout,
     _: PrecisionChoice,
+    _: Option<Dtype>,
     _: &[Vec<u32>],
 ) -> Result<Built, EngineError> {
     Err(EngineError::NoCuda)
@@ -603,15 +620,23 @@ impl Engine {
         let registry = DequantRegistry::with_defaults();
         let weights = LazyLlamaWeights::new(file.as_ref(), &registry, &config);
         let layout = limits.layout();
-        let choice = limits.precision;
+        let (choice, kv) = (limits.precision, limits.kv_cache);
         let (mut model, device, precision_check, precision_note) = match device {
-            Device::Cpu => build_on(CpuBackend, &weights, config, layout, choice.on_cpu(), &[])?,
+            Device::Cpu => build_on(
+                CpuBackend,
+                &weights,
+                config,
+                layout,
+                choice.on_cpu(),
+                kv,
+                &[],
+            )?,
             Device::Cuda => {
                 let probes = PROBE_TEXTS
                     .iter()
                     .map(|t| tokenizer.encode(t))
                     .collect::<Result<Vec<_>, _>>()?;
-                build_on_cuda(&weights, config, layout, choice, &probes)?
+                build_on_cuda(&weights, config, layout, choice, kv, &probes)?
             }
         };
         drop(weights);
@@ -1035,6 +1060,7 @@ mod tests {
             config.clone(),
             layout,
             PrecisionChoice::Auto,
+            None,
             &probes,
         )
         .unwrap();
@@ -1045,14 +1071,32 @@ mod tests {
         let (model, _, check, _) = build_on(
             CpuBackend,
             &weights,
-            config,
+            config.clone(),
             layout,
             PrecisionChoice::Fixed(Precision::default()),
+            None,
             &probes,
         )
         .unwrap();
         assert!(check.is_none());
         assert_eq!(model.precision(), Precision::default());
+        // An int8 cache goes with any choice, and is what the check reads.
+        for choice in [PrecisionChoice::Auto, "f16".parse().unwrap()] {
+            let int8 = Some(Dtype::I8);
+            let (model, _, check, _) = build_on(
+                CpuBackend,
+                &weights,
+                config.clone(),
+                layout,
+                choice,
+                int8,
+                &probes,
+            )
+            .unwrap();
+            assert_eq!(model.precision().name(), "w:f16 kv:int8");
+            assert_eq!(check.is_some(), choice == PrecisionChoice::Auto);
+            assert!(check.is_none_or(|c| c.passes()), "{check:?}");
+        }
     }
 
     #[test]

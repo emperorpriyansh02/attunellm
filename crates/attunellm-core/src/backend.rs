@@ -13,6 +13,7 @@
 //! checks live here, once, and every backend uses them.
 
 use crate::half::Dtype;
+use crate::kv_int8::int8_cache_fits;
 use crate::moe::{ExpertPicks, MoeRoute};
 use crate::quant::{QuantCode, QuantMatrix};
 
@@ -303,6 +304,17 @@ impl ScoreRules {
     }
 }
 
+/// Bytes one token's keys (or values) take in a cache of `dtype`: `heads`
+/// heads of `head_dim` values, with an f32 scale for each when int8.
+pub fn cache_bytes(heads: usize, head_dim: usize, dtype: Dtype) -> usize {
+    let scale = if dtype == Dtype::I8 {
+        size_of::<f32>()
+    } else {
+        0
+    };
+    heads * (head_dim * dtype.bytes() + scale)
+}
+
 /// The shape of one paged-attention call, and the kernel to run it with.
 ///
 /// Sequence `b`'s keys and values live in the cache pages listed in row `b`
@@ -318,7 +330,8 @@ pub struct PagedAttention {
     pub page_size: usize,
     pub max_pages: usize,
     pub kernel: AttentionKernel,
-    /// How the KV cache stores its values.
+    /// How the KV cache stores its values. With `I8` the queries are spread
+    /// as the keys are (`kv_int8`), which `rope_write_kv` sees to.
     pub kv_dtype: Dtype,
     /// Windows, soft-capping and the scale (plain unless a model says).
     pub rules: ScoreRules,
@@ -382,13 +395,13 @@ impl PagedAttention {
                     && self.group() <= FLASH_MAX_GROUP
             }
             AttentionKernel::TensorDecode => {
-                self.kv_dtype == Dtype::F16
+                self.kv_dtype != Dtype::F32
                     && TENSOR_DECODE_HEAD_DIMS.contains(&self.head_dim)
                     && self.group() <= FLASH_MAX_GROUP
             }
             AttentionKernel::TensorPrefill => {
                 plain
-                    && self.kv_dtype == Dtype::F16
+                    && self.kv_dtype != Dtype::F32
                     && TENSOR_PREFILL_HEAD_DIMS.contains(&self.head_dim)
             }
         }
@@ -960,9 +973,22 @@ pub trait Backend {
         self.rms_norm(x, weight, eps, rows, out)
     }
 
+    /// Zeros for one layer's keys or values: `slots` tokens of `heads` heads
+    /// of `head_dim` values, stored as `dtype`. With `I8` a head is codes
+    /// and a scale, which `cache_bytes` counts.
+    fn alloc_cache(
+        &self,
+        slots: usize,
+        heads: usize,
+        head_dim: usize,
+        dtype: Dtype,
+    ) -> Result<Self::Buffer, BackendError> {
+        self.alloc_as(slots * heads * head_dim, dtype)
+    }
+
     /// Stores row `r` of `k` and `v` (each `kv_dim` long) in cache slot
     /// `slots[r]`, for every slot in use, converted to the caches' storage
-    /// type `cache_dtype`.
+    /// type `cache_dtype` (not `I8`, which goes by heads: `rope_write_kv`).
     #[allow(clippy::too_many_arguments)]
     fn write_kv(
         &self,
@@ -980,7 +1006,8 @@ pub trait Backend {
     /// rotates the query and key heads by `positions[r]` as `rope` does,
     /// writes the queries to row `r` of `q`, and stores the keys and values in
     /// cache slot `slots[r]` as `write_kv` does. One pass instead of up to
-    /// five.
+    /// five. For an int8 cache it also spreads the query and key heads
+    /// (`kv_int8`), so the queries only go with that cache.
     #[allow(clippy::too_many_arguments)]
     fn rope_write_kv(
         &self,
@@ -2182,6 +2209,17 @@ pub fn check_write_kv(
         kv_dim,
         &[k_cache, v_cache],
     )
+}
+
+/// Heads of `head_dim` values can be kept as int8.
+pub fn check_int8_cache(op: &'static str, head_dim: usize) -> Result<(), BackendError> {
+    if int8_cache_fits(head_dim) {
+        return Ok(());
+    }
+    Err(shape(
+        op,
+        format!("an int8 KV cache needs heads of a power of two, not {head_dim} values"),
+    ))
 }
 
 /// Every buffer fits the shape, every page id names a page that exists in

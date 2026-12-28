@@ -12,6 +12,7 @@ pub mod embed;
 pub mod generate;
 pub mod half;
 pub mod kv;
+pub mod kv_int8;
 pub mod live;
 pub mod moe;
 pub mod precision;
@@ -28,7 +29,7 @@ pub use attunellm_quant::NumberFormat;
 pub use backend::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
     DeviceIndices, HostIndices, MAX_MIX, PagedAttention, QkvLayout, QkvPrep, RelPosAttention,
-    RowMix, SPAN, ScoreRules, attention_tiles, check_mix_rows,
+    RowMix, SPAN, ScoreRules, attention_tiles, cache_bytes, check_mix_rows,
 };
 pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
@@ -37,6 +38,7 @@ pub use embed::{EmbedSpec, EmbeddingModel, Pooling, cosine, embed_all, normalize
 pub use generate::{GenerateError, LanguageModel, argmax, generate};
 pub use half::{Dtype, Precision, f16_to_f32, f32_to_f16, round_to_f16};
 pub use kv::{PagePool, PageSource, SeqPages};
+pub use kv_int8::{int8_cache_fits, round_head_to_int8, spread_head};
 pub use live::{Command, LiveIo, serve_live};
 pub use moe::{EXPERT_TILE, ExpertPicks, MAX_TOP_K, MoeRoute, TILE_FIELDS};
 pub use precision::{MIN_AGREEMENT, PrecisionCheck, compare_logits, logits_along};

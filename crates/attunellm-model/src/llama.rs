@@ -31,7 +31,7 @@ use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
     EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, KernelCheck, LanguageModel,
     PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RowMix, SPAN, SeqChunk, WeightSource,
-    attention_tiles, pool, worst_head,
+    attention_tiles, int8_cache_fits, pool, worst_head,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -501,10 +501,14 @@ impl<B: Backend> Llama<B> {
         layout: KvLayout,
         precision: Precision,
     ) -> Result<Self, ModelError> {
-        if precision.kv_cache == Dtype::I8 {
-            return Err(ModelError::Unsupported(
-                "an int8 KV cache: int8 is for weights only".to_string(),
-            ));
+        if precision.kv_cache == Dtype::I8
+            && let Some(dim) = (0..config.n_layers)
+                .map(|l| config.head_dim_of(l))
+                .find(|&dim| !int8_cache_fits(dim))
+        {
+            return Err(ModelError::Unsupported(format!(
+                "an int8 KV cache with heads of {dim} values: it needs a power of two"
+            )));
         }
         let supported = backend.dtypes();
         for dtype in [precision.weights, precision.kv_cache] {
@@ -545,9 +549,9 @@ impl<B: Backend> Llama<B> {
         let mut layers = Vec::with_capacity(weights.layer_count());
         let mut n_linear = 0;
         // The KV cache layers: one per attention layer with its own keys
-        // and values, each its own size.
+        // and values, each its own heads and values a head.
         let hidden = c.hidden_size;
-        let mut kv_dims = Vec::new();
+        let mut kv_heads = Vec::new();
         let mut cache_of = vec![0; weights.layer_count()];
         for i in 0..weights.layer_count() {
             let l = weights.layer(i)?;
@@ -557,8 +561,8 @@ impl<B: Backend> Llama<B> {
                     cache_of[i] = match own {
                         Some(from) => cache_of[from],
                         None => {
-                            kv_dims.push(c.kv_dim_of(i));
-                            kv_dims.len() - 1
+                            kv_heads.push((c.kv_heads_of(i), c.head_dim_of(i)));
+                            kv_heads.len() - 1
                         }
                     };
                     DeviceMixer::Attention {
@@ -685,7 +689,7 @@ impl<B: Backend> Llama<B> {
                     .map(|p| normal_quantile(f64::from(p)) as f32),
             });
         }
-        let n_attention = kv_dims.len();
+        let n_attention = kv_heads.len();
         let net = match (c.delta_net, n_linear) {
             (_, 0) => None,
             (Some(net), _) => Some(net),
@@ -872,7 +876,7 @@ impl<B: Backend> Llama<B> {
         };
         // The cache last, in what memory is left: the attention layers only.
         let page_bytes =
-            2 * layout.page_size * kv_dims.iter().sum::<usize>() * precision.kv_cache.bytes();
+            PagedKvCache::<B>::page_bytes(&kv_heads, layout.page_size, precision.kv_cache);
         let free = b.free_memory().map(|free| match expert_bytes {
             0 => free,
             bytes => kv_room(free, bytes, max_pages * page_bytes),
@@ -883,14 +887,14 @@ impl<B: Backend> Llama<B> {
                 "no room on the device for even one KV page of {page_bytes} bytes"
             )));
         }
-        let cache = PagedKvCache::with_layer_dims(
+        let cache = PagedKvCache::with_layer_heads(
             b,
-            &kv_dims,
+            &kv_heads,
             layout.page_size,
             pages,
             precision.kv_cache,
         )?;
-        debug_assert!(n_attention == kv_dims.len());
+        debug_assert!(n_attention == kv_heads.len());
         // A smaller cache may hold fewer tokens than one sequence wanted.
         let max_context = max_context.min(pages * layout.page_size);
         let max_pages = max_context.div_ceil(layout.page_size);

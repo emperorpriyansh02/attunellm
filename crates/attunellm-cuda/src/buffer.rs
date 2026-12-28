@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 
+use attunellm_core::backend::check_int8_cache;
 use attunellm_core::{
     BackendError, DeviceBuffer, DeviceIndices, Dtype, NumberFormat, QuantCode, QuantMatrix,
 };
@@ -27,9 +28,19 @@ pub(crate) struct QuantLayout {
     pub zeros_at: Option<usize>,
 }
 
+/// How an int8 KV cache sits in its buffer: heads of `head_dim` codes, then,
+/// `scales_at` bytes in, an f32 scale for each head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CacheLayout {
+    pub head_dim: usize,
+    pub scales_at: usize,
+}
+
 /// How a buffer holds its matrix, if not as rows of `f32` or `f16`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Quant {
+    /// A KV cache's keys or values.
+    Cache(CacheLayout),
     /// Row-major, as the checkpoint has it: any shape and format.
     Flat(QuantLayout),
     /// In the tensor cores' order (packed.rs).
@@ -114,6 +125,27 @@ impl CudaBuffer {
                 detail: format!("{len} values overflow"),
             })?;
         Self::alloc_bytes(len, dtype, bytes, None)
+    }
+
+    /// `heads` heads of `head_dim` zeros, for a KV cache in int8.
+    pub(crate) fn alloc_int8_cache(heads: usize, head_dim: usize) -> Result<Self, BackendError> {
+        check_int8_cache("alloc_cache", head_dim)?;
+        let len = heads * head_dim;
+        let scales_at = len.next_multiple_of(16);
+        let layout = CacheLayout {
+            head_dim,
+            scales_at,
+        };
+        let bytes = scales_at + heads * size_of::<f32>();
+        Self::alloc_bytes(len, Dtype::I8, bytes, Some(Quant::Cache(layout)))
+    }
+
+    /// The layout of an int8 KV cache, if the buffer is one.
+    pub(crate) fn cache(&self) -> Option<CacheLayout> {
+        match self.quant {
+            Some(Quant::Cache(layout)) => Some(layout),
+            _ => None,
+        }
     }
 
     fn alloc_bytes(

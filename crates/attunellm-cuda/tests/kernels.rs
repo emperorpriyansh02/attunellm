@@ -303,7 +303,7 @@ fn every_attention_kernel_matches_the_cpu() {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
                     Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                    Dtype::I8 => unreachable!("int8 is for weights only"),
+                    Dtype::I8 => unreachable!("int8 matrices have their own tests"),
                 }
             };
             let (k, v) = (stored(&k), stored(&v));
@@ -924,7 +924,7 @@ fn flash_decode_merges_its_splits_launch_after_launch() {
             match dtype {
                 Dtype::F32 => x.to_vec(),
                 Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                Dtype::I8 => unreachable!("int8 is for weights only"),
+                Dtype::I8 => unreachable!("int8 matrices have their own tests"),
             }
         };
         let (ks, vs) = (stored(&k), stored(&v));
@@ -1229,7 +1229,7 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
                     Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                    Dtype::I8 => unreachable!("int8 is for weights only"),
+                    Dtype::I8 => unreachable!("int8 matrices have their own tests"),
                 }
             };
             let (ks, vs) = (stored(&k), stored(&v));
@@ -1337,7 +1337,7 @@ fn the_score_rules_match_the_cpu() {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
                     Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                    Dtype::I8 => unreachable!("int8 is for weights only"),
+                    Dtype::I8 => unreachable!("int8 matrices have their own tests"),
                 }
             };
             let (ks, vs) = (stored(&k), stored(&v));

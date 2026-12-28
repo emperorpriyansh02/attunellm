@@ -146,6 +146,30 @@ fn every_attention_kernel_gives_the_cpu_tokens_for_qwen() {
     }
 }
 
+/// The int8 cache on the GPU against the CPU's: a value a few ulps from the
+/// middle of two codes may round the other way, a step of 1/127 in one value
+/// of a head.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn qwen_with_an_int8_cache_matches_the_cpu() {
+    let precision = Precision {
+        weights: Dtype::F32,
+        kv_cache: Dtype::I8,
+    };
+    let name = "qwen3"; // heads of 64
+    let (input, _, _) = reference(name);
+    let mut on_cpu = tiny(CpuBackend, name, KvLayout::for_batch(1, 64, 4), precision);
+    for kernel in AttentionKernel::ALL {
+        let mut on_gpu = tiny(gpu(), name, KvLayout::for_batch(1, 64, 4), precision);
+        on_gpu.set_attention_plan(AttentionPlan::only(kernel));
+        for (pos, &token) in input.iter().enumerate() {
+            let expected = on_cpu.forward(token, pos).unwrap().to_vec();
+            let diff = max_difference(on_gpu.forward(token, pos).unwrap(), &expected);
+            assert!(diff < 1e-2, "{kernel:?}, position {pos}: {diff}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn qwen_f16_on_the_gpu_matches_f16_on_the_cpu() {

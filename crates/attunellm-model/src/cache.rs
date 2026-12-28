@@ -2,7 +2,7 @@
 //! pool of equal pages on the backend. Which page belongs to which sequence
 //! is decided outside (`attunellm_core::PagePool`); this only holds the memory.
 
-use attunellm_core::{Backend, BackendError, Dtype};
+use attunellm_core::{Backend, BackendError, Dtype, cache_bytes};
 
 /// How the KV cache is laid out, and the batch the model is sized for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,31 +70,45 @@ impl<B: Backend> PagedKvCache<B> {
         pages: usize,
         dtype: Dtype,
     ) -> Result<Self, BackendError> {
-        Self::with_layer_dims(backend, &vec![kv_dim; n_layers], page_size, pages, dtype)
+        Self::with_layer_heads(
+            backend,
+            &vec![(1, kv_dim); n_layers],
+            page_size,
+            pages,
+            dtype,
+        )
     }
 
-    /// The same with each layer's own values per token (Gemma 4's
-    /// full-attention layers have larger heads).
-    pub fn with_layer_dims(
+    /// Bytes a page of every layer takes, keys and values.
+    pub fn page_bytes(heads: &[(usize, usize)], page_size: usize, dtype: Dtype) -> usize {
+        let token: usize = heads
+            .iter()
+            .map(|&(n, dim)| cache_bytes(n, dim, dtype))
+            .sum();
+        2 * page_size * token
+    }
+
+    /// The same with each layer's own heads and values a head (Gemma 4's
+    /// full-attention layers have larger ones), which an int8 cache goes by.
+    pub fn with_layer_heads(
         backend: &B,
-        kv_dims: &[usize],
+        heads: &[(usize, usize)],
         page_size: usize,
         pages: usize,
         dtype: Dtype,
     ) -> Result<Self, BackendError> {
-        let mut keys = Vec::with_capacity(kv_dims.len());
-        let mut values = Vec::with_capacity(kv_dims.len());
-        for &kv_dim in kv_dims {
-            let len = pages * page_size * kv_dim;
-            keys.push(backend.alloc_as(len, dtype)?);
-            values.push(backend.alloc_as(len, dtype)?);
+        let mut keys = Vec::with_capacity(heads.len());
+        let mut values = Vec::with_capacity(heads.len());
+        for &(n, dim) in heads {
+            keys.push(backend.alloc_cache(pages * page_size, n, dim, dtype)?);
+            values.push(backend.alloc_cache(pages * page_size, n, dim, dtype)?);
         }
         Ok(Self {
             keys,
             values,
             page_size,
             pages,
-            kv_dims: kv_dims.to_vec(),
+            kv_dims: heads.iter().map(|&(n, dim)| n * dim).collect(),
             dtype,
         })
     }
@@ -154,7 +168,8 @@ mod tests {
         // Layers of 2 and 3 values a token (as Gemma 4's differ), 4 pages of
         // 2 tokens: page 1 goes to page 3 in both, nothing else moves.
         let dims = [2, 3];
-        let mut c = PagedKvCache::with_layer_dims(&CpuBackend, &dims, 2, 4, Dtype::F32).unwrap();
+        let heads = dims.map(|dim| (1, dim));
+        let mut c = PagedKvCache::with_layer_heads(&CpuBackend, &heads, 2, 4, Dtype::F32).unwrap();
         let mut want = Vec::new();
         for (l, dim) in dims.into_iter().enumerate() {
             let page = 2 * dim;
@@ -184,6 +199,14 @@ mod tests {
         let (k, v) = cache.layer(1);
         assert_eq!((k.len(), v.len()), (96, 96));
         assert_eq!(cache.dtype(), Dtype::F32);
+    }
+
+    #[test]
+    fn a_page_counts_its_scales() {
+        // 2 layers, 4 and 1 heads of 64 values, 16 tokens a page.
+        let page = |dtype| PagedKvCache::<CpuBackend>::page_bytes(&[(4, 64), (1, 64)], 16, dtype);
+        assert_eq!(page(Dtype::F16), 2 * 16 * 5 * 128);
+        assert_eq!(page(Dtype::I8), 2 * 16 * 5 * (64 + 4));
     }
 
     #[test]

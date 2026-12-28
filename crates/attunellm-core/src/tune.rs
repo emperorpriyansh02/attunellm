@@ -125,10 +125,12 @@ impl Default for TuneSpec {
 }
 
 /// How far a kernel's attention output may be from the reference's
-/// (`worst_head`), whatever the model and its precision. In a simulation of
-/// f16 models on the CPU correct kernels stayed below 5e-4 and the mildest
-/// wrong one, a single value of a head missing, was at 1.7e-1.
-pub const LAYER_LIMIT: f32 = 1e-2;
+/// (`worst_head`), whatever the model and its precision. On a T4 every
+/// kernel of six models (Gemma 2 and 3, Qwen3 and Qwen3.5; f32, f16 and int8)
+/// was within 6.2e-6; in a simulation of f16 models on the CPU correct
+/// kernels stayed below 5e-4, and the mildest wrong one, a single value of a
+/// head missing, was at 1.7e-1.
+pub const LAYER_LIMIT: f32 = 1e-3;
 
 /// How much faster than the default a kernel must be to replace it: timings
 /// this close are noise.

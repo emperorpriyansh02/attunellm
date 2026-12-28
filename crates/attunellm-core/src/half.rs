@@ -14,7 +14,8 @@ pub enum Dtype {
     /// Quantized weight matrices (`QuantMatrix`): for `Precision`, int8 made
     /// at load (an f16 scale for every 128 values, a quarter of f32's memory
     /// and bandwidth); a buffer of a checkpoint's AWQ, GPTQ or FP8 matrix
-    /// reports it too. Matrices only, never the KV cache.
+    /// reports it too. For the KV cache, codes with a scale for each head of
+    /// each token (`kv_int8`).
     I8,
 }
 
@@ -45,7 +46,7 @@ impl Dtype {
 
 /// How a model stores its numbers on the device. Everything is computed in
 /// `f32`; only storage changes. Norm weights stay `f32` whatever this says:
-/// they are small. `I8` is for weights only; its cache is `f16`.
+/// they are small.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Precision {
     /// The weight matrices (projections, feed-forward, output layer).
@@ -78,7 +79,7 @@ impl Precision {
         if self == Self::int8() {
             return "int8".to_string();
         }
-        if self.weights == self.kv_cache {
+        if self.weights == self.kv_cache && self.weights != Dtype::I8 {
             self.weights.name().to_string()
         } else {
             format!("w:{} kv:{}", self.weights.name(), self.kv_cache.name())

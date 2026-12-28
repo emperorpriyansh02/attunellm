@@ -252,7 +252,7 @@ unsafe extern "C" {
         rows: i32,
         k_cache: *mut c_void,
         v_cache: *mut c_void,
-        kv_half: i32,
+        kv_type: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_paged_attention(
@@ -274,7 +274,8 @@ unsafe extern "C" {
         splits: i32,
         n_tiles: i32,
         tile_rows: i32,
-        kv_half: i32,
+        kv_type: i32,
+        scales_at: usize,
         window: i32,
         softcap: f32,
         scale: f32,
@@ -305,7 +306,8 @@ unsafe extern "C" {
         q: *mut f32,
         k_cache: *mut c_void,
         v_cache: *mut c_void,
-        kv_half: i32,
+        kv_type: i32,
+        scales_at: usize,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_layer_norm(

@@ -21,7 +21,7 @@ use attunellm_cli::{
     AttentionChoice, BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec,
     PrecisionChoice,
 };
-use attunellm_core::{KernelCheck, Percentiles, Policy, SamplingParams};
+use attunellm_core::{Dtype, KernelCheck, Percentiles, Policy, SamplingParams};
 use attunellm_model::{Task, WhisperLayout};
 
 const USAGE: &str = "\
@@ -66,6 +66,8 @@ options:
                          default), or one of reference, grouped, split-kv, tiled
   --precision P          auto (f16 on a GPU if it agrees with f32 on probe texts,
                          the default), f32 or f16: how weights and KV cache are stored
+  --kv-cache T           the KV cache alone: f32, f16 or int8 (half of f16's memory,
+                         so twice the tokens; default: as --precision has it)
   --no-cuda-graphs       launch every kernel of a decode step separately
   --temperature T        0 is greedy (default 0)
   --top-k N              keep the N most likely tokens (default: all)
@@ -124,6 +126,7 @@ struct Args {
     shared_prefix: String,
     attention: AttentionChoice,
     precision: PrecisionChoice,
+    kv_cache: Option<Dtype>,
     graphs: bool,
     sampling: SamplingParams,
     ignore_eos: bool,
@@ -181,6 +184,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         shared_prefix: String::new(),
         attention: AttentionChoice::Auto,
         precision: PrecisionChoice::Auto,
+        kv_cache: None,
         graphs: true,
         sampling: SamplingParams::default(),
         ignore_eos: false,
@@ -272,6 +276,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or("--precision needs auto, f32 or f16")?
                     .parse()?;
             }
+            "--kv-cache" => {
+                let name = args.next().ok_or("--kv-cache needs f32, f16 or int8")?;
+                a.kv_cache =
+                    Some(Dtype::from_name(&name).ok_or_else(|| {
+                        format!("unknown KV cache `{name}`: use f32, f16 or int8")
+                    })?);
+            }
             "--no-cuda-graphs" => a.graphs = false,
             "--shared-prefix" => {
                 a.shared_prefix = args.next().ok_or("--shared-prefix needs text")?;
@@ -355,6 +366,7 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         policy: a.policy,
         attention: a.attention,
         precision: a.precision,
+        kv_cache: a.kv_cache,
         graphs: a.graphs,
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
@@ -517,6 +529,7 @@ fn calibrate(a: &Args) -> Result<(), EngineError> {
         kv_pages: None,
         attention: a.attention,
         precision: a.precision,
+        kv_cache: a.kv_cache,
         graphs: a.graphs,
         ..Limits::default()
     };
@@ -562,6 +575,7 @@ fn tune(a: &Args) -> Result<(), EngineError> {
         page_size: a.page_size,
         attention: AttentionChoice::Fixed(attunellm_core::AttentionKernel::Reference),
         precision: a.precision,
+        kv_cache: a.kv_cache,
         graphs: a.graphs,
         ..Limits::default()
     };
@@ -619,6 +633,7 @@ fn profile(a: &Args) -> Result<(), EngineError> {
         max_tokens: a.max_tokens,
         page_size: a.page_size,
         precision: a.precision,
+        kv_cache: a.kv_cache,
         ..Limits::default()
     };
     let dir = std::path::Path::new(a.dir.as_deref().unwrap_or_default());
@@ -1057,6 +1072,10 @@ mod tests {
         assert_eq!(a.precision, "f16".parse().unwrap());
         assert!(!a.graphs);
         assert!(args("--model-dir m --prompt b --precision int4").is_err());
+        assert_eq!((d.kv_cache, a.kv_cache), (None, None));
+        let a = args("--model-dir m --prompt b --kv-cache int8").unwrap();
+        assert_eq!(a.kv_cache, Some(Dtype::I8));
+        assert!(args("--model-dir m --prompt b --kv-cache int2").is_err());
     }
 
     #[test]

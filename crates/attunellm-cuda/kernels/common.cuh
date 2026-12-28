@@ -30,6 +30,22 @@ __device__ inline float ld(const __half* p) { return __half2float(*p); }
 __device__ inline void st(float* p, float v) { *p = v; }
 __device__ inline void st(__half* p, float v) { *p = __float2half_rn(v); }
 
+// An int8 KV cache (kv_int8.cu writes it): each head of a slot is `1 <<
+// head_shift` codes times one scale. Read like a pointer to values.
+struct Int8Cache {
+    signed char* codes;
+    float* scales;
+    int head_shift;
+    size_t at;
+    __device__ Int8Cache operator+(size_t n) const { return {codes, scales, head_shift, at + n}; }
+};
+
+// What the codes of p's head are times of. Floats and halves are values.
+__device__ inline float unit_of(const Int8Cache& p) { return p.scales[p.at >> p.head_shift]; }
+__device__ inline float unit_of(const float*) { return 1.0f; }
+__device__ inline float unit_of(const __half*) { return 1.0f; }
+__device__ inline float ld(const Int8Cache& p) { return p.codes[p.at] * unit_of(p); }
+
 // Threads per block for every kernel: 8 warps.
 constexpr int BLOCK = 256;
 constexpr int WARP = 32;
@@ -44,6 +60,21 @@ inline int launch_status() { return static_cast<int>(cudaGetLastError()); }
 // next call reuses (matmul.cu). Returns a status.
 int half_activations(const float* x, int rows, int cols, const __half** out);
 
+// Room for `n` floats that the next call reuses, and the rows' queries spread
+// in place, keys and values stored in cache slot slots[r] from rows of floats
+// (kv_int8.cu). Both return a status.
+int int8_cache_scratch(size_t n, float** out);
+int store_int8(float* q, const float* k, const float* v, int n_heads, int n_kv_heads, int head_dim,
+               const unsigned int* slots, int rows, Int8Cache k_cache, Int8Cache v_cache);
+
+// The int8 cache at `p` with its scales `scales_at` bytes in.
+inline Int8Cache int8_cache(const void* p, size_t scales_at, int head_dim) {
+    int shift = 0;
+    while ((1 << shift) < head_dim) ++shift;
+    char* bytes = static_cast<char*>(const_cast<void*>(p));
+    return {reinterpret_cast<signed char*>(bytes), reinterpret_cast<float*>(bytes + scales_at), shift, 0};
+}
+
 // Enough blocks for one thread per value, capped so huge inputs loop instead.
 inline int blocks_for(int n) {
     int blocks = (n + BLOCK - 1) / BLOCK;
@@ -55,6 +86,11 @@ inline int blocks_for(int n) {
 __device__ inline float2 ld2(const float* p) { return *reinterpret_cast<const float2*>(p); }
 __device__ inline float2 ld2(const __half* p) {
     return __half22float2(*reinterpret_cast<const __half2*>(p));
+}
+__device__ inline float2 ld2(const Int8Cache& p) {
+    const char2 c = *reinterpret_cast<const char2*>(p.codes + p.at);
+    const float unit = unit_of(p);
+    return make_float2(c.x * unit, c.y * unit);
 }
 
 __device__ inline float warp_sum(float v) {

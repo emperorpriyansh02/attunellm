@@ -114,7 +114,7 @@ __device__ inline float rope_inv_freq(const RopeExtras& e, float theta, int i, i
 
 // Rows of fused q|k|v projections: rotates the query and key heads as
 // rope_kernel does, writes the queries to q, and stores the keys and values
-// in cache slot slots[r] as KV. One thread per pair of values: a query or key
+// in cache slot slots[r] (without slots, in row r) as KV. One thread per pair of values: a query or key
 // pair (i, i + half) of one head, or two values of a value head.
 // Llama 4's attention temperature for a query at `pos` (1 when beta is 0).
 __device__ inline float rope_query_scale(float pos, float beta, float original) {
@@ -136,6 +136,7 @@ __global__ void rope_write_kv_kernel(const float* qkv, const float* bias, int n_
     int j = idx % per_row;
     int q_dim = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
+    const size_t slot = slots != nullptr ? slots[r] : r;
     const float* row = qkv + static_cast<size_t>(r) * (q_dim + 2 * kv_dim);
     // The bias, when there is one, is indexed like the row.
     auto at = [&](int c) { return row[c] + (bias != nullptr ? bias[c] : 0.0f); };
@@ -162,14 +163,14 @@ __global__ void rope_write_kv_kernel(const float* qkv, const float* bias, int n_
             dst[i] = x;
             dst[i + half] = y;
         } else {
-            KV* dst = k_cache + static_cast<size_t>(slots[r]) * kv_dim + head * head_dim;
+            KV* dst = k_cache + slot * kv_dim + head * head_dim;
             st(dst + i, x);
             st(dst + i + half, y);
         }
     } else {
         int head = (j - q_pairs - kv_pairs) / half;
         int src = q_dim + kv_dim + head * head_dim;
-        KV* dst = v_cache + static_cast<size_t>(slots[r]) * kv_dim + head * head_dim;
+        KV* dst = v_cache + slot * kv_dim + head * head_dim;
         st(dst + i, at(src + i));
         st(dst + i + half, at(src + i + half));
     }
@@ -251,7 +252,7 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
             for (int i = 0; i < DPL; ++i) x[i] *= s;
         }
     }
-    size_t slot = static_cast<size_t>(slots[r]);
+    const size_t slot = slots != nullptr ? slots[r] : r;
 #pragma unroll
     for (int i = 0; i < DPL; ++i) {
         if (is_q) {
@@ -542,11 +543,12 @@ int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions,
 }
 
 int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int* slots,
-                 int rows, void* k_cache, void* v_cache, int kv_half) {
+                 int rows, void* k_cache, void* v_cache, int kv_type) {
     int n = rows * kv_dim;
     if (n == 0) return 0;
     int blocks = (n + BLOCK - 1) / BLOCK;
-    if (kv_half) {
+    if (kv_type == ATL_KV_INT8) return static_cast<int>(cudaErrorInvalidValue);
+    if (kv_type == ATL_KV_HALF) {
         write_kv_kernel<<<blocks, BLOCK, 0, g_stream>>>(k, v, kv_dim, slots, rows,
                                                         static_cast<__half*>(k_cache),
                                                         static_cast<__half*>(v_cache));
@@ -577,9 +579,21 @@ int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const unsigned int* positions, float theta, const float* inv_freq,
                       float rope_scale, float q_beta, float q_original, float factor, int rotary,
                       int pairs, int v_norm, const unsigned int* slots, int rows, float* q,
-                      void* k_cache, void* v_cache, int kv_half) {
+                      void* k_cache, void* v_cache, int kv_type, size_t scales_at) {
     RopeExtras e{inv_freq, rope_scale, q_beta, q_original, factor, pairs, v_norm};
-    if (kv_half) {
+    if (kv_type == ATL_KV_INT8) {
+        // Rows of floats first, which are then spread and rounded by head.
+        const size_t n = static_cast<size_t>(rows) * n_kv_heads * head_dim;
+        float* k = nullptr;
+        int s = int8_cache_scratch(2 * n, &k);
+        if (s != 0) return s;
+        s = rope_write_kv(qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, head_dim, positions,
+                          theta, e, rotary, nullptr, rows, q, k, k + n);
+        if (s != 0) return s;
+        return store_int8(q, k, k + n, n_heads, n_kv_heads, head_dim, slots, rows,
+                          int8_cache(k_cache, scales_at, head_dim), int8_cache(v_cache, scales_at, head_dim));
+    }
+    if (kv_type == ATL_KV_HALF) {
         return rope_write_kv(qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, head_dim,
                              positions, theta, e, rotary, slots, rows, q,
                              static_cast<__half*>(k_cache), static_cast<__half*>(v_cache));

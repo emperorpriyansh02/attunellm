@@ -141,9 +141,12 @@ int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions,
              float theta);
 int atl_silu_mul(const float* gate, const float* up, float* out, int n);
 int atl_add_in_place(float* x, const float* y, int n);
-// The caches hold floats, or halves when kv_half is 1.
+// What a KV cache holds: floats, halves, or int8 codes with a float scale
+// for each head of each slot, from `scales_at` bytes in.
+enum { ATL_KV_FLOAT = 0, ATL_KV_HALF = 1, ATL_KV_INT8 = 2 };
+// kv_type: floats or halves.
 int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int* slots,
-                 int rows, void* k_cache, void* v_cache, int kv_half);
+                 int rows, void* k_cache, void* v_cache, int kv_type);
 // Attention kernels: 0 reference, 1 grouped, 2 split-KV, 3 tiled. `tiles` holds
 // n_tiles (first row, rows) pairs for the tiled kernel; `splits` and `tile_rows`
 // come from the core's PagedAttention::splits and ::tile_rows.
@@ -151,8 +154,8 @@ int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache
                         const unsigned int* page_table, const unsigned int* seq_lens,
                         const unsigned int* tiles, float* scores, float* out, int n_heads,
                         int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
-                        int kernel, int splits, int n_tiles, int tile_rows, int kv_half,
-                        int window, float softcap, float scale);
+                        int kernel, int splits, int n_tiles, int tile_rows, int kv_type,
+                        size_t scales_at, int window, float softcap, float scale);
 // Soft-capping in place: x = cap * tanh(x / cap) for the first n values.
 int atl_softcap(float* x, int n, float cap);
 int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out);
@@ -161,13 +164,14 @@ int atl_argmax_rows(const float* logits, int vocab, int rows, unsigned int* out)
 // head_dim must be 32 to 256 in steps of 32), rotated over its first
 // `rotary` values (head_dim for all; less only with the norms, and with
 // rotary / 2 a multiple of head_dim / 32); queries to q, keys and values to
-// cache slot slots[r], stored as half when kv_half.
+// cache slot slots[r]. For an int8 cache the queries are spread as its keys
+// are, and head_dim is 32 to 512, a power of two.
 int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
                       const unsigned int* positions, float theta, const float* inv_freq,
                       float rope_scale, float q_beta, float q_original, float factor, int rotary,
                       int pairs, int v_norm, const unsigned int* slots, int rows, float* q,
-                      void* k_cache, void* v_cache, int kv_half);
+                      void* k_cache, void* v_cache, int kv_type, size_t scales_at);
 // Qwen3.5's Gated DeltaNet (deltanet.cu). `spans` holds n_spans chunks of 4
 // values: first row, rows, state slot, 1 if the chunk starts its sequence.
 // Rows of `input` are in_width long: q|k|v (conv_dim), z (value_dim), b, a.

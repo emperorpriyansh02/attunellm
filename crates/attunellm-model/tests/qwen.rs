@@ -149,6 +149,32 @@ fn f16_storage_stays_close_to_transformers() {
     }
 }
 
+/// An int8 KV cache under exact weights: the logits stay within 8% of each
+/// position's largest of transformers', as int8 weights do. Measured: 2% for
+/// Qwen3 and 5% for Qwen2, whose heads are smaller; the rotation alone,
+/// without rounding, changes them by 1.5e-6.
+#[test]
+fn an_int8_cache_stays_close_to_transformers() {
+    let precision = Precision {
+        weights: Dtype::F32,
+        kv_cache: Dtype::I8,
+    };
+    for name in ["qwen2", "qwen3"] {
+        let (input, _, logits) = reference(name);
+        for kernel in [AttentionKernel::Reference, AttentionKernel::TensorDecode] {
+            let mut model = tiny(name, KvLayout::for_batch(1, 64, 4), precision);
+            model.set_attention_plan(AttentionPlan::only(kernel));
+            for (pos, &token) in input.iter().enumerate() {
+                let got = model.forward(token, pos).unwrap();
+                let want = &logits[pos * 96..(pos + 1) * 96];
+                let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let diff = max_difference(got, want) / scale;
+                assert!(diff < 0.08, "{name}, {kernel:?}, position {pos}: {diff}");
+            }
+        }
+    }
+}
+
 /// Weights read a layer at a time from the file (as the CLI loads an 8B
 /// model) build the same model as weights read whole.
 #[test]
@@ -181,8 +207,7 @@ fn weights_read_a_layer_at_a_time_build_the_same_model() {
 }
 
 /// int8 weights (a scale per 128 values) and an f16 cache: the logits stay
-/// within 8% of each position's largest of transformers' f32, and an int8
-/// KV cache is refused.
+/// within 8% of each position's largest of transformers' f32.
 #[test]
 fn int8_weights_stay_close_to_transformers() {
     for name in MODELS {
@@ -209,21 +234,4 @@ fn int8_weights_stay_close_to_transformers() {
         let same = got.iter().zip(&greedy).take_while(|(a, b)| a == b).count();
         println!("{name}: int8 greedy agrees on the first {same} of 16");
     }
-    let config = config("qwen3");
-    let file = WeightFile::open(fixture("tiny_qwen3/model.safetensors")).unwrap();
-    let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
-    let bad = Precision {
-        weights: Dtype::I8,
-        kv_cache: Dtype::I8,
-    };
-    assert!(
-        Llama::with_precision(
-            CpuBackend,
-            config,
-            &weights,
-            KvLayout::for_batch(1, 64, 4),
-            bad
-        )
-        .is_err()
-    );
 }
