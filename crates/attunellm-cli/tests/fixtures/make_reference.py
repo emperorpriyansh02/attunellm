@@ -2,7 +2,7 @@
 float32, for tests/reference_model.rs.
 
     python make_reference.py MODEL_DIR OUT.json [--device cpu|cuda|auto] [--new 32]
-        [--chat [--long N]] [--prompts-only] [--dtype float32|float16|bfloat16]
+        [--chat [--long N] | --prompts FILE] [--prompts-only] [--dtype float32|float16|bfloat16]
         [--gpu-memory 10GiB] [--attn eager|sdpa]
 
 Each prompt is tokenized as transformers does, then extended one token at a
@@ -16,7 +16,8 @@ two turns) put through the model's own chat template, as
 `apply_chat_template(add_generation_prompt=True)` writes and tokenizes
 them; each item also keeps the messages and the text. --long N adds a chat
 of a document over N tokens and a question about it (for sliding-window
-attention). --prompts-only writes the prompts without loading the model
+attention). --prompts takes a prompt a line from a file instead (such as
+vLLM's tests/prompts/example.txt). --prompts-only writes the prompts without loading the model
 (to check a template and tokenizer alone). --device auto spreads the model
 over every GPU (and the CPU if need be), for a model one GPU cannot hold;
 --dtype float16 is for a model whose float32 copy no machine here holds.
@@ -78,6 +79,7 @@ def main():
     ap.add_argument("--name", default=None)
     ap.add_argument("--chat", action="store_true", help="chats through the model's chat template")
     ap.add_argument("--long", type=int, default=0, help="with --chat, add a chat over this many tokens")
+    ap.add_argument("--prompts", default=None, help="a file of prompts, one a line")
     ap.add_argument("--prompts-only", action="store_true", help="write the prompts without running the model")
     ap.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
     ap.add_argument("--attn", default="eager", choices=["eager", "sdpa"],
@@ -107,7 +109,11 @@ def main():
                                           return_dict=True)["input_ids"]
             prompts.append({"messages": messages, "prompt": text, "prompt_ids": list(ids)})
     else:
-        prompts = [{"prompt": p, "prompt_ids": tok(p).input_ids} for p in PROMPTS]
+        texts = PROMPTS
+        if a.prompts:
+            with open(a.prompts, encoding="utf-8") as f:
+                texts = [line.rstrip("\n") for line in f if line.strip()]
+        prompts = [{"prompt": p, "prompt_ids": tok(p).input_ids} for p in texts]
     if a.prompts_only:
         with open(a.out, "w") as f:
             json.dump({"model": a.name or os.path.basename(os.path.normpath(a.model_dir)),

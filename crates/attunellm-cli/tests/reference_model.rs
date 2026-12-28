@@ -25,6 +25,11 @@
 //! `the_chat_prompts_match_their_reference` checks that alone, with only
 //! the tokenizer and template files.
 //!
+//! `a_batch_writes_what_each_prompt_alone_would` runs the reference's prompts
+//! in a batch of 64 and alone, which take different kernels: with f32 the
+//! tokens must be the same, with less precision the model alone must agree
+//! with 97% of what it wrote in the batch.
+//!
 //! `cargo test --release -p attunellm-cli --features cuda --test reference_model -- --ignored --nocapture`
 
 use std::path::{Path, PathBuf};
@@ -74,31 +79,82 @@ fn check_chat_prompts(dir: &Path, items: &[serde_json::Value]) {
 #[ignore = "needs ATTUNELLM_MODEL_DIR and ATTUNELLM_REF (a --chat reference)"]
 fn the_chat_prompts_match_their_reference() {
     let dir = model_dir();
-    let reference: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(env("ATTUNELLM_REF").expect("set ATTUNELLM_REF")).unwrap(),
-    )
-    .unwrap();
+    let reference = reference();
     let items = reference["items"].as_array().unwrap();
     assert!(items.iter().all(|i| i.get("messages").is_some()));
     check_chat_prompts(&dir, items);
+}
+
+fn reference() -> serde_json::Value {
+    let file = env("ATTUNELLM_REF").expect("set ATTUNELLM_REF");
+    serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+}
+
+fn device_and_precision() -> (Device, PrecisionChoice) {
+    let or = |key, default: &str| env(key).unwrap_or_else(|| default.to_string());
+    (
+        or("ATTUNELLM_DEVICE", "cuda").parse().unwrap(),
+        or("ATTUNELLM_PRECISION", "f32").parse().unwrap(),
+    )
+}
+
+#[test]
+#[ignore = "needs ATTUNELLM_MODEL_DIR and ATTUNELLM_REF (a reference from transformers)"]
+fn a_batch_writes_what_each_prompt_alone_would() {
+    const TOGETHER: usize = 64;
+    let reference = reference();
+    let (device, precision) = device_and_precision();
+    let new = reference["max_new_tokens"].as_u64().unwrap() as usize;
+    let items = reference["items"].as_array().unwrap();
+    let prompts: Vec<Vec<u32>> = items.iter().map(|i| ids(&i["prompt_ids"])).collect();
+    let longest = prompts.iter().map(Vec::len).max().unwrap();
+    let limits = Limits {
+        max_batch: TOGETHER,
+        max_context: (longest + new + 1).max(512),
+        precision,
+        ..Limits::default()
+    };
+    let mut engine = Engine::open(&model_dir(), limits, device).unwrap();
+    println!("{}: {}", reference["model"], engine.description());
+    let options = GenOptions {
+        max_new: new,
+        ignore_eos: true,
+        ..GenOptions::default()
+    };
+    let batch: Vec<Vec<u32>> = prompts.iter().cycle().take(TOGETHER).cloned().collect();
+    let together = engine.complete_batch_ids(&batch, &options).unwrap();
+    let exact = engine.precision() == Precision::all(Dtype::F32);
+    let (mut same, mut agree, mut positions) = (0, 0, 0);
+    for (i, prompt) in prompts.iter().enumerate() {
+        let alone = engine
+            .complete_batch_ids(std::slice::from_ref(prompt), &options)
+            .unwrap();
+        let alone = &alone.completions[0].ids;
+        let wrote = &together.completions[i].ids;
+        same += usize::from(alone == wrote);
+        if exact {
+            assert_eq!(alone, wrote, "prompt {i}");
+        }
+        let seq = [prompt.as_slice(), wrote].concat();
+        let next = engine.next_tokens_along(&seq[..seq.len() - 1]).unwrap();
+        let next = &next[prompt.len() - 1..];
+        agree += next.iter().zip(wrote).filter(|(a, b)| a == b).count();
+        positions += wrote.len();
+    }
+    let agreement = agree as f64 / positions as f64;
+    println!(
+        "BATCH {} prompts, {same} the same alone and among {TOGETHER}; alone it agrees with {agreement:.4} of {positions} tokens",
+        prompts.len()
+    );
+    assert!(agreement >= 0.97, "agreement {agreement}");
 }
 
 #[test]
 #[ignore = "needs ATTUNELLM_MODEL_DIR and ATTUNELLM_REF (a reference from transformers)"]
 fn the_model_matches_its_reference() {
     let dir = model_dir();
-    let reference: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(env("ATTUNELLM_REF").expect("set ATTUNELLM_REF")).unwrap(),
-    )
-    .unwrap();
-    let device: Device = env("ATTUNELLM_DEVICE")
-        .unwrap_or_else(|| "cuda".to_string())
-        .parse()
-        .unwrap();
-    let precision: PrecisionChoice = env("ATTUNELLM_PRECISION")
-        .unwrap_or_else(|| "f32".to_string())
-        .parse()
-        .unwrap();
+    let reference = reference();
+    let (device, precision) = device_and_precision();
     let items = reference["items"].as_array().unwrap();
     let new = reference["max_new_tokens"].as_u64().unwrap() as usize;
     let chat = items.iter().all(|i| i.get("messages").is_some());
