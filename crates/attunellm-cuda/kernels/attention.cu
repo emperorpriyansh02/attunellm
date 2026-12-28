@@ -1100,7 +1100,9 @@ static int tensor_decode(const float* q, K k_cache, V v_cache,
 
 constexpr int TP_WARPS = 4;             // warps per block, 16 rows each
 constexpr int TP_ROWS = TP_WARPS * 16;  // must match attunellm_core::backend::TENSOR_PREFILL_ROWS
-constexpr int TP_KEYS = 64;             // keys per shared-memory tile
+constexpr int TP_KEYS = 64;             // keys per shared-memory tile, for the parts of a head
+template <int HD>
+constexpr int TP_PARTS = HD > 128 ? 2 : 1;  // warps that share 16 rows
 
 // D (16x8, f32) += A (16x8, f16, row) x B (8x8, f16, col), with all 16 rows
 // of A: rows 0-7 in a0, rows 8-15 in a1.
@@ -1168,23 +1170,31 @@ __device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row
 // and weights go in as hi + lo halves, so the result is as close to f32 as
 // the tiled kernel's. Rows attend to keys 0..seq_lens[row]: a chunk of a
 // prompt (each row one more) or an encoder window (every row all of it).
+//
+// A head of 256 is more than a warp's registers hold: TP_PARTS warps share 16
+// rows, each with its part of the head's values. They add their scores up in
+// shared memory, work out the same weights, and give their part of the output.
 template <typename K, typename V, int HD>
-__global__ void __launch_bounds__(TP_WARPS * WARP)
+__global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
     tensor_prefill_kernel(const float* q, K k_cache, V v_cache,
                           const unsigned int* page_table, const unsigned int* seq_lens,
                           const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
                           int page_size, int max_pages, int rows, int window) {
-    constexpr int KS = HD / 8;       // 8-value steps of the head
-    constexpr int STRIDE = HD + 8;   // halves per shared row
-    constexpr int NT = TP_KEYS / 8;  // 8-key columns of a key tile
-    static_assert(HD % 16 == 0, "ldmatrix takes the head 16 values at a time");
-    __shared__ __align__(16) __half ks[TP_KEYS * STRIDE];
-    __shared__ __align__(16) __half vs[TP_KEYS * STRIDE];
+    constexpr int PARTS = TP_PARTS<HD>;
+    constexpr int HP = HD / PARTS;       // values of a warp's part of the head
+    constexpr int KS = HP / 8;           // 8-value steps of it
+    constexpr int STRIDE = HD + 8;       // halves per shared row
+    constexpr int KEYS = TP_KEYS / PARTS;  // keys per shared-memory tile
+    constexpr int NT = KEYS / 8;         // 8-key columns of a key tile
+    static_assert(HP % 16 == 0, "ldmatrix takes the head 16 values at a time");
+    __shared__ __align__(16) __half ks[KEYS * STRIDE];
+    __shared__ __align__(16) __half vs[KEYS * STRIDE];
     // An int8 cache's scales: the tile holds its codes.
     constexpr bool UNITS = std::is_same<K, Int8Cache>::value;
-    __shared__ float k_unit[UNITS ? TP_KEYS : 1];
-    __shared__ float v_unit[UNITS ? TP_KEYS : 1];
+    __shared__ float k_unit[UNITS ? KEYS : 1];
+    __shared__ float v_unit[UNITS ? KEYS : 1];
     __shared__ int lens_of[TP_WARPS];
+    __shared__ float4 score_of[PARTS > 1 ? TP_WARPS : 1][PARTS > 1 ? NT : 1][PARTS > 1 ? WARP : 1];
     int h = blockIdx.x;
     int first = static_cast<int>(tiles[2 * blockIdx.y]);
     int count = static_cast<int>(tiles[2 * blockIdx.y + 1]);
@@ -1195,7 +1205,8 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
     int kv_dim = n_kv_heads * HD;
     int q_dim = n_heads * HD;
     int lane = threadIdx.x % WARP;
-    int warp = threadIdx.x / WARP;
+    int warp = threadIdx.x / WARP / PARTS;          // its 16 rows
+    int head_part = threadIdx.x / WARP % PARTS;  // its values of the head
     int gid = lane >> 2;
     int tig = lane & 3;
     const unsigned int* pages = page_table + static_cast<size_t>(first) * max_pages;
@@ -1223,8 +1234,8 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
     // 8 s + 2 t and + 1.
     unsigned int qhi[KS][2];
     unsigned int qlo[KS][2];
-    const float* q0 = q + static_cast<size_t>(first + min(r0, count - 1)) * q_dim + h * HD + 2 * tig;
-    const float* q1 = q + static_cast<size_t>(first + min(r1, count - 1)) * q_dim + h * HD + 2 * tig;
+    const float* q0 = q + static_cast<size_t>(first + min(r0, count - 1)) * q_dim + h * HD + head_part * HP + 2 * tig;
+    const float* q1 = q + static_cast<size_t>(first + min(r1, count - 1)) * q_dim + h * HD + head_part * HP + 2 * tig;
 #pragma unroll
     for (int s = 0; s < KS; ++s) {
         float2 a = r0 < count ? *reinterpret_cast<const float2*>(q0 + 8 * s) : make_float2(0.0f, 0.0f);
@@ -1241,11 +1252,11 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
     float l0 = 0.0f, l1 = 0.0f;  // this lane's part of each row's total
     const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
 
-    for (int t0 = tile_window_start(seq_lens, first, count, window); t0 < max_len; t0 += TP_KEYS) {
+    for (int t0 = tile_window_start(seq_lens, first, count, window); t0 < max_len; t0 += KEYS) {
         __syncthreads();  // every warp is done with the previous tile
-        for (int c = threadIdx.x; c < TP_KEYS * KS; c += TP_WARPS * WARP) {
-            int key = c / KS;
-            int part = c % KS;
+        for (int c = threadIdx.x; c < KEYS * (HD / 8); c += TP_WARPS * PARTS * WARP) {
+            int key = c / (HD / 8);
+            int part = c % (HD / 8);
             int t = t0 + key;
             uint4 kv = zero;
             uint4 vv = zero;
@@ -1262,7 +1273,13 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
             *reinterpret_cast<uint4*>(vs + key * STRIDE + part * 8) = vv;
         }
         __syncthreads();
-        if (t0 >= warp_len) continue;  // past every row of this warp (the same for the warp)
+        if (t0 >= warp_len) {  // past every row of this warp (the same for the warp)
+            if (PARTS > 1) {  // the barriers of the warps that go on
+                __syncthreads();
+                __syncthreads();
+            }
+            continue;
+        }
 
         // Scores: sc[n] is rows r0, r1 against keys t0 + 8 n + 2 t, +1.
         float sc[NT][4];
@@ -1272,7 +1289,7 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
 #pragma unroll
             for (int s4 = 0; s4 < KS; s4 += 4) {
                 unsigned int kb[4];  // head values 8 (s4 + j) of keys t0 + 8 n ..
-                const __half* key_row = ks + (8 * n + (lane & 7)) * STRIDE;
+                const __half* key_row = ks + (8 * n + (lane & 7)) * STRIDE + head_part * HP;
                 if (s4 + 4 <= KS)
                     ldmatrix_x4(kb, key_row + 8 * (s4 + (lane >> 3)));
                 else  // the head's last 16 values (KS is even)
@@ -1282,6 +1299,37 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
                     if (s4 + j >= KS) break;
                     mma_16x8x8_rows(sc[n], qhi[s4 + j][0], qhi[s4 + j][1], kb[j]);
                     mma_16x8x8_rows(sc[n], qlo[s4 + j][0], qlo[s4 + j][1], kb[j]);
+                }
+            }
+        }
+        if constexpr (PARTS > 1) {
+            static_assert(PARTS == 2, "one warp adds, the other waits");
+            // The second part's scores, then the sums, in one place.
+            for (int turn = 1; turn >= 0; --turn) {
+                if (head_part == turn) {
+#pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        float4& at = score_of[warp][n][lane];
+                        if (turn == 0) {
+                            const float4 other = at;
+                            sc[n][0] += other.x;
+                            sc[n][1] += other.y;
+                            sc[n][2] += other.z;
+                            sc[n][3] += other.w;
+                        }
+                        at = make_float4(sc[n][0], sc[n][1], sc[n][2], sc[n][3]);
+                    }
+                }
+                __syncthreads();
+            }
+            if (head_part == 1) {
+#pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    const float4 sum = score_of[warp][n][lane];
+                    sc[n][0] = sum.x;
+                    sc[n][1] = sum.y;
+                    sc[n][2] = sum.z;
+                    sc[n][3] = sum.w;
                 }
             }
         }
@@ -1348,7 +1396,7 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
 #pragma unroll
             for (int d4 = 0; d4 < KS; d4 += 4) {
                 unsigned int vb[4];  // head values 8 (d4 + i) of keys t0 + 8 j ..
-                const __half* value_row = vs + (8 * j + (lane & 7)) * STRIDE;
+                const __half* value_row = vs + (8 * j + (lane & 7)) * STRIDE + head_part * HP;
                 if (d4 + 4 <= KS)
                     ldmatrix_x4_trans(vb, value_row + 8 * (d4 + (lane >> 3)));
                 else
@@ -1368,14 +1416,14 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
     if (r0 < count) {
-        float* row = out + static_cast<size_t>(first + r0) * q_dim + h * HD + 2 * tig;
+        float* row = out + static_cast<size_t>(first + r0) * q_dim + h * HD + head_part * HP + 2 * tig;
         float inv = 1.0f / (l0 * UNIT_LIFT<V>);
 #pragma unroll
         for (int s = 0; s < KS; ++s)
             *reinterpret_cast<float2*>(row + 8 * s) = make_float2(o[s][0] * inv, o[s][1] * inv);
     }
     if (r1 < count) {
-        float* row = out + static_cast<size_t>(first + r1) * q_dim + h * HD + 2 * tig;
+        float* row = out + static_cast<size_t>(first + r1) * q_dim + h * HD + head_part * HP + 2 * tig;
         float inv = 1.0f / (l1 * UNIT_LIFT<V>);
 #pragma unroll
         for (int s = 0; s < KS; ++s)
@@ -1419,6 +1467,11 @@ static int tensor_prefill(const float* q, K k_cache, V v_cache,
                 break;
             case 128:
                 tensor_prefill_kernel<K, V, 128><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                    q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
+                    page_size, max_pages, rows, window);
+                break;
+            case 256:
+                tensor_prefill_kernel<K, V, 256><<<grid, TP_WARPS * TP_PARTS<256> * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
                     page_size, max_pages, rows, window);
                 break;
