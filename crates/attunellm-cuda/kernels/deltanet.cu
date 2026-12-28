@@ -3,9 +3,8 @@
 //
 // A step's rows come in chunks, `spans` (4 values each: first row, rows,
 // state slot, 1 if the chunk starts its sequence). A chunk's rows are
-// consecutive tokens of one sequence, so the convolution and the delta rule
-// walk them in order, carrying the slot's state from one token to the next
-// and from one step to the next.
+// consecutive tokens of one sequence; the slot's state carries over from one
+// chunk to the next.
 
 #include "common.cuh"
 
@@ -22,8 +21,6 @@ __global__ void sigmoid_mul_kernel(float* x, const float* gate, int n) {
     if (i < n) x[i] *= sigmoid(gate[i]);
 }
 
-// One thread per (chunk, channel): the window of the last kernel - 1 inputs
-// stays in registers while the chunk's tokens go by.
 // Each chunk's rows, clamped to the buffers' `max_rows`.
 __device__ inline int span_rows(const unsigned int* s, int max_rows) {
     int first = static_cast<int>(s[0]);
@@ -31,6 +28,8 @@ __device__ inline int span_rows(const unsigned int* s, int max_rows) {
     return first >= max_rows ? 0 : (n < max_rows - first ? n : max_rows - first);
 }
 
+// Steps of one token a chunk: one thread per (chunk, channel), which keeps
+// the window of the last kernel - 1 inputs in registers.
 __global__ void conv1d_silu_kernel(const float* input, int in_width, int conv_dim, int kernel,
                                    const float* weight, const unsigned int* spans, int slots,
                                    int max_rows, float* state, float* out) {
@@ -64,6 +63,81 @@ __global__ void conv1d_silu_kernel(const float* input, int in_width, int conv_di
 #pragma unroll
     for (int j = 0; j < MAX_KERNEL - 1; ++j)
         if (j < keep) st[j] = window[j];
+}
+
+// Steps with longer chunks: a row needs its kernel - 1 inputs before it and no
+// other row's result, so blocks of CONV_ROWS rows go side by side. One thread
+// per channel. The states stay as they are: chunks' first rows read them.
+constexpr int CONV_ROWS = 16;
+
+__global__ void conv1d_silu_rows_kernel(const float* input, int in_width, int conv_dim, int kernel,
+                                        const float* weight, const unsigned int* spans, int n_spans, int slots,
+                                        int max_rows, const float* state, float* out) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= conv_dim) return;
+    const int keep = kernel - 1;
+    float taps[MAX_KERNEL];
+#pragma unroll
+    for (int j = 0; j < MAX_KERNEL; ++j) taps[j] = j < kernel ? weight[ch * kernel + j] : 0.0f;
+    float window[MAX_KERNEL];  // the row's own input at `keep`
+    const float* st = nullptr;
+    int first = 0;
+    int end = 0;  // of the chunk the row is in: none yet
+    const int from = blockIdx.y * CONV_ROWS;
+    for (int row = from; row < min(from + CONV_ROWS, max_rows); ++row) {
+        if (row >= end) {
+            const unsigned int* s = spans;
+            int i = 0;
+            for (; i < n_spans; ++i, s += 4) {
+                first = static_cast<int>(s[0]);
+                end = first + span_rows(s, max_rows);
+                if (row >= first && row < end) break;
+            }
+            if (i == n_spans) {  // no chunk's row
+                end = 0;
+                continue;
+            }
+            if (static_cast<int>(s[2]) >= slots) {
+                st = nullptr;
+                end = 0;
+                continue;
+            }
+            st = s[3] != 0 ? nullptr : state + (static_cast<size_t>(s[2]) * conv_dim + ch) * keep;
+#pragma unroll
+            for (int j = 0; j < MAX_KERNEL - 1; ++j) {
+                if (j >= keep) break;
+                const int at = row - keep + j;
+                window[j + 1] = at >= first ? input[static_cast<size_t>(at) * in_width + ch]
+                                            : (st != nullptr ? st[at - first + keep] : 0.0f);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < MAX_KERNEL - 1; ++j)
+            if (j < keep) window[j] = window[j + 1];
+        float acc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < MAX_KERNEL; ++j) {
+            if (j == keep) window[j] = input[static_cast<size_t>(row) * in_width + ch];
+            if (j <= keep) acc += taps[j] * window[j];
+        }
+        out[static_cast<size_t>(row) * conv_dim + ch] = silu(acc);
+    }
+}
+
+// The last kernel - 1 inputs of each chunk, once every row is done.
+__global__ void conv1d_state_kernel(const float* input, int in_width, int conv_dim, int kernel,
+                                    const unsigned int* spans, int slots, int max_rows, float* state) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int* s = spans + 4 * blockIdx.y;
+    if (ch >= conv_dim || static_cast<int>(s[2]) >= slots) return;
+    const int n = span_rows(s, max_rows);
+    const int keep = kernel - 1;
+    float* st = state + (static_cast<size_t>(s[2]) * conv_dim + ch) * keep;
+    for (int j = 0; j < keep; ++j) {
+        const int at = n - keep + j;
+        st[j] = at >= 0 ? input[(static_cast<size_t>(s[0]) + at) * in_width + ch]
+                        : (s[3] != 0 ? 0.0f : st[n + j]);  // n + j > j: not yet written
+    }
 }
 
 // The state of a value head is `scale` times the sum of a k_dim x v_dim matrix
@@ -230,104 +304,218 @@ __global__ void delta_rule_token_kernel(const float* conv, const float* input, i
     }
 }
 
-// Chunks of any length: one block per (value head, chunk), one thread per
-// column j of the head's k_dim x v_dim state, which stays in registers for the chunk. For each
-// token: q and k (of the shared key head) go to shared memory, every thread
-// takes their norms, decays its column, recalls S^T k, writes the
-// correction, and reads S^T q.
+// Chunks of two tokens or more, RUN tokens at a time.
+//
+// With k and q normalized, d_t the decay and b_t the beta of token t, S the
+// state before the run and P(t, s) = d_s+1 ... d_t what is left at t of
+// something added at s (P(t) = d_0 ... d_t, of S), the rule is
+//
+//   delta_t = b_t (v_t - P(t) S'k_t - sum_{s<t} P(t, s) (k_s . k_t) delta_s)
+//   out_t   = P(t) S'q_t + sum_{s<=t} P(t, s) (k_s . q_t) delta_s
+//   S      <- P(last) S + sum_s P(last, s) k_s delta_s'
+//
+// (the block form of Yang et al., "Parallelizing Linear Transformers with the
+// Delta Rule over Sequence Length", 2024). Only the small triangle of the
+// first line goes token by token; the rest are matrix products, where going
+// token by token left most of the GPU waiting on one multiplication after
+// another. P is multiplied up, never divided: a decay may be 0.
+//
+// A column of S needs no other column, so a head is shared out to blocks of
+// COLS columns, which keep theirs in shared memory from run to run.
+constexpr int RUN = 16;
+constexpr int COLS = 32;  // a warp, one lane a column
+constexpr int RUN_THREADS = 128;
+static_assert(2 * RUN == COLS, "X and S are walked with one stride");
+
+__device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+
 template <int DK>
-__global__ void gated_delta_rule_kernel(const float* conv, const float* input, int in_width,
-                                        int n_k_heads, int n_v_heads, int v_dim,
-                                        const float* a_log, const float* dt_bias,
-                                        const unsigned int* spans, int slots, int max_rows,
-                                        float* state, float* out) {
-    __shared__ float q[DK];
-    __shared__ float k[DK];
-    __shared__ float kc[PENDING][DK];
-    int h = blockIdx.x;
+__global__ void delta_rule_run_kernel(const float* conv, const float* input, int in_width, int n_k_heads,
+                                      int n_v_heads, int v_dim, const float* a_log, const float* dt_bias,
+                                      const unsigned int* spans, int slots, int max_rows, float* state, float* out) {
+    __shared__ __align__(16) float S[DK][COLS];
+    __shared__ __align__(16) float X[DK][2 * RUN];           // the run's keys, then its queries, as they come
+    __shared__ __align__(16) float R[2 * RUN][COLS + RUN];   // X' times S, and times the keys
+    __shared__ __align__(16) float D[RUN][COLS];             // P(last, s) delta_s, over the length of k_s
+    __shared__ __align__(16) float recall[RUN][RUN];         // [s][t]: what delta_s takes from delta_t
+    __shared__ __align__(16) float read[RUN][RUN];           // [t][s]: what it adds to out_t
+    __shared__ float beta[RUN], decay[RUN], k_inv[RUN], q_inv[RUN], left[RUN], last[RUN];
     const unsigned int* s = spans + 4 * blockIdx.y;
-    int first = static_cast<int>(s[0]);
-    int n = span_rows(s, max_rows);
-    int slot = static_cast<int>(s[2]);
-    if (slot >= slots) return;  // the whole block leaves together
-    int j = threadIdx.x;
-    bool col = j < v_dim;
-    int rep = n_v_heads / n_k_heads;
-    int kh = h / rep;
-    int key_dim = n_k_heads * DK;
-    int conv_dim = 2 * key_dim + n_v_heads * v_dim;
-    int b_at = conv_dim + n_v_heads * v_dim;
+    const int n = span_rows(s, max_rows);
+    const int slot = static_cast<int>(s[2]);
+    if (slot >= slots || s[1] < 2 || n < 1) return;
+    const int h = blockIdx.x;
+    const int j0 = blockIdx.z * COLS;
+    const bool fresh = s[3] != 0;
+    const int me = threadIdx.x;
+    const int kh = h / (n_v_heads / n_k_heads);
+    const int key_dim = n_k_heads * DK;
+    const int conv_dim = 2 * key_dim + n_v_heads * v_dim;
     const HeadState st(state, slot, h, n_v_heads, DK, v_dim);
-    // The products still pending are added to the matrix first, in place: S
-    // then comes from it in one read.
-    if (s[3] == 0 && st.head[1] > 0.0f) {
-        const float at = st.head[0];
-        const int count = min(static_cast<int>(st.head[1]), PENDING);
-        for (int i = threadIdx.x; i < PENDING * DK; i += blockDim.x) kc[i / DK][i % DK] = st.k[i];
-        __syncthreads();
-        if (col) {
-            float w[PENDING];
-#pragma unroll
-            for (int c = 0; c < PENDING; ++c) w[c] = c < count ? st.w[c * v_dim + j] : 0.0f;
-#pragma unroll 4
-            for (int i = 0; i < DK; ++i) {
-                float sum = st.m[i * v_dim + j];
-#pragma unroll
-                for (int c = 0; c < PENDING; ++c)
-                    if (c < count) sum += kc[c][i] * w[c];
-                st.m[i * v_dim + j] = at * sum;
+    {
+        // The matrix with what is pending on it. `settle_kernel` marks it as
+        // added once every block of the head has read it.
+        const float scale = fresh ? 0.0f : st.head[0];
+        const int count = fresh ? 0 : min(static_cast<int>(st.head[1]), PENDING);
+        for (int i = me; i < DK * COLS; i += RUN_THREADS) {
+            const int d = i / COLS;
+            const int j = j0 + i % COLS;
+            float sum = 0.0f;
+            if (!fresh && j < v_dim) {
+                sum = st.m[static_cast<size_t>(d) * v_dim + j];
+                for (int c = 0; c < count; ++c) sum += st.k[c * DK + d] * st.w[c * v_dim + j];
+            }
+            S[d][i % COLS] = scale * sum;
+        }
+    }
+    for (int t0 = 0; t0 < n; t0 += RUN) {
+        // Tokens past the chunk's end change nothing: no key, no beta.
+        const int m = min(RUN, n - t0);
+        const size_t row0 = static_cast<size_t>(s[0]) + t0;
+        for (int i = me; i < DK * 2 * RUN; i += RUN_THREADS) {
+            const int x = i / DK;
+            const int d = i % DK;
+            const int t = x % RUN;
+            X[d][x] = t < m ? conv[(row0 + t) * conv_dim + (x < RUN ? key_dim : 0) + kh * DK + d] : 0.0f;
+        }
+        if (me < RUN) {
+            beta[me] = 0.0f;
+            decay[me] = 1.0f;
+            if (me < m) {
+                const DeltaGates g(input + (row0 + me) * in_width, conv_dim + n_v_heads * v_dim, n_v_heads, h, a_log,
+                                   dt_bias);
+                beta[me] = g.beta;
+                decay[me] = g.decay;
             }
         }
         __syncthreads();
-    }
-    float S[DK];
+        constexpr int ACROSS = (COLS + RUN) / 4;
+        constexpr int TILES = 2 * RUN / 4 * ACROSS;
+        static_assert(TILES <= RUN_THREADS - WARP, "the last warp takes the queries' lengths");
+        if (me < TILES) {
+            // R, a tile of 4 x 4 a thread.
+            const int a = me / ACROSS * 4;
+            const int b = me % ACROSS * 4;
+            const float* xs = &X[0][a];
+            const float* ys = b < COLS ? &S[0][b] : &X[0][b - COLS];
+            float4 acc[4] = {};
+#pragma unroll 4
+            for (int d = 0; d < DK; ++d) {
+                const float4 x = load4(xs + d * COLS);
+                const float4 y = load4(ys + d * COLS);
+                const float xr[4] = {x.x, x.y, x.z, x.w};
 #pragma unroll
-    for (int i = 0; i < DK; ++i) S[i] = col && s[3] == 0 ? st.m[i * v_dim + j] : 0.0f;
-    float scale = rsqrtf(static_cast<float>(DK));
-    for (int t = 0; t < n; ++t) {
-        size_t row = static_cast<size_t>(first + t);
-        const float* cr = conv + row * conv_dim;
-        for (int i = threadIdx.x; i < DK; i += blockDim.x) {
-            q[i] = cr[kh * DK + i];
-            k[i] = cr[key_dim + kh * DK + i];
+                for (int r = 0; r < 4; ++r) {
+                    acc[r].x += xr[r] * y.x;
+                    acc[r].y += xr[r] * y.y;
+                    acc[r].z += xr[r] * y.z;
+                    acc[r].w += xr[r] * y.w;
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) *reinterpret_cast<float4*>(&R[a + r][b]) = acc[r];
+        } else if (me >= RUN_THREADS - WARP) {
+            const int lane = me % WARP;
+            const int t = lane % RUN;
+            float qq = 0.0f;
+#pragma unroll 4
+            for (int d = lane / RUN * (DK / 2); d < (lane / RUN + 1) * (DK / 2); ++d) {
+                const float q = X[d][RUN + t];
+                qq += q * q;
+            }
+            qq += __shfl_xor_sync(0xffffffff, qq, RUN);
+            if (lane < RUN) q_inv[t] = rsqrtf(qq + 1e-6f) * rsqrtf(static_cast<float>(DK));
         }
         __syncthreads();
-        float qq = 0.0f;
-        float kk = 0.0f;
-#pragma unroll
-        for (int i = 0; i < DK; ++i) {
-            qq += q[i] * q[i];
-            kk += k[i] * k[i];
+        if (me < RUN) {
+            k_inv[me] = rsqrtf(R[me][COLS + me] + 1e-6f);
+            float p = 1.0f;
+            for (int u = 0; u <= me; ++u) p *= decay[u];
+            left[me] = p;
+        } else if (me < 2 * RUN) {
+            float p = 1.0f;
+            for (int u = me - RUN + 1; u < RUN; ++u) p *= decay[u];
+            last[me - RUN] = p;
         }
-        float q_inv = rsqrtf(qq + 1e-6f) * scale;
-        float k_inv = rsqrtf(kk + 1e-6f);
-        const float* ir = input + row * in_width;
-        const DeltaGates gates(ir, b_at, n_v_heads, h, a_log, dt_bias);
-        float v = col ? cr[2 * key_dim + h * v_dim + j] : 0.0f;
-        float recall = 0.0f;
-#pragma unroll
-        for (int i = 0; i < DK; ++i) {
-            S[i] *= gates.decay;
-            recall += S[i] * k[i];
+        __syncthreads();
+        for (int i = me; i < RUN * RUN; i += RUN_THREADS) {
+            const int t = i / RUN;
+            const int e = i % RUN;  // the earlier token
+            float p = e <= t ? k_inv[e] : 0.0f;
+            for (int u = e + 1; u <= t; ++u) p *= decay[u];
+            recall[e][t] = e < t ? beta[t] * p * k_inv[t] * R[t][COLS + e] : 0.0f;
+            read[t][e] = e <= t ? p * q_inv[t] * R[RUN + t][COLS + e] : 0.0f;
         }
-        float delta = (v - recall * k_inv) * gates.beta;
-        float o = 0.0f;
+        __syncthreads();
+        if (me < COLS) {
+            const int j = j0 + me;
+            const bool col = j < v_dim;
+            float delta[RUN];
 #pragma unroll
-        for (int i = 0; i < DK; ++i) {
-            S[i] += k[i] * k_inv * delta;
-            o += S[i] * q[i];
+            for (int t = 0; t < RUN; ++t)
+                delta[t] = col && t < m ? conv[(row0 + t) * conv_dim + 2 * key_dim + h * v_dim + j] : 0.0f;
+#pragma unroll
+            for (int t = 0; t < RUN; ++t) delta[t] = beta[t] * (delta[t] - left[t] * k_inv[t] * R[t][me]);
+#pragma unroll
+            for (int e = 0; e < RUN; ++e) {
+#pragma unroll
+                for (int t = e + 1; t < RUN; ++t) delta[t] -= recall[e][t] * delta[e];
+            }
+#pragma unroll
+            for (int e = 0; e < RUN; ++e) D[e][me] = last[e] * k_inv[e] * delta[e];
+#pragma unroll
+            for (int t = 0; t < RUN; ++t) {
+                float o = left[t] * q_inv[t] * R[RUN + t][me];
+#pragma unroll
+                for (int e = 0; e <= t; ++e) o += read[t][e] * delta[e];
+                if (col && t < m) out[((row0 + t) * n_v_heads + h) * v_dim + j] = o;
+            }
         }
-        if (col) out[row * n_v_heads * v_dim + h * v_dim + j] = o * q_inv;
-        __syncthreads();  // q and k are rewritten for the next token
-    }
-    if (col) {
+        __syncthreads();
+        // S, a tile of 4 x 4 at a time.
+        const float keep = left[RUN - 1];
+        for (int i = me; i < DK / 4 * (COLS / 4); i += RUN_THREADS) {
+            const int d = i / (COLS / 4) * 4;
+            const int c = i % (COLS / 4) * 4;
+            float4 acc[4];
 #pragma unroll
-        for (int i = 0; i < DK; ++i) st.m[i * v_dim + j] = S[i];
+            for (int r = 0; r < 4; ++r) {
+                const float4 v = load4(&S[d + r][c]);
+                acc[r] = make_float4(keep * v.x, keep * v.y, keep * v.z, keep * v.w);
+            }
+#pragma unroll
+            for (int e = 0; e < RUN; e += 4) {
+                const float4 w[4] = {load4(&D[e][c]), load4(&D[e + 1][c]), load4(&D[e + 2][c]), load4(&D[e + 3][c])};
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float4 k = load4(&X[d + r][e]);
+                    acc[r].x += k.x * w[0].x + k.y * w[1].x + k.z * w[2].x + k.w * w[3].x;
+                    acc[r].y += k.x * w[0].y + k.y * w[1].y + k.z * w[2].y + k.w * w[3].y;
+                    acc[r].z += k.x * w[0].z + k.y * w[1].z + k.z * w[2].z + k.w * w[3].z;
+                    acc[r].w += k.x * w[0].w + k.y * w[1].w + k.z * w[2].w + k.w * w[3].w;
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) *reinterpret_cast<float4*>(&S[d + r][c]) = acc[r];
+        }
+        __syncthreads();
     }
-    if (threadIdx.x == 0) {
-        st.head[0] = 1.0f;
-        st.head[1] = 0.0f;
+    for (int i = me; i < DK * COLS; i += RUN_THREADS) {
+        const int j = j0 + i % COLS;
+        if (j < v_dim) st.m[static_cast<size_t>(i / COLS) * v_dim + j] = S[i / COLS][i % COLS];
     }
+}
+
+// After `delta_rule_run_kernel`: nothing is pending on its chunks' heads.
+__global__ void settle_kernel(const unsigned int* spans, int n_spans, int slots, int n_v_heads, int k_dim, int v_dim,
+                              float* state) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_spans * n_v_heads) return;
+    const unsigned int* s = spans + 4 * (i / n_v_heads);
+    if (static_cast<int>(s[2]) >= slots || s[1] < 2) return;
+    const HeadState st(state, static_cast<int>(s[2]), i % n_v_heads, n_v_heads, k_dim, v_dim);
+    st.head[0] = 1.0f;
+    st.head[1] = 0.0f;
 }
 
 // One warp per (row, value head).
@@ -361,9 +549,18 @@ int atl_conv1d_silu(const float* input, int in_width, int conv_dim, int kernel,
                     int max_rows, float* state, float* out) {
     if (kernel < 2 || kernel > MAX_KERNEL) return static_cast<int>(cudaErrorInvalidValue);
     if (n_spans == 0 || conv_dim == 0) return 0;
-    dim3 grid((conv_dim + BLOCK - 1) / BLOCK, n_spans);
-    conv1d_silu_kernel<<<grid, BLOCK, 0, g_stream>>>(input, in_width, conv_dim, kernel, weight,
-                                                     spans, slots, max_rows, state, out);
+    const int across = blocks_for(conv_dim);
+    const dim3 grid(across, n_spans);
+    if (n_spans == max_rows) {  // a token each
+        conv1d_silu_kernel<<<grid, BLOCK, 0, g_stream>>>(input, in_width, conv_dim, kernel, weight,
+                                                         spans, slots, max_rows, state, out);
+        return launch_status();
+    }
+    const dim3 rows(across, (max_rows + CONV_ROWS - 1) / CONV_ROWS);
+    conv1d_silu_rows_kernel<<<rows, BLOCK, 0, g_stream>>>(input, in_width, conv_dim, kernel, weight, spans, n_spans,
+                                                          slots, max_rows, state, out);
+    conv1d_state_kernel<<<grid, BLOCK, 0, g_stream>>>(input, in_width, conv_dim, kernel, spans, slots, max_rows,
+                                                      state);
     return launch_status();
 }
 
@@ -374,17 +571,18 @@ int atl_gated_delta_rule(const float* conv, const float* input, int in_width, in
     if (v_dim < 1 || v_dim > 1024 || n_k_heads == 0 || n_v_heads % n_k_heads != 0)
         return static_cast<int>(cudaErrorInvalidValue);
     if (n_spans == 0) return 0;
-    dim3 grid(n_v_heads, n_spans);
+    const dim3 grid(n_v_heads, n_spans);
+    const dim3 shares(n_v_heads, n_spans, (v_dim + COLS - 1) / COLS);
     int threads = (v_dim + WARP - 1) / WARP * WARP;
     switch (k_dim) {
 #define DELTA_CASE(D)                                                                         \
     case D:                                                                                   \
-        if (one_token)                                                                        \
+        if (one_token || n_spans > 1)  /* skips longer chunks */                              \
             delta_rule_token_kernel<D><<<grid, threads, 0, g_stream>>>(                       \
                 conv, input, in_width, n_k_heads, n_v_heads, v_dim, a_log, dt_bias, spans,     \
                 slots, max_rows, state, out);                                                 \
-        else                                                                                  \
-            gated_delta_rule_kernel<D><<<grid, threads, 0, g_stream>>>(                       \
+        if (!one_token) /* skips chunks of one */                                             \
+            delta_rule_run_kernel<D><<<shares, RUN_THREADS, 0, g_stream>>>(                   \
                 conv, input, in_width, n_k_heads, n_v_heads, v_dim, a_log, dt_bias, spans,     \
                 slots, max_rows, state, out);                                                 \
         break;
@@ -400,6 +598,9 @@ int atl_gated_delta_rule(const float* conv, const float* input, int in_width, in
         default:
             return static_cast<int>(cudaErrorInvalidValue);
     }
+    if (!one_token)
+        settle_kernel<<<blocks_for(n_spans * n_v_heads), BLOCK, 0, g_stream>>>(spans, n_spans, slots, n_v_heads, k_dim,
+                                                                               v_dim, state);
     return launch_status();
 }
 

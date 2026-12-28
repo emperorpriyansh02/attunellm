@@ -95,7 +95,7 @@ pub fn profile_decode(
     let spec = TuneSpec {
         decode_batch: batch,
         context,
-        prefill_tokens: limits.max_tokens.min(256),
+        prefill_tokens: limits.max_tokens.min(1024),
         tolerance: tune_tolerance(precision),
         ..TuneSpec::default()
     };

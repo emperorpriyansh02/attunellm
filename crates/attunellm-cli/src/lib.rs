@@ -677,14 +677,15 @@ impl Engine {
     }
 
     /// The tuner's shapes for these limits: the batch (at most 32) at a
-    /// context of 512 or half the limit, and a full step of prompt tokens.
+    /// context of 512 or half the limit, and a prompt of 1,024 tokens or a
+    /// full step.
     /// The tolerance is `tune_tolerance`'s.
     pub fn tune_spec(&self) -> TuneSpec {
         let l = &self.limits;
         TuneSpec {
             decode_batch: l.max_batch.min(32),
             context: (l.max_context / 2).min(512),
-            prefill_tokens: l.max_tokens.min(256),
+            prefill_tokens: l.max_tokens.min(1024),
             tolerance: tune_tolerance(self.precision()),
             ..TuneSpec::default()
         }

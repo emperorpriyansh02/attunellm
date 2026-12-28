@@ -92,7 +92,14 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
     steps.extend([one; 9]);
     steps.push(&[0, 4, 1, 0, 4, 1, 2, 0]);
     steps.extend([one; 2]);
-    let rows = 6;
+    // Prompts: chunks around the kernel's runs of 16 tokens and its blocks of
+    // rows, next to a sequence that decodes, then more of the same prompts.
+    steps.push(&[0, 33, 0, 1, 33, 1, 1, 0, 34, 16, 2, 0]);
+    steps.push(&[0, 100, 0, 0, 100, 17, 1, 0, 117, 2, 2, 0]);
+    steps.push(one);
+    steps.push(&[0, 300, 2, 1]);
+    steps.extend([one; 2]);
+    let rows = 300;
     let w = net.in_width();
     let weight = data(net.conv_dim() * net.conv_kernel, 1);
     let (a_log, dt_bias) = (data(net.n_v_heads, 2), data(net.n_v_heads, 3));

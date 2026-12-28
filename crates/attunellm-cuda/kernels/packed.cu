@@ -45,7 +45,7 @@ struct PCode {
     static constexpr bool FLOATS = C == P_F8 || C == P_F16;  // no zeros
     static constexpr int LOADS = NIBBLES ? 1 : C == P_F16 ? 4 : 2;  // a half chunk, a lane
     static constexpr bool SCALE = C != P_F16;
-    static constexpr bool BIAS = SCALE && C != P_I8 && C != P_F8;
+    static constexpr bool BIAS = !FLOATS && C != P_I8;
 };
 
 __device__ __forceinline__ void p_mma(const unsigned int (&a)[4], __half2 b0, __half2 b1, float (&c)[4]) {

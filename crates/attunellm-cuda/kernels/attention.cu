@@ -764,14 +764,12 @@ constexpr int TD_KEYS = FLASH_WARPS * TD_STEP;
 // always zero here (at most 8 query heads), so their outputs are dropped.
 __device__ inline void mma_16x8x8(float& d0, float& d1, unsigned int a, unsigned int b, float c0,
                                   float c1) {
-    float d2, d3;
+    [[maybe_unused]] float d2, d3;
     asm volatile(
         "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
         "{%7,%8,%9,%10};\n"
         : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
         : "r"(a), "r"(0u), "r"(b), "f"(c0), "f"(c1), "f"(0.0f), "f"(0.0f));
-    (void)d2;
-    (void)d3;
 }
 
 __device__ inline unsigned int pack_half2(float lo, float hi) {

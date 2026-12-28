@@ -103,7 +103,9 @@ pub struct TuneSpec {
     pub decode_batch: usize,
     /// Tokens already in each of those sequences.
     pub context: usize,
-    /// Tokens in the timed prefill chunk.
+    /// Tokens in the timed prefill chunk. A server full of long prompts runs
+    /// steps of thousands, and the kernel that is fastest for 256 may not be
+    /// the one that is fastest there.
     pub prefill_tokens: usize,
     /// Timed steps per kernel, after warming up.
     pub steps: usize,
@@ -117,7 +119,7 @@ impl Default for TuneSpec {
         Self {
             decode_batch: 32,
             context: 512,
-            prefill_tokens: 256,
+            prefill_tokens: 1024,
             steps: 8,
             tolerance: 1e-3,
         }
@@ -638,6 +640,7 @@ pub fn tune_attention(
         .prefill_tokens
         .min(model.max_tokens())
         .min(model.max_context().saturating_sub(1))
+        .min(model.total_pages() * ps)
         .max(1);
     let mut report = TuneReport {
         results: Vec::new(),
