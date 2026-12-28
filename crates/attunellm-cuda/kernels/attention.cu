@@ -819,6 +819,12 @@ __device__ inline uint4 ld16(const Int4Cache& p) {
     return make_uint4(pair(c), pair(c >> 8), pair(c >> 16), pair(c >> 24));
 }
 
+// The tensor cores take a weight times its value's unit as halves, which lose
+// bits below 2^-14, and a unit is as small as the largest value / 1016. So
+// units are lifted by this much, the largest code, and the outputs lowered.
+template <typename V>
+constexpr float UNIT_LIFT = std::is_same<V, Int4Cache>::value ? 1024.0f : std::is_same<V, Int8Cache>::value ? 128.0f : 1.0f;
+
 __device__ inline unsigned int word(const uint4& v, int i) {
     return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
 }
@@ -935,7 +941,7 @@ __global__ void __launch_bounds__(FLASH_WARPS * WARP)
                                              kvh * HD + gid * 8);
 #pragma unroll
                     for (int vb = 0; vb < VB; ++vb) vr[nt][i][vb] = vkey < end ? ld16(vp + vb * 64) : zero;
-                    v_unit[nt][i] = unit_of(vp);
+                    v_unit[nt][i] = unit_of(vp) * UNIT_LIFT<V>;
                 }
             }
         };
@@ -1037,8 +1043,8 @@ __global__ void __launch_bounds__(FLASH_WARPS * WARP)
         for (int vb = 0; vb < VB; ++vb) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                row[vb * 64 + (tig * 2) * 8 + j] = o[vb * 8 + j][0];
-                row[vb * 64 + (tig * 2 + 1) * 8 + j] = o[vb * 8 + j][1];
+                row[vb * 64 + (tig * 2) * 8 + j] = o[vb * 8 + j][0] * (1.0f / UNIT_LIFT<V>);
+                row[vb * 64 + (tig * 2 + 1) * 8 + j] = o[vb * 8 + j][1] * (1.0f / UNIT_LIFT<V>);
             }
         }
         if (tig == 0) {
@@ -1251,7 +1257,7 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
                 vv = ld16(v_cache + at);
                 if (UNITS && part == 0) {
                     k_unit[key] = unit_of(k_cache + at);
-                    v_unit[key] = unit_of(v_cache + at);
+                    v_unit[key] = unit_of(v_cache + at) * UNIT_LIFT<V>;
                 }
             }
             *reinterpret_cast<uint4*>(ks + key * STRIDE + part * 8) = kv;
@@ -1365,14 +1371,14 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
     if (r0 < count) {
         float* row = out + static_cast<size_t>(first + r0) * q_dim + h * HD + 2 * tig;
-        float inv = 1.0f / l0;
+        float inv = 1.0f / (l0 * UNIT_LIFT<V>);
 #pragma unroll
         for (int s = 0; s < KS; ++s)
             *reinterpret_cast<float2*>(row + 8 * s) = make_float2(o[s][0] * inv, o[s][1] * inv);
     }
     if (r1 < count) {
         float* row = out + static_cast<size_t>(first + r1) * q_dim + h * HD + 2 * tig;
-        float inv = 1.0f / l1;
+        float inv = 1.0f / (l1 * UNIT_LIFT<V>);
 #pragma unroll
         for (int s = 0; s < KS; ++s)
             *reinterpret_cast<float2*>(row + 8 * s) = make_float2(o[s][2] * inv, o[s][3] * inv);
