@@ -70,10 +70,10 @@ __device__ inline int tile_window_start(const unsigned int* seq_lens, int first,
 
 // ---------------------------------------------------------------- reference
 
-// KV, here and below, is how a cache is read: a pointer to floats or halves,
-// or an Int8Cache.
-template <typename KV>
-__global__ void reference_kernel(const float* q, KV k_cache, KV v_cache,
+// K and V, here and below, are how the caches of the keys and the values are
+// read: pointers to floats or halves, an Int8Cache, or an Int4Cache for V.
+template <typename K, typename V>
+__global__ void reference_kernel(const float* q, K k_cache, V v_cache,
                                  const unsigned int* page_table, const unsigned int* seq_lens,
                                  float* scores, float* out, int n_heads, int n_kv_heads,
                                  int head_dim, int page_size, int max_pages, ScoreRules r) {
@@ -90,7 +90,7 @@ __global__ void reference_kernel(const float* q, KV k_cache, KV v_cache,
 
     float local_max = -INFINITY;
     for (int t = first + threadIdx.x; t < seq_len; t += blockDim.x) {
-        KV k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
+        K k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
         float dot = 0.0f;
         for (int d = 0; d < head_dim; ++d) dot += q_head[d] * ld(k + d);
         s[t] = r.cap(dot * r.scale);
@@ -120,13 +120,13 @@ __global__ void reference_kernel(const float* q, KV k_cache, KV v_cache,
 // kvh, one warp per position with the lanes across the head: the key is read
 // once (coalesced) for the whole group. Score of head j, position t goes to
 // s[j * stride + (t - start)].
-template <typename KV>
-__device__ void group_scores(const float* qs, KV k_cache, const unsigned int* pages,
+template <typename K>
+__device__ void group_scores(const float* qs, K k_cache, const unsigned int* pages,
                              float* s, int stride, int start, int end, int group, int head_dim,
                              int kv_dim, int kv_offset, int page_size, ScoreRules r) {
     int lane = threadIdx.x % WARP;
     for (int t = start + threadIdx.x / WARP; t < end; t += WARPS) {
-        KV k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
+        K k = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
         for (int j = 0; j < group; ++j) {
             float dot = 0.0f;
             for (int d = lane; d < head_dim; d += WARP) dot += qs[j * head_dim + d] * ld(k + d);
@@ -136,8 +136,8 @@ __device__ void group_scores(const float* qs, KV k_cache, const unsigned int* pa
     }
 }
 
-template <typename KV>
-__global__ void grouped_kernel(const float* q, KV k_cache, KV v_cache,
+template <typename K, typename V>
+__global__ void grouped_kernel(const float* q, K k_cache, V v_cache,
                                const unsigned int* page_table, const unsigned int* seq_lens,
                                float* scores, float* out, int n_heads, int n_kv_heads,
                                int head_dim, int page_size, int max_pages, ScoreRules r) {
@@ -196,8 +196,8 @@ __global__ void grouped_kernel(const float* q, KV k_cache, KV v_cache,
 // of exp(score - m), and its unnormalised output Σ exp(score - m) · v, to
 // part = scores + ((row * n_heads + head) * splits + split) * (head_dim + 2).
 // An empty split writes m = -inf, sum = 0.
-template <typename KV>
-__global__ void split_kernel(const float* q, KV k_cache, KV v_cache,
+template <typename K, typename V>
+__global__ void split_kernel(const float* q, K k_cache, V v_cache,
                              const unsigned int* page_table, const unsigned int* seq_lens,
                              float* partial, int n_heads, int n_kv_heads, int head_dim,
                              int page_size, int max_pages, int splits, ScoreRules r) {
@@ -297,8 +297,8 @@ __global__ void merge_kernel(const float* partial, float* out, int n_heads, int 
 // Its query vectors (rows × the group's heads) go to shared memory; each warp
 // owns up to MAX_QPW of them and keeps their running maximum, sum and output
 // in registers. Keys and values arrive key_tile positions at a time.
-template <typename KV>
-__global__ void tiled_kernel(const float* q, KV k_cache, KV v_cache,
+template <typename K, typename V>
+__global__ void tiled_kernel(const float* q, K k_cache, V v_cache,
                              const unsigned int* page_table, const unsigned int* seq_lens,
                              const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
                              int head_dim, int page_size, int max_pages, int rows, int tile_rows,
@@ -434,6 +434,31 @@ __device__ inline void ld_run(const Int8Cache& p, float (&x)[N]) {
     }
 }
 
+template <int N>
+__device__ inline void ld_run(const Int4Cache& p, float (&x)[N]) {
+    if constexpr (N == 1 || N > INT4_GROUP || (N & (N - 1)) != 0) {
+        // One value, or a head that is no power of two, which no int4 cache has.
+#pragma unroll
+        for (int i = 0; i < N; ++i) x[i] = ld(p + i);
+    } else {
+        const unsigned char* c = p.codes + (p.at >> 1);
+        const float step = p.mult() * unit_of(p);
+#pragma unroll
+        for (int i = 0; i < N; i += 8) {
+            unsigned int w;
+            if constexpr (N >= 8)
+                w = *reinterpret_cast<const unsigned int*>(c + i / 2);
+            else if constexpr (N == 4)
+                w = *reinterpret_cast<const unsigned short*>(c);
+            else
+                w = *c;
+#pragma unroll
+            for (int j = 0; j < 8 && i + j < N; ++j)
+                x[i + j] = (static_cast<int>((w >> (4 * j)) & 15u) - 8) * step;
+        }
+    }
+}
+
 constexpr int FLASH_KEYS = 32;      // must match attunellm_core::backend::FLASH_KEYS
 constexpr int FLASH_MAX_GROUP = 8;  // must match attunellm_core::backend::FLASH_MAX_GROUP
 constexpr int FLASH_WARPS = 4;
@@ -527,8 +552,8 @@ __device__ void flash_merge(float* shared, int head_dim, int group, int kvh, int
 // leaves its unnormalised sum, maximum and total in `scratch` (row b, head h
 // has max_splits * (head_dim + 2) values there); the last block to finish,
 // told by an atomic ticket, merges them and puts the ticket back to 0.
-template <typename KV, int DPL, bool BATCH>
-__global__ void flash_decode_kernel(const float* q, KV k_cache, KV v_cache,
+template <typename K, typename V, int DPL, bool BATCH>
+__global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
                                     const unsigned int* page_table,
                                     const unsigned int* seq_lens, float* scratch, float* out,
                                     unsigned int* tickets, int n_heads, int n_kv_heads,
@@ -588,7 +613,7 @@ __global__ void flash_decode_kernel(const float* q, KV k_cache, KV v_cache,
 #pragma unroll
             for (int g = 0; g < FLASH_MAX_GROUP; ++g) sc[g] = 0.0f;
             if (valid) {
-                KV kr = k_cache + slot_of(pages, t, page_size) * kv_dim + kvh * HD;
+                K kr = k_cache + slot_of(pages, t, page_size) * kv_dim + kvh * HD;
 #pragma unroll 4
                 for (int d = 0; d < HD; d += 2) {
                     float2 kd = ld2(kr + d);
@@ -672,20 +697,20 @@ __global__ void flash_decode_kernel(const float* q, KV k_cache, KV v_cache,
                 out, tickets);
 }
 
-template <typename KV, int DPL, bool BATCH>
-static void launch_flash(dim3 grid, size_t shared, const float* q, KV k_cache,
-                         KV v_cache, const unsigned int* page_table,
+template <typename K, typename V, int DPL, bool BATCH>
+static void launch_flash(dim3 grid, size_t shared, const float* q, K k_cache,
+                         V v_cache, const unsigned int* page_table,
                          const unsigned int* seq_lens, float* scratch, float* out, int n_heads,
                          int n_kv_heads, int page_size, int max_pages, int max_splits,
                          ScoreRules r) {
-    flash_decode_kernel<KV, DPL, BATCH><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
+    flash_decode_kernel<K, V, DPL, BATCH><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
         q, k_cache, v_cache, page_table, seq_lens, scratch, out, g_flash_tickets, n_heads,
         n_kv_heads, page_size, max_pages, max_splits, r);
 }
 
 // Splits so that the grid has about two blocks per SM, at most max_splits.
-template <typename KV>
-static int flash_decode(const float* q, KV k_cache, KV v_cache,
+template <typename K, typename V>
+static int flash_decode(const float* q, K k_cache, V v_cache,
                         const unsigned int* page_table, const unsigned int* seq_lens,
                         float* scratch, float* out, int n_heads, int n_kv_heads, int head_dim,
                         int page_size, int max_pages, int batch, int max_splits, bool tiles,
@@ -705,11 +730,11 @@ static int flash_decode(const float* q, KV k_cache, KV v_cache,
 #define FLASH_CASE(D)                                                                          \
     case D:                                                                                    \
         if (tiles)                                                                             \
-            launch_flash<KV, D, true>(grid, shared, q, k_cache, v_cache, page_table, seq_lens, \
+            launch_flash<K, V, D, true>(grid, shared, q, k_cache, v_cache, page_table, seq_lens, \
                                       scratch, out, n_heads, n_kv_heads, page_size, max_pages,  \
                                       max_splits, r);                                          \
         else                                                                                   \
-            launch_flash<KV, D, false>(grid, shared, q, k_cache, v_cache, page_table, seq_lens,\
+            launch_flash<K, V, D, false>(grid, shared, q, k_cache, v_cache, page_table, seq_lens,\
                                        scratch, out, n_heads, n_kv_heads, page_size, max_pages, \
                                        max_splits, r);                                         \
         break;
@@ -780,6 +805,20 @@ __device__ inline uint4 ld16(const Int8Cache& p) {
     return make_uint4(pair(lo), pair(lo >> 16), pair(hi), pair(hi >> 16));
 }
 
+__device__ inline uint4 ld16(const Int4Cache& p) {
+    // The same with codes plus 8, then times their group's multiplier: whole
+    // numbers up to 8 * 127, which a half holds exactly.
+    const unsigned int c = *reinterpret_cast<const unsigned int*>(p.codes + (p.at >> 1));
+    const __half2 base = __float2half2_rn(1032.0f);
+    const __half2 mult = __float2half2_rn(static_cast<float>(p.mult()));
+    auto pair = [&](unsigned int two) {
+        const unsigned int bits = 0x64006400u | (two & 0xfu) | ((two & 0xf0u) << 12);
+        const __half2 h = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&bits), base), mult);
+        return *reinterpret_cast<const unsigned int*>(&h);
+    };
+    return make_uint4(pair(c), pair(c >> 8), pair(c >> 16), pair(c >> 24));
+}
+
 __device__ inline unsigned int word(const uint4& v, int i) {
     return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
 }
@@ -809,9 +848,9 @@ __device__ inline int tensor_used(int seq_len, int grid_splits) {
 // before the softmax, and queries are scaled by the rules' scale.
 // Codes of an int8 cache go in as they are: their scales multiply the scores
 // and the weights, once a key.
-template <typename KV, int HD, int NT>
+template <typename K, typename V, int HD, int NT>
 __global__ void __launch_bounds__(FLASH_WARPS * WARP)
-    tensor_decode_kernel(const float* q, KV k_cache, KV v_cache,
+    tensor_decode_kernel(const float* q, K k_cache, V v_cache,
                          const unsigned int* page_table, const unsigned int* seq_lens,
                          float* scratch, float* out, unsigned int* tickets, int n_heads,
                          int n_kv_heads, int page_size, int max_pages, int max_splits,
@@ -892,7 +931,7 @@ __global__ void __launch_bounds__(FLASH_WARPS * WARP)
                 for (int i = 0; i < 2; ++i) {
                     int vkey = t0 + nt * 8 + tig * 2 + i;
                     // Past the last key: the last one's row, for nothing.
-                    const KV vp = v_cache + (slot_of(pages, min(vkey, end - 1), page_size) * kv_dim +
+                    const V vp = v_cache + (slot_of(pages, min(vkey, end - 1), page_size) * kv_dim +
                                              kvh * HD + gid * 8);
 #pragma unroll
                     for (int vb = 0; vb < VB; ++vb) vr[nt][i][vb] = vkey < end ? ld16(vp + vb * 64) : zero;
@@ -903,7 +942,7 @@ __global__ void __launch_bounds__(FLASH_WARPS * WARP)
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
             int key = t0 + nt * 8 + gid;
-            const KV kp = k_cache + (slot_of(pages, min(key, end - 1), page_size) * kv_dim + kvh * HD + tig * 8);
+            const K kp = k_cache + (slot_of(pages, min(key, end - 1), page_size) * kv_dim + kvh * HD + tig * 8);
 #pragma unroll
             for (int blk = 0; blk < KB; ++blk) kr[nt][blk] = key < end ? ld16(kp + blk * 32) : zero;
         }
@@ -932,7 +971,7 @@ __global__ void __launch_bounds__(FLASH_WARPS * WARP)
                 }
             }
             int key = t0 + nt * 8 + tig * 2;
-            if constexpr (std::is_same<KV, Int8Cache>::value) {
+            if constexpr (std::is_same<K, Int8Cache>::value) {
                 auto unit = [&](int t) {
                     return unit_of(k_cache + (slot_of(pages, min(t, end - 1), page_size) * kv_dim + kvh * HD));
                 };
@@ -1012,12 +1051,12 @@ __global__ void __launch_bounds__(FLASH_WARPS * WARP)
 }
 
 // Splits so that the grid has about four blocks per SM, at most max_splits.
-template <typename KV>
-static int tensor_decode(const float* q, KV k_cache, KV v_cache,
+template <typename K, typename V>
+static int tensor_decode(const float* q, K k_cache, V v_cache,
                          const unsigned int* page_table, const unsigned int* seq_lens,
                          float* scratch, float* out, int n_heads, int n_kv_heads, int head_dim,
                          int page_size, int max_pages, int batch, int max_splits, ScoreRules r) {
-    if constexpr (std::is_same<KV, const float*>::value) {
+    if constexpr (std::is_same<K, const float*>::value) {
         return static_cast<int>(cudaErrorInvalidValue);  // f16 and int8 caches only
     } else {
         if (n_heads / n_kv_heads > FLASH_MAX_GROUP)
@@ -1032,17 +1071,17 @@ static int tensor_decode(const float* q, KV k_cache, KV v_cache,
         size_t shared = static_cast<size_t>(FLASH_WARPS) * group * (head_dim + 2) * sizeof(float);
         switch (head_dim) {
             case 64:
-                tensor_decode_kernel<KV, 64, 2><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
+                tensor_decode_kernel<K, V, 64, 2><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, scratch, out, g_flash_tickets,
                     n_heads, n_kv_heads, page_size, max_pages, max_splits, r);
                 break;
             case 128:
-                tensor_decode_kernel<KV, 128, 2><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
+                tensor_decode_kernel<K, V, 128, 2><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, scratch, out, g_flash_tickets,
                     n_heads, n_kv_heads, page_size, max_pages, max_splits, r);
                 break;
             case 256:
-                tensor_decode_kernel<KV, 256, 2><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
+                tensor_decode_kernel<K, V, 256, 2><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, scratch, out, g_flash_tickets,
                     n_heads, n_kv_heads, page_size, max_pages, max_splits, r);
                 break;
@@ -1125,9 +1164,9 @@ __device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row
 // and weights go in as hi + lo halves, so the result is as close to f32 as
 // the tiled kernel's. Rows attend to keys 0..seq_lens[row]: a chunk of a
 // prompt (each row one more) or an encoder window (every row all of it).
-template <typename KV, int HD>
+template <typename K, typename V, int HD>
 __global__ void __launch_bounds__(TP_WARPS * WARP)
-    tensor_prefill_kernel(const float* q, KV k_cache, KV v_cache,
+    tensor_prefill_kernel(const float* q, K k_cache, V v_cache,
                           const unsigned int* page_table, const unsigned int* seq_lens,
                           const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
                           int page_size, int max_pages, int rows, int window) {
@@ -1138,7 +1177,7 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
     __shared__ __align__(16) __half ks[TP_KEYS * STRIDE];
     __shared__ __align__(16) __half vs[TP_KEYS * STRIDE];
     // An int8 cache's scales: the tile holds its codes.
-    constexpr bool UNITS = std::is_same<KV, Int8Cache>::value;
+    constexpr bool UNITS = std::is_same<K, Int8Cache>::value;
     __shared__ float k_unit[UNITS ? TP_KEYS : 1];
     __shared__ float v_unit[UNITS ? TP_KEYS : 1];
     __shared__ int lens_of[TP_WARPS];
@@ -1341,41 +1380,41 @@ __global__ void __launch_bounds__(TP_WARPS * WARP)
 }
 
 // One block per (query head, tile).
-template <typename KV>
-static int tensor_prefill(const float* q, KV k_cache, KV v_cache,
+template <typename K, typename V>
+static int tensor_prefill(const float* q, K k_cache, V v_cache,
                           const unsigned int* page_table, const unsigned int* seq_lens,
                           const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
                           int head_dim, int page_size, int max_pages, int rows, int n_tiles,
                           int window) {
-    if constexpr (std::is_same<KV, const float*>::value) {
+    if constexpr (std::is_same<K, const float*>::value) {
         return static_cast<int>(cudaErrorInvalidValue);  // f16 and int8 caches only
     } else {
         if (n_tiles == 0) return 0;
         dim3 grid(n_heads, n_tiles);
         switch (head_dim) {
             case 64:
-                tensor_prefill_kernel<KV, 64><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                tensor_prefill_kernel<K, V, 64><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
                     page_size, max_pages, rows, window);
                 break;
             case 80:
-                if constexpr (std::is_same<KV, Int8Cache>::value)
+                if constexpr (std::is_same<K, Int8Cache>::value)
                     return static_cast<int>(cudaErrorInvalidValue);  // not a power of two
                 else
-                    tensor_prefill_kernel<KV, 80><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                    tensor_prefill_kernel<K, V, 80><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
                     page_size, max_pages, rows, window);
                 break;
             case 96:
-                if constexpr (std::is_same<KV, Int8Cache>::value)
+                if constexpr (std::is_same<K, Int8Cache>::value)
                     return static_cast<int>(cudaErrorInvalidValue);  // not a power of two
                 else
-                    tensor_prefill_kernel<KV, 96><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                    tensor_prefill_kernel<K, V, 96><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
                     page_size, max_pages, rows, window);
                 break;
             case 128:
-                tensor_prefill_kernel<KV, 128><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
+                tensor_prefill_kernel<K, V, 128><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
                     page_size, max_pages, rows, window);
                 break;
@@ -1388,8 +1427,8 @@ static int tensor_prefill(const float* q, KV k_cache, KV v_cache,
 
 // ---------------------------------------------------------------- launcher
 
-template <typename KV>
-static int paged_attention(const float* q, KV k_cache, KV v_cache,
+template <typename K, typename V>
+static int paged_attention(const float* q, K k_cache, V v_cache,
                            const unsigned int* page_table, const unsigned int* seq_lens,
                            const unsigned int* tiles, float* scores, float* out, int n_heads,
                            int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
@@ -1466,10 +1505,16 @@ int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache
                         const unsigned int* tiles, float* scores, float* out, int n_heads,
                         int n_kv_heads, int head_dim, int page_size, int max_pages, int batch,
                         int kernel, int splits, int n_tiles, int tile_rows, int kv_type,
-                        size_t scales_at, int window, float softcap, float scale) {
+                        size_t k_scales_at, size_t v_scales_at, int window, float softcap, float scale) {
     if (kv_type == ATL_KV_INT8) {
-        return paged_attention(q, int8_cache(k_cache, scales_at, head_dim),
-                               int8_cache(v_cache, scales_at, head_dim), page_table, seq_lens, tiles,
+        return paged_attention(q, int8_cache(k_cache, k_scales_at, head_dim),
+                               int8_cache(v_cache, v_scales_at, head_dim), page_table, seq_lens, tiles,
+                               scores, out, n_heads, n_kv_heads, head_dim, page_size, max_pages,
+                               batch, kernel, splits, n_tiles, tile_rows, window, softcap, scale);
+    }
+    if (kv_type == ATL_KV_INT4) {
+        return paged_attention(q, int8_cache(k_cache, k_scales_at, head_dim),
+                               int4_cache(v_cache, v_scales_at, head_dim), page_table, seq_lens, tiles,
                                scores, out, n_heads, n_kv_heads, head_dim, page_size, max_pages,
                                batch, kernel, splits, n_tiles, tile_rows, window, softcap, scale);
     }

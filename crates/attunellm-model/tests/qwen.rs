@@ -155,11 +155,23 @@ fn f16_storage_stays_close_to_transformers() {
 /// without rounding, changes them by 1.5e-6.
 #[test]
 fn an_int8_cache_stays_close_to_transformers() {
+    a_cache_stays_close_to_transformers(Dtype::I8, 0.08);
+}
+
+/// The same with values of 4 bits, whose steps are 16 times larger: within 20%
+/// for these models of random weights (a real one is scored on a GPU).
+#[test]
+fn an_int4_cache_stays_close_to_transformers() {
+    a_cache_stays_close_to_transformers(Dtype::I4, 0.3);
+}
+
+fn a_cache_stays_close_to_transformers(kv_cache: Dtype, room: f32) {
     let precision = Precision {
         weights: Dtype::F32,
-        kv_cache: Dtype::I8,
+        kv_cache,
     };
     for name in ["qwen2", "qwen3"] {
+        let mut worst = 0.0f32;
         let (input, _, logits) = reference(name);
         for kernel in [AttentionKernel::Reference, AttentionKernel::TensorDecode] {
             let mut model = tiny(name, KvLayout::for_batch(1, 64, 4), precision);
@@ -169,9 +181,11 @@ fn an_int8_cache_stays_close_to_transformers() {
                 let want = &logits[pos * 96..(pos + 1) * 96];
                 let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
                 let diff = max_difference(got, want) / scale;
-                assert!(diff < 0.08, "{name}, {kernel:?}, position {pos}: {diff}");
+                assert!(diff < room, "{name}, {kernel:?}, position {pos}: {diff}");
+                worst = worst.max(diff);
             }
         }
+        println!("{name}, {kv_cache:?}: within {:.1}%", 100.0 * worst);
     }
 }
 

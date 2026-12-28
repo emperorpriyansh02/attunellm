@@ -315,7 +315,9 @@ fn attention_case(
             match dtype {
                 Dtype::F32 => x.to_vec(),
                 Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                Dtype::I8 => unreachable!("int8 caches are written by heads: their own sweep"),
+                Dtype::I8 | Dtype::I4 => {
+                    unreachable!("int8 caches are written by heads: their own sweep")
+                }
             }
         };
         let (k, v) = (stored(&k), stored(&v));
@@ -452,22 +454,36 @@ fn attention_on_served_shapes_covers_every_workload_and_page_size() {
     sweep.finish();
 }
 
-/// How far one output may be from the CPU's with an int8 cache: a step of its
-/// codes for the sweep's values of up to 2, as the two may round a value near
-/// the middle of two codes differently and a row may read one key alone.
-const INT8_TOL: f32 = 2.0 / 127.0;
+/// How far one output may be from the CPU's with an int8 or int4 cache: a
+/// step of its codes for the sweep's values of up to 2, as the two may round
+/// a value near the middle of two codes differently and a row may read one
+/// key alone.
+fn code_tolerance(cache: Dtype) -> f32 {
+    2.0 / if cache == Dtype::I4 { 8.0 } else { 127.0 }
+}
 
 /// And all outputs on average: such values are few.
-const INT8_MEAN_TOL: f32 = 5e-4;
+const CODES_MEAN_TOL: f32 = 5e-4;
 
-/// An int8 cache written by `rope_write_kv`, its pages then moved, and read
+/// An int8 or int4 cache written by `rope_write_kv`, its pages then moved, and read
 /// by every kernel for one sequence of prompt rows: against the CPU's, and
 /// every kernel closely against the GPU's own reference kernel.
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn an_int8_cache_written_moved_and_read_matches_the_cpu() {
+    a_cache_of_codes_matches_the_cpu(Dtype::I8);
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn an_int4_cache_written_moved_and_read_matches_the_cpu() {
+    a_cache_of_codes_matches_the_cpu(Dtype::I4);
+}
+
+fn a_cache_of_codes_matches_the_cpu(cache_dtype: Dtype) {
     let (g, c) = (gpu(), CpuBackend);
-    let mut sweep = Sweep::new("int8 cache");
+    let mut sweep = Sweep::new(cache_dtype.name());
+    let (key_dtype, value_dtype) = cache_dtype.cache_pair();
     let mut rng = Rng(127);
     let (page_size, max_pages) = (16, 5);
     for head_dim in [32, 64, 128, 256, 512] {
@@ -493,8 +509,11 @@ fn an_int8_cache_written_moved_and_read_matches_the_cpu() {
             let (gp, cp) = indices(&g, &positions, 128);
             let (gs, cs) = indices(&g, &positions, slots_total as u32);
             let mut gq = g.alloc(rows * l.q_dim()).unwrap();
-            let cache = || g.alloc_cache(slots_total, n_kv_heads, head_dim, Dtype::I8);
-            let (mut gk, mut gv) = (cache().unwrap(), cache().unwrap());
+            let cache = |dtype| {
+                g.alloc_cache(slots_total, n_kv_heads, head_dim, dtype)
+                    .unwrap()
+            };
+            let (mut gk, mut gv) = (cache(key_dtype), cache(value_dtype));
             g.rope_write_kv(
                 &up(&g, &qkv),
                 l,
@@ -505,7 +524,7 @@ fn an_int8_cache_written_moved_and_read_matches_the_cpu() {
                 &mut gq,
                 &mut gk,
                 &mut gv,
-                Dtype::I8,
+                cache_dtype,
             )
             .unwrap();
             let mut cq = vec![0.0; rows * l.q_dim()];
@@ -521,7 +540,7 @@ fn an_int8_cache_written_moved_and_read_matches_the_cpu() {
                 &mut cq,
                 &mut ck,
                 &mut cv,
-                Dtype::I8,
+                cache_dtype,
             )
             .unwrap();
             let shape = format!("{n_heads}/{n_kv_heads} heads of {head_dim}");
@@ -552,7 +571,7 @@ fn an_int8_cache_written_moved_and_read_matches_the_cpu() {
                 page_size,
                 max_pages,
                 kernel: AttentionKernel::Reference,
-                kv_dtype: Dtype::I8,
+                kv_dtype: cache_dtype,
                 rules: ScoreRules::default(),
             };
             let mut want = vec![0.0; q_len];
@@ -585,12 +604,12 @@ fn an_int8_cache_written_moved_and_read_matches_the_cpu() {
                     .unwrap();
                 let got = down(&g, &out, q_len);
                 let what = || format!("{}, {shape}", kernel.name());
-                sweep.check(what, &got, &want, INT8_TOL);
+                sweep.check(what, &got, &want, code_tolerance(cache_dtype));
                 let off: f32 = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).sum();
                 let mean = off / q_len as f32;
                 sweep.check_eq(
                     || format!("{}, {mean:.1e} off on average", what()),
-                    mean < INT8_MEAN_TOL,
+                    mean < CODES_MEAN_TOL,
                     true,
                 );
                 match &first {

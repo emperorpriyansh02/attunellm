@@ -547,7 +547,7 @@ int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int*
     int n = rows * kv_dim;
     if (n == 0) return 0;
     int blocks = (n + BLOCK - 1) / BLOCK;
-    if (kv_type == ATL_KV_INT8) return static_cast<int>(cudaErrorInvalidValue);
+    if (kv_type == ATL_KV_INT8 || kv_type == ATL_KV_INT4) return static_cast<int>(cudaErrorInvalidValue);
     if (kv_type == ATL_KV_HALF) {
         write_kv_kernel<<<blocks, BLOCK, 0, g_stream>>>(k, v, kv_dim, slots, rows,
                                                         static_cast<__half*>(k_cache),
@@ -579,9 +579,9 @@ int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const unsigned int* positions, float theta, const float* inv_freq,
                       float rope_scale, float q_beta, float q_original, float factor, int rotary,
                       int pairs, int v_norm, const unsigned int* slots, int rows, float* q,
-                      void* k_cache, void* v_cache, int kv_type, size_t scales_at) {
+                      void* k_cache, void* v_cache, int kv_type, size_t k_scales_at, size_t v_scales_at) {
     RopeExtras e{inv_freq, rope_scale, q_beta, q_original, factor, pairs, v_norm};
-    if (kv_type == ATL_KV_INT8) {
+    if (kv_type == ATL_KV_INT8 || kv_type == ATL_KV_INT4) {
         // Rows of floats first, which are then spread and rounded by head.
         const size_t n = static_cast<size_t>(rows) * n_kv_heads * head_dim;
         float* k = nullptr;
@@ -590,8 +590,12 @@ int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
         s = rope_write_kv(qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, head_dim, positions,
                           theta, e, rotary, nullptr, rows, q, k, k + n);
         if (s != 0) return s;
-        return store_int8(q, k, k + n, n_heads, n_kv_heads, head_dim, slots, rows,
-                          int8_cache(k_cache, scales_at, head_dim), int8_cache(v_cache, scales_at, head_dim));
+        const Int8Cache keys = int8_cache(k_cache, k_scales_at, head_dim);
+        if (kv_type == ATL_KV_INT4)
+            return store_int4(q, k, k + n, n_heads, n_kv_heads, head_dim, slots, rows, keys,
+                              int4_cache(v_cache, v_scales_at, head_dim));
+        return store_int8(q, k, k + n, n_heads, n_kv_heads, head_dim, slots, rows, keys,
+                          int8_cache(v_cache, v_scales_at, head_dim));
     }
     if (kv_type == ATL_KV_HALF) {
         return rope_write_kv(qkv, bias, q_norm, k_norm, eps, n_heads, n_kv_heads, head_dim,

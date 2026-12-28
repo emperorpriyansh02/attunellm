@@ -275,7 +275,8 @@ unsafe extern "C" {
         n_tiles: i32,
         tile_rows: i32,
         kv_type: i32,
-        scales_at: usize,
+        k_scales_at: usize,
+        v_scales_at: usize,
         window: i32,
         softcap: f32,
         scale: f32,
@@ -307,7 +308,8 @@ unsafe extern "C" {
         k_cache: *mut c_void,
         v_cache: *mut c_void,
         kv_type: i32,
-        scales_at: usize,
+        k_scales_at: usize,
+        v_scales_at: usize,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_layer_norm(

@@ -69,8 +69,9 @@ options:
                          default), or one of reference, grouped, split-kv, tiled
   --precision P          auto (f16 on a GPU if it agrees with f32 on probe texts,
                          the default), f32 or f16: how weights and KV cache are stored
-  --kv-cache T           the KV cache alone: f32, f16 or int8 (half of f16's memory,
-                         so twice the tokens; default: as --precision has it)
+  --kv-cache T           the KV cache alone: f32, f16, int8 (half of f16's memory,
+                         so twice the tokens) or int4 (int8 keys and 4-bit values:
+                         2.5 times f16's tokens; default: as --precision has it)
   --no-cuda-graphs       launch every kernel of a decode step separately
   --temperature T        0 is greedy (default 0)
   --top-k N              keep the N most likely tokens (default: all)
@@ -287,11 +288,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .parse()?;
             }
             "--kv-cache" => {
-                let name = args.next().ok_or("--kv-cache needs f32, f16 or int8")?;
-                a.kv_cache =
-                    Some(Dtype::from_name(&name).ok_or_else(|| {
-                        format!("unknown KV cache `{name}`: use f32, f16 or int8")
-                    })?);
+                let name = args
+                    .next()
+                    .ok_or("--kv-cache needs f32, f16, int8 or int4")?;
+                a.kv_cache = Some(Dtype::from_name(&name).ok_or_else(|| {
+                    format!("unknown KV cache `{name}`: use f32, f16, int8 or int4")
+                })?);
             }
             "--kv-ram-gb" => a.kv_ram_gb = real(&arg, args.next())?,
             "--no-cuda-graphs" => a.graphs = false,
@@ -1089,6 +1091,9 @@ mod tests {
         assert_eq!((d.kv_cache, a.kv_cache), (None, None));
         let a = args("--model-dir m --prompt b --kv-cache int8").unwrap();
         assert_eq!(a.kv_cache, Some(Dtype::I8));
+        let a = args("--model-dir m --prompt b --kv-cache int4").unwrap();
+        assert_eq!(a.kv_cache, Some(Dtype::I4));
+        assert!(args("--model-dir m --prompt b --precision int4").is_err());
         assert!(args("--model-dir m --prompt b --kv-cache int2").is_err());
         let a = args("serve --model-dir m --kv-ram-gb 1.5").unwrap();
         assert_eq!((d.kv_ram_gb, a.kv_ram_gb), (0.0, 1.5));

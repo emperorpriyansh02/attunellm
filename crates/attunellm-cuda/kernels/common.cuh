@@ -46,6 +46,39 @@ __device__ inline float unit_of(const float*) { return 1.0f; }
 __device__ inline float unit_of(const __half*) { return 1.0f; }
 __device__ inline float ld(const Int8Cache& p) { return p.codes[p.at] * unit_of(p); }
 
+// Values of an int4 cache's head that share a multiplier; must match
+// attunellm_core::kv_int8::INT4_GROUP.
+constexpr int INT4_GROUP = 16;
+
+// The values of an int4 KV cache, whose keys are an Int8Cache: each head of a
+// slot is `1 << head_shift` codes of 4 bits plus 8, two to a byte, the first
+// low. Its scales are an f32 and then a multiplier of a byte for each
+// INT4_GROUP codes, whole words of them: a value is code * multiplier * f32.
+struct Int4Cache {
+    unsigned char* codes;
+    char* scales;
+    int head_shift;
+    size_t at;
+    __device__ Int4Cache operator+(size_t n) const { return {codes, scales, head_shift, at + n}; }
+    __device__ char* scales_of(size_t head) const {
+        const int mults = (1 << head_shift) / INT4_GROUP;
+        return scales + head * (4 + (mults > 4 ? mults : 4));
+    }
+    // The multiplier of the group `at` is in.
+    __device__ int mult() const {
+        const size_t place = at & ((static_cast<size_t>(1) << head_shift) - 1);
+        return reinterpret_cast<const signed char*>(scales_of(at >> head_shift) + 4)[place / INT4_GROUP];
+    }
+};
+
+__device__ inline float unit_of(const Int4Cache& p) {
+    return *reinterpret_cast<const float*>(p.scales_of(p.at >> p.head_shift));
+}
+__device__ inline float ld(const Int4Cache& p) {
+    const int code = static_cast<int>((p.codes[p.at >> 1] >> (4 * (p.at & 1))) & 15) - 8;
+    return code * p.mult() * unit_of(p);
+}
+
 // Threads per block for every kernel: 8 warps.
 constexpr int BLOCK = 256;
 constexpr int WARP = 32;
@@ -61,18 +94,28 @@ inline int launch_status() { return static_cast<int>(cudaGetLastError()); }
 int half_activations(const float* x, int rows, int cols, const __half** out);
 
 // Room for `n` floats that the next call reuses, and the rows' queries spread
-// in place, keys and values stored in cache slot slots[r] from rows of floats
-// (kv_int8.cu). Both return a status.
+// in place, keys and values stored in cache slot slots[r] from rows of floats,
+// the values as int8 or int4 (kv_int8.cu). All return a status.
 int int8_cache_scratch(size_t n, float** out);
 int store_int8(float* q, const float* k, const float* v, int n_heads, int n_kv_heads, int head_dim,
                const unsigned int* slots, int rows, Int8Cache k_cache, Int8Cache v_cache);
+int store_int4(float* q, const float* k, const float* v, int n_heads, int n_kv_heads, int head_dim,
+               const unsigned int* slots, int rows, Int8Cache k_cache, Int4Cache v_cache);
 
-// The int8 cache at `p` with its scales `scales_at` bytes in.
-inline Int8Cache int8_cache(const void* p, size_t scales_at, int head_dim) {
+inline int log2_of(int head_dim) {
     int shift = 0;
     while ((1 << shift) < head_dim) ++shift;
+    return shift;
+}
+
+// The int8 or int4 cache at `p` with its scales `scales_at` bytes in.
+inline Int8Cache int8_cache(const void* p, size_t scales_at, int head_dim) {
     char* bytes = static_cast<char*>(const_cast<void*>(p));
-    return {reinterpret_cast<signed char*>(bytes), reinterpret_cast<float*>(bytes + scales_at), shift, 0};
+    return {reinterpret_cast<signed char*>(bytes), reinterpret_cast<float*>(bytes + scales_at), log2_of(head_dim), 0};
+}
+inline Int4Cache int4_cache(const void* p, size_t scales_at, int head_dim) {
+    char* bytes = static_cast<char*>(const_cast<void*>(p));
+    return {reinterpret_cast<unsigned char*>(bytes), bytes + scales_at, log2_of(head_dim), 0};
 }
 
 // Enough blocks for one thread per value, capped so huge inputs loop instead.
@@ -91,6 +134,11 @@ __device__ inline float2 ld2(const Int8Cache& p) {
     const char2 c = *reinterpret_cast<const char2*>(p.codes + p.at);
     const float unit = unit_of(p);
     return make_float2(c.x * unit, c.y * unit);
+}
+__device__ inline float2 ld2(const Int4Cache& p) {
+    const int two = p.codes[p.at >> 1];
+    const float step = p.mult() * unit_of(p);
+    return make_float2(((two & 15) - 8) * step, ((two >> 4) - 8) * step);
 }
 
 __device__ inline float warp_sum(float v) {

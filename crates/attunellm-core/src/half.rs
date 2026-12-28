@@ -17,17 +17,20 @@ pub enum Dtype {
     /// reports it too. For the KV cache, codes with a scale for each head of
     /// each token (`kv_int8`).
     I8,
+    /// The KV cache only: its values as 4-bit codes and its keys as `I8`
+    /// (`cache_pair`), for the scores feel the keys' rounding most.
+    I4,
 }
 
 impl Dtype {
-    pub const ALL: [Dtype; 3] = [Dtype::F32, Dtype::F16, Dtype::I8];
+    pub const ALL: [Dtype; 4] = [Dtype::F32, Dtype::F16, Dtype::I8, Dtype::I4];
 
-    /// Bytes per value (for `I8`, its codes' at most, without scales).
+    /// Bytes per value (for `I8` and `I4`, a code's at most, without scales).
     pub fn bytes(self) -> usize {
         match self {
             Dtype::F32 => 4,
             Dtype::F16 => 2,
-            Dtype::I8 => 1,
+            Dtype::I8 | Dtype::I4 => 1,
         }
     }
 
@@ -36,11 +39,25 @@ impl Dtype {
             Dtype::F32 => "f32",
             Dtype::F16 => "f16",
             Dtype::I8 => "int8",
+            Dtype::I4 => "int4",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|d| d.name() == name)
+    }
+
+    /// How a KV cache of this type stores its keys and its values.
+    pub fn cache_pair(self) -> (Dtype, Dtype) {
+        match self {
+            Dtype::I4 => (Dtype::I8, Dtype::I4),
+            same => (same, same),
+        }
+    }
+
+    /// Whether a KV cache of this type holds codes, its heads' keys spread.
+    pub fn has_codes(self) -> bool {
+        matches!(self, Dtype::I8 | Dtype::I4)
     }
 }
 

@@ -133,8 +133,8 @@ impl std::str::FromStr for PrecisionChoice {
         match Dtype::from_name(s) {
             // int8 weights; their cache is f16 unless --kv-cache says.
             Some(Dtype::I8) => Ok(PrecisionChoice::Fixed(Precision::int8())),
-            Some(d) => Ok(PrecisionChoice::Fixed(Precision::all(d))),
-            None => Err(format!(
+            Some(d @ (Dtype::F32 | Dtype::F16)) => Ok(PrecisionChoice::Fixed(Precision::all(d))),
+            Some(Dtype::I4) | None => Err(format!(
                 "unknown precision `{s}`: use auto, f32, f16 or int8"
             )),
         }

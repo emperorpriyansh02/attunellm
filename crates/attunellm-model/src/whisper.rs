@@ -779,10 +779,11 @@ impl<B: Backend> Whisper<B> {
         layout: WhisperLayout,
         precision: Precision,
     ) -> Result<Self, ModelError> {
-        if precision.kv_cache == Dtype::I8 {
-            return Err(ModelError::Unsupported(
-                "an int8 KV cache for Whisper".to_string(),
-            ));
+        if precision.kv_cache.has_codes() {
+            return Err(ModelError::Unsupported(format!(
+                "an {} KV cache for Whisper",
+                precision.kv_cache.name()
+            )));
         }
         let supported = backend.dtypes();
         for dtype in [precision.weights, precision.kv_cache] {

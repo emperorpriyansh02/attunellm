@@ -13,7 +13,7 @@
 //! checks live here, once, and every backend uses them.
 
 use crate::half::Dtype;
-use crate::kv_int8::int8_cache_fits;
+use crate::kv_int8::{INT4_GROUP, int8_cache_fits};
 use crate::moe::{ExpertPicks, MoeRoute};
 use crate::quant::{QuantCode, QuantMatrix};
 
@@ -304,15 +304,28 @@ impl ScoreRules {
     }
 }
 
-/// Bytes one token's keys (or values) take in a cache of `dtype`: `heads`
-/// heads of `head_dim` values, with an f32 scale for each when int8.
+/// Bytes a head's scales take in a cache of `dtype`: an f32, and for int4 a
+/// multiplier of a byte for every `INT4_GROUP` values, whole words of them.
+pub fn cache_scale_bytes(head_dim: usize, dtype: Dtype) -> usize {
+    match dtype {
+        Dtype::F32 | Dtype::F16 => 0,
+        Dtype::I8 => 4,
+        Dtype::I4 => 4 + head_dim.div_ceil(INT4_GROUP).next_multiple_of(4),
+    }
+}
+
+/// Bytes `len` values take in a cache of `dtype`, without the scales.
+pub fn cache_code_bytes(len: usize, dtype: Dtype) -> usize {
+    match dtype {
+        Dtype::I4 => len.div_ceil(2),
+        other => len * other.bytes(),
+    }
+}
+
+/// Bytes one token's keys (or values) take in a buffer of `dtype`: `heads`
+/// heads of `head_dim` values with their scales.
 pub fn cache_bytes(heads: usize, head_dim: usize, dtype: Dtype) -> usize {
-    let scale = if dtype == Dtype::I8 {
-        size_of::<f32>()
-    } else {
-        0
-    };
-    heads * (head_dim * dtype.bytes() + scale)
+    heads * (cache_code_bytes(head_dim, dtype) + cache_scale_bytes(head_dim, dtype))
 }
 
 /// The shape of one paged-attention call, and the kernel to run it with.
@@ -330,7 +343,7 @@ pub struct PagedAttention {
     pub page_size: usize,
     pub max_pages: usize,
     pub kernel: AttentionKernel,
-    /// How the KV cache stores its values. With `I8` the queries are spread
+    /// How the KV cache stores its values. With `I8` or `I4` the queries are spread
     /// as the keys are (`kv_int8`), which `rope_write_kv` sees to.
     pub kv_dtype: Dtype,
     /// Windows, soft-capping and the scale (plain unless a model says).
@@ -2235,6 +2248,11 @@ pub fn check_write_kv(
         kv_dim,
         &[k_cache, v_cache],
     )
+}
+
+/// The error of a buffer other than a KV cache asked for as `Dtype::I4`.
+pub fn int4_is_a_cache(op: &'static str) -> BackendError {
+    shape(op, "int4 is a way to store a KV cache only".to_string())
 }
 
 /// Heads of `head_dim` values can be kept as int8.

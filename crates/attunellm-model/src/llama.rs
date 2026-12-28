@@ -503,13 +503,14 @@ impl<B: Backend> Llama<B> {
         layout: KvLayout,
         precision: Precision,
     ) -> Result<Self, ModelError> {
-        if precision.kv_cache == Dtype::I8
+        if precision.kv_cache.has_codes()
             && let Some(dim) = (0..config.n_layers)
                 .map(|l| config.head_dim_of(l))
                 .find(|&dim| !int8_cache_fits(dim))
         {
             return Err(ModelError::Unsupported(format!(
-                "an int8 KV cache with heads of {dim} values: it needs a power of two"
+                "an {} KV cache with heads of {dim} values: it needs a power of two",
+                precision.kv_cache.name()
             )));
         }
         let supported = backend.dtypes();

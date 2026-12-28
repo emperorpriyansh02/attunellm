@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 
-use attunellm_core::backend::check_int8_cache;
+use attunellm_core::backend::{cache_code_bytes, cache_scale_bytes, check_int8_cache};
 use attunellm_core::{
     BackendError, DeviceBuffer, DeviceIndices, Dtype, NumberFormat, QuantCode, QuantMatrix,
 };
@@ -28,12 +28,34 @@ pub(crate) struct QuantLayout {
     pub zeros_at: Option<usize>,
 }
 
-/// How an int8 KV cache sits in its buffer: heads of `head_dim` codes, then,
-/// `scales_at` bytes in, an f32 scale for each head.
+/// How an int8 or int4 KV cache sits in its buffer: heads of `head_dim`
+/// codes, then, `scales_at` bytes in, each head's scales: an f32, and for
+/// int4 its groups' multipliers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CacheLayout {
     pub head_dim: usize,
+    pub dtype: Dtype,
     pub scales_at: usize,
+}
+
+impl CacheLayout {
+    /// Where the values from `at` on (a head's first) keep their codes and
+    /// their scales, in bytes; `None` for part of a head.
+    pub(crate) fn places(&self, at: usize) -> Option<[usize; 2]> {
+        let scales = cache_scale_bytes(self.head_dim, self.dtype);
+        at.is_multiple_of(self.head_dim).then(|| {
+            [
+                cache_code_bytes(at, self.dtype),
+                self.scales_at + at / self.head_dim * scales,
+            ]
+        })
+    }
+
+    /// Bytes `len` values (whole heads) take as codes and as scales.
+    pub(crate) fn sizes(&self, len: usize) -> Option<[usize; 2]> {
+        let [codes, scales] = self.places(len)?;
+        Some([codes, scales - self.scales_at])
+    }
 }
 
 /// How a buffer holds its matrix, if not as rows of `f32` or `f16`.
@@ -114,10 +136,10 @@ impl CudaBuffer {
     /// `len` zeros on the GPU, stored as `dtype` (`f32` or `f16`: a
     /// quantized buffer is made from its matrix, by `upload_quant`).
     pub(crate) fn alloc(len: usize, dtype: Dtype) -> Result<Self, BackendError> {
-        if dtype == Dtype::I8 {
+        if dtype.has_codes() {
             return Err(BackendError::Shape {
                 op: "alloc",
-                detail: "an int8 buffer is made from values, not zeros".to_string(),
+                detail: format!("an {} buffer is made from values, not zeros", dtype.name()),
             });
         }
         let bytes = len
@@ -138,14 +160,15 @@ impl CudaBuffer {
         host: bool,
     ) -> Result<Self, BackendError> {
         let len = heads * head_dim;
-        let (bytes, quant) = if dtype == Dtype::I8 {
+        let (bytes, quant) = if dtype.has_codes() {
             check_int8_cache("alloc_cache", head_dim)?;
-            let scales_at = len.next_multiple_of(16);
+            let scales_at = cache_code_bytes(len, dtype).next_multiple_of(16);
             let layout = CacheLayout {
                 head_dim,
+                dtype,
                 scales_at,
             };
-            let bytes = scales_at + heads * size_of::<f32>();
+            let bytes = scales_at + heads * cache_scale_bytes(head_dim, dtype);
             (bytes, Some(Quant::Cache(layout)))
         } else {
             (len * dtype.bytes(), None)
@@ -169,7 +192,7 @@ impl CudaBuffer {
         self.host.is_some()
     }
 
-    /// The layout of an int8 KV cache, if the buffer is one.
+    /// The layout of an int8 or int4 KV cache, if the buffer is one.
     pub(crate) fn cache(&self) -> Option<CacheLayout> {
         match self.quant {
             Some(Quant::Cache(layout)) => Some(layout),

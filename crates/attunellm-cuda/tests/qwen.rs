@@ -146,28 +146,33 @@ fn every_attention_kernel_gives_the_cpu_tokens_for_qwen() {
     }
 }
 
-/// The int8 cache on the GPU against the CPU's: a value a few ulps from the
-/// middle of two codes may round the other way, a step of 1/127 in one value
-/// of a head.
+/// The int8 and int4 caches on the GPU against the CPU's: a value a few ulps
+/// from the middle of two codes may round the other way, a step of 1/127 in
+/// one value of a head (its keys; the int4 values are the same on both).
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn qwen_with_an_int8_cache_matches_the_cpu() {
-    let precision = Precision {
-        weights: Dtype::F32,
-        kv_cache: Dtype::I8,
-    };
-    let name = "qwen3"; // heads of 64
-    let (input, _, _) = reference(name);
-    let mut on_cpu = tiny(CpuBackend, name, KvLayout::for_batch(1, 64, 4), precision);
-    let expected: Vec<Vec<f32>> = (input.iter().enumerate())
-        .map(|(pos, &token)| on_cpu.forward(token, pos).unwrap().to_vec())
-        .collect();
-    for kernel in AttentionKernel::ALL {
-        let mut on_gpu = tiny(gpu(), name, KvLayout::for_batch(1, 64, 4), precision);
-        on_gpu.set_attention_plan(AttentionPlan::only(kernel));
-        for (pos, &token) in input.iter().enumerate() {
-            let diff = max_difference(on_gpu.forward(token, pos).unwrap(), &expected[pos]);
-            assert!(diff < 1e-2, "{kernel:?}, position {pos}: {diff}");
+fn qwen_with_an_int8_or_int4_cache_matches_the_cpu() {
+    for kv_cache in [Dtype::I8, Dtype::I4] {
+        let precision = Precision {
+            weights: Dtype::F32,
+            kv_cache,
+        };
+        let name = "qwen3"; // heads of 64
+        let (input, _, _) = reference(name);
+        let mut on_cpu = tiny(CpuBackend, name, KvLayout::for_batch(1, 64, 4), precision);
+        let expected: Vec<Vec<f32>> = (input.iter().enumerate())
+            .map(|(pos, &token)| on_cpu.forward(token, pos).unwrap().to_vec())
+            .collect();
+        for kernel in AttentionKernel::ALL {
+            let mut on_gpu = tiny(gpu(), name, KvLayout::for_batch(1, 64, 4), precision);
+            on_gpu.set_attention_plan(AttentionPlan::only(kernel));
+            for (pos, &token) in input.iter().enumerate() {
+                let diff = max_difference(on_gpu.forward(token, pos).unwrap(), &expected[pos]);
+                assert!(
+                    diff < 1e-2,
+                    "{kv_cache:?}, {kernel:?}, position {pos}: {diff}"
+                );
+            }
         }
     }
 }

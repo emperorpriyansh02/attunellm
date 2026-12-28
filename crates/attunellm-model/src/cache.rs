@@ -87,11 +87,12 @@ impl<B: Backend> PagedKvCache<B> {
 
     /// Bytes a page of every layer takes, keys and values.
     pub fn page_bytes(heads: &[(usize, usize)], page_size: usize, dtype: Dtype) -> usize {
+        let (keys, values) = dtype.cache_pair();
         let token: usize = heads
             .iter()
-            .map(|&(n, dim)| cache_bytes(n, dim, dtype))
+            .map(|&(n, dim)| cache_bytes(n, dim, keys) + cache_bytes(n, dim, values))
             .sum();
-        2 * page_size * token
+        page_size * token
     }
 
     /// The same with each layer's own heads and values a head (Gemma 4's
@@ -103,11 +104,12 @@ impl<B: Backend> PagedKvCache<B> {
         pages: usize,
         dtype: Dtype,
     ) -> Result<Self, BackendError> {
+        let (key_dtype, value_dtype) = dtype.cache_pair();
         let mut keys = Vec::with_capacity(heads.len());
         let mut values = Vec::with_capacity(heads.len());
         for &(n, dim) in heads {
-            keys.push(backend.alloc_cache(pages * page_size, n, dim, dtype)?);
-            values.push(backend.alloc_cache(pages * page_size, n, dim, dtype)?);
+            keys.push(backend.alloc_cache(pages * page_size, n, dim, key_dtype)?);
+            values.push(backend.alloc_cache(pages * page_size, n, dim, value_dtype)?);
         }
         Ok(Self {
             keys,
@@ -130,8 +132,11 @@ impl<B: Backend> PagedKvCache<B> {
     ) -> Result<Self, BackendError> {
         let slots = pages * self.page_size;
         for &(n, dim) in heads.iter().filter(|_| pages > 0) {
-            let alloc = || backend.alloc_host_cache(slots, n, dim, self.dtype);
-            self.host.push([alloc()?, alloc()?]);
+            let (keys, values) = self.dtype.cache_pair();
+            self.host.push([
+                backend.alloc_host_cache(slots, n, dim, keys)?,
+                backend.alloc_host_cache(slots, n, dim, values)?,
+            ]);
         }
         self.host_pages = pages;
         Ok(self)
@@ -257,6 +262,8 @@ mod tests {
         let page = |dtype| PagedKvCache::<CpuBackend>::page_bytes(&[(4, 64), (1, 64)], 16, dtype);
         assert_eq!(page(Dtype::F16), 2 * 16 * 5 * 128);
         assert_eq!(page(Dtype::I8), 2 * 16 * 5 * (64 + 4));
+        // Values of half a byte, with 4 multipliers a head beside the scale.
+        assert_eq!(page(Dtype::I4), 16 * 5 * ((64 + 4) + (32 + 4 + 4)));
     }
 
     #[test]

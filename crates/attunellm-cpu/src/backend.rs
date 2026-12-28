@@ -10,7 +10,7 @@ use attunellm_core::backend::{
     check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
     check_indices, check_int8_cache, check_layer_norm, check_lstm_cell, check_matmul,
     check_paged_attention, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
-    check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
+    check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::moe::{
     check_combine, check_matmul_experts, check_route, check_upload_experts, group_experts,
@@ -18,8 +18,8 @@ use attunellm_core::moe::{
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
     Dtype, ExpertPicks, HostIndices, MoeRoute, PagedAttention, QkvLayout, QkvPrep, QuantCode,
-    QuantMatrix, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows, round_head_to_int8,
-    round_to_f16, round_to_i8, spread_head,
+    QuantMatrix, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows, round_head_to_int4,
+    round_head_to_int8, round_to_f16, round_to_i8, spread_head,
 };
 
 use crate::activation::gelu;
@@ -54,7 +54,7 @@ impl Backend for CpuBackend {
     /// their scales and zeros) read back as, so the CPU gives what a GPU
     /// storing it and computing in f32 gives.
     fn dtypes(&self) -> Vec<Dtype> {
-        vec![Dtype::F32, Dtype::F16, Dtype::I8]
+        Dtype::ALL.to_vec()
     }
 
     fn alloc_as(&self, len: usize, _dtype: Dtype) -> Result<Vec<f32>, BackendError> {
@@ -66,6 +66,7 @@ impl Backend for CpuBackend {
             Dtype::F32 => data.to_vec(),
             Dtype::F16 => data.iter().map(|&x| round_to_f16(x)).collect(),
             Dtype::I8 => round_to_i8(data),
+            Dtype::I4 => return Err(int4_is_a_cache("upload_as")),
         })
     }
 
@@ -339,7 +340,7 @@ impl Backend for CpuBackend {
             v_cache.len(),
         )?;
         let (qd, kvd, hd) = (layout.q_dim(), layout.kv_dim(), layout.head_dim);
-        if cache_dtype == Dtype::I8 {
+        if cache_dtype.has_codes() {
             check_int8_cache("rope_write_kv", hd)?;
         }
         let (rotary, pairs) = (prep.rotary(hd), prep.pairs(hd));
@@ -415,11 +416,15 @@ impl Backend for CpuBackend {
                         *x = round_to_f16(*x);
                     }
                 }
-                Dtype::I8 => {
+                Dtype::I8 | Dtype::I4 => {
                     qr.chunks_exact_mut(hd).for_each(spread_head);
                     k.chunks_exact_mut(hd).for_each(spread_head);
                     k.chunks_exact_mut(hd).for_each(round_head_to_int8);
-                    v.chunks_exact_mut(hd).for_each(round_head_to_int8);
+                    let round = match cache_dtype {
+                        Dtype::I4 => round_head_to_int4,
+                        _ => round_head_to_int8,
+                    };
+                    v.chunks_exact_mut(hd).for_each(round);
                 }
             }
         }
@@ -909,7 +914,7 @@ impl Backend for CpuBackend {
         v_cache: &mut Vec<f32>,
         cache_dtype: Dtype,
     ) -> Result<(), BackendError> {
-        if cache_dtype == Dtype::I8 {
+        if cache_dtype.has_codes() {
             return Err(BackendError::Shape {
                 op: "write_kv",
                 detail: "an int8 cache is written by heads: rope_write_kv".to_string(),

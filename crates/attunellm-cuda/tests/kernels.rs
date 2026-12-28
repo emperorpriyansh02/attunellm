@@ -303,7 +303,7 @@ fn every_attention_kernel_matches_the_cpu() {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
                     Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                    Dtype::I8 => unreachable!("int8 matrices have their own tests"),
+                    Dtype::I8 | Dtype::I4 => unreachable!("int8 matrices have their own tests"),
                 }
             };
             let (k, v) = (stored(&k), stored(&v));
@@ -924,7 +924,7 @@ fn flash_decode_merges_its_splits_launch_after_launch() {
             match dtype {
                 Dtype::F32 => x.to_vec(),
                 Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                Dtype::I8 => unreachable!("int8 matrices have their own tests"),
+                Dtype::I8 | Dtype::I4 => unreachable!("int8 matrices have their own tests"),
             }
         };
         let (ks, vs) = (stored(&k), stored(&v));
@@ -1229,7 +1229,7 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
                     Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                    Dtype::I8 => unreachable!("int8 matrices have their own tests"),
+                    Dtype::I8 | Dtype::I4 => unreachable!("int8 matrices have their own tests"),
                 }
             };
             let (ks, vs) = (stored(&k), stored(&v));
@@ -1337,7 +1337,7 @@ fn the_score_rules_match_the_cpu() {
                 match dtype {
                     Dtype::F32 => x.to_vec(),
                     Dtype::F16 => x.iter().map(|&v| round_to_f16(v)).collect(),
-                    Dtype::I8 => unreachable!("int8 matrices have their own tests"),
+                    Dtype::I8 | Dtype::I4 => unreachable!("int8 matrices have their own tests"),
                 }
             };
             let (ks, vs) = (stored(&k), stored(&v));
@@ -1861,12 +1861,13 @@ fn cache_pages_go_to_the_host_and_come_back() {
     let at: Vec<u32> = (0..rows as u32).collect();
     let mut positions = g.alloc_indices(rows).unwrap();
     g.write_indices(&at, slots as u32, &mut positions).unwrap();
-    for dtype in [Dtype::F32, Dtype::F16, Dtype::I8] {
-        let alloc = || {
+    for dtype in Dtype::ALL {
+        let (keys, values) = dtype.cache_pair();
+        let alloc = |dtype| {
             g.alloc_cache(slots, l.n_kv_heads, l.head_dim, dtype)
                 .unwrap()
         };
-        let (mut k, mut v) = (alloc(), alloc());
+        let (mut k, mut v) = (alloc(keys), alloc(values));
         let mut q = g.alloc(rows * l.q_dim()).unwrap();
         g.rope_write_kv(
             &up(&g, &qkv),
@@ -1905,11 +1906,11 @@ fn cache_pages_go_to_the_host_and_come_back() {
             down(&g, &out, rows * l.q_dim())
         };
         let want = read(&k, &v, [0, 1]);
-        let host = |n| {
-            g.alloc_host_cache(n, l.n_kv_heads, l.head_dim, dtype)
+        let host = |dtype| {
+            g.alloc_host_cache(48, l.n_kv_heads, l.head_dim, dtype)
                 .unwrap()
         };
-        let (mut hk, mut hv) = (host(48), host(48));
+        let (mut hk, mut hv) = (host(keys), host(values));
         for (buffer, host) in [(&mut k, &mut hk), (&mut v, &mut hv)] {
             // Pages 0 and 1 to host pages 2 and 0, and those to 6 and 3.
             g.copy_cache(buffer, 0, host, 2 * page, page).unwrap();
