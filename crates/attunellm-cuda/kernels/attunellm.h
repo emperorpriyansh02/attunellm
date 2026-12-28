@@ -62,8 +62,9 @@ int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, in
 // The same from an f16 table.
 int atl_gather_rows_h(const void* table, int row_len, const unsigned int* ids, int rows,
                       float* out);
-// The same from an f16 table packed for the tensor cores (src/packed.rs).
-int atl_gather_rows_p(const void* table, int row_len, const unsigned int* ids, int rows, float* out);
+// The same from an f16 table of `outs` rows packed for the tensor cores, in
+// bands of `band` (src/packed.rs).
+int atl_gather_rows_p(const void* table, int band, int outs, int row_len, const unsigned int* ids, int rows, float* out);
 // x[i] *= y[i]; x[i] *= factor.
 int atl_mul(float* x, const float* y, int n);
 int atl_scale(float* x, int n, float factor);
@@ -77,7 +78,8 @@ int atl_matmul(const float* w, const float* x, float* out, int rows, int cols, i
 // The same with half-precision weights (`w` holds outs × cols halves). Here
 // and below `x_half` and `out_half` say that `x` and `out` are halves, not
 // floats: `x` in steps of more than 4 rows, `out` where cuBLAS multiplies
-// (here more than 4 rows; atl_matmul_p from 1,024 rows of up to 131,072).
+// (here more than 4 rows; atl_matmul_p from 1,024 rows of up to 131,072, or
+// from 256 by f16 weights).
 int atl_matmul_w16(const void* w, const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs);
 // The same with quantized weights (QuantMatrix in attunellm-core): `code` 0 is
 // int8, 1 uint4 (two a byte), 2 uint8, 3 fp8 e4m3; value (o, c) is
@@ -90,8 +92,8 @@ int atl_matmul_w16(const void* w, const void* x, int x_half, void* out, int out_
 int atl_matmul_q(int code, const void* codes, const void* scales, const void* zeros, int group,
                  int block_rows, const void* x, int x_half, float* out, int rows, int cols, int outs);
 // The same with weights packed for the tensor cores (src/packed.rs): `code`
-// is a PackedCode, `group` the inputs a scale covers, `bias` null for int8
-// and fp8. Activations are rounded to f16. f16 weights have no scales, and
+// is a PackedCode, `group` the inputs a scale covers (the outputs of a band for
+// f16 weights), `bias` null for int8 and fp8. Activations are rounded to f16. f16 weights have no scales, and
 // up to 4 rows by them keep f32 activations.
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group,
                  const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs);

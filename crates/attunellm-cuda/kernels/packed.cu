@@ -18,6 +18,13 @@
 // inputs 2 (l % 4) and + 8, as `ldmatrix.m8n8.x4` loads them; sums rows
 // l / 4 and + 8, outputs 2 (l % 4) and + 1.
 
+//
+// f16 weights have an order of their own, which cuBLAS reads too, so that a
+// long prompt's multiplications need no copy of them: bands of up to
+// `m.group` outputs, each a column-major matrix (an input's weights for all
+// its outputs, then the next input's). They pass through shared memory, where
+// a transposed `ldmatrix` makes the same operand of them.
+
 #include "common.cuh"
 #include "experts.cuh"
 
@@ -28,12 +35,13 @@ enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4, P_I8HALVES = 5, P_U8
 constexpr int P_OUTS = 64;   // outputs a tile
 constexpr int P_CHUNK = 32;  // inputs a chunk: two halves of 16
 constexpr int P_LD = 40;     // halves between rows in shared memory: banks spread
+constexpr int P_WLD = 72;    // the same for a chunk of f16 weights, an input a row
 
 struct PMat {
     const int4* codes;
     const int4* scales;  // null for f16
     const int4* bias;    // null for int8 and fp8; the scales of second halves (Q6_K, Q3_K)
-    int group;         // inputs a scale covers
+    int group;         // inputs a scale covers; of f16 weights, outputs a band has
     int groups;        // of them a row
     int tiles;
 };
@@ -43,7 +51,7 @@ struct PCode {
     static constexpr bool NIBBLES = C == P_U4 || C == P_U4MIN || C == P_U4HALVES;
     static constexpr bool HALVES = C == P_I8HALVES || C == P_U4HALVES;  // `bias` is a scale
     static constexpr bool FLOATS = C == P_F8 || C == P_F16;  // no zeros
-    static constexpr int LOADS = NIBBLES ? 1 : C == P_F16 ? 4 : 2;  // a half chunk, a lane
+    static constexpr int LOADS = NIBBLES ? 1 : C == P_F16 ? 4 : 2;  // 16-byte loads of half a chunk, a lane
     static constexpr bool SCALE = C != P_F16;
     static constexpr bool BIAS = !FLOATS && C != P_I8;
 };
@@ -80,6 +88,15 @@ __device__ __forceinline__ void p_load_a(unsigned int (&a)[4], const __half* p) 
                  : "r"(at));
 }
 
+// Four 8 x 8 matrices whose rows the lanes name, eight each, transposed: of
+// each, this lane's register has rows 2 (lane % 4) and + 1 of column lane / 4.
+__device__ __forceinline__ void p_load_w(unsigned int (&w)[4], const __half* p) {
+    const unsigned int at = static_cast<unsigned int>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3])
+                 : "r"(at));
+}
+
 __device__ __forceinline__ __half2 as_half2(unsigned int w) { return *reinterpret_cast<__half2*>(&w); }
 
 __device__ __forceinline__ unsigned int p_word(const int4& v, int k) {
@@ -93,17 +110,27 @@ __device__ __forceinline__ __half2 p_both(const int4& v, int k) {
     return as_half2(h | (h << 16));
 }
 
-// Register r of output tile `sub`, of f16 weights: they are stored as it.
-__device__ __forceinline__ unsigned int p_halves(const int4* raw, int sub, int r) {
-    return p_word(raw[(2 * sub + r) / 4], (2 * sub + r) % 4);
-}
+// Where the weights of a tile's outputs for input 0 are in f16 weights, and how
+// many halves further those for the next input.
+struct PBand {
+    const __half* at;
+    int stride;
+    __device__ __forceinline__ PBand(const PMat& m, int cols, int tile) {
+        const int out = tile * P_OUTS, first = out / m.group * m.group;
+        stride = min(m.group, m.tiles * P_OUTS - first);
+        at = reinterpret_cast<const __half*>(m.codes) + static_cast<size_t>(first) * cols + (out - first);
+    }
+    // Load i of the inputs from `input` on: outputs 8 (i % 8) to + 7 of input i / 8.
+    __device__ __forceinline__ const int4* load(int input, int i) const {
+        return reinterpret_cast<const int4*>(at + static_cast<size_t>(input + i / 8) * stride + 8 * (i % 8));
+    }
+};
 
 // Register r of output tile `sub`: two weights. An integer n < 1024 is
 // 1024 + n in an f16's mantissa; subtracting 1024 + zero is exact, so a
 // weight is rounded once, by its scale.
 template <int C>
 __device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __half2 scale, __half2 bias) {
-    if (C == P_F16) return as_half2(p_halves(raw, sub, r));
     if (PCode<C>::NIBBLES) {
         const unsigned int w = p_word(raw[0], sub / 2) >> (4 * (2 * (sub % 2) + r));
         const __half2 n = as_half2((w & 0x000F000Fu) | 0x64006400u);
@@ -129,6 +156,12 @@ struct PChunk {
     int4 scale;
     int4 bias;
     __device__ __forceinline__ void fetch(const PMat& m, int chunks, int tile, int chunk, int lane) {
+        if constexpr (C == P_F16) {
+            const PBand band(m, chunks * P_CHUNK, tile);
+#pragma unroll
+            for (int j = 0; j < 2 * PCode<C>::LOADS; ++j) raw[j] = *band.load(chunk * P_CHUNK, lane + WARP * j);
+            return;
+        }
         const int4* w = m.codes + (static_cast<size_t>(tile) * chunks + chunk) * (2 * PCode<C>::LOADS * WARP) + lane;
 #pragma unroll
         for (int j = 0; j < 2 * PCode<C>::LOADS; ++j) raw[j] = w[j * WARP];
@@ -148,8 +181,10 @@ __device__ __forceinline__ void p_many(const PMat& m, const __half* __restrict__
     constexpr int A_HALVES = BM * P_LD;         // a team's activations for a chunk
     constexpr int A_LOADS = 2 * MT / NW;        // 16-byte loads of them a lane
     constexpr int SUMS = KW > 1 ? NW * WARP * (P_OUTS / 8) : 0;  // float4: a team's sums for 16 rows
+    constexpr int W_HALVES = C == P_F16 ? P_CHUNK * P_WLD : 0;  // a warp's weights for a chunk
+    constexpr int STAGED = (KW * A_HALVES + NW * KW * W_HALVES) * 2;
     static_assert(A_LOADS > 0, "more tiles than activations to load");
-    __shared__ __align__(16) unsigned char smem[KW * A_HALVES * 2 > SUMS * 16 ? KW * A_HALVES * 2 : SUMS * 16];
+    __shared__ __align__(16) unsigned char smem[STAGED > SUMS * 16 ? STAGED : SUMS * 16];
 
     const int lane = threadIdx.x % WARP;
     const int warp = threadIdx.x / WARP;
@@ -158,6 +193,7 @@ __device__ __forceinline__ void p_many(const PMat& m, const __half* __restrict__
     const int own = tile0 + warp % NW;
     const int tile = own < m.tiles ? own : 0;  // past the last: works on tile 0, writes nothing
     __half* xs = reinterpret_cast<__half*>(smem) + team * A_HALVES;
+    __half* ws = reinterpret_cast<__half*>(smem) + KW * A_HALVES + warp * W_HALVES;
     // A warp alone in its team waits for itself only.
     auto team_sync = [] {
         if (NW == 1)
@@ -199,18 +235,37 @@ __device__ __forceinline__ void p_many(const PMat& m, const __half* __restrict__
             *reinterpret_cast<int4*>(xs + (i / 4) * P_LD + 8 * (i % 4)) = a_next[j];
         }
         const PChunk<C> now = next;
+        if constexpr (C == P_F16) {
+#pragma unroll
+            for (int j = 0; j < 2 * PCode<C>::LOADS; ++j) {
+                const int i = lane + WARP * j;
+                *reinterpret_cast<int4*>(ws + (i / 8) * P_WLD + 8 * (i % 8)) = now.raw[j];
+            }
+        }
         team_sync();
         if (step + 1 < steps) fetch(step + 1);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             __half2 w[P_OUTS / 8][2];
+            if constexpr (C == P_F16) {
+                // Matrix lane / 8 of a load: inputs 8 r to + 7, output tile j.
 #pragma unroll
-            for (int j = 0; j < P_OUTS / 8; ++j) {
-                const __half2 scale =
-                    PCode<C>::SCALE ? p_both(PCode<C>::HALVES && h == 1 ? now.bias : now.scale, j) : __half2{};
-                const __half2 bias = PCode<C>::BIAS ? p_both(now.bias, j) : scale;
+                for (int j = 0; j < P_OUTS / 8; j += 2) {
+                    unsigned int t[4];
+                    p_load_w(t, ws + (16 * h + lane % 16) * P_WLD + 8 * (j + lane / 16));
 #pragma unroll
-                for (int r = 0; r < 2; ++r) w[j][r] = p_weights<C>(now.raw + h * PCode<C>::LOADS, j, r, scale, bias);
+                    for (int k = 0; k < 4; ++k) w[j + k / 2][k % 2] = as_half2(t[k]);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < P_OUTS / 8; ++j) {
+                    const __half2 scale =
+                        PCode<C>::SCALE ? p_both(PCode<C>::HALVES && h == 1 ? now.bias : now.scale, j) : __half2{};
+                    const __half2 bias = PCode<C>::BIAS ? p_both(now.bias, j) : scale;
+#pragma unroll
+                    for (int r = 0; r < 2; ++r)
+                        w[j][r] = p_weights<C>(now.raw + h * PCode<C>::LOADS, j, r, scale, bias);
+                }
             }
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
@@ -287,7 +342,6 @@ struct PCount {
 };
 template <int C>
 __device__ __forceinline__ unsigned int p_counts(const int4* raw, int sub, int r, unsigned int base) {
-    if (C == P_F16) return p_halves(raw, sub, r);
     if (PCount<C>::NIBBLES) {
         const unsigned int w = p_word(raw[0], sub / 2);
         const int at = 4 * (2 * (sub % 2) + r);  // to bits 4-7
@@ -463,54 +517,53 @@ __global__ void __launch_bounds__(NW * KW * WARP)
 
 // Up to 4 rows by f16 weights, with f32 activations and no tensor cores: a
 // sequence decoding is bound by reading the weights, and keeps its digits.
-// A block is a tile of 64 outputs, its KW warps sharing the inputs; a lane's
-// 64 bytes a half chunk are 4 inputs of 8 outputs.
+// A block is a tile of 64 outputs, its KW warps sharing the inputs; a load is
+// 8 outputs of one input, 4 inputs a warp.
 template <int R, int KW>
 __global__ void __launch_bounds__(KW * WARP)
-    matmul_p_f16_rows_kernel(const int4* __restrict__ codes, const float* __restrict__ x, float* __restrict__ out,
-                             int rows, int cols, int outs) {
+    matmul_p_f16_rows_kernel(PMat m, const float* __restrict__ x, float* __restrict__ out, int rows, int cols,
+                             int outs) {
     constexpr int LOADS = PCode<P_F16>::LOADS;
-    constexpr int SUBS = P_OUTS / 8;
     __shared__ float sums[KW][R * P_OUTS];
     const int lane = threadIdx.x % WARP;
     const int warp = threadIdx.x / WARP;
-    const int halves = cols / (P_CHUNK / 2);
-    const int4* w = codes + static_cast<size_t>(blockIdx.x) * halves * (LOADS * WARP) + lane;
-    float acc[R][SUBS];
+    const PBand band(m, cols, blockIdx.x);
+    float acc[R][8];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int j = 0; j < SUBS; ++j) acc[r][j] = 0.0f;
-    for (int h = warp; h < halves; h += KW) {
+        for (int e = 0; e < 8; ++e) acc[r][e] = 0.0f;
+    for (int input = warp * (P_CHUNK / 2); input < cols; input += KW * (P_CHUNK / 2)) {
         int4 raw[LOADS];
+        float xr[R][LOADS];
 #pragma unroll
-        for (int j = 0; j < LOADS; ++j) raw[j] = __ldg(w + static_cast<size_t>(h * LOADS + j) * WARP);
-        float2 x0[R], x1[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
+        for (int j = 0; j < LOADS; ++j) {
+            raw[j] = __ldg(band.load(input, lane + WARP * j));
             // Rows past `rows` (R rounds up) read row 0 again; never written.
-            const float2* xr = reinterpret_cast<const float2*>(x + static_cast<size_t>(r < rows ? r : 0) * cols +
-                                                               h * (P_CHUNK / 2)) + lane % 4;
-            x0[r] = __ldg(xr);
-            x1[r] = __ldg(xr + 4);
-        }
-#pragma unroll
-        for (int j = 0; j < SUBS; ++j) {
-            const float2 w0 = __half22float2(as_half2(p_halves(raw, j, 0)));
-            const float2 w1 = __half22float2(as_half2(p_halves(raw, j, 1)));
 #pragma unroll
             for (int r = 0; r < R; ++r)
-                acc[r][j] += w0.x * x0[r].x + w0.y * x0[r].y + w1.x * x1[r].x + w1.y * x1[r].y;
+                xr[r][j] = __ldg(x + static_cast<size_t>(r < rows ? r : 0) * cols + input + 4 * j + lane / 8);
         }
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 w = __half22float2(as_half2(p_word(raw[j], e)));
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    acc[r][2 * e] += w.x * xr[r][j];
+                    acc[r][2 * e + 1] += w.y * xr[r][j];
+                }
+            }
     }
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int j = 0; j < SUBS; ++j) {
-            float s = acc[r][j];
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
-            if (lane % 4 == 0) sums[warp][r * P_OUTS + 8 * j + lane / 4] = s;
+        for (int e = 0; e < 8; ++e) {
+            float s = acc[r][e];
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 16);
+            if (lane < 8) sums[warp][r * P_OUTS + 8 * lane + e] = s;
         }
     __syncthreads();
     const int at = threadIdx.x, r = at / P_OUTS, o = blockIdx.x * P_OUTS + at % P_OUTS;
@@ -521,7 +574,7 @@ __global__ void __launch_bounds__(KW * WARP)
     out[static_cast<size_t>(r) * outs + o] = s;
 }
 
-// Tiles from `tile0` on as plain rows of f16 weights, a tile a block: each
+// Tiles of quantized weights from `tile0` on as plain rows of f16, a tile a block: each
 // warp takes every UNPACK_WARPS-th chunk through shared memory.
 constexpr int UNPACK_WARPS = 4;
 
@@ -561,19 +614,15 @@ __global__ void __launch_bounds__(UNPACK_WARPS * WARP)
     }
 }
 
-// Rows `ids` of a packed f16 matrix, as floats: an embedding table the
-// output layer multiplies by too.
-__global__ void gather_rows_p_kernel(const __half* table, int cols, const unsigned int* ids, int rows, float* out) {
+// Rows `ids` of packed f16 weights, as floats: an embedding table the output
+// layer multiplies by too.
+__global__ void gather_rows_p_kernel(const __half* table, int band, int padded, int cols, const unsigned int* ids,
+                                     int rows, float* out) {
     const size_t n = static_cast<size_t>(rows) * cols;
     for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
          i += static_cast<size_t>(gridDim.x) * blockDim.x) {
-        const unsigned int id = ids[i / cols];
-        const int c = i % cols, k = c % (P_CHUNK / 2), of = id % P_OUTS;
-        const int reg = 2 * (of / 8) + k / 8, lane = 4 * (of % 8) + k % 8 / 2;
-        // Halves: 16 lanes of 8 a load, then the register's two.
-        const size_t half = static_cast<size_t>(id / P_OUTS) * (cols / (P_CHUNK / 2)) + c / (P_CHUNK / 2);
-        out[i] = __half2float(table[half * (P_OUTS * P_CHUNK / 2) + (reg / 4) * (WARP * 8) + lane * 8 +
-                                    reg % 4 * 2 + k % 2]);
+        const int id = static_cast<int>(ids[i / cols]), first = id / band * band;
+        out[i] = __half2float(table[static_cast<size_t>(first) * cols + (i % cols) * min(band, padded - first) + (id - first)]);
     }
 }
 
@@ -625,18 +674,30 @@ void launch_few(const PMat& m, const __half* x, float* out, int rows, int cols, 
         matmul_p_few_kernel<C, 1, NW, KW><<<blocks, NW * KW * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
 }
 
+// Whole bands by cuBLAS, which reads f16 weights where they are.
+int matmul_f16_blas(const PMat& m, const __half* xh, const Outputs& out, int rows, int cols, int outs) {
+    const __half* w = reinterpret_cast<const __half*>(m.codes);
+    for (int o0 = 0; o0 < outs; o0 += m.group) {
+        const int e = gemm_halves(w + static_cast<size_t>(o0) * cols, xh, out, o0, rows, cols, min(m.group, outs - o0),
+                                  outs, min(m.group, m.tiles * P_OUTS - o0));
+        if (e != 0) return e;
+    }
+    return 0;
+}
+
 template <int R>
 void launch_f16_rows(const PMat& m, const float* x, float* out, int rows, int cols, int outs) {
     // Few tiles fill the GPU with twice the warps each.
     if (m.tiles < g_sms)
-        matmul_p_f16_rows_kernel<R, 16><<<m.tiles, 16 * WARP, 0, g_stream>>>(m.codes, x, out, rows, cols, outs);
+        matmul_p_f16_rows_kernel<R, 16><<<m.tiles, 16 * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
     else
-        matmul_p_f16_rows_kernel<R, 8><<<m.tiles, 8 * WARP, 0, g_stream>>>(m.codes, x, out, rows, cols, outs);
+        matmul_p_f16_rows_kernel<R, 8><<<m.tiles, 8 * WARP, 0, g_stream>>>(m, x, out, rows, cols, outs);
 }
 
 // Rows from which cuBLAS, which reuses the weights it reads for more rows,
 // earns the time to unpack them (a prompt's chunk, not decoding).
 constexpr int P_BLAS_ROWS = 1024;
+constexpr int P_F16_BLAS_ROWS = 256;  // nothing to unpack
 constexpr int P_BLAS_COLS = 1 << 17;
 
 template <int C>
@@ -659,7 +720,7 @@ int matmul_p_blas(const PMat& m, const __half* xh, const Outputs& out, int rows,
 template <int C>
 int matmul_p(const PMat& m, const Inputs& x, const Outputs& to, int rows, int cols, int outs) {
     // Rows so wide that not one tile of them fits stay with the kernels here.
-    const bool by_blas = rows >= P_BLAS_ROWS && cols <= P_BLAS_COLS;
+    const bool by_blas = rows >= (C == P_F16 ? P_F16_BLAS_ROWS : P_BLAS_ROWS) && cols <= P_BLAS_COLS;
     if (to.half && !by_blas) return cudaErrorInvalidValue;
     float* out = to.floats();
     if constexpr (C == P_F16) {
@@ -672,7 +733,11 @@ int matmul_p(const PMat& m, const Inputs& x, const Outputs& to, int rows, int co
     const __half* xh = nullptr;
     const int e = half_activations(x, rows, cols, &xh);
     if (e != 0) return e;
-    if (by_blas) return matmul_p_blas<C>(m, xh, to, rows, cols, outs);
+    if constexpr (C == P_F16) {
+        if (by_blas) return matmul_f16_blas(m, xh, to, rows, cols, outs);
+    } else {
+        if (by_blas) return matmul_p_blas<C>(m, xh, to, rows, cols, outs);
+    }
     // Bigger blocks read and unpack the weights and the activations fewer
     // times, which on a card at its power limit is speed, while they fill the
     // GPU: two blocks a multiprocessor where the inputs are read by one team,
@@ -684,8 +749,9 @@ int matmul_p(const PMat& m, const Inputs& x, const Outputs& to, int rows, int co
     const bool tall = rows > 32 && 16 * by64 <= 9 * by32;
     const bool wide = m.tiles / 4 * (tall ? by64 : by32) >= 2 * g_sms;
     const auto fills = [&](int blocks) { return 4 * blocks >= 3 * g_sms; };
-    // Q6_K and Q3_K have two scales a chunk: the general kernel reads those.
-    if constexpr (!PCode<C>::HALVES) {
+    // Q6_K and Q3_K have two scales a chunk, and f16 weights an order of their
+    // own: the general kernel reads those.
+    if constexpr (!PCode<C>::HALVES && C != P_F16) {
         if (rows <= 8) {
             launch_few<C, 1, 4>(m, xh, out, rows, cols, outs);
             return launch_status();
@@ -746,7 +812,8 @@ int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group, const void* x,
                  int x_half, void* out, int out_half, int rows, int cols, int outs) {
     if (rows == 0 || outs == 0) return 0;
-    if (group <= 0 || group % P_CHUNK != 0 || cols % P_CHUNK != 0) return cudaErrorInvalidValue;
+    if (group <= 0 || group % (code == P_F16 ? P_OUTS : P_CHUNK) != 0 || cols % P_CHUNK != 0)
+        return cudaErrorInvalidValue;
     const PMat m{static_cast<const int4*>(codes), static_cast<const int4*>(scales), static_cast<const int4*>(bias),
                  group, (cols + group - 1) / group, (outs + P_OUTS - 1) / P_OUTS};
     const Inputs in{x, x_half != 0};
@@ -765,10 +832,12 @@ int atl_matmul_p(int code, const void* codes, const void* scales, const void* bi
     }
 }
 
-int atl_gather_rows_p(const void* table, int cols, const unsigned int* ids, int rows, float* out) {
+int atl_gather_rows_p(const void* table, int band, int outs, int cols, const unsigned int* ids, int rows, float* out) {
     const int n = rows * cols;
     if (n == 0) return 0;
-    if (cols % P_CHUNK != 0) return cudaErrorInvalidValue;
-    gather_rows_p_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(static_cast<const __half*>(table), cols, ids, rows, out);
+    if (cols % P_CHUNK != 0 || band <= 0) return cudaErrorInvalidValue;
+    const int padded = (outs + P_OUTS - 1) / P_OUTS * P_OUTS;
+    gather_rows_p_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(static_cast<const __half*>(table), band, padded, cols, ids,
+                                                                rows, out);
     return launch_status();
 }

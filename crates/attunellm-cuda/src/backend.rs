@@ -256,9 +256,11 @@ fn f32s(op: &'static str, bufs: &[&CudaBuffer]) -> Result<(), BackendError> {
 /// `Q_ROWS` in matmul.cu, and packed.cu's f16 rows).
 const FLOAT_ROWS: usize = 4;
 
-/// Packed weights go to cuBLAS from this many rows, of up to so many inputs
-/// (`P_BLAS_ROWS` and `P_BLAS_COLS` in packed.cu).
+/// Packed weights go to cuBLAS from this many rows, f16 ones from fewer, of up
+/// to so many inputs (`P_BLAS_ROWS`, `P_F16_BLAS_ROWS` and `P_BLAS_COLS` in
+/// packed.cu).
 const GEMM_ROWS: usize = 1024;
+const GEMM_F16_ROWS: usize = 256;
 const GEMM_COLS: usize = 1 << 17;
 
 /// Activations as floats or halves: 1 for halves, as the kernels are told.
@@ -673,15 +675,17 @@ impl Backend for CudaBackend {
         let (len, rows) = (int(op, row_len)?, int(op, ids.count())?);
         int(op, ids.count() * row_len)?; // the kernel's value count fits an int
         let (half, packed) = match (table.dtype(), table.quant()) {
-            (Dtype::F16, None) => (true, false),
-            (Dtype::F16, Some(Quant::Packed(p))) if p.cols == row_len => (true, true),
+            (Dtype::F16, None) => (true, None),
+            (Dtype::F16, Some(Quant::Packed(p))) if p.cols == row_len => {
+                (true, Some((int(op, p.group)?, int(op, p.rows)?)))
+            }
             (Dtype::F16, Some(_)) => {
                 return Err(BackendError::Shape {
                     op,
                     detail: format!("a table that is not packed in rows of {row_len}"),
                 });
             }
-            _ => f32s(op, &[table]).map(|_| (false, false))?,
+            _ => f32s(op, &[table]).map(|_| (false, None))?,
         };
         // SAFETY: every id is below the table's row count and `out` holds one
         // row per id (checked above); the kernel reads the table's dtype.
@@ -691,9 +695,11 @@ impl Backend for CudaBackend {
             ids.count() * row_len * 8,
             || {
                 check(unsafe {
-                    if packed {
+                    if let Some((band, outs)) = packed {
                         ffi::atl_gather_rows_p(
                             table.raw(),
+                            band,
+                            outs,
                             len,
                             ids.as_ptr(),
                             rows,
@@ -894,7 +900,13 @@ impl Backend for CudaBackend {
     /// cuBLAS writes halves; the kernels of this crate write floats.
     fn matmul_gives_halves(&self, w: &CudaBuffer, rows: usize) -> bool {
         match w.quant() {
-            Some(Quant::Packed(p)) => rows >= GEMM_ROWS && p.cols <= GEMM_COLS,
+            Some(Quant::Packed(p)) => {
+                let from = match p.code {
+                    PackedCode::F16 => GEMM_F16_ROWS,
+                    _ => GEMM_ROWS,
+                };
+                rows >= from && p.cols <= GEMM_COLS
+            }
             _ => w.dtype() == Dtype::F16 && rows > FLOAT_ROWS,
         }
     }

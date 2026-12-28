@@ -13,9 +13,12 @@
 //! Scales, and zeros or mins (`bias`), are f16, one per output and group of inputs,
 //! 16 bytes a lane: those of its 8 outputs.
 //!
-//! f16 weights take the same order, 2,048 bytes a half in four loads, and no
-//! scales: cuBLAS, which wants plain rows, reads them at 190 GB/s for 64
-//! sequences on a T4 that a kernel can read at 280.
+//! f16 weights have another order, which cuBLAS can read as well: it takes the
+//! long prompts, and unpacking the whole model for each step of one cost up to
+//! a fifth of the step. The outputs, padded with zeros to whole tiles, are cut
+//! into bands of `BAND`; a band is a column-major matrix, the weights of one
+//! input for all its outputs, then the next input's. A tile's share of 32
+//! inputs is 32 runs of 128 bytes.
 
 use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
 
@@ -23,6 +26,10 @@ use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f1
 pub const TILE: usize = 64;
 pub const CHUNK: usize = 32;
 const HALF: usize = 16;
+
+/// Outputs a band of f16 weights has: enough for cuBLAS to fill the GPU with
+/// one, few enough that neighbouring tiles read the same pages of memory.
+pub const BAND: usize = 2048;
 
 /// How the kernel turns a packed code into a weight (its `P_*` codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +78,8 @@ pub struct PackedLayout {
     pub code: PackedCode,
     pub rows: usize,
     pub cols: usize,
-    /// Inputs a scale covers, a multiple of `CHUNK`.
+    /// Inputs a scale covers, a multiple of `CHUNK`; of f16 weights, the
+    /// outputs a band has.
     pub group: usize,
     pub scales_at: usize,
     pub bias_at: Option<usize>,
@@ -106,46 +114,38 @@ pub fn pack_f16(data: &[f32], cols: usize) -> Option<(PackedLayout, Vec<u16>)> {
         return None;
     }
     let rows = data.len() / cols;
-    let tile_len = TILE * cols;
-    let mut halves = vec![0u16; rows.div_ceil(TILE) * tile_len];
-    // Where input k of a half goes, for output n: register r of the lane's
-    // is word r % 4 of load r / 4.
-    let mut places = [[0usize; HALF]; TILE];
-    for (n, of_n) in places.iter_mut().enumerate() {
-        for (k, p) in of_n.iter_mut().enumerate() {
-            let (register, lane) = (2 * (n / 8) + k / 8, 4 * (n % 8) + (k % 8) / 2);
-            *p = 256 * (register / 4) + 8 * lane + 2 * (register % 4) + k % 2;
-        }
-    }
+    let mut halves = vec![0u16; rows.next_multiple_of(TILE) * cols];
+    // The threads share a band's inputs, as a matrix may be one band.
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let share = rows.div_ceil(TILE).div_ceil(workers).max(1);
-    std::thread::scope(|s| {
-        for (part, from) in halves
-            .chunks_mut(share * tile_len)
-            .zip(data.chunks(share * tile_len))
-        {
-            let places = &places;
-            s.spawn(move || {
-                for (tile, from) in part.chunks_mut(tile_len).zip(from.chunks(tile_len)) {
-                    for (row, of_n) in from.chunks_exact(cols).zip(places) {
-                        for (half, v) in tile
-                            .chunks_exact_mut(TILE * HALF)
-                            .zip(row.chunks_exact(HALF))
-                        {
-                            for (&at, &x) in of_n.iter().zip(v) {
-                                half[at] = f32_to_f16(x);
+    let share = cols.div_ceil(workers).next_multiple_of(CHUNK);
+    for (band, from) in halves.chunks_mut(BAND * cols).zip(data.chunks(BAND * cols)) {
+        let stride = band.len() / cols;
+        std::thread::scope(|s| {
+            for (part, first) in band
+                .chunks_mut(share * stride)
+                .zip((0..cols).step_by(share))
+            {
+                s.spawn(move || {
+                    // Some inputs at a time, whose places stay in the cache.
+                    for (some, at) in part
+                        .chunks_mut(CHUNK * stride)
+                        .zip((first..).step_by(CHUNK))
+                    {
+                        for (n, row) in from.chunks_exact(cols).enumerate() {
+                            for (k, &x) in row[at..].iter().take(some.len() / stride).enumerate() {
+                                some[k * stride + n] = f32_to_f16(x);
                             }
                         }
                     }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
+    }
     let layout = PackedLayout {
         code: PackedCode::F16,
         rows,
         cols,
-        group: cols,
+        group: BAND,
         scales_at: 2 * halves.len(),
         bias_at: None,
     };
