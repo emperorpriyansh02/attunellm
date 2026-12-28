@@ -181,15 +181,21 @@ __global__ void matmul_experts_kernel(const void* const* table, int experts, con
 // Experts that do not all fit on the device: every one is in the host's
 // memory, `n_slots` of them on the device too, and `table` says where a step
 // finds each it uses. One block brings that up to date for the step's tiles:
-// an expert that is not on the device takes the slot of the one used longest
-// ago (none this step needs), or, when the step needs more experts than there
-// are slots, a place in the overflow that lasts until the next layer. Each
-// that moves is a job of `fetch_kernel`'s.
+// an expert that is not on the device takes the slot of the one with the
+// least heat (none this step needs), or, when the step needs more experts
+// than there are slots, a place in the overflow that lasts until the next
+// layer. Each that moves is a job of `fetch_kernel`'s.
 constexpr unsigned int NO_JOB = 0xFFFFFFFFu;
+
+// An expert's heat: HEAT for each step that used it, less 1/2^COOL of it
+// every step. Chats use some experts far more than others, so how often says
+// more about the next step than how long ago.
+constexpr unsigned int HEAT = 1u << 20;
+constexpr int COOL = 4;
 
 __global__ void slots_kernel(atl_expert_cache c, char* overflow, const unsigned int* tiles, int n_tiles, int max_jobs) {
     __shared__ unsigned char used[MAX_EXPERTS];
-    __shared__ unsigned int since[MAX_EXPERTS];  // by slot: when its expert was last used
+    __shared__ unsigned int heat[MAX_EXPERTS];  // by slot: its expert's
     __shared__ unsigned short free_slot[MAX_EXPERTS];
     const int id = threadIdx.x;
     for (int e = id; e < c.count; e += BLOCK) used[e] = 0;
@@ -199,21 +205,20 @@ __global__ void slots_kernel(atl_expert_cache c, char* overflow, const unsigned 
         if (tile[2] > 0 && tile[0] < static_cast<unsigned int>(c.count)) used[tile[0]] = 1;
     }
     __syncthreads();
-    const unsigned int now = *c.clock + 1;
     for (int s = id; s < c.n_slots; s += BLOCK) {
         const int e = c.expert_in[s];
-        since[s] = e < 0 ? 0u : used[e] ? 0xFFFFFFFFu : c.last_used[e];
+        heat[s] = e < 0 ? 0u : used[e] ? 0xFFFFFFFFu : c.heat[e];
     }
     __syncthreads();
-    // The slots to give away, the longest unused first.
+    // The slots to give away, the coldest first.
     for (int s = id; s < c.n_slots; s += BLOCK) {
-        if (since[s] == 0xFFFFFFFFu) continue;
+        if (heat[s] == 0xFFFFFFFFu) continue;
         int rank = 0;
-        for (int o = 0; o < c.n_slots; ++o) rank += since[o] < since[s] || (since[o] == since[s] && o < s);
+        for (int o = 0; o < c.n_slots; ++o) rank += heat[o] < heat[s] || (heat[o] == heat[s] && o < s);
         free_slot[rank] = static_cast<unsigned short>(s);
     }
     unsigned int free_slots = 0;
-    for (int s = id; s < c.n_slots; s += BLOCK) free_slots += since[s] != 0xFFFFFFFFu;
+    for (int s = id; s < c.n_slots; s += BLOCK) free_slots += heat[s] != 0xFFFFFFFFu;
     unsigned int all_free;
     sum_before(free_slots, all_free);
 
@@ -225,7 +230,7 @@ __global__ void slots_kernel(atl_expert_cache c, char* overflow, const unsigned 
         unsigned int all;
         const unsigned int job = jobs + sum_before(missing ? 1u : 0u, all);
         jobs += all;
-        if (mine) c.last_used[e] = now;
+        if (e < c.count) c.heat[e] += (mine ? HEAT : 0u) - (c.heat[e] >> COOL);
         if (!missing) continue;
         char* to;
         if (job < all_free) {
@@ -243,7 +248,6 @@ __global__ void slots_kernel(atl_expert_cache c, char* overflow, const unsigned 
     }
     __syncthreads();
     for (int j = jobs + id; j < max_jobs; j += BLOCK) c.jobs[j] = NO_JOB;
-    if (id == 0) *c.clock = now;
 }
 
 // Bytes a block copies.

@@ -83,12 +83,12 @@ pub(crate) struct ExpertStack {
 }
 
 impl ExpertStack {
-    /// Where the kernels' view of the slots is: each expert's slot, when it
-    /// was last used, each slot's expert, the jobs and the clock.
-    fn cache_parts(&self) -> [usize; 5] {
+    /// Where the kernels' view of the slots is: each expert's slot and
+    /// heat, each slot's expert and the jobs.
+    fn cache_parts(&self) -> [usize; 4] {
         let (word, n) = (size_of::<u32>(), self.count);
         let from = self.table_at + 8 * n;
-        [0, n, 2 * n, 2 * n + self.slots, 3 * n + self.slots].map(|at| from + at * word)
+        [0, n, 2 * n, 2 * n + self.slots].map(|at| from + at * word)
     }
 }
 
@@ -243,7 +243,7 @@ impl CudaBuffer {
         };
         // The table (8 bytes an expert), then the parts `cache_parts` places.
         let word = size_of::<u32>();
-        let bytes = stack.table_at + count * 8 + (3 * count + slots + 1) * word;
+        let bytes = stack.table_at + count * 8 + (3 * count + slots) * word;
         let mut buf = Self::alloc_bytes(len * count, dtype, bytes, one)?;
         // An expert without a slot is given an address before it is used.
         let table: Vec<u64> = (0..count)
@@ -287,7 +287,7 @@ impl CudaBuffer {
     pub(crate) fn expert_cache(&self) -> Option<ExpertCache> {
         let stack = self.experts.as_ref()?;
         let host = stack.host.as_ref()?.0.cast_const();
-        let [slot_of, last_used, expert_in, jobs, clock] =
+        let [slot_of, heat, expert_in, jobs] =
             stack.cache_parts().map(|at| self.raw_at(at).cast_mut());
         Some(ExpertCache {
             host,
@@ -295,9 +295,8 @@ impl CudaBuffer {
             stride: stack.stride,
             table: self.raw_at(stack.table_at).cast_mut(),
             slot_of,
-            last_used,
+            heat,
             expert_in,
-            clock,
             jobs,
             count: stack.count as i32,
             n_slots: stack.slots as i32,

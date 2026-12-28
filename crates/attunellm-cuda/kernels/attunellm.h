@@ -101,17 +101,16 @@ int atl_route_experts(const float* scores, int rows, int experts, int top_k, int
 // A mixture's experts when only some fit on the device: `host` has all of
 // them (pinned, `stride` bytes each), `slots` n_slots on the device. The rest
 // is device memory the kernels keep: each expert's address for this step
-// (`table`), its slot or -1, the step it was last used in, each slot's expert
-// or -1, the step now, and what to copy.
+// (`table`), its slot or -1, its heat (moe.cu), each slot's expert or -1, and
+// what to copy.
 typedef struct {
     const char* host;
     char* slots;
     size_t stride;
     void** table;
     int* slot_of;
-    unsigned int* last_used;
+    unsigned int* heat;
     int* expert_in;
-    unsigned int* clock;
     unsigned int* jobs;
     int count;
     int n_slots;
