@@ -142,6 +142,10 @@ const CLEARLY_FASTER: f64 = 0.03;
 /// recorded as a device graph.
 const WARM_ROUNDS: usize = 2;
 
+/// A kernel this many times slower than the fastest in the warm rounds is not
+/// timed further: it cannot win, and its steps are what start-up waits for.
+const FAR_BEHIND: f64 = 3.0;
+
 /// A kernel against the reference.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KernelCheck {
@@ -574,7 +578,8 @@ fn choose(timed: &[(AttentionKernel, f64)], default: AttentionKernel) -> Attenti
 
 /// The median milliseconds of a step under each of `results`' kernels whose
 /// `check` passed, given to `keep`. The kernels take turns, a step each, for `steps`
-/// rounds, every second round in the opposite order. A kernel whose step
+/// rounds, every second round in the opposite order. A kernel `FAR_BEHIND`
+/// after the warm rounds keeps its better time from them. A kernel whose step
 /// fails is ruled out.
 fn time_in_turns(
     model: &mut dyn BatchLanguageModel,
@@ -585,29 +590,37 @@ fn time_in_turns(
     keep: fn(&mut KernelResult) -> &mut Option<f64>,
 ) {
     let mut samples = vec![Vec::with_capacity(steps); results.len()];
+    let mut warm = vec![f64::INFINITY; results.len()];
+    let mut limit = f64::INFINITY;
     for round in 0..WARM_ROUNDS + steps {
+        if round == WARM_ROUNDS {
+            limit = FAR_BEHIND * warm.iter().copied().fold(f64::INFINITY, f64::min);
+        }
         for k in 0..results.len() {
             let k = if round % 2 == 0 {
                 k
             } else {
                 results.len() - 1 - k
             };
-            if !check(&mut results[k]).passed() {
+            if !check(&mut results[k]).passed() || warm[k] > limit {
                 continue;
             }
             model.set_attention_plan(AttentionPlan::only(results[k].kernel));
             let start = Instant::now();
-            match run(model, round.saturating_sub(WARM_ROUNDS)) {
-                Ok(()) if round >= WARM_ROUNDS => {
-                    samples[k].push(start.elapsed().as_secs_f64() * 1e3);
-                }
-                Ok(()) => {}
+            let ran = run(model, round.saturating_sub(WARM_ROUNDS));
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            match ran {
+                Ok(()) if round >= WARM_ROUNDS => samples[k].push(ms),
+                Ok(()) => warm[k] = warm[k].min(ms),
                 Err(e) => check(&mut results[k]).error = Some(e.to_string()),
             }
         }
     }
-    for (r, mut ms) in results.iter_mut().zip(samples) {
+    for ((r, mut ms), warm) in results.iter_mut().zip(samples).zip(warm) {
         if check(r).passed() {
+            if warm > limit {
+                ms.push(warm);
+            }
             ms.sort_by(f64::total_cmp);
             *keep(r) = ms.get(ms.len() / 2).copied();
         }
@@ -1270,6 +1283,45 @@ mod tests {
         assert_eq!(choose(&timed, TensorDecode), Reference);
         assert_eq!(choose(&timed[..1], FlashDecode), Reference); // default ruled out
         assert_eq!(choose(&[], FlashDecode), Reference);
+    }
+
+    #[test]
+    fn a_kernel_far_behind_after_the_warm_rounds_is_not_run_again() {
+        let kernels = [
+            AttentionKernel::Reference,
+            AttentionKernel::Tiled,
+            AttentionKernel::TensorPrefill,
+        ];
+        let mut results = kernels.map(|kernel| KernelResult {
+            kernel,
+            decode: KernelCheck::within(0.0, LAYER_LIMIT),
+            prefill: KernelCheck::within(0.0, LAYER_LIMIT),
+            decode_ms: None,
+            decode_one_ms: None,
+            prefill_ms: None,
+        });
+        // The reference is five times slower than the best, the other kernel
+        // half as slow again: that one stays in.
+        let mut runs = [0; 3];
+        let mut model = Fake::new(kernels.to_vec());
+        time_in_turns(
+            &mut model,
+            &mut results,
+            4,
+            |r| &mut r.prefill,
+            |m, _| {
+                let kernel = m.attention_plan().prefill;
+                let k = kernels.iter().position(|&k| k == kernel).unwrap();
+                runs[k] += 1;
+                std::thread::sleep(Duration::from_millis([50, 10, 15][k]));
+                Ok(())
+            },
+            |r| &mut r.prefill_ms,
+        );
+        assert_eq!(runs, [WARM_ROUNDS, WARM_ROUNDS + 4, WARM_ROUNDS + 4]);
+        // Its time is still reported, from the warm rounds.
+        assert!(results[0].prefill_ms.unwrap() >= 50.0);
+        assert!(results[1].prefill_ms.unwrap() < results[2].prefill_ms.unwrap());
     }
 
     #[test]
