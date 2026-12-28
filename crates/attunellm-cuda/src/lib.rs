@@ -11,8 +11,10 @@
 
 mod backend;
 mod buffer;
+mod deltanet;
 mod ffi;
 mod packed;
 
 pub use backend::{CudaBackend, OpTime};
 pub use buffer::{CudaBuffer, CudaGraph, CudaIndices};
+pub use deltanet::recurrent_matrices;

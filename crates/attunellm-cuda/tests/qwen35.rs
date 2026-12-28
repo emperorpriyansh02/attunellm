@@ -13,7 +13,7 @@ use attunellm_core::{
     generate_batch, load_f32,
 };
 use attunellm_cpu::CpuBackend;
-use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
+use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices, recurrent_matrices};
 use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
@@ -74,16 +74,24 @@ fn assert_close(what: &str, gpu: &[f32], cpu: &[f32], tolerance: f32) {
 }
 
 /// Runs the convolution, the delta rule and the gated norm on both backends
-/// for two steps over the same states, and compares outputs and states.
+/// for some steps over the same states, and compares outputs and states.
 fn delta_net_matches_the_cpu(net: DeltaNet) {
     let (g, c) = (gpu(), CpuBackend);
     let slots = 3;
     // Step 1: a fresh 5-token chunk in slot 2 and a fresh 1-token one in
-    // slot 0. Step 2: both continue, and slot 1 starts.
-    let steps: [&[u32]; 2] = [
+    // slot 0. Step 2: both continue, and slot 1 starts. Then a token each,
+    // for longer than products wait to join their matrix, slot 0 starting
+    // again on the way; a longer chunk while some wait; and tokens again.
+    let one: &[u32] = &[0, 1, 1, 0, 1, 1, 2, 0, 2, 1, 0, 0];
+    let mut steps: Vec<&[u32]> = vec![
         &[0, 5, 2, 1, 5, 1, 0, 1],
         &[0, 1, 2, 0, 1, 3, 0, 0, 4, 2, 1, 1],
     ];
+    steps.extend([one; 4]);
+    steps.push(&[0, 1, 0, 1, 1, 1, 1, 0, 2, 1, 2, 0]);
+    steps.extend([one; 9]);
+    steps.push(&[0, 4, 1, 0, 4, 1, 2, 0]);
+    steps.extend([one; 2]);
     let rows = 6;
     let w = net.in_width();
     let weight = data(net.conv_dim() * net.conv_kernel, 1);
@@ -99,7 +107,9 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
         vec![0.5; slots * net.conv_state()],
         vec![0.5; slots * net.recurrent_state()],
     );
-    let mut gs = (up(&g, &cs.0), up(&g, &cs.1));
+    // Every slot starts afresh before it is read, so any values will do.
+    let on_gpu = slots * g.recurrent_state_len(net);
+    let mut gs = (up(&g, &cs.0), up(&g, &vec![0.5; on_gpu]));
     for (k, spans) in steps.iter().enumerate() {
         let input: Vec<f32> = data(rows * w, 10 + k as u64)
             .iter()
@@ -125,11 +135,13 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
         let mut ccore = vec![0.0; rows * net.value_dim()];
         let mut gcore = g.alloc(rows * net.value_dim()).unwrap();
         c.gated_delta_rule(
-            &cconv, &input, net, &a_log, &dt_bias, &csp, &mut cs.1, &mut ccore,
+            &cconv, &input, net, &a_log, &dt_bias, &csp, used, &mut cs.1, &mut ccore,
         )
         .unwrap();
-        g.gated_delta_rule(&gconv, &gi, net, &ga, &gd, &gsp, &mut gs.1, &mut gcore)
-            .unwrap();
+        g.gated_delta_rule(
+            &gconv, &gi, net, &ga, &gd, &gsp, used, &mut gs.1, &mut gcore,
+        )
+        .unwrap();
         let n = used * net.value_dim();
         assert_close(
             &format!("{what}: delta rule"),
@@ -158,7 +170,7 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
     );
     assert_close(
         "recurrent states",
-        &down(&g, &gs.1, cs.1.len()),
+        &recurrent_matrices(net, &down(&g, &gs.1, on_gpu)),
         &cs.1,
         TOLERANCE,
     );

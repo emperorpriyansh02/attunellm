@@ -222,12 +222,14 @@ int atl_rel_pos_attention(const float* qkv, const float* p, const float* u, cons
 int atl_conv1d_silu(const float* input, int in_width, int conv_dim, int kernel,
                     const float* weight, const unsigned int* spans, int n_spans, int slots,
                     int max_rows, float* state, float* out);
-// The gated delta rule per value head, token by token; state: slots x
-// n_v_heads x k_dim x v_dim. k_dim 16 to 128 in steps of 16, v_dim <= 1024.
+// The gated delta rule per value head, token by token; state: slots of
+// n_v_heads k_dim x v_dim matrices and what is pending on them
+// (src/deltanet.rs). k_dim 16 to 128 in steps of 16, v_dim <= 1024. With
+// `one_token` every chunk is one token, and any other is skipped.
 int atl_gated_delta_rule(const float* conv, const float* input, int in_width, int n_k_heads,
                          int n_v_heads, int k_dim, int v_dim, const float* a_log,
                          const float* dt_bias, const unsigned int* spans, int n_spans, int slots,
-                         int max_rows, float* state, float* out);
+                         int max_rows, int one_token, float* state, float* out);
 // RMSNorm of each value head of x (rows x n_v_heads x v_dim) times silu(z),
 // z at column z_at of each row of input.
 int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_at,

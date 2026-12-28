@@ -24,6 +24,7 @@ use attunellm_core::{
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
+use crate::deltanet;
 use crate::ffi::{self, check, int};
 use crate::packed::{PackedCode, PackedLayout};
 
@@ -1818,24 +1819,22 @@ impl Backend for CudaBackend {
         a_log: &CudaBuffer,
         dt_bias: &CudaBuffer,
         spans: &CudaIndices,
+        rows: usize,
         state: &mut CudaBuffer,
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
         let op = "gated_delta_rule";
         f32s(op, &[conv, input, a_log, dt_bias, state, out])?;
-        let max_rows = (conv.len() / net.conv_dim().max(1))
-            .min(input.len() / net.in_width().max(1))
-            .min(out.len() / net.value_dim().max(1));
-        let slots = check_delta_rule(
+        check_delta_rule(
             net,
             conv.len(),
             input.len(),
             a_log.len(),
             dt_bias.len(),
-            state.len(),
-            max_rows,
+            rows,
             out.len(),
         )?;
+        let slots = state.len() / deltanet::state_len(net);
         if !(net.k_dim.is_multiple_of(16) && net.k_dim <= 128 && net.v_dim <= 1024) {
             return Err(BackendError::Shape {
                 op,
@@ -1849,10 +1848,12 @@ impl Backend for CudaBackend {
             int(op, net.n_v_heads)?,
         );
         let (dk, dv) = (int(op, net.k_dim)?, int(op, net.v_dim)?);
-        let (n, sl, mr) = (int(op, n_spans)?, int(op, slots)?, int(op, max_rows)?);
-        let bytes = n_spans * net.recurrent_state() * 8;
-        // SAFETY: as conv1d_silu: rows clamped to `max_rows` of every
-        // buffer, slots below `slots` of `state`, sizes checked above.
+        let (n, sl, mr) = (int(op, n_spans)?, int(op, slots)?, int(op, rows)?);
+        // Chunks have at least a row each: as many as rows are one each.
+        let one_token = n_spans == rows;
+        let bytes = n_spans * deltanet::step_bytes(net, one_token);
+        // SAFETY: as conv1d_silu: rows clamped to `rows`, which every buffer
+        // holds, slots below `slots` of `state`, sizes checked above.
         self.timed(
             op,
             [n_spans, net.n_v_heads, net.k_dim * net.v_dim],
@@ -1873,12 +1874,17 @@ impl Backend for CudaBackend {
                         n,
                         sl,
                         mr,
+                        one_token as i32,
                         state.as_mut_ptr(),
                         out.as_mut_ptr(),
                     )
                 })
             },
         )
+    }
+
+    fn recurrent_state_len(&self, net: DeltaNet) -> usize {
+        deltanet::state_len(net)
     }
 
     fn gated_rms_norm(

@@ -451,6 +451,7 @@ unsafe extern "C" {
         n_spans: i32,
         slots: i32,
         max_rows: i32,
+        one_token: i32,
         state: *mut f32,
         out: *mut f32,
     ) -> i32;

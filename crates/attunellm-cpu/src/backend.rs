@@ -845,21 +845,21 @@ impl Backend for CpuBackend {
         a_log: &Vec<f32>,
         dt_bias: &Vec<f32>,
         spans: &HostIndices,
+        rows: usize,
         state: &mut Vec<f32>,
         out: &mut Vec<f32>,
     ) -> Result<(), BackendError> {
         let spans = spans.values();
-        let rows = check_spans("gated_delta_rule", spans, usize::MAX, usize::MAX)?;
-        let slots = check_delta_rule(
+        check_delta_rule(
             net,
             conv.len(),
             input.len(),
             a_log.len(),
             dt_bias.len(),
-            state.len(),
             rows,
             out.len(),
         )?;
+        let slots = state.len() / net.recurrent_state();
         check_spans("gated_delta_rule", spans, slots, rows)?;
         deltanet::gated_delta_rule(conv, input, net, a_log, dt_bias, spans, state, out);
         Ok(())

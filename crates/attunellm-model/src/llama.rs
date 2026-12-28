@@ -852,7 +852,8 @@ impl<B: Backend> Llama<B> {
         // left; the KV cache takes the rest.
         let (slots, conv_states, rec_states) = match net {
             Some(net) => {
-                let slot_bytes = n_linear * (net.conv_state() + net.recurrent_state()) * 4;
+                let recurrent = b.recurrent_state_len(net);
+                let slot_bytes = n_linear * (net.conv_state() + recurrent) * 4;
                 let slots = slots_that_fit(n, slot_bytes, b.free_memory());
                 if slots == 0 {
                     return Err(ModelError::Batch(format!(
@@ -863,7 +864,7 @@ impl<B: Backend> Llama<B> {
                 let mut rec_states = Vec::with_capacity(n_linear);
                 for _ in 0..n_linear {
                     conv_states.push(b.alloc(slots * net.conv_state())?);
-                    rec_states.push(b.alloc(slots * net.recurrent_state())?);
+                    rec_states.push(b.alloc(slots * recurrent)?);
                 }
                 (slots, conv_states, rec_states)
             }
@@ -1453,6 +1454,7 @@ impl<B: Backend> Llama<B> {
                         a_log,
                         dt_bias,
                         &self.spans,
+                        n,
                         &mut self.rec_states[*state],
                         &mut s.core,
                     )?;

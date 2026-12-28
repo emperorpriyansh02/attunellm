@@ -1463,6 +1463,8 @@ pub trait Backend {
     /// the slot's state `S` (`k_dim × v_dim`) becomes
     /// `S·e^g + k ⊗ β(v - Sᵀk)` (with `Sᵀk` taken after the decay), and
     /// `out[t][h] = Sᵀq`. A chunk that starts its sequence starts from zero.
+    /// `rows` is the chunks' rows together; `state` holds
+    /// `recurrent_state_len` values a slot.
     #[allow(clippy::too_many_arguments)]
     fn gated_delta_rule(
         &self,
@@ -1472,6 +1474,7 @@ pub trait Backend {
         _a_log: &Self::Buffer,
         _dt_bias: &Self::Buffer,
         _spans: &Self::Indices,
+        _rows: usize,
         _state: &mut Self::Buffer,
         _out: &mut Self::Buffer,
     ) -> Result<(), BackendError> {
@@ -1479,6 +1482,12 @@ pub trait Backend {
             op: "gated_delta_rule",
             detail: "this backend has no Gated DeltaNet".to_string(),
         })
+    }
+
+    /// Values of `gated_delta_rule`'s state a slot takes: a backend may keep
+    /// more than the matrices themselves.
+    fn recurrent_state_len(&self, net: DeltaNet) -> usize {
+        net.recurrent_state()
     }
 
     /// For the first `rows` rows of `x` (`net.value_dim()` long) and each
@@ -2100,7 +2109,7 @@ pub fn check_conv1d(
     Ok(state / net.conv_state().max(1))
 }
 
-/// Sizes for `gated_delta_rule`; returns the slots `state` holds.
+/// Sizes for `gated_delta_rule` but the state's.
 #[allow(clippy::too_many_arguments)]
 pub fn check_delta_rule(
     net: DeltaNet,
@@ -2108,10 +2117,9 @@ pub fn check_delta_rule(
     input: usize,
     a_log: usize,
     dt_bias: usize,
-    state: usize,
     rows: usize,
     out: usize,
-) -> Result<usize, BackendError> {
+) -> Result<(), BackendError> {
     let op = "gated_delta_rule";
     if !net.valid() {
         return Err(shape(op, format!("{net:?} is not a shape the kernels run")));
@@ -2119,8 +2127,7 @@ pub fn check_delta_rule(
     check_rows(op, rows, net.conv_dim(), &[conv])?;
     check_rows(op, rows, net.in_width(), &[input])?;
     check_rows(op, 1, net.n_v_heads, &[a_log, dt_bias])?;
-    check_rows(op, rows, net.value_dim(), &[out])?;
-    Ok(state / net.recurrent_state().max(1))
+    check_rows(op, rows, net.value_dim(), &[out])
 }
 
 /// Sizes for `gated_rms_norm`.
