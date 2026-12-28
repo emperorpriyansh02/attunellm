@@ -146,6 +146,14 @@ const WARM_ROUNDS: usize = 2;
 /// timed further: it cannot win, and its steps are what start-up waits for.
 const FAR_BEHIND: f64 = 3.0;
 
+/// Steps this long (a prompt step of a model of some billions of values) vary
+/// little and are what start-up waits for: a kernel `LONG_BEHIND` the fastest
+/// after any warm round is timed no further, the others `LONG_ROUNDS` more
+/// rounds.
+const LONG_STEP_MS: f64 = 100.0;
+const LONG_BEHIND: f64 = 1.25;
+const LONG_ROUNDS: usize = 2;
+
 /// A kernel against the reference.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KernelCheck {
@@ -579,8 +587,8 @@ fn choose(timed: &[(AttentionKernel, f64)], default: AttentionKernel) -> Attenti
 /// The median milliseconds of a step under each of `results`' kernels whose
 /// `check` passed, given to `keep`. The kernels take turns, a step each, for `steps`
 /// rounds, every second round in the opposite order. A kernel `FAR_BEHIND`
-/// after the warm rounds keeps its better time from them. A kernel whose step
-/// fails is ruled out.
+/// after the warm rounds keeps its better time from them. Long steps take
+/// fewer rounds (`LONG_STEP_MS`). A kernel whose step fails is ruled out.
 fn time_in_turns(
     model: &mut dyn BatchLanguageModel,
     results: &mut [KernelResult],
@@ -593,8 +601,14 @@ fn time_in_turns(
     let mut warm = vec![f64::INFINITY; results.len()];
     let mut limit = f64::INFINITY;
     for round in 0..WARM_ROUNDS + steps {
-        if round == WARM_ROUNDS {
-            limit = FAR_BEHIND * warm.iter().copied().fold(f64::INFINITY, f64::min);
+        let fastest = warm.iter().copied().fold(f64::INFINITY, f64::min);
+        if fastest.is_finite() && fastest >= LONG_STEP_MS {
+            if round >= WARM_ROUNDS + LONG_ROUNDS {
+                break;
+            }
+            limit = LONG_BEHIND * fastest;
+        } else if round == WARM_ROUNDS {
+            limit = FAR_BEHIND * fastest;
         }
         for k in 0..results.len() {
             let k = if round % 2 == 0 {
@@ -1322,6 +1336,45 @@ mod tests {
         // Its time is still reported, from the warm rounds.
         assert!(results[0].prefill_ms.unwrap() >= 50.0);
         assert!(results[1].prefill_ms.unwrap() < results[2].prefill_ms.unwrap());
+    }
+
+    #[test]
+    fn long_steps_are_timed_in_few_rounds() {
+        let kernels = [
+            AttentionKernel::Reference,
+            AttentionKernel::Tiled,
+            AttentionKernel::TensorPrefill,
+        ];
+        let mut results = kernels.map(|kernel| KernelResult {
+            kernel,
+            decode: KernelCheck::within(0.0, LAYER_LIMIT),
+            prefill: KernelCheck::within(0.0, LAYER_LIMIT),
+            decode_ms: None,
+            decode_one_ms: None,
+            prefill_ms: None,
+        });
+        // The reference takes half as long again as the best: out after one
+        // run. The other kernel is close, and timed as often as the best.
+        let mut runs = [0; 3];
+        let mut model = Fake::new(kernels.to_vec());
+        time_in_turns(
+            &mut model,
+            &mut results,
+            8,
+            |r| &mut r.prefill,
+            |m, _| {
+                let kernel = m.attention_plan().prefill;
+                let k = kernels.iter().position(|&k| k == kernel).unwrap();
+                runs[k] += 1;
+                std::thread::sleep(Duration::from_millis([180, 120, 130][k]));
+                Ok(())
+            },
+            |r| &mut r.prefill_ms,
+        );
+        let often = WARM_ROUNDS + LONG_ROUNDS;
+        assert_eq!(runs, [1, often, often]);
+        let ms = results.map(|r| r.prefill_ms.unwrap());
+        assert!(ms[1] < ms[2] && ms[2] < ms[0], "{ms:?}");
     }
 
     #[test]
