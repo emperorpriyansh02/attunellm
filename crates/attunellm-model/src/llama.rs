@@ -353,6 +353,8 @@ pub struct Llama<B: Backend> {
     /// The fewest experts a mixture's layer keeps on the device.
     expert_slots: Option<usize>,
     max_batch: usize,
+    /// Places for snapshots after the slots of `conv_states` and `rec_states`.
+    state_places: usize,
     max_tokens: usize,
     max_context: usize,
     max_pages: usize,
@@ -854,7 +856,7 @@ impl<B: Backend> Llama<B> {
         };
         // Recurrent state for as many sequences as fit in half of what is
         // left; the KV cache takes the rest.
-        let (slots, conv_states, rec_states) = match net {
+        let (slots, places, conv_states, rec_states) = match net {
             Some(net) => {
                 let recurrent = b.recurrent_state_len(net);
                 let slot_bytes = n_linear * (net.conv_state() + recurrent) * 4;
@@ -864,15 +866,19 @@ impl<B: Backend> Llama<B> {
                         "no room on the device for one sequence's state of {slot_bytes} bytes"
                     )));
                 }
+                let left = b
+                    .free_memory()
+                    .map(|free| free.saturating_sub(slots * slot_bytes));
+                let places = places_that_fit(n, slot_bytes, left);
                 let mut conv_states = Vec::with_capacity(n_linear);
                 let mut rec_states = Vec::with_capacity(n_linear);
                 for _ in 0..n_linear {
-                    conv_states.push(b.alloc(slots * net.conv_state())?);
-                    rec_states.push(b.alloc(slots * recurrent)?);
+                    conv_states.push(b.alloc((slots + places) * net.conv_state())?);
+                    rec_states.push(b.alloc((slots + places) * recurrent)?);
                 }
-                (slots, conv_states, rec_states)
+                (slots, places, conv_states, rec_states)
             }
-            None => (n, Vec::new(), Vec::new()),
+            None => (n, 0, Vec::new(), Vec::new()),
         };
         // The cache last, in what memory is left: the attention layers only.
         let page_bytes =
@@ -953,6 +959,7 @@ impl<B: Backend> Llama<B> {
             },
             expert_slots: None,
             max_batch: slots,
+            state_places: places,
             max_tokens: rows,
             max_context,
             max_pages,
@@ -1923,6 +1930,17 @@ fn slots_that_fit(asked: usize, slot_bytes: usize, free: Option<usize>) -> usize
     }
 }
 
+/// Places for snapshots of a sequence's recurrent state: a quarter of the
+/// sequences asked for, 8 to 64, in at most an eighth of what is `free` after
+/// the running sequences' own.
+fn places_that_fit(asked: usize, slot_bytes: usize, free: Option<usize>) -> usize {
+    let want = (asked / 4).clamp(8, 64);
+    match free {
+        None => want,
+        Some(free) => want.min(free.saturating_sub(reserve(free)) / 8 / slot_bytes.max(1)),
+    }
+}
+
 /// The most rows a step gives the attention kernels whose scratch holds a
 /// value per row and position (reference, grouped, split-KV). A bigger step
 /// (a 2,048-token prompt chunk, 256 sequences decoding) runs on a kernel
@@ -2279,6 +2297,29 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn copies_pages(&self) -> bool {
         !self.config.recurrent()
+    }
+
+    fn state_places(&self) -> usize {
+        self.state_places
+    }
+
+    fn copy_states(&mut self, pairs: &[(usize, usize)]) -> Result<(), GenerateError> {
+        let slots = self.max_batch + self.state_places;
+        for &(from, to) in pairs {
+            if from >= slots || to >= slots {
+                return Err(ModelError::Batch(format!(
+                    "a state copied from {from} to {to}, of {slots}"
+                ))
+                .into());
+            }
+            for state in self.conv_states.iter_mut().chain(&mut self.rec_states) {
+                let len = state.len() / slots;
+                self.backend
+                    .copy_within(state, from * len, to * len, len)
+                    .map_err(ModelError::from)?;
+            }
+        }
+        Ok(())
     }
 
     fn copy_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {

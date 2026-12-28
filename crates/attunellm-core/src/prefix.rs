@@ -12,6 +12,12 @@
 //! recently used such leaf is evicted and its page reused. A node with
 //! children is never evicted first: a sequence using a child also uses its
 //! parent, so leaves always go first.
+//!
+//! A recurrent model needs more than pages to start after a prefix: the state
+//! its layers had there. For such a model some nodes also have a snapshot of
+//! it (as Marconi keeps them, Pan et al. 2024), in one of a fixed number of
+//! places the model holds. A lookup then ends at the deepest node with a
+//! snapshot, and a new one takes the place of the least recently used.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -32,6 +38,20 @@ struct Node {
     refs: usize,
     /// The clock tick of the last use, for least-recently-used eviction.
     last_used: u64,
+    /// Where the model holds its state after this page, if it does, and the
+    /// tick of that snapshot's last use.
+    state: Option<(usize, u64)>,
+}
+
+/// What a recurrent model can start from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateHit {
+    /// The pages up to the snapshot, each with a reference taken.
+    pub pages: Vec<u32>,
+    /// The snapshot's place; `None` with no pages.
+    pub state: Option<usize>,
+    /// Tokens whose pages are cached, with a snapshot after them or not.
+    pub matched: usize,
 }
 
 /// Cache counters, for reports.
@@ -56,6 +76,8 @@ pub struct PrefixCache {
     owner: Vec<Option<usize>>,
     clock: u64,
     stats: CacheStats,
+    /// For a recurrent model: its snapshot places nobody uses.
+    free_states: Option<Vec<usize>>,
 }
 
 impl PrefixCache {
@@ -69,6 +91,7 @@ impl PrefixCache {
             children: HashMap::new(),
             refs: 0,
             last_used: 0,
+            state: None,
         };
         Self {
             pool: PagePool::new(total),
@@ -79,7 +102,14 @@ impl PrefixCache {
             owner: vec![None; total],
             clock: 0,
             stats: CacheStats::default(),
+            free_states: None,
         }
+    }
+
+    /// The same for a recurrent model with these places for snapshots.
+    pub fn with_states(mut self, places: std::ops::Range<usize>) -> Self {
+        self.free_states = Some(places.rev().collect());
+        self
     }
 
     pub fn page_size(&self) -> usize {
@@ -107,17 +137,78 @@ impl PrefixCache {
     /// The tokens a lookup of `tokens` would find, without taking them.
     pub fn match_len(&self, tokens: &[u32]) -> usize {
         let mut node = ROOT;
-        let mut len = 0;
+        let (mut len, mut usable) = (0, 0);
         for page in tokens.chunks_exact(self.page_size) {
             match self.nodes[node].children.get(page) {
                 Some(&child) => {
                     node = child;
                     len += self.page_size;
+                    if self.free_states.is_none() || self.nodes[node].state.is_some() {
+                        usable = len;
+                    }
                 }
                 None => break,
             }
         }
-        len
+        usable
+    }
+
+    /// `lookup` for a recurrent model: the pages up to the deepest snapshot
+    /// along the cached pages `tokens` starts with.
+    pub fn lookup_state(&mut self, tokens: &[u32]) -> StateHit {
+        let mut hit = StateHit::default();
+        if !self.enabled {
+            return hit;
+        }
+        let mut path = Vec::new();
+        let mut node = ROOT;
+        for page in tokens.chunks_exact(self.page_size) {
+            let Some(&child) = self.nodes[node].children.get(page) else {
+                break;
+            };
+            path.push(child);
+            node = child;
+        }
+        hit.matched = path.len() * self.page_size;
+        let Some(last) = path.iter().rposition(|&n| self.nodes[n].state.is_some()) else {
+            return hit;
+        };
+        self.clock += 1;
+        for &id in &path[..=last] {
+            let n = &mut self.nodes[id];
+            n.refs += 1;
+            n.last_used = self.clock;
+            hit.pages.push(n.page);
+        }
+        if let Some((place, used)) = &mut self.nodes[path[last]].state {
+            *used = self.clock;
+            hit.state = Some(*place);
+        }
+        self.stats.hit_tokens += hit.pages.len() * self.page_size;
+        hit
+    }
+
+    /// A place for the state after the cached page `page`, which the caller
+    /// then fills: a free one, or the least recently used snapshot's. `None`
+    /// if the page is not cached or has one already.
+    pub fn save_state(&mut self, page: u32) -> Option<usize> {
+        let id = self.owner[page as usize]?;
+        if self.nodes[id].state.is_some() {
+            return None;
+        }
+        let place = match self.free_states.as_mut()?.pop() {
+            Some(place) => place,
+            None => {
+                let oldest = self
+                    .live_nodes()
+                    .filter(|&n| self.nodes[n].state.is_some())
+                    .min_by_key(|&n| self.nodes[n].state.map(|(_, used)| used))?;
+                self.nodes[oldest].state.take()?.0
+            }
+        };
+        self.clock += 1;
+        self.nodes[id].state = Some((place, self.clock));
+        Some(place)
     }
 
     /// The longest run of whole cached pages that `tokens` starts with. Takes
@@ -211,6 +302,7 @@ impl PrefixCache {
             children: HashMap::new(),
             refs: 1,
             last_used: self.clock,
+            state: None,
         };
         let id = match self.free_nodes.pop() {
             Some(id) => {
@@ -240,8 +332,12 @@ impl PrefixCache {
             parent,
             tokens,
             page,
+            state,
             ..
         } = std::mem::replace(&mut self.nodes[id], free_node());
+        if let (Some((place, _)), Some(free)) = (state, &mut self.free_states) {
+            free.push(place);
+        }
         self.nodes[parent].children.remove(&tokens);
         self.owner[page as usize] = None;
         self.free_nodes.push(id);
@@ -265,6 +361,7 @@ fn free_node() -> Node {
         children: HashMap::new(),
         refs: 0,
         last_used: 0,
+        state: None,
     }
 }
 
@@ -401,6 +498,39 @@ mod tests {
         assert_eq!(c.alloc(), Some(1));
         assert_eq!(c.alloc(), None); // page 0 is still held
         assert_eq!(c.lookup(&[1, 2]), a);
+    }
+
+    #[test]
+    fn a_state_lookup_ends_at_the_deepest_snapshot() {
+        let mut c = PrefixCache::new(6, 2, true).with_states(10..12);
+        let tokens: Vec<u32> = (0..8).collect();
+        let pages = cache_sequence(&mut c, &tokens);
+        // Pages alone are no start for a recurrent model.
+        let none = c.lookup_state(&tokens);
+        assert_eq!((none.pages.len(), none.state, none.matched), (0, None, 8));
+        assert_eq!(c.match_len(&tokens), 0);
+        assert_eq!(c.save_state(pages[1]), Some(10));
+        assert_eq!(c.save_state(pages[1]), None, "it has one");
+        let hit = c.lookup_state(&tokens);
+        assert_eq!((hit.pages.len(), hit.state, hit.matched), (2, Some(10), 8));
+        assert_eq!(c.match_len(&tokens), 4);
+        // A third takes the place of the least recently used: page 0's.
+        assert_eq!(c.save_state(pages[0]), Some(11));
+        c.lookup_state(&tokens);
+        assert_eq!(c.save_state(pages[3]), Some(11));
+        assert_eq!(c.match_len(&tokens), 8);
+        assert_eq!(c.match_len(&tokens[..2]), 0);
+    }
+
+    #[test]
+    fn an_evicted_page_gives_its_snapshots_place_back() {
+        let mut c = PrefixCache::new(1, 2, true).with_states(5..6);
+        let pages = cache_sequence(&mut c, &[1, 2]);
+        assert_eq!(c.save_state(pages[0]), Some(5));
+        c.release(pages[0]);
+        let pages = cache_sequence(&mut c, &[3, 4]); // evicts the first
+        assert_eq!(c.save_state(pages[0]), Some(5));
+        assert_eq!(c.match_len(&[1, 2]), 0);
     }
 
     #[test]

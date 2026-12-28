@@ -71,6 +71,14 @@ pub const LPM_WINDOW: usize = 128;
 /// yet to compute (SGLang's threshold).
 pub const SHARED_PREFIX_WAIT: usize = 32;
 
+/// `StatePlaces::min_tokens` unless set otherwise.
+pub const SNAPSHOT_TOKENS: usize = 128;
+
+/// A chat template often writes the last few tokens of a prompt (the start of
+/// the answer) differently once the answer is part of the conversation, so
+/// the snapshot for the next turn stops before them.
+const TEMPLATE_TAIL: usize = 8;
+
 /// The limits the scheduler plans within.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerConfig {
@@ -91,23 +99,43 @@ pub struct SchedulerConfig {
     /// that its tokens only partly match, by copying that page to one of its
     /// own (the model copies pages, and has no state besides them).
     pub page_copies: bool,
+    /// A recurrent model's places for snapshots of a sequence's state: a
+    /// sequence starts after cached pages only where there is one. `None`
+    /// for a model whose state is all in its pages.
+    pub states: Option<StatePlaces>,
+}
+
+/// Where a recurrent model keeps snapshots, and when one is worth taking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatePlaces {
+    /// The first place's number, after the model's slots.
+    pub first: usize,
+    pub count: usize,
+    /// The fewest tokens a snapshot must spare a later request: a chunk
+    /// split for less costs more time than it saves.
+    pub min_tokens: usize,
 }
 
 impl SchedulerConfig {
     /// The model's own limits, longest-prefix first, with the prefix cache on
-    /// unless the model is recurrent (its state is not in the pages, so it
-    /// cannot start after cached ones).
+    /// unless the model is recurrent and keeps no snapshots.
     pub fn for_model(model: &dyn BatchLanguageModel) -> Self {
+        let states = model.recurrent().then(|| StatePlaces {
+            first: model.max_batch(),
+            count: model.state_places(),
+            min_tokens: SNAPSHOT_TOKENS,
+        });
         Self {
             max_batch: model.max_batch(),
             max_tokens: model.max_tokens(),
             page_size: model.page_size(),
             total_pages: model.total_pages(),
             max_context: model.max_context(),
-            prefix_cache: !model.recurrent(),
+            prefix_cache: states.is_none_or(|s| s.count > 0),
             policy: Policy::LongestPrefix,
             max_media: model.max_media(),
             page_copies: model.copies_pages() && !model.recurrent(),
+            states,
         }
     }
 }
@@ -158,6 +186,10 @@ struct Sequence {
     /// A cached page to copy into one of its own before its next step:
     /// `(cached page, own page)`. It holds a reference to the cached one.
     copy_from: Option<(u32, u32)>,
+    /// The place of the snapshot to copy into its slot before its next step.
+    restore: Option<usize>,
+    /// Where in the prompt to stop and take a snapshot, the next one last.
+    stops: Vec<usize>,
     /// Input besides the prompt (audio), given to the model with the first chunk.
     media: Option<Arc<Media>>,
 }
@@ -167,6 +199,14 @@ impl Sequence {
     /// prompt (or, after a preemption, the whole sequence) is read in.
     fn remaining(&self) -> usize {
         self.tokens.len() - self.computed
+    }
+
+    /// How many of `n` tokens to feed now: none past the next snapshot.
+    fn until_stop(&self, n: usize) -> usize {
+        match self.stops.last() {
+            Some(&stop) => n.min(stop - self.computed),
+            None => n,
+        }
     }
 
     fn generated(&self) -> &[u32] {
@@ -200,6 +240,8 @@ impl Sequence {
         }
         self.pages.release(cache);
         slots.extend(self.slot.take());
+        self.restore = None;
+        self.stops.clear();
         self.computed = 0;
         self.cached = 0;
     }
@@ -216,6 +258,9 @@ pub struct Scheduler {
     plan: Vec<(usize, usize)>,
     /// State slots no running sequence holds, the lowest last.
     free_slots: Vec<usize>,
+    /// Snapshots to take before the next step: (slot, place). The slot's
+    /// state is still what it was after the last step.
+    saves: Vec<(usize, usize)>,
     next: Vec<u32>,
     /// Beside `next` when a step read the logits; else empty.
     next_logprobs: Vec<Option<TokenLogprobs>>,
@@ -229,11 +274,19 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         Self {
-            cache: PrefixCache::new(config.total_pages, config.page_size, config.prefix_cache),
+            cache: {
+                let cache =
+                    PrefixCache::new(config.total_pages, config.page_size, config.prefix_cache);
+                match config.states {
+                    Some(s) => cache.with_states(s.first..s.first + s.count),
+                    None => cache,
+                }
+            },
             waiting: VecDeque::new(),
             running: Vec::with_capacity(config.max_batch),
             plan: Vec::with_capacity(config.max_batch),
             free_slots: (0..config.max_batch).rev().collect(),
+            saves: Vec::new(),
             next: Vec::with_capacity(config.max_batch),
             next_logprobs: Vec::new(),
             sampler: Sampler::new(),
@@ -321,6 +374,8 @@ impl Scheduler {
             preemptions: 0,
             slot: None,
             copy_from: None,
+            restore: None,
+            stops: Vec::new(),
         });
         Ok(())
     }
@@ -379,7 +434,7 @@ impl Scheduler {
             let n = if remaining == 1 {
                 1
             } else {
-                remaining.min(prefill_budget)
+                self.running[i].until_stop(remaining.min(prefill_budget))
             };
             if n == 0 {
                 i += 1;
@@ -414,7 +469,8 @@ impl Scheduler {
             let mut s = self.waiting.remove(k).expect("an index from next_waiting");
             let first_join = s.cached_tokens;
             self.attach_prefix(&mut s);
-            if self.start_is_being_computed(&s) {
+            if let Some((other, common)) = self.start_is_being_computed(&s) {
+                budget += self.stop_running_at(other, common);
                 // It has not joined: what it finds in the cache counts later.
                 s.cached_tokens = first_join;
                 s.release(&mut self.cache, &mut self.free_slots);
@@ -422,7 +478,7 @@ impl Scheduler {
                 self.waiting.insert(k, s);
                 continue;
             }
-            let n = s.remaining().min(budget);
+            let n = s.until_stop(s.remaining().min(budget));
             // The model puts the media's rows in place of prompt tokens, so a
             // sequence with media starts with its whole prompt or waits.
             let whole = s.media.is_none() || n >= s.prompt_len.min(s.remaining());
@@ -470,23 +526,95 @@ impl Scheduler {
     /// Whether a running sequence still reading its prompt has yet to
     /// compute `SHARED_PREFIX_WAIT` or more of the tokens joining `s` would
     /// compute: the same tokens after the same start. Then `s` had better
-    /// wait and take them from the cache.
-    fn start_is_being_computed(&self, s: &Sequence) -> bool {
+    /// wait and take them from the cache. Gives that sequence's index and
+    /// how many tokens the two start with in common.
+    fn start_is_being_computed(&self, s: &Sequence) -> Option<(usize, usize)> {
         if !self.config.prefix_cache || s.media.is_some() {
-            return false;
+            return None;
         }
+        let worth = self
+            .config
+            .states
+            .map_or(SHARED_PREFIX_WAIT, |c| c.min_tokens);
         self.running
             .iter()
-            .filter(|o| o.media.is_none() && o.remaining() > 1)
-            .any(|o| {
+            .enumerate()
+            .filter(|(_, o)| o.media.is_none() && o.remaining() > 1)
+            .find_map(|(i, o)| {
                 let common = s
                     .tokens
                     .iter()
                     .zip(&o.tokens)
                     .take_while(|(a, b)| a == b)
                     .count();
-                common.saturating_sub(s.computed.max(o.computed)) >= SHARED_PREFIX_WAIT
+                let ahead = common.saturating_sub(s.computed.max(o.computed));
+                // Or it is on its way to a snapshot `s` can start from.
+                let stop = common / self.config.page_size * self.config.page_size;
+                let coming = stop > s.computed && o.stops.contains(&stop);
+                (ahead >= worth || coming).then_some((i, common))
             })
+    }
+
+    /// For a recurrent model: has running sequence `i` stop for a snapshot at
+    /// the last whole page of the `common` tokens a waiting one starts with
+    /// too, in this step if its chunk goes further. Gives the tokens that
+    /// takes off the step's plan.
+    fn stop_running_at(&mut self, i: usize, common: usize) -> usize {
+        let s = &mut self.running[i];
+        let stop = common.min(s.tokens.len() - 1) / self.config.page_size * self.config.page_size;
+        if self.config.states.is_none() || stop <= s.computed || s.stops.contains(&stop) {
+            return 0;
+        }
+        s.stops.push(stop);
+        s.stops.sort_unstable_by_key(|&at| Reverse(at));
+        match self.plan.iter_mut().find(|(k, _)| *k == i) {
+            Some((_, n)) => {
+                let had = *n;
+                *n = s.until_stop(had);
+                had - *n
+            }
+            None => 0,
+        }
+    }
+
+    /// `attach_prefix` for a recurrent model: from the deepest snapshot, with
+    /// stops to take new ones where they save the most later (Marconi's two):
+    /// where the cached pages end without one, as at least two requests have
+    /// that start; and near the prompt's end, for the conversation's next
+    /// turn, whose template often changes the last few tokens.
+    fn attach_state(&mut self, s: &mut Sequence, whole: usize) {
+        let ps = self.config.page_size;
+        let worth = self.config.states.map_or(0, |c| c.min_tokens);
+        let hit = self.cache.lookup_state(&s.tokens[..whole]);
+        for page in hit.pages {
+            s.pages.adopt(page);
+        }
+        s.cached = s.pages.pages().len();
+        s.computed = s.cached * ps;
+        s.restore = hit.state;
+        let mut from = s.computed;
+        let end = whole.min(s.prompt_len.saturating_sub(TEMPLATE_TAIL) / ps * ps);
+        for stop in [hit.matched, end] {
+            if self.config.prefix_cache && stop >= from + worth {
+                s.stops.insert(0, stop);
+                from = stop;
+            }
+        }
+        s.cached_tokens.get_or_insert(s.computed);
+    }
+
+    /// Takes the snapshot `running[i]` has stopped for, if it has: the copy
+    /// is made before the next step, while the slot is as it is now.
+    fn save_state(&mut self, i: usize) {
+        let s = &mut self.running[i];
+        if s.stops.last() != Some(&s.computed) {
+            return;
+        }
+        s.stops.pop();
+        let page = s.pages.pages()[s.computed / self.config.page_size - 1];
+        if let (Some(slot), Some(place)) = (s.slot, self.cache.save_state(page)) {
+            self.saves.push((slot, place));
+        }
     }
 
     /// Starts a joining sequence from the longest run of cached pages its
@@ -501,6 +629,9 @@ impl Scheduler {
         } else {
             (s.tokens.len() - 1) / ps * ps
         };
+        if self.config.states.is_some() {
+            return self.attach_state(s, whole);
+        }
         for page in self.cache.lookup(&s.tokens[..whole]) {
             s.pages.adopt(page);
         }
@@ -579,6 +710,18 @@ impl Scheduler {
                 }
             }
         }
+        // Snapshots first: a slot freed since the last step may be another's
+        // now, and is about to be written.
+        let mut states = std::mem::take(&mut self.saves);
+        for &(i, _) in &self.plan {
+            let s = &mut self.running[i];
+            if let (Some(place), Some(slot)) = (s.restore.take(), s.slot) {
+                states.push((place, slot));
+            }
+        }
+        if !states.is_empty() {
+            model.copy_states(&states)?;
+        }
         let running = &self.running;
         let chunks: Vec<SeqChunk<'_>> = self
             .plan
@@ -646,6 +789,7 @@ impl Scheduler {
                 });
             }
             self.cache_full_pages(i);
+            self.save_state(i);
         }
         let mut i = 0;
         while i < self.running.len() {
@@ -1060,6 +1204,104 @@ mod tests {
         assert_eq!(first[0], (vec![10, 11], 0, 0));
         assert_eq!(second[0], (vec![10, 11], 0, 8));
         assert_eq!(m.fed - fed, 3);
+    }
+
+    /// A recurrent model with room for `places` snapshots, each to spare at
+    /// least 8 tokens, and what it answers with and without them.
+    fn recurrent(slots: usize, places: usize) -> (Counter, Scheduler) {
+        let mut m = Counter::new(slots, 64).with_places(places);
+        m.max_tokens = 64;
+        let mut c = SchedulerConfig::for_model(&m);
+        c.states.as_mut().unwrap().min_tokens = 8;
+        let s = Scheduler::new(c);
+        (m, s)
+    }
+
+    fn answers(m: &mut Counter, s: &mut Scheduler, prompts: &[Vec<u32>]) -> Vec<(Vec<u32>, usize)> {
+        for (id, p) in prompts.iter().enumerate() {
+            s.submit(request(id, p.clone(), 6)).unwrap();
+        }
+        let out = run_all_cached(s, m, prompts.len());
+        out.into_iter().map(|(t, _, cached)| (t, cached)).collect()
+    }
+
+    fn alone(prompt: &[u32]) -> Vec<u32> {
+        let (mut m, mut s) = recurrent(1, 0);
+        assert!(!s.config().prefix_cache, "no places, no reuse");
+        answers(&mut m, &mut s, &[prompt.to_vec()]).remove(0).0
+    }
+
+    #[test]
+    fn a_recurrent_model_starts_from_a_snapshot_near_the_prompts_end() {
+        // 30 tokens: the snapshot is at the last page of 4 that ends 8 or
+        // more before the end, 20. The next turn repeats the prompt but for
+        // its last 2 tokens, and leaves one where the two part, at 28.
+        let (mut m, mut s) = recurrent(2, 4);
+        let first: Vec<u32> = (0..30).collect();
+        let next: Vec<u32> = (0..28).chain([70, 71, 72, 73]).collect();
+        for (prompt, cached) in [(&first, 0), (&next, 20), (&first, 28)] {
+            let got = answers(&mut m, &mut s, std::slice::from_ref(prompt));
+            assert_eq!(got, [(alone(prompt), cached)]);
+        }
+        assert_eq!((m.saved, m.restored), (2, 2));
+    }
+
+    #[test]
+    fn a_recurrent_model_takes_a_snapshot_where_prompts_part() {
+        // Prompts that arrive together: the first stops for the others where
+        // the 24 tokens they share end.
+        let (mut m, mut s) = recurrent(4, 4);
+        let prompts: Vec<Vec<u32>> = (0..4)
+            .map(|i| (0..24).chain([50 + i; 9]).collect())
+            .collect();
+        let got = answers(&mut m, &mut s, &prompts);
+        for (k, ((tokens, cached), prompt)) in got.iter().zip(&prompts).enumerate() {
+            assert_eq!(tokens, &alone(prompt), "request {k}");
+            assert_eq!(*cached, if k == 0 { 0 } else { 24 }, "request {k}");
+        }
+        // One that comes later and shares 12: their pages are there but no
+        // state, so it computes them and leaves one for the next.
+        let later: Vec<Vec<u32>> = (0..2)
+            .map(|i| (0..12).chain([60 + i; 9]).collect())
+            .collect();
+        for (prompt, cached) in later.iter().zip([0, 12]) {
+            let got = answers(&mut m, &mut s, std::slice::from_ref(prompt));
+            assert_eq!(got, [(alone(prompt), cached)]);
+        }
+    }
+
+    #[test]
+    fn snapshots_give_the_right_tokens_whatever_is_evicted() {
+        // Few slots, places and pages, and prompts with starts in common:
+        // states are saved, replaced, restored and lost with their pages.
+        let mut m = Counter::new(3, 24).with_places(2);
+        m.max_tokens = 16;
+        let mut c = SchedulerConfig::for_model(&m);
+        c.states.as_mut().unwrap().min_tokens = 4;
+        let mut s = Scheduler::new(c);
+        let mut seed = 1u64;
+        let mut rand = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let prompts: Vec<Vec<u32>> = (0..60)
+            .map(|_| {
+                let (start, shared, own) = (rand(3) as u32, 4 + rand(20), 1 + rand(20));
+                (0..shared as u32)
+                    .map(|t| t * (start + 1) % 90)
+                    .chain((0..own).map(|_| rand(90) as u32))
+                    .collect()
+            })
+            .collect();
+        let got = answers(&mut m, &mut s, &prompts);
+        for (k, ((tokens, _), prompt)) in got.iter().zip(&prompts).enumerate() {
+            assert_eq!(tokens, &alone(prompt), "request {k}");
+        }
+        assert!(m.saved > 4 && m.restored > 4, "{} {}", m.saved, m.restored);
+        assert!(got.iter().any(|(_, cached)| *cached > 0));
+        assert_eq!(s.free_pages(), 24, "every page can be had again");
     }
 
     #[test]

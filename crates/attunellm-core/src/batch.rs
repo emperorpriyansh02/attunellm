@@ -78,10 +78,25 @@ pub trait BatchLanguageModel {
     }
 
     /// Whether the model keeps state per sequence besides its KV pages (a
-    /// recurrent layer's). Such a model cannot start a sequence after pages
-    /// cached for another, so prefix reuse is off for it.
+    /// recurrent layer's). Such a model can start a sequence after pages
+    /// cached for another only from a snapshot of the state there
+    /// (`state_places`); without places, prefix reuse is off for it.
     fn recurrent(&self) -> bool {
         false
+    }
+
+    /// Places for snapshots of a sequence's state, numbered from `max_batch`
+    /// on, after the slots of running sequences.
+    fn state_places(&self) -> usize {
+        0
+    }
+
+    /// For each `(from, to)` in order, the whole state of slot or place
+    /// `from` copied to `to`.
+    fn copy_states(&mut self, _pairs: &[(usize, usize)]) -> Result<(), GenerateError> {
+        Err(GenerateError::Model(
+            "this model has no state to copy".to_string(),
+        ))
     }
 
     /// Whether `copy_pages` works: a sequence may then start from part of a
@@ -204,8 +219,15 @@ pub(crate) mod tests {
         /// Checks slots as a recurrent model needs them: every chunk not at
         /// position 0 continues where its slot's last chunk ended.
         pub recurrent: bool,
-        /// Where each slot's sequence has got to.
-        slot_ends: Vec<Option<usize>>,
+        /// Places for snapshots after the slots (`with_places`), which make
+        /// the next token depend on the state.
+        places: Option<usize>,
+        /// Snapshots saved and restored.
+        pub saved: usize,
+        pub restored: usize,
+        /// Per slot and place, how many tokens its state has seen and their
+        /// hash, which a recurrent model's next token depends on.
+        states: Vec<Option<(usize, u64)>>,
         /// The most chunks with media in a step.
         pub max_media: usize,
         /// Per step, each chunk with media: (position, prompt length, frames).
@@ -235,7 +257,10 @@ pub(crate) mod tests {
                 steps: 0,
                 fed: 0,
                 recurrent: false,
-                slot_ends: vec![None; max_batch],
+                places: None,
+                saved: 0,
+                restored: 0,
+                states: vec![None; max_batch],
                 max_media: usize::MAX,
                 media_steps: Vec::new(),
                 spread: false,
@@ -243,6 +268,15 @@ pub(crate) mod tests {
                 out: Vec::new(),
                 logits: Vec::new(),
             }
+        }
+
+        /// A recurrent model with `places` for snapshots, whose next token
+        /// depends on every token before it.
+        pub fn with_places(mut self, places: usize) -> Self {
+            self.recurrent = true;
+            self.places = Some(places);
+            self.states = vec![None; self.max_batch + places];
+            self
         }
 
         fn run(&mut self, chunks: &[SeqChunk<'_>]) {
@@ -270,15 +304,19 @@ pub(crate) mod tests {
                 );
                 assert!(!seen[c.slot], "slot {} twice in a step", c.slot);
                 seen[c.slot] = true;
-                if self.recurrent && c.pos > 0 {
-                    assert_eq!(
-                        self.slot_ends[c.slot],
-                        Some(c.pos),
-                        "slot {} jumped",
-                        c.slot
-                    );
-                }
-                self.slot_ends[c.slot] = Some(c.pos + c.tokens.len());
+                let before = match self.states[c.slot] {
+                    Some((end, hash)) if self.recurrent && c.pos > 0 => {
+                        assert_eq!(end, c.pos, "slot {} jumped", c.slot);
+                        hash
+                    }
+                    None if self.recurrent && c.pos > 0 => panic!("slot {} has no state", c.slot),
+                    _ => 0,
+                };
+                let hash = c
+                    .tokens
+                    .iter()
+                    .fold(before, |h, &t| (h * 31 + u64::from(t) + 1) % 1_000_003);
+                self.states[c.slot] = Some((c.pos + c.tokens.len(), hash));
                 let last = c.pos + c.tokens.len() - 1;
                 assert!(c.pages.len() > last / 4, "pages do not cover {last}");
                 if let Some(kv) = &mut self.kv {
@@ -293,6 +331,10 @@ pub(crate) mod tests {
                         sum = (sum * 31 + u64::from(t)) % 1_000_003;
                     }
                     self.out.push((sum % self.vocab as u64) as u32);
+                    continue;
+                }
+                if self.places.is_some() {
+                    self.out.push((hash % self.vocab as u64) as u32);
                     continue;
                 }
                 self.out
@@ -325,6 +367,23 @@ pub(crate) mod tests {
         }
         fn copies_pages(&self) -> bool {
             self.kv.is_some()
+        }
+        fn recurrent(&self) -> bool {
+            self.recurrent
+        }
+        fn state_places(&self) -> usize {
+            self.places.unwrap_or(0)
+        }
+        fn copy_states(&mut self, pairs: &[(usize, usize)]) -> Result<(), GenerateError> {
+            for &(from, to) in pairs {
+                assert!(self.states[from].is_some(), "{from} holds no state");
+                self.states[to] = self.states[from];
+                match to < self.max_batch {
+                    true => self.restored += 1,
+                    false => self.saved += 1,
+                }
+            }
+            Ok(())
         }
         fn copy_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
             let kv = self.kv.as_mut().expect("copies only with a KV cache");

@@ -870,12 +870,12 @@ impl Engine {
     /// The scheduler's limits: the model's, with this engine's batch size,
     /// prefix cache and policy.
     fn scheduler_config(&self) -> SchedulerConfig {
+        let model = SchedulerConfig::for_model(self.model.as_ref());
         SchedulerConfig {
             max_batch: self.batch,
-            // A recurrent model's state cannot start after cached pages.
-            prefix_cache: self.limits.prefix_cache && !self.model.recurrent(),
+            prefix_cache: self.limits.prefix_cache && model.prefix_cache,
             policy: self.limits.policy,
-            ..SchedulerConfig::for_model(self.model.as_ref())
+            ..model
         }
     }
 

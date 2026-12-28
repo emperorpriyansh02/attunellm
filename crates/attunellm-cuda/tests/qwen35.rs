@@ -9,8 +9,8 @@
 use std::path::PathBuf;
 
 use attunellm_core::{
-    Backend, DeltaNet, DeviceIndices, Dtype, HostIndices, Precision, SPAN, generate,
-    generate_batch, load_f32,
+    Backend, DeltaNet, DeviceIndices, Dtype, Event, HostIndices, Precision, Request, SPAN,
+    SamplingParams, Scheduler, SchedulerConfig, generate, generate_batch, load_f32,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices, recurrent_matrices};
@@ -330,4 +330,63 @@ fn tiny_qwen35_batches_on_the_gpu_give_each_sequences_own_tokens() {
         generate_batch(&mut many, &prompts, 10, &[]).unwrap(),
         expected
     );
+}
+
+/// Prompts of a conversation and of others with the same start, one after
+/// another and then together: the tokens are those of a model that computes
+/// every prompt in full, and most of what they share is not computed again.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn prompts_start_from_snapshots_of_the_recurrent_state() {
+    let start: Vec<u32> = (0..24).map(|i| (i * 7 + 3) % 96).collect();
+    let prompts: Vec<Vec<u32>> = (0..6u32)
+        .map(|k| {
+            let own = (0..4 + 2 * k).map(|i| (i * 5 + 11 * k) % 96);
+            start.iter().copied().chain(own).collect()
+        })
+        .collect();
+    let layout = KvLayout::for_batch(4, 64, 4);
+    let mut plain = tiny(gpu(), layout, Precision::default());
+    let expected: Vec<Vec<u32>> = prompts
+        .iter()
+        .map(|p| generate(&mut plain, p, 12, &[]).unwrap())
+        .collect();
+    let mut model = tiny(gpu(), layout, Precision::default());
+    let mut config = SchedulerConfig::for_model(&model);
+    assert!(config.prefix_cache);
+    config.states.as_mut().unwrap().min_tokens = 4;
+    let mut scheduler = Scheduler::new(config);
+    for together in [false, true] {
+        let mut got = vec![(Vec::new(), 0); prompts.len()];
+        for (id, prompt) in prompts.iter().enumerate() {
+            let request = Request {
+                id,
+                prompt: prompt.clone(),
+                max_new: 12,
+                stop: Vec::new(),
+                sampling: SamplingParams::default(),
+                media: None,
+            };
+            scheduler.submit(request).unwrap();
+            while !scheduler.is_idle() && (!together || id + 1 == prompts.len()) {
+                for event in scheduler.step(&mut model).unwrap() {
+                    if let Event::Finished {
+                        id,
+                        tokens,
+                        cached_tokens,
+                        ..
+                    } = event
+                    {
+                        got[*id] = (tokens.clone(), *cached_tokens);
+                    }
+                }
+            }
+        }
+        for (k, (tokens, cached)) in got.iter().enumerate() {
+            assert_eq!(tokens, &expected[k], "prompt {k}, together {together}");
+            // The third is the first to find a state where they part.
+            let least = if k >= 2 || together { 20 } else { 0 };
+            assert!(*cached >= least, "prompt {k}: {cached} cached");
+        }
+    }
 }
