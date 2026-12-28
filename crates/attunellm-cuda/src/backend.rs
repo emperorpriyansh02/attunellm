@@ -156,6 +156,7 @@ impl CudaBackend {
             PackedCode::U8 => "matmul uint8",
             PackedCode::I8 => "matmul int8",
             PackedCode::F8 => "matmul fp8",
+            PackedCode::F16 => "matmul f16",
             PackedCode::U4Min | PackedCode::I8Halves | PackedCode::U8Min | PackedCode::U4Halves => {
                 "matmul gguf"
             }
@@ -371,6 +372,21 @@ impl Backend for CudaBackend {
         Ok(buf)
     }
 
+    /// f16 packed for the tensor cores when the shape allows.
+    fn upload_matrix(
+        &self,
+        data: &[f32],
+        cols: usize,
+        dtype: Dtype,
+    ) -> Result<CudaBuffer, BackendError> {
+        if dtype == Dtype::F16
+            && let Some(packed) = CudaBuffer::upload_packed_f16(data, cols)?
+        {
+            return Ok(packed);
+        }
+        self.upload_as(data, dtype)
+    }
+
     fn begin_capture(&self) -> Result<bool, BackendError> {
         // SAFETY: no arguments; starts recording the engine's stream.
         check(unsafe { ffi::atl_graph_begin() })?;
@@ -505,10 +521,16 @@ impl Backend for CudaBackend {
         let op = "gather_rows";
         let (len, rows) = (int(op, row_len)?, int(op, ids.count())?);
         int(op, ids.count() * row_len)?; // the kernel's value count fits an int
-        let half = match table.dtype() {
-            Dtype::F32 => false,
-            Dtype::F16 => true,
-            Dtype::I8 => f32s(op, &[table]).map(|_| false)?,
+        let (half, packed) = match (table.dtype(), table.quant()) {
+            (Dtype::F16, None) => (true, false),
+            (Dtype::F16, Some(Quant::Packed(p))) if p.cols == row_len => (true, true),
+            (Dtype::F16, Some(_)) => {
+                return Err(BackendError::Shape {
+                    op,
+                    detail: format!("a table that is not packed in rows of {row_len}"),
+                });
+            }
+            _ => f32s(op, &[table]).map(|_| (false, false))?,
         };
         // SAFETY: every id is below the table's row count and `out` holds one
         // row per id (checked above); the kernel reads the table's dtype.
@@ -518,7 +540,15 @@ impl Backend for CudaBackend {
             ids.count() * row_len * 8,
             || {
                 check(unsafe {
-                    if half {
+                    if packed {
+                        ffi::atl_gather_rows_p(
+                            table.raw(),
+                            len,
+                            ids.as_ptr(),
+                            rows,
+                            out.as_mut_ptr(),
+                        )
+                    } else if half {
                         ffi::atl_gather_rows_h(
                             table.raw(),
                             len,
@@ -612,6 +642,9 @@ impl Backend for CudaBackend {
                 detail: "a mixture's experts are multiplied by matmul_experts".to_string(),
             });
         }
+        if let Some(Quant::Packed(p)) = w.quant() {
+            return self.matmul_packed(w, &p, x, rows, cols, out);
+        }
         let (r, c, o) = (int(op, rows)?, int(op, cols)?, int(op, outs)?);
         // Weights once, activations in and out: what the profile divides by.
         let bytes = w.bytes() + rows * (cols + outs) * 4;
@@ -635,8 +668,7 @@ impl Backend for CudaBackend {
                 int(op, rows * cols)?; // the activations it rounds to half
                 let q = match w.quant() {
                     Some(Quant::Flat(q)) => q,
-                    Some(Quant::Packed(p)) => return self.matmul_packed(w, &p, x, rows, cols, out),
-                    None => {
+                    _ => {
                         return Err(BackendError::Shape {
                             op,
                             detail: "an int8 buffer without its layout".to_string(),
@@ -700,6 +732,12 @@ impl Backend for CudaBackend {
             return Err(BackendError::Shape {
                 op,
                 detail: "experts quantized in different ways".to_string(),
+            });
+        }
+        if dtype == Dtype::F16 && first.quant().is_some() {
+            return Err(BackendError::Shape {
+                op,
+                detail: "f16 experts are read as rows (upload_as), not packed".to_string(),
             });
         }
         let (many, bytes, quant) = ((count, slots), first.bytes(), first.quant());

@@ -787,6 +787,19 @@ pub trait Backend {
         }
     }
 
+    /// `upload_as` for a weight matrix, rows of `cols` values, that only
+    /// `matmul` and `gather_rows` read: a backend may store it in whatever
+    /// order those are fastest in.
+    fn upload_matrix(
+        &self,
+        data: &[f32],
+        cols: usize,
+        dtype: Dtype,
+    ) -> Result<Self::Buffer, BackendError> {
+        let _ = cols;
+        self.upload_as(data, dtype)
+    }
+
     /// The quantized codes this backend's `matmul` reads as they are stored.
     fn quant_codes(&self) -> Vec<QuantCode> {
         Vec::new()

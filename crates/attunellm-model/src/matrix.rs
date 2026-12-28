@@ -4,7 +4,9 @@
 //! names its matrices; `load_matrix` reads each, `upload_matrix` puts it on
 //! the device, so no model has code of its own for any format.
 
-use attunellm_core::{Backend, Dtype, QuantCode, QuantMatrix, RawTensor, WeightSource};
+use attunellm_core::{
+    Backend, BackendError, Dtype, QuantCode, QuantMatrix, RawTensor, WeightSource,
+};
 use attunellm_quant::DequantRegistry;
 
 use crate::error::ModelError;
@@ -533,6 +535,30 @@ pub fn upload_matrix<B: Backend>(
     wd: Dtype,
     ins: usize,
 ) -> Result<B::Buffer, ModelError> {
+    upload_parts(b, parts, wd, ins, |data, dtype| {
+        b.upload_matrix(data, ins, dtype)
+    })
+}
+
+/// `upload_matrix` for one expert of a mixture: `matmul_experts` reads f16
+/// as plain rows.
+pub fn upload_expert<B: Backend>(
+    b: &B,
+    parts: &[&Matrix],
+    wd: Dtype,
+    ins: usize,
+) -> Result<B::Buffer, ModelError> {
+    upload_parts(b, parts, wd, ins, |data, dtype| b.upload_as(data, dtype))
+}
+
+/// `floats` uploads values as `f32` or `f16`.
+fn upload_parts<B: Backend>(
+    b: &B,
+    parts: &[&Matrix],
+    wd: Dtype,
+    ins: usize,
+    floats: impl Fn(&[f32], Dtype) -> Result<B::Buffer, BackendError>,
+) -> Result<B::Buffer, ModelError> {
     let dense: Vec<&Vec<f32>> = parts
         .iter()
         .filter_map(|m| match m {
@@ -541,7 +567,11 @@ pub fn upload_matrix<B: Backend>(
         })
         .collect();
     if dense.len() == parts.len() {
-        return upload_values(b, &stack(&dense), wd, ins);
+        let values = stack(&dense);
+        if wd != Dtype::I8 {
+            return Ok(floats(&values, wd)?);
+        }
+        return upload_values(b, &values, wd, ins);
     }
     let fallback = table_dtype(wd);
     let quantized: Vec<&QuantMatrix> = parts
@@ -557,7 +587,10 @@ pub fn upload_matrix<B: Backend>(
         return Ok(b.upload_quant(&q, fallback)?);
     }
     let values: Vec<Vec<f32>> = parts.iter().map(|m| (*m).clone().into_dense()).collect();
-    Ok(b.upload_as(&stack(&values.iter().collect::<Vec<_>>()), fallback)?)
+    Ok(floats(
+        &stack(&values.iter().collect::<Vec<_>>()),
+        fallback,
+    )?)
 }
 
 /// `data`, rows of `ins` values, stored as `wd`.
@@ -568,7 +601,7 @@ pub fn upload_values<B: Backend>(
     ins: usize,
 ) -> Result<B::Buffer, ModelError> {
     if wd != Dtype::I8 {
-        return Ok(b.upload_as(data, wd)?);
+        return Ok(b.upload_matrix(data, ins, wd)?);
     }
     if ins == 0 || !data.len().is_multiple_of(ins) {
         return Err(ModelError::Config(format!(

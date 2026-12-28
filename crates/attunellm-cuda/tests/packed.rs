@@ -6,7 +6,7 @@
 mod packed;
 
 use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
-use packed::{CHUNK, PackedCode, PackedLayout, TILE, pack};
+use packed::{CHUNK, PackedCode, PackedLayout, TILE, pack, pack_f16};
 
 struct Noise(u64);
 impl Noise {
@@ -75,6 +75,23 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                     let g = chunk * CHUNK / l.group;
                     let table = ((tile * groups + g) * 8 + lane / 4) * 16;
                     for sub in 0..8 {
+                        if l.code == PackedCode::F16 {
+                            for register in 0..2 {
+                                let r = 2 * sub + register;
+                                let at = base + 512 * (r / 4) + 16 * lane + 4 * (r % 4);
+                                for second in 0..2 {
+                                    let n = tile * TILE + 8 * sub + lane / 4;
+                                    let k = chunk * CHUNK
+                                        + 16 * h
+                                        + 2 * (lane % 4)
+                                        + second
+                                        + 8 * register;
+                                    assert!(w[n * l.cols + k].is_nan(), "{n}, {k} twice");
+                                    w[n * l.cols + k] = half(bytes, at + 2 * second);
+                                }
+                            }
+                            continue;
+                        }
                         let scale = half(bytes, l.scales_at + table + 2 * sub);
                         let bias = l.bias_at.map(|at| half(bytes, at + table + 2 * sub));
                         // Q6_K and Q3_K: the second half's scale in the bias table.
@@ -107,6 +124,7 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                         q * scale + bias.unwrap()
                                     }
                                     PackedCode::U4Halves => (q - 4.0) * scale,
+                                    PackedCode::F16 => unreachable!(),
                                 };
                                 // The operand: output lane / 4, inputs 2(lane % 4), +1, +8, +9.
                                 let n = tile * TILE + 8 * sub + lane / 4;
@@ -173,6 +191,26 @@ fn every_code_reads_back_as_its_values() {
             );
         }
     }
+}
+
+#[test]
+fn f16_weights_read_back_as_they_are() {
+    for (rows, cols) in [(1, 32), (64, 64), (65, 96), (1300, 128), (200, 4096)] {
+        let mut n = Noise(5 + rows as u64);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|_| f16_to_f32(f32_to_f16((n.next() % 2001) as f32 * 1e-3 - 1.0)))
+            .collect();
+        let (layout, halves) = pack_f16(&w, cols).unwrap();
+        assert_eq!((layout.rows, layout.cols), (rows, cols));
+        let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let got = as_the_lanes_read_it(&layout, &bytes);
+        assert_eq!(got[..w.len()], w[..], "{rows}x{cols}");
+        assert!(got[w.len()..].iter().all(|v| *v == 0.0), "{rows}x{cols}");
+    }
+    // Inputs not whole chunks, values not whole rows, and nothing.
+    assert!(pack_f16(&[0.0; 80], 40).is_none());
+    assert!(pack_f16(&[0.0; 80], 32).is_none());
+    assert!(pack_f16(&[], 32).is_none());
 }
 
 /// Every GGUF block format but Q2_K, whose sub-blocks have two scales and

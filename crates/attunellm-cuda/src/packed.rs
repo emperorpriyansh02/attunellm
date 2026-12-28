@@ -1,4 +1,4 @@
-//! Quantized matrices in the order the tensor cores read them.
+//! Weight matrices in the order the tensor cores read them.
 //!
 //! `matmul_p_kernel` (kernels/packed.cu) multiplies with `mma.m16n8k16`,
 //! whose weight operand is 16 inputs × 8 outputs spread over a warp: lane
@@ -12,6 +12,10 @@
 //! bytes of 4-bit codes, 16 a lane, or 1,024 of 8-bit codes, in two loads.
 //! Scales, and zeros or mins (`bias`), are f16, one per output and group of inputs,
 //! 16 bytes a lane: those of its 8 outputs.
+//!
+//! f16 weights take the same order, 2,048 bytes a half in four loads, and no
+//! scales: cuBLAS, which wants plain rows, reads them at 190 GB/s for 64
+//! sequences on a T4 that a kernel can read at 280.
 
 use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
 
@@ -42,6 +46,8 @@ pub enum PackedCode {
     /// (code - 4) · scale, 4 bits, with a scale for each half chunk as
     /// `I8Halves`: GGUF's Q3_K.
     U4Halves = 7,
+    /// The weight itself, as f16.
+    F16 = 8,
 }
 
 impl PackedCode {
@@ -49,11 +55,12 @@ impl PackedCode {
         match self {
             Self::U4 | Self::U4Min | Self::U4Halves => 4,
             Self::U8 | Self::I8 | Self::F8 | Self::I8Halves | Self::U8Min => 8,
+            Self::F16 => 16,
         }
     }
 
     fn has_bias(self) -> bool {
-        !matches!(self, Self::I8 | Self::F8)
+        !matches!(self, Self::I8 | Self::F8 | Self::F16)
     }
 }
 
@@ -86,6 +93,63 @@ fn place(bits: usize, n: usize, k: usize) -> (usize, usize) {
             0,
         )
     }
+}
+
+/// Rows of `cols` values as packed f16, or `None` if inputs are not whole
+/// chunks. The last tile's missing outputs are zeros.
+pub fn pack_f16(data: &[f32], cols: usize) -> Option<(PackedLayout, Vec<u16>)> {
+    if data.is_empty()
+        || cols == 0
+        || !cols.is_multiple_of(CHUNK)
+        || !data.len().is_multiple_of(cols)
+    {
+        return None;
+    }
+    let rows = data.len() / cols;
+    let tile_len = TILE * cols;
+    let mut halves = vec![0u16; rows.div_ceil(TILE) * tile_len];
+    // Where input k of a half goes, for output n: register r of the lane's
+    // is word r % 4 of load r / 4.
+    let mut places = [[0usize; HALF]; TILE];
+    for (n, of_n) in places.iter_mut().enumerate() {
+        for (k, p) in of_n.iter_mut().enumerate() {
+            let (register, lane) = (2 * (n / 8) + k / 8, 4 * (n % 8) + (k % 8) / 2);
+            *p = 256 * (register / 4) + 8 * lane + 2 * (register % 4) + k % 2;
+        }
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = rows.div_ceil(TILE).div_ceil(workers).max(1);
+    std::thread::scope(|s| {
+        for (part, from) in halves
+            .chunks_mut(share * tile_len)
+            .zip(data.chunks(share * tile_len))
+        {
+            let places = &places;
+            s.spawn(move || {
+                for (tile, from) in part.chunks_mut(tile_len).zip(from.chunks(tile_len)) {
+                    for (row, of_n) in from.chunks_exact(cols).zip(places) {
+                        for (half, v) in tile
+                            .chunks_exact_mut(TILE * HALF)
+                            .zip(row.chunks_exact(HALF))
+                        {
+                            for (&at, &x) in of_n.iter().zip(v) {
+                                half[at] = f32_to_f16(x);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let layout = PackedLayout {
+        code: PackedCode::F16,
+        rows,
+        cols,
+        group: cols,
+        scales_at: 2 * halves.len(),
+        bias_at: None,
+    };
+    Some((layout, halves))
 }
 
 /// `m` packed, or `None` if its shape does not fit: inputs a multiple of

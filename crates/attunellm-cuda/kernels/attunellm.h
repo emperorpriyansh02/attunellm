@@ -59,6 +59,8 @@ int atl_gather_rows(const float* table, int row_len, const unsigned int* ids, in
 // The same from an f16 table.
 int atl_gather_rows_h(const void* table, int row_len, const unsigned int* ids, int rows,
                       float* out);
+// The same from an f16 table packed for the tensor cores (src/packed.rs).
+int atl_gather_rows_p(const void* table, int row_len, const unsigned int* ids, int rows, float* out);
 // x[i] *= y[i]; x[i] *= factor.
 int atl_mul(float* x, const float* y, int n);
 int atl_scale(float* x, int n, float factor);
@@ -83,7 +85,8 @@ int atl_matmul_q(int code, const void* codes, const void* scales, const void* ze
                  int block_rows, const float* x, float* out, int rows, int cols, int outs);
 // The same with weights packed for the tensor cores (src/packed.rs): `code`
 // is a PackedCode, `group` the inputs a scale covers, `bias` null for int8
-// and fp8. Activations are rounded to f16.
+// and fp8. Activations are rounded to f16. f16 weights have no scales, and
+// up to 4 rows by them keep f32 activations.
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group,
                  const float* x, float* out, int rows, int cols, int outs);
 // A quantized matrix (as atl_matmul_q reads it) as outs × cols halves.

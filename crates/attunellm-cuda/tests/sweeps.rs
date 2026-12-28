@@ -822,11 +822,22 @@ fn matmul_sweep_matches_the_cpu() {
     let g = gpu();
     let mut sweep = Sweep::new("matmul");
     let mut rng = Rng(19);
-    for (outs, cols) in [(1, 8), (13, 7), (769, 768), (896, 4864), (2560, 1024)] {
+    for (outs, cols) in [
+        (1, 8),
+        (13, 7),
+        (769, 768),
+        (896, 4864),
+        (2560, 1024),
+        (65, 96),
+    ] {
         let w = rng.data(outs * cols, 1.0);
         let rounded: Vec<f32> = w.iter().map(|&v| round_to_f16(v)).collect();
-        let (gw32, gw16) = (up(&g, &w), g.upload_as(&w, Dtype::F16).unwrap());
-        for rows in [1, 2, 3, 4, 5, 7, 16, 17, 64, 83, 256] {
+        let gw32 = up(&g, &w);
+        let gw16 = [
+            ("rows", g.upload_as(&w, Dtype::F16).unwrap()),
+            ("packed", g.upload_matrix(&w, cols, Dtype::F16).unwrap()),
+        ];
+        for rows in [1, 2, 3, 4, 5, 7, 8, 16, 17, 40, 64, 83, 256] {
             let x = rng.data(rows * cols, 1.0);
             let gx = up(&g, &x);
             let mut out = g.alloc(rows * outs).unwrap();
@@ -840,17 +851,19 @@ fn matmul_sweep_matches_the_cpu() {
                 TOL,
             );
 
-            g.matmul(&gw16, &gx, rows, cols, &mut out).unwrap();
             exact_matmul(&rounded, &x, cols, &mut want);
             // Past 4 rows the activations are rounded to half for the tensor
             // cores too (kernels.rs: f16_weights_match_the_cpu_with_rounded_weights).
             let tolerance = if rows <= 4 { TOL } else { 2e-2 };
-            sweep.check(
-                || format!("f16 matmul {rows} rows, {outs}x{cols}"),
-                &down(&g, &out, rows * outs),
-                &want,
-                tolerance,
-            );
+            for (how, gw) in &gw16 {
+                g.matmul(gw, &gx, rows, cols, &mut out).unwrap();
+                sweep.check(
+                    || format!("f16 matmul ({how}) {rows} rows, {outs}x{cols}"),
+                    &down(&g, &out, rows * outs),
+                    &want,
+                    tolerance,
+                );
+            }
         }
     }
     sweep.finish();

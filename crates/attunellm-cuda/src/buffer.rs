@@ -12,7 +12,7 @@ use crate::ffi::{
     ExpertCache, atl_alloc_bytes, atl_alloc_host, atl_alloc_indices, atl_expert_overflow, atl_free,
     atl_free_host, atl_free_indices, atl_upload_bytes, check,
 };
-use crate::packed::{PackedLayout, pack};
+use crate::packed::{PackedLayout, pack, pack_f16};
 
 /// Where a quantized matrix's parts sit in its buffer: the codes first,
 /// then the scales (f16, or f32 for fp8) and the zeros, each from a 16-byte
@@ -27,7 +27,7 @@ pub(crate) struct QuantLayout {
     pub zeros_at: Option<usize>,
 }
 
-/// How a quantized buffer holds its matrix.
+/// How a buffer holds its matrix, if not as rows of `f32` or `f16`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Quant {
     /// Row-major, as the checkpoint has it: any shape and format.
@@ -86,7 +86,7 @@ impl Drop for HostMemory {
 }
 
 /// Owns `len` values of device memory, stored as `dtype` (`I8`: a quantized
-/// matrix, as `quant` lays it out). It is not `Send`: the engine uses the
+/// matrix, as `quant` lays it out; so is `F16` when it is packed). It is not `Send`: the engine uses the
 /// GPU from one thread.
 pub struct CudaBuffer {
     ptr: *mut c_void,
@@ -232,15 +232,37 @@ impl CudaBuffer {
             return Self::upload_quant(&same);
         }
         match pack(m) {
-            Some((layout, bytes)) => Self::upload_codes(m.len(), Quant::Packed(layout), &bytes),
+            Some((layout, bytes)) => {
+                Self::upload_laid_out(m.len(), Dtype::I8, Quant::Packed(layout), &bytes)
+            }
             None => Self::upload_flat(m),
         }
     }
 
-    fn upload_codes(len: usize, quant: Quant, bytes: &[u8]) -> Result<Self, BackendError> {
-        let buf = Self::alloc_bytes(len, Dtype::I8, bytes.len(), Some(quant))?;
-        // SAFETY: `buf` holds bytes.len() bytes.
-        check(unsafe { atl_upload_bytes(buf.ptr, bytes.as_ptr().cast(), bytes.len()) })?;
+    /// Rows of `cols` values as f16, packed for the tensor cores; `None` if
+    /// the shape does not allow it.
+    pub(crate) fn upload_packed_f16(
+        data: &[f32],
+        cols: usize,
+    ) -> Result<Option<Self>, BackendError> {
+        pack_f16(data, cols)
+            .map(|(layout, halves)| {
+                Self::upload_laid_out(data.len(), Dtype::F16, Quant::Packed(layout), &halves)
+            })
+            .transpose()
+    }
+
+    /// `parts`, plain numbers, as they are.
+    fn upload_laid_out<T: Copy>(
+        len: usize,
+        dtype: Dtype,
+        quant: Quant,
+        parts: &[T],
+    ) -> Result<Self, BackendError> {
+        let bytes = size_of_val(parts);
+        let buf = Self::alloc_bytes(len, dtype, bytes, Some(quant))?;
+        // SAFETY: `buf` holds `bytes` bytes, and so does `parts`.
+        check(unsafe { atl_upload_bytes(buf.ptr, parts.as_ptr().cast(), bytes) })?;
         Ok(buf)
     }
 
@@ -287,10 +309,10 @@ impl CudaBuffer {
             scales_at,
             zeros_at,
         };
-        Self::upload_codes(m.len(), Quant::Flat(layout), &bytes)
+        Self::upload_laid_out(m.len(), Dtype::I8, Quant::Flat(layout), &bytes)
     }
 
-    /// How a quantized buffer is laid out (`None` for `f32` and `f16`).
+    /// How the buffer is laid out (`None` for rows of `f32` or `f16`).
     pub(crate) fn quant(&self) -> Option<Quant> {
         self.quant
     }

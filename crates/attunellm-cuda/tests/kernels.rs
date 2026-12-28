@@ -668,6 +668,7 @@ fn quantized_and_f16_matmul_times() {
             .for_each(|s| *s = round_to_f16(*s / 4.0));
         let weights = [
             ("f16", g.upload_as(&w, Dtype::F16).unwrap()),
+            ("f16 packed", g.upload_matrix(&w, cols, Dtype::F16).unwrap()),
             (
                 "int8",
                 g.upload_quant(&QuantMatrix::int8(&w, outs, cols), Dtype::F16)
@@ -740,9 +741,9 @@ fn quantized_and_f16_matmul_times() {
 #[ignore = "needs a CUDA GPU"]
 fn gather_rows_reads_an_f16_table() {
     let (g, c) = (gpu(), CpuBackend);
-    let (rows, len) = (50, 96);
+    let (rows, len) = (150, 96);
     let table = data(rows * len, 9);
-    let ids: Vec<u32> = vec![3, 0, 49, 3, 17];
+    let ids: Vec<u32> = vec![3, 0, 149, 3, 17, 64];
     let (gi, ci) = indices(&g, &ids, rows as u32);
     let mut want = vec![0.0; ids.len() * len];
     c.gather_rows(
@@ -752,15 +753,15 @@ fn gather_rows_reads_an_f16_table() {
         &mut want,
     )
     .unwrap();
-    let mut got = g.alloc(ids.len() * len).unwrap();
-    g.gather_rows(
-        &g.upload_as(&table, Dtype::F16).unwrap(),
-        len,
-        &gi,
-        &mut got,
-    )
-    .unwrap();
-    assert_eq!(down(&g, &got, ids.len() * len), want);
+    // As rows, and packed for the output layer that shares the table.
+    for on_gpu in [
+        g.upload_as(&table, Dtype::F16).unwrap(),
+        g.upload_matrix(&table, len, Dtype::F16).unwrap(),
+    ] {
+        let mut got = g.alloc(ids.len() * len).unwrap();
+        g.gather_rows(&on_gpu, len, &gi, &mut got).unwrap();
+        assert_eq!(down(&g, &got, ids.len() * len), want);
+    }
 }
 
 #[test]

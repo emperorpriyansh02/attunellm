@@ -39,7 +39,7 @@ use crate::cache::{KvLayout, PagedKvCache};
 use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::error::ModelError;
-use crate::matrix::{Matrix, table_dtype, upload_matrix, upload_values};
+use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
 use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
@@ -256,9 +256,9 @@ fn upload_moe_experts<B: Backend>(
     let free = b.free_memory();
     let gate_up = experts
         .iter()
-        .map(|m| upload_matrix(b, &[&m.gate, &m.up], wd, hidden))
+        .map(|m| upload_expert(b, &[&m.gate, &m.up], wd, hidden))
         .collect::<Result<Vec<_>, _>>()?;
-    let down = |m: &Mlp<Matrix>| upload_matrix(b, &[&m.down], wd, m.down.len() / hidden);
+    let down = |m: &Mlp<Matrix>| upload_expert(b, &[&m.down], wd, m.down.len() / hidden);
     let mut both = gate_up.iter().map(DeviceBuffer::bytes).sum::<usize>();
     if let Some(first) = experts.first() {
         both += down(first)?.bytes() * experts.len();
@@ -695,24 +695,20 @@ impl<B: Backend> Llama<B> {
                 ));
             }
         };
-        // A tied output layer reads the whole table every step, so with f16
-        // or int8 weights it gets a copy stored so. The table, read a row per
-        // token, is stored f16 then (an 8B model's is 2.5 GB in f32).
-        // Gemma scales the table when it looks tokens up, not when the tied
-        // output layer reads it: when the output reads the table as the
-        // lookups do (f32 or f16 weights), one table serves both and a step
+        // A tied output layer reads the whole table every step, so with int8
+        // weights it gets a copy stored so. The table, read a row per token,
+        // is stored f16 then (an 8B model's is 2.5 GB in f32). With f32 or
+        // f16 weights one table serves both. Gemma scales the table when it
+        // looks tokens up, not when the output layer reads it: a step then
         // scales the rows it looks up (in f32, as a scaled copy would: the
         // same values).
         let lm_head = weights.lm_head()?;
         let tied_scaled = c.embed_scale.is_some() && lm_head.is_none();
-        let shared = tied_scaled && table_dtype(wd) == wd;
+        let shared = lm_head.is_none() && table_dtype(wd) == wd;
         let output = match lm_head {
             Some(head) => Some(upload_matrix(b, &[&head], wd, hidden)?),
             None if shared => None,
-            None if wd != Dtype::F32 || c.embed_scale.is_some() => {
-                Some(upload_values(b, &weights.embed()?, wd, hidden)?)
-            }
-            None => None,
+            None => Some(upload_values(b, &weights.embed()?, wd, hidden)?),
         };
         let embed = {
             let table = weights.embed()?;
@@ -721,7 +717,11 @@ impl<B: Backend> Llama<B> {
                 _ => None,
             };
             let table: &[f32] = scaled.as_deref().unwrap_or(&table);
-            b.upload_as(table, table_dtype(wd))?
+            if shared {
+                b.upload_matrix(table, hidden, table_dtype(wd))?
+            } else {
+                b.upload_as(table, table_dtype(wd))?
+            }
         };
         let ple = match (weights.ple()?, c.per_layer_input) {
             (Some(p), Some(dim)) => Some(upload_ple(b, &p, c, dim, wd)?),
