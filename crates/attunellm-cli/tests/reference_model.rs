@@ -114,7 +114,7 @@ fn a_batch_writes_what_each_prompt_alone_would() {
         precision,
         ..Limits::default()
     };
-    let mut engine = Engine::open(&model_dir(), limits, device).unwrap();
+    let mut engine = Engine::open(model_dir(), limits, device).unwrap();
     println!("{}: {}", reference["model"], engine.description());
     let options = GenOptions {
         max_new: new,
