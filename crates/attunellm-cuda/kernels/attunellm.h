@@ -46,6 +46,9 @@ int atl_free_indices(unsigned int* p);
 int atl_upload_indices(unsigned int* dst, const unsigned int* host_src, size_t n);
 int atl_download_indices(unsigned int* host_dst, const unsigned int* src, size_t n);
 int atl_synchronize(void);
+// Sets aside the matmul's working memory for steps of up to `inputs` input
+// values, and an int8 or int4 KV cache's for `cached` of its values.
+int atl_reserve_scratch(size_t inputs, size_t cached);
 
 // CUDA graphs on the engine's stream: record, then replay with one launch.
 int atl_graph_begin(void);
