@@ -985,16 +985,24 @@ impl Backend for CpuBackend {
             own.resize(need, 0.0);
             &mut own
         };
-        batch::paged_attention(
-            q,
-            k_cache,
-            v_cache,
-            p,
-            page_table.values(),
-            seq_lens.values(),
-            scratch,
-            out,
-        );
+        // A kernel of tiles gives the rows in them and leaves the others.
+        let q_dim = p.n_heads * p.head_dim;
+        let tiled = p.kernel.takes_tiles().then(|| tiles.values());
+        let all = [0, rows as u32];
+        for tile in tiled.unwrap_or(&all).chunks_exact(2) {
+            let first = (tile[0] as usize).min(rows);
+            let end = (first + tile[1] as usize).min(rows);
+            batch::paged_attention(
+                &q[first * q_dim..],
+                k_cache,
+                v_cache,
+                p,
+                &page_table.values()[first * p.max_pages..],
+                &seq_lens.values()[first..end],
+                scratch,
+                &mut out[first * q_dim..],
+            );
+        }
         Ok(())
     }
 

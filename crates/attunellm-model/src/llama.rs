@@ -28,10 +28,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
-    EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, KernelCheck, LanguageModel, PageMove,
-    PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RankPlan, Ranked, RowMix, SPAN,
-    SeqChunk, WeightSource, attention_tiles, int8_cache_fits, pool, worst_head,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer,
+    DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, KernelCheck,
+    LanguageModel, PageMove, PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RankPlan,
+    Ranked, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, int8_cache_fits, pool,
+    worst_head,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -406,8 +407,15 @@ pub struct Llama<B: Backend> {
     table: B::Indices,
     lens: B::Indices,
     last_rows: B::Indices,
-    /// (first row, rows) pairs for the tiled attention kernel.
+    /// (first row, rows) pairs for the tiled attention kernels.
     tiles: B::Indices,
+    /// The attention of the step's first rows when each is a chunk of one
+    /// token and the step's own kernel takes tiles: such a row would fill a
+    /// tile alone, at the cost of a full one. Their rows of `table` and
+    /// `lens` stand in `alone_table` and `alone_lens`.
+    alone: Option<PagedAttention>,
+    alone_table: B::Indices,
+    alone_lens: B::Indices,
     /// Each chunk's first row, rows, state slot and whether it starts its
     /// sequence (`SPAN` values), for the linear layers.
     spans: B::Indices,
@@ -967,6 +975,9 @@ impl<B: Backend> Llama<B> {
             lens: b.alloc_indices(rows)?,
             last_rows: b.alloc_indices(n)?,
             tiles: b.alloc_indices(2 * rows)?,
+            alone: None,
+            alone_table: b.alloc_indices(n * max_pages)?,
+            alone_lens: b.alloc_indices(n)?,
             spans: b.alloc_indices(SPAN * n)?,
             plan: AttentionPlan::default(),
             comparing: None,
@@ -1049,7 +1060,8 @@ impl<B: Backend> Llama<B> {
     /// Checks the chunks, chooses the step's attention kernel (the prefill
     /// one if `prefill`, else by the step) and writes one row of indices per
     /// token, plus each chunk's last row and the kernel's tiles, to the
-    /// backend. Returns the number of rows and the attention.
+    /// backend. Returns the number of rows and the attention, and sets
+    /// `alone`.
     fn prepare(
         &mut self,
         chunks: &[SeqChunk<'_>],
@@ -1071,6 +1083,13 @@ impl<B: Backend> Llama<B> {
         }
         let decode = !prefill && rows == chunks.len(); // every chunk is one token
         let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
+        let leading = chunks.iter().take_while(|c| c.tokens.len() == 1).count();
+        self.alone = if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&leading) {
+            let own = self.fit_kernel(self.plan.kernel_for(leading, true), leading)?;
+            (!own.kernel.takes_tiles()).then_some(own)
+        } else {
+            None
+        };
         let ps = self.cache.page_size();
         let vocab = self.config.vocab_size;
         let tile = attn.tile_rows();
@@ -1143,7 +1162,14 @@ impl<B: Backend> Llama<B> {
         b.write_indices(&h.lens, max_len + 1, &mut self.lens)?;
         b.write_indices(&h.last_rows, rows as u32, &mut self.last_rows)?;
         attention_tiles(chunks.iter().map(|c| c.tokens.len()), tile, &mut h.tiles);
-        b.write_indices(&h.tiles, rows as u32 + 1, &mut self.tiles)?;
+        // Rows with a kernel of their own come first, a tile each.
+        let own = self.alone.map_or(0, |_| leading);
+        b.write_indices(&h.tiles[2 * own..], rows as u32 + 1, &mut self.tiles)?;
+        if own > 0 {
+            let table = &h.table[..own * self.max_pages];
+            b.write_indices(table, self.cache.pages() as u32, &mut self.alone_table)?;
+            b.write_indices(&h.lens[..own], max_len + 1, &mut self.alone_lens)?;
+        }
         let span_limit = self.max_tokens.max(self.max_batch) as u32 + 1;
         b.write_indices(&h.spans, span_limit, &mut self.spans)?;
         // Gemma 3n's ids into its per-layer table: past it, row 0.
@@ -1405,6 +1431,20 @@ impl<B: Backend> Llama<B> {
                     // This layer's heads and window, on the step's kernel if
                     // it runs them.
                     let layer_attn = fit_layer(c, attn, l, n, max_room)?;
+                    if let Some(own) = self.alone.filter(|_| layer_attn.kernel.takes_tiles()) {
+                        let rows = self.alone_lens.count();
+                        b.paged_attention(
+                            &self.q,
+                            k_cache,
+                            v_cache,
+                            &fit_layer(c, &own, l, rows, max_room)?,
+                            &self.alone_table,
+                            &self.alone_lens,
+                            &self.tiles,
+                            &mut self.scores,
+                            &mut self.att,
+                        )?;
+                    }
                     b.paged_attention(
                         &self.q,
                         k_cache,

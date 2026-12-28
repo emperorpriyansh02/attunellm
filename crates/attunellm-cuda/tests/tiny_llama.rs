@@ -330,6 +330,61 @@ fn every_attention_kernel_gives_the_cpu_logits_and_tokens() {
     }
 }
 
+/// Six sequences generating and two reading prompts in one step: the first
+/// six run the plan's decode kernel and the prompts its kernel of tiles, in
+/// f32 (tiled) and in f16 (tiled and tensor-prefill; tensor-decode too).
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn a_step_of_prompts_and_generating_sequences_matches_the_cpu() {
+    let prompts: Vec<Vec<u32>> = (0..8u32)
+        .map(|i| (0..5 + 3 * i).map(|j| (i * 17 + j * 7) % 96).collect())
+        .collect();
+    let pages: Vec<Vec<u32>> = (0..8u32)
+        .map(|i| (0..8).map(|p| p * 8 + i).collect())
+        .collect();
+    let layout = KvLayout {
+        max_tokens: 192,
+        ..KvLayout::for_batch(8, 32, 4)
+    };
+    let chunk = |i: usize, from: usize, to: usize| SeqChunk {
+        tokens: &prompts[i][from..to],
+        pos: from,
+        pages: &pages[i],
+        slot: i,
+        media: None,
+        prompt_len: 0,
+    };
+    let ends: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let first: Vec<_> = (0..6).map(|i| chunk(i, 0, ends[i] - 1)).collect();
+    let mixed: Vec<_> = (0..6)
+        .map(|i| chunk(i, ends[i] - 1, ends[i]))
+        .chain((6..8).map(|i| chunk(i, 0, ends[i])))
+        .collect();
+    for (dtype, tolerance) in [(Dtype::F32, TOLERANCE), (Dtype::F16, 2e-2)] {
+        let precision = Precision::all(dtype);
+        let mut on_cpu = tiny_as(CpuBackend, layout, precision);
+        on_cpu.step(&first).unwrap();
+        let expected = on_cpu.step_logits(&mixed).unwrap().to_vec();
+        for prefill in [AttentionKernel::Tiled, AttentionKernel::TensorPrefill] {
+            for decode in AttentionKernel::ALL {
+                let mut on_gpu = tiny_as(gpu_backend(), layout, precision);
+                on_gpu.set_attention_plan(AttentionPlan {
+                    decode,
+                    decode_one: decode,
+                    prefill,
+                });
+                on_gpu.step(&first).unwrap();
+                let diff = max_difference(on_gpu.step_logits(&mixed).unwrap(), &expected);
+                assert!(
+                    diff < tolerance,
+                    "{dtype:?}, {decode:?}, {prefill:?}: {diff}"
+                );
+            }
+        }
+        println!("{dtype:?}: a mixed step matches the CPU on every pair of kernels");
+    }
+}
+
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn f16_on_the_gpu_matches_f16_on_the_cpu() {

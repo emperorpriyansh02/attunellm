@@ -289,46 +289,55 @@ fn a_prompt_read_in_chunks_gives_the_logits_of_one_token_at_a_time() {
 }
 
 #[test]
-fn a_prompt_chunk_and_a_generating_sequence_share_a_step() {
-    // Sequence A has 5 tokens in the cache and feeds its 6th; sequence B
-    // reads its whole 7-token prompt; each gets the logits it gets alone.
+fn prompt_chunks_and_generating_sequences_share_a_step() {
+    // Sequences A and C have 5 and 3 tokens in the cache and feed their next;
+    // sequence B reads its whole 7-token prompt; each gets the logits it gets
+    // alone. With a kernel of tiles for prompts, A and C run the kernel for
+    // decoding where they come first, and tiles of one row where they do not.
     let a: &[u32] = &[1, 5, 9, 13, 17, 21];
     let b: &[u32] = &[2, 4, 6, 8, 10, 12, 14];
-    let (alone_a, alone_b) = (solo_logits(a), solo_logits(b));
-    let mut model = tiny_with(KvLayout::for_batch(2, 32, 4));
-    let (pages_a, pages_b): (&[u32], &[u32]) = (&[3, 0], &[5, 1]);
-    model
-        .step(&[SeqChunk {
-            tokens: &a[..5],
-            pos: 0,
-            pages: pages_a,
-            slot: 0,
-            media: None,
-            prompt_len: 0,
-        }])
-        .unwrap();
-    let logits = model
-        .step_logits(&[
-            SeqChunk {
-                tokens: &a[5..],
-                pos: 5,
-                pages: pages_a,
-                slot: 0,
-                media: None,
-                prompt_len: 0,
-            },
-            SeqChunk {
-                tokens: b,
-                pos: 0,
-                pages: pages_b,
-                slot: 1,
-                media: None,
-                prompt_len: 0,
-            },
-        ])
-        .unwrap();
-    assert!(max_difference(&logits[..96], &alone_a[5]) < TOLERANCE);
-    assert!(max_difference(&logits[96..], &alone_b[6]) < TOLERANCE);
+    let c: &[u32] = &[3, 6, 9, 12];
+    let pages: [&[u32]; 3] = [&[3, 0], &[5, 1], &[2]];
+    let chunk = |tokens, pos, slot: usize| SeqChunk {
+        tokens,
+        pos,
+        pages: pages[slot],
+        slot,
+        media: None,
+        prompt_len: 0,
+    };
+    let mut plans = vec![AttentionPlan::default()];
+    for prefill in [AttentionKernel::Tiled, AttentionKernel::TensorPrefill] {
+        plans.push(AttentionPlan::only(prefill));
+        plans.push(AttentionPlan {
+            decode: AttentionKernel::Grouped,
+            decode_one: AttentionKernel::Reference,
+            prefill,
+        });
+    }
+    for plan in plans {
+        let mut model = tiny_with(KvLayout::for_batch(3, 32, 4));
+        model.set_attention_plan(plan);
+        model
+            .step(&[chunk(&a[..5], 0, 0), chunk(&c[..3], 0, 2)])
+            .unwrap();
+        let next = |s| match s {
+            0 => (chunk(&a[5..], 5, 0), solo_logits(a)[5].clone()),
+            1 => (chunk(b, 0, 1), solo_logits(b)[6].clone()),
+            _ => (chunk(&c[3..], 3, 2), solo_logits(c)[3].clone()),
+        };
+        for order in [[0, 2, 1], [0, 1, 2], [1, 2, 0]] {
+            let (chunks, want): (Vec<_>, Vec<_>) = order.map(next).into_iter().unzip();
+            let logits = model.step_logits(&chunks).unwrap();
+            for ((s, got), want) in order.iter().zip(logits.chunks_exact(96)).zip(want) {
+                let diff = max_difference(got, &want);
+                assert!(
+                    diff < TOLERANCE,
+                    "sequence {s} of {order:?}, {plan:?}: {diff}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

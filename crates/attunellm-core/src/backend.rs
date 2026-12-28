@@ -189,6 +189,15 @@ impl AttentionKernel {
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.name() == name)
     }
+
+    /// Whether it runs the rows its tiles name, several rows of a chunk at
+    /// once, and no others; the other kernels run every row on its own.
+    pub fn takes_tiles(self) -> bool {
+        matches!(
+            self,
+            AttentionKernel::Tiled | AttentionKernel::TensorPrefill
+        )
+    }
 }
 
 /// Keys per split in the split-KV kernel.
@@ -2355,10 +2364,8 @@ pub fn check_paged_attention(
     if !p.supported() {
         return fail(format!("the {} kernel cannot run {p:?}", kernel.name()));
     }
-    if matches!(
-        kernel,
-        AttentionKernel::Tiled | AttentionKernel::TensorPrefill
-    ) && (tiles_count == 0 || !tiles_count.is_multiple_of(2) || tiles_limit as usize > batch + 1)
+    if kernel.takes_tiles()
+        && (tiles_count == 0 || !tiles_count.is_multiple_of(2) || tiles_limit as usize > batch + 1)
     {
         return fail(format!(
             "{tiles_count} tile values below {tiles_limit} are not (first row, rows) pairs of {batch} rows"
