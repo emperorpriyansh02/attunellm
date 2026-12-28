@@ -18,11 +18,26 @@
 //! it (as Marconi keeps them, Pan et al. 2024), in one of a fixed number of
 //! places the model holds. A lookup then ends at the deepest node with a
 //! snapshot, and a new one takes the place of the least recently used.
+//!
+//! With room for pages in the host's memory (`with_host_pages`), an evicted
+//! page goes there, and a lookup that finds it brings it back. It keeps its
+//! host copy, so evicting it again costs nothing. The cache only decides:
+//! `take_moves` gives the copies to make, in order, before the next step.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::kv::{PagePool, PageSource};
+
+/// A node that holds no page of the device.
+const NO_PAGE: u32 = u32::MAX;
+
+/// A page's contents to copy between the device's cache and the host's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageMove {
+    ToHost { page: u32, host: u32 },
+    ToDevice { host: u32, page: u32 },
+}
 
 /// The root has no page; its children are the first pages of sequences.
 const ROOT: usize = 0;
@@ -32,7 +47,10 @@ struct Node {
     parent: usize,
     /// The page's tokens: this node's key in its parent's `children`.
     tokens: Vec<u32>,
+    /// The page on the device, `NO_PAGE` if it is only in the host's memory.
     page: u32,
+    /// Its copy in the host's memory.
+    host: Option<u32>,
     children: HashMap<Vec<u32>, usize>,
     /// Sequences using this page.
     refs: usize,
@@ -61,6 +79,8 @@ pub struct CacheStats {
     pub hit_tokens: usize,
     /// Pages evicted to make room.
     pub evictions: usize,
+    /// Of `hit_tokens`, those whose pages came back from the host's memory.
+    pub host_hit_tokens: usize,
 }
 
 /// A page pool that keeps used pages in a radix tree for reuse.
@@ -76,6 +96,10 @@ pub struct PrefixCache {
     owner: Vec<Option<usize>>,
     clock: u64,
     stats: CacheStats,
+    /// Host pages no node uses; `None` without a host cache.
+    free_host: Option<Vec<u32>>,
+    /// Copies for the caller to make, in this order.
+    moves: Vec<PageMove>,
     /// For a recurrent model: its snapshot places nobody uses.
     free_states: Option<Vec<usize>>,
 }
@@ -87,7 +111,8 @@ impl PrefixCache {
         let root = Node {
             parent: ROOT,
             tokens: Vec::new(),
-            page: u32::MAX,
+            page: NO_PAGE,
+            host: None,
             children: HashMap::new(),
             refs: 0,
             last_used: 0,
@@ -102,8 +127,21 @@ impl PrefixCache {
             owner: vec![None; total],
             clock: 0,
             stats: CacheStats::default(),
+            free_host: None,
+            moves: Vec::new(),
             free_states: None,
         }
+    }
+
+    /// The same with room for `pages` evicted pages in the host's memory.
+    pub fn with_host_pages(mut self, pages: usize) -> Self {
+        self.free_host = (pages > 0).then(|| (0..pages as u32).rev().collect());
+        self
+    }
+
+    /// The copies to make, in order, before a step writes any page.
+    pub fn take_moves(&mut self) -> Vec<PageMove> {
+        std::mem::take(&mut self.moves)
     }
 
     /// The same for a recurrent model with these places for snapshots.
@@ -129,7 +167,7 @@ impl PrefixCache {
                 .count()
     }
 
-    /// Pages held by the cache, used or not.
+    /// Pages of the device held by the cache, used or not.
     pub fn cached_pages(&self) -> usize {
         self.live_nodes().count()
     }
@@ -228,11 +266,31 @@ impl PrefixCache {
             let n = &mut self.nodes[child];
             n.refs += 1;
             n.last_used = self.clock;
-            pages.push(n.page);
+            if n.page == NO_PAGE && !self.bring_back(child) {
+                self.nodes[child].refs -= 1;
+                break;
+            }
+            pages.push(self.nodes[child].page);
             node = child;
         }
         self.stats.hit_tokens += pages.len() * self.page_size;
         pages
+    }
+
+    /// Gives a node held by a sequence and only in the host's memory a page
+    /// of the device, to be filled from there. False if none can be had.
+    fn bring_back(&mut self, id: usize) -> bool {
+        let Some(host) = self.nodes[id].host else {
+            return false;
+        };
+        let Some(page) = self.alloc() else {
+            return false;
+        };
+        self.moves.push(PageMove::ToDevice { host, page });
+        self.nodes[id].page = page;
+        self.owner[page as usize] = Some(id);
+        self.stats.host_hit_tokens += self.page_size;
+        true
     }
 
     /// The cached page after `after` (`None`: a first page) whose tokens
@@ -252,6 +310,7 @@ impl PrefixCache {
         let (child, len) = self.nodes[parent]
             .children
             .iter()
+            .filter(|&(_, &child)| self.nodes[child].page != NO_PAGE)
             .map(|(key, &child)| {
                 let len = key
                     .iter()
@@ -293,12 +352,17 @@ impl PrefixCache {
             let n = &mut self.nodes[existing];
             n.refs += 1;
             n.last_used = self.clock;
+            if n.page == NO_PAGE {
+                n.page = page; // back on the device, computed again
+                self.owner[page as usize] = Some(existing);
+            }
             return n.page;
         }
         let node = Node {
             parent,
             tokens: tokens.to_vec(),
             page,
+            host: None,
             children: HashMap::new(),
             refs: 1,
             last_used: self.clock,
@@ -319,36 +383,93 @@ impl PrefixCache {
         page
     }
 
-    /// Frees the least recently used page no sequence holds, if there is one.
+    /// Frees the least recently used page no sequence holds, if there is one:
+    /// to the host's memory if there is room or older pages there to give up.
     fn evict(&mut self) -> bool {
+        let on_device = |n: usize| self.nodes[n].page != NO_PAGE;
         let victim = self
             .live_nodes()
-            .filter(|&n| self.nodes[n].refs == 0 && self.nodes[n].children.is_empty())
+            .filter(|&n| {
+                let node = &self.nodes[n];
+                node.refs == 0 && !node.children.values().any(|&c| on_device(c))
+            })
             .min_by_key(|&n| self.nodes[n].last_used);
         let Some(id) = victim else {
             return false;
         };
+        self.stats.evictions += 1;
+        let page = self.nodes[id].page;
+        let host = match self.nodes[id].host {
+            Some(host) => Some(host),
+            None => {
+                let host = self.alloc_host();
+                if let Some(host) = host {
+                    self.moves.push(PageMove::ToHost { page, host });
+                }
+                host
+            }
+        };
+        if host.is_some() {
+            let n = &mut self.nodes[id];
+            n.host = host;
+            n.page = NO_PAGE;
+            self.owner[page as usize] = None;
+            self.pool.release(page);
+        } else {
+            self.remove(id);
+        }
+        true
+    }
+
+    /// A page of the host's memory: a free one, or the least recently used
+    /// that is a second copy or no other page needs.
+    fn alloc_host(&mut self) -> Option<u32> {
+        if let Some(host) = self.free_host.as_mut()?.pop() {
+            return Some(host);
+        }
+        let oldest = (1..self.nodes.len())
+            .filter(|&n| {
+                let node = &self.nodes[n];
+                node.host.is_some()
+                    && (node.page != NO_PAGE || (node.refs == 0 && node.children.is_empty()))
+            })
+            .min_by_key(|&n| self.nodes[n].last_used)?;
+        if self.nodes[oldest].page == NO_PAGE {
+            self.remove(oldest);
+            self.free_host.as_mut()?.pop()
+        } else {
+            self.nodes[oldest].host.take()
+        }
+    }
+
+    /// Forgets a node without children: what it holds is free again.
+    fn remove(&mut self, id: usize) {
+        debug_assert!(self.nodes[id].children.is_empty());
         let Node {
             parent,
             tokens,
             page,
+            host,
             state,
             ..
         } = std::mem::replace(&mut self.nodes[id], free_node());
         if let (Some((place, _)), Some(free)) = (state, &mut self.free_states) {
             free.push(place);
         }
+        if let (Some(host), Some(free)) = (host, &mut self.free_host) {
+            free.push(host);
+        }
         self.nodes[parent].children.remove(&tokens);
-        self.owner[page as usize] = None;
         self.free_nodes.push(id);
-        self.pool.release(page);
-        self.stats.evictions += 1;
-        true
+        if page != NO_PAGE {
+            self.owner[page as usize] = None;
+            self.pool.release(page);
+        }
     }
 
-    /// Every node in use except the root.
+    /// Every node with a page on the device.
     fn live_nodes(&self) -> impl Iterator<Item = usize> + '_ {
-        (1..self.nodes.len()).filter(|&n| self.nodes[n].page != u32::MAX)
+        (1..self.nodes.len()).filter(|&n| self.nodes[n].page != NO_PAGE)
     }
 }
 
@@ -357,7 +478,8 @@ fn free_node() -> Node {
     Node {
         parent: ROOT,
         tokens: Vec::new(),
-        page: u32::MAX,
+        page: NO_PAGE,
+        host: None,
         children: HashMap::new(),
         refs: 0,
         last_used: 0,

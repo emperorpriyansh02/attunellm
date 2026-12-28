@@ -97,6 +97,8 @@ pub struct Limits {
     pub precision: PrecisionChoice,
     /// How the KV cache is stored, if not as `precision` has it.
     pub kv_cache: Option<Dtype>,
+    /// Bytes of the host's memory for KV pages the cache has no room for.
+    pub kv_host_bytes: usize,
     pub graphs: bool,
 }
 
@@ -212,6 +214,7 @@ impl Default for Limits {
             attention: AttentionChoice::Auto,
             precision: PrecisionChoice::Auto,
             kv_cache: None,
+            kv_host_bytes: 0,
             graphs: true,
         }
     }
@@ -223,6 +226,12 @@ impl Limits {
         KvLayout {
             pages: self.kv_pages.unwrap_or(full.pages),
             max_tokens: self.max_tokens.max(self.max_batch),
+            // Without the prefix cache no page is kept to go there.
+            host_bytes: if self.prefix_cache {
+                self.kv_host_bytes
+            } else {
+                0
+            },
             ..full
         }
     }

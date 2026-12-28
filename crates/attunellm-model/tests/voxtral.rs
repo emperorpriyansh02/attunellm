@@ -67,6 +67,7 @@ fn model() -> Voxtral<CpuBackend> {
         max_batch: 4,
         max_tokens: 1600,
         max_context: 1024,
+        host_bytes: 0,
     };
     Voxtral::new(CpuBackend, c, &w, layout, Precision::all(Dtype::F32), 2, 2).unwrap()
 }

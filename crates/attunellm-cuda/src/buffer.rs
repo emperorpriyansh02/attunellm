@@ -79,7 +79,7 @@ impl HostMemory {
         // SAFETY: atl_alloc_host writes one pointer through `&mut ptr`.
         check(unsafe { atl_alloc_host(&mut ptr, bytes) }).map_err(|e| {
             BackendError::Device(format!(
-                "no {:.2} GB of host memory for a layer's experts, which do not all fit on the GPU: {e}",
+                "no {:.2} GB of the host's memory for the GPU to read: {e}",
                 bytes as f64 / 1e9
             ))
         })?;
@@ -106,6 +106,8 @@ pub struct CudaBuffer {
     bytes: usize,
     quant: Option<Quant>,
     experts: Option<ExpertStack>,
+    /// Where `ptr` points if the buffer is in the host's memory.
+    host: Option<HostMemory>,
 }
 
 impl CudaBuffer {
@@ -127,17 +129,44 @@ impl CudaBuffer {
         Self::alloc_bytes(len, dtype, bytes, None)
     }
 
-    /// `heads` heads of `head_dim` zeros, for a KV cache in int8.
-    pub(crate) fn alloc_int8_cache(heads: usize, head_dim: usize) -> Result<Self, BackendError> {
-        check_int8_cache("alloc_cache", head_dim)?;
+    /// A KV cache of `heads` heads of `head_dim` zeros; in the host's memory
+    /// (`host`), of whatever is there.
+    pub(crate) fn alloc_cache(
+        heads: usize,
+        head_dim: usize,
+        dtype: Dtype,
+        host: bool,
+    ) -> Result<Self, BackendError> {
         let len = heads * head_dim;
-        let scales_at = len.next_multiple_of(16);
-        let layout = CacheLayout {
-            head_dim,
-            scales_at,
+        let (bytes, quant) = if dtype == Dtype::I8 {
+            check_int8_cache("alloc_cache", head_dim)?;
+            let scales_at = len.next_multiple_of(16);
+            let layout = CacheLayout {
+                head_dim,
+                scales_at,
+            };
+            let bytes = scales_at + heads * size_of::<f32>();
+            (bytes, Some(Quant::Cache(layout)))
+        } else {
+            (len * dtype.bytes(), None)
         };
-        let bytes = scales_at + heads * size_of::<f32>();
-        Self::alloc_bytes(len, Dtype::I8, bytes, Some(Quant::Cache(layout)))
+        if !host {
+            return Self::alloc_bytes(len, dtype, bytes, quant);
+        }
+        let host = HostMemory::alloc(bytes)?;
+        Ok(Self {
+            ptr: host.0,
+            len,
+            dtype,
+            bytes,
+            quant,
+            experts: None,
+            host: Some(host),
+        })
+    }
+
+    pub(crate) fn on_host(&self) -> bool {
+        self.host.is_some()
     }
 
     /// The layout of an int8 KV cache, if the buffer is one.
@@ -164,6 +193,7 @@ impl CudaBuffer {
             bytes,
             quant,
             experts: None,
+            host: None,
         })
     }
 
@@ -396,6 +426,9 @@ impl DeviceBuffer for CudaBuffer {
 
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
+        if self.on_host() {
+            return; // `host` frees it
+        }
         // SAFETY: `ptr` came from atl_alloc_bytes and is freed exactly once, here.
         // A failure cannot be reported from drop, and leaves nothing to undo.
         unsafe {

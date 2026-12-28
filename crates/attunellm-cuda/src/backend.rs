@@ -384,10 +384,69 @@ impl Backend for CudaBackend {
         head_dim: usize,
         dtype: Dtype,
     ) -> Result<CudaBuffer, BackendError> {
-        match dtype {
-            Dtype::I8 => CudaBuffer::alloc_int8_cache(slots * heads, head_dim),
-            _ => self.alloc_as(slots * heads * head_dim, dtype),
+        CudaBuffer::alloc_cache(slots * heads, head_dim, dtype, false)
+    }
+
+    fn alloc_host_cache(
+        &self,
+        slots: usize,
+        heads: usize,
+        head_dim: usize,
+        dtype: Dtype,
+    ) -> Result<CudaBuffer, BackendError> {
+        CudaBuffer::alloc_cache(slots * heads, head_dim, dtype, true)
+    }
+
+    fn copy_cache(
+        &self,
+        src: &CudaBuffer,
+        src_at: usize,
+        dst: &mut CudaBuffer,
+        dst_at: usize,
+        len: usize,
+    ) -> Result<(), BackendError> {
+        let op = "copy_cache";
+        check_copy(src.len(), src_at, dst.len(), dst_at, len)?;
+        let layouts = (src.cache(), dst.cache());
+        let word = src.dtype().bytes();
+        // (from, to, bytes) of the values, then of an int8 cache's scales.
+        let mut parts = [(src_at * word, dst_at * word, len * word), (0, 0, 0)];
+        match layouts {
+            _ if src.dtype() != dst.dtype() => {
+                return Err(BackendError::Shape {
+                    op,
+                    detail: "caches stored in two ways".to_string(),
+                });
+            }
+            (None, None) if src.quant().is_none() && dst.quant().is_none() => {}
+            (Some(a), Some(b))
+                if a.head_dim == b.head_dim
+                    && [src_at, dst_at, len].iter().all(|n| n % a.head_dim == 0) =>
+            {
+                let word = size_of::<f32>();
+                parts[1] = (
+                    a.scales_at + src_at / a.head_dim * word,
+                    b.scales_at + dst_at / b.head_dim * word,
+                    len / a.head_dim * word,
+                );
+            }
+            _ => {
+                return Err(BackendError::Shape {
+                    op,
+                    detail: "whole heads of two caches of one layout are needed".to_string(),
+                });
+            }
         }
+        for (from, to, bytes) in parts.into_iter().filter(|p| p.2 > 0) {
+            // SAFETY: check_copy proved both ranges of values lie inside
+            // their buffers, so their heads' scales do too; both stay
+            // allocated until the stream has passed the copy (a buffer is
+            // freed after a wait for it, or by a call that waits).
+            check(unsafe {
+                ffi::atl_copy_bytes(dst.raw_at(to).cast_mut(), src.raw_at(from), bytes)
+            })?;
+        }
+        Ok(())
     }
 
     fn upload_as(&self, data: &[f32], dtype: Dtype) -> Result<CudaBuffer, BackendError> {

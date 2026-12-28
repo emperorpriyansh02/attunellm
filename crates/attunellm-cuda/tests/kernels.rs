@@ -8,8 +8,8 @@
 
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HostIndices,
-    NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, attention_tiles,
-    round_to_f16,
+    NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, ScoreRules,
+    attention_tiles, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -1839,5 +1839,87 @@ fn copy_within_moves_a_page_in_f32_and_f16() {
         // Overlapping or outside ranges are refused.
         assert!(g.copy_within(&mut b, 2, 5, 6).is_err());
         assert!(g.copy_within(&mut b, 2, 11, 6).is_err());
+    }
+}
+
+/// Pages of a KV cache to the host's memory and back to other pages, in
+/// every storage: read by attention, they give what the first pages gave.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn cache_pages_go_to_the_host_and_come_back() {
+    let g = gpu();
+    let l = QkvLayout {
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 64,
+    };
+    let (rows, slots) = (32, 128); // 2 pages of 16, of 8
+    let page = 16 * l.kv_dim();
+    let qkv: Vec<f32> = (0..rows * l.width())
+        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+        .collect();
+    let at: Vec<u32> = (0..rows as u32).collect();
+    let mut positions = g.alloc_indices(rows).unwrap();
+    g.write_indices(&at, slots as u32, &mut positions).unwrap();
+    for dtype in [Dtype::F32, Dtype::F16, Dtype::I8] {
+        let alloc = || {
+            g.alloc_cache(slots, l.n_kv_heads, l.head_dim, dtype)
+                .unwrap()
+        };
+        let (mut k, mut v) = (alloc(), alloc());
+        let mut q = g.alloc(rows * l.q_dim()).unwrap();
+        g.rope_write_kv(
+            &up(&g, &qkv),
+            l,
+            QkvPrep::none(),
+            &positions,
+            1e4,
+            &positions,
+            &mut q,
+            &mut k,
+            &mut v,
+            dtype,
+        )
+        .unwrap();
+        let read = |k: &CudaBuffer, v: &CudaBuffer, pages: [u32; 2]| {
+            let p = PagedAttention {
+                n_heads: l.n_heads,
+                n_kv_heads: l.n_kv_heads,
+                head_dim: l.head_dim,
+                page_size: 16,
+                max_pages: 2,
+                kernel: AttentionKernel::Reference,
+                kv_dtype: dtype,
+                rules: ScoreRules::default(),
+            };
+            let mut table = g.alloc_indices(2 * rows).unwrap();
+            g.write_indices(&pages.repeat(rows), 8, &mut table).unwrap();
+            let mut lens = g.alloc_indices(rows).unwrap();
+            let ends: Vec<u32> = (1..=rows as u32).collect();
+            g.write_indices(&ends, 33, &mut lens).unwrap();
+            let tiles = g.alloc_indices(0).unwrap();
+            let mut scores = g.alloc(p.scratch(rows).unwrap()).unwrap();
+            let mut out = g.alloc(rows * l.q_dim()).unwrap();
+            g.paged_attention(&q, k, v, &p, &table, &lens, &tiles, &mut scores, &mut out)
+                .unwrap();
+            down(&g, &out, rows * l.q_dim())
+        };
+        let want = read(&k, &v, [0, 1]);
+        let host = |n| {
+            g.alloc_host_cache(n, l.n_kv_heads, l.head_dim, dtype)
+                .unwrap()
+        };
+        let (mut hk, mut hv) = (host(48), host(48));
+        for (buffer, host) in [(&mut k, &mut hk), (&mut v, &mut hv)] {
+            // Pages 0 and 1 to host pages 2 and 0, and those to 6 and 3.
+            g.copy_cache(buffer, 0, host, 2 * page, page).unwrap();
+            g.copy_cache(buffer, page, host, 0, page).unwrap();
+            g.copy_cache(host, 2 * page, buffer, 6 * page, page)
+                .unwrap();
+            g.copy_cache(host, 0, buffer, 3 * page, page).unwrap();
+            assert!(g.copy_cache(buffer, 0, host, 3 * page, page).is_err());
+        }
+        assert_eq!(read(&k, &v, [6, 3]), want, "{}", dtype.name());
+        assert_ne!(read(&k, &v, [3, 6]), want, "{}", dtype.name());
     }
 }

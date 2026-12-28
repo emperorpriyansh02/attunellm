@@ -182,6 +182,7 @@ fn a_batch_gives_each_sequence_its_own_logits() {
         max_batch: 3,
         max_tokens: 3,
         max_context: 64,
+        host_bytes: 0,
     });
     for pos in 0..10 {
         let live: Vec<usize> = (0..3).filter(|&s| pos < prompts[s].len()).collect();
@@ -338,6 +339,7 @@ fn a_step_checks_its_chunks() {
         max_batch: 2,
         max_tokens: 6,
         max_context: 16,
+        host_bytes: 0,
     });
     let chunk = |tokens: &'static [u32], pos, pages: &'static [u32]| SeqChunk {
         tokens,

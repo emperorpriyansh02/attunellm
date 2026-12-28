@@ -882,6 +882,32 @@ pub trait Backend {
         len: usize,
     ) -> Result<(), BackendError>;
 
+    /// `alloc_cache` in the host's memory: a buffer only `copy_cache` takes,
+    /// in the same layout.
+    fn alloc_host_cache(
+        &self,
+        slots: usize,
+        heads: usize,
+        head_dim: usize,
+        dtype: Dtype,
+    ) -> Result<Self::Buffer, BackendError> {
+        self.alloc_cache(slots, heads, head_dim, dtype)
+    }
+
+    /// Copies `len` values, whole heads, between two caches of one layout,
+    /// either of them in the host's memory. In order with the kernels; it
+    /// need not wait for the copy.
+    fn copy_cache(
+        &self,
+        src: &Self::Buffer,
+        src_at: usize,
+        dst: &mut Self::Buffer,
+        dst_at: usize,
+        len: usize,
+    ) -> Result<(), BackendError> {
+        self.copy(src, src_at, dst, dst_at, len)
+    }
+
     /// Copies `len` values of `buf` from `src_at` to `dst_at`, two ranges
     /// that do not overlap, in the buffer's own storage (a KV page copied to
     /// another page).

@@ -11,8 +11,8 @@
 //! changes the answer.
 
 use attunellm_core::{
-    BatchLanguageModel, Event, GenerateError, LPM_WINDOW, Policy, Request, SamplingParams,
-    Scheduler, SchedulerConfig, SeqChunk,
+    BatchLanguageModel, Event, GenerateError, LPM_WINDOW, PageMove, Policy, Request,
+    SamplingParams, Scheduler, SchedulerConfig, SeqChunk,
 };
 
 const VOCAB: usize = 1000;
@@ -44,6 +44,10 @@ struct PageModel {
     copies: bool,
     /// Each page's tokens, as written.
     store: Vec<[Option<u32>; PAGE]>,
+    /// The same of the pages in the host's memory.
+    host: Vec<[Option<u32>; PAGE]>,
+    /// Places for snapshots, after the slots of running sequences.
+    places: usize,
     /// A recurrent model's state per slot: (length, digest so far).
     slots: Vec<Option<(usize, u64)>>,
     out: Vec<u32>,
@@ -63,6 +67,8 @@ impl PageModel {
             recurrent: false,
             copies: false,
             store: vec![[None; PAGE]; pages],
+            host: Vec::new(),
+            places: 0,
             slots: vec![None; max_batch],
             out: Vec::new(),
             logits: Vec::new(),
@@ -129,7 +135,10 @@ impl PageModel {
                     self.slots[c.slot]
                 };
                 match start {
-                    Some((len, _)) if len == c.pos => {
+                    Some((len, seen))
+                        if len == c.pos
+                            && seen == digest(self.read(c.pages, len).iter().copied()) =>
+                    {
                         // Recompute the digest from the pages, as the state
                         // would hold it; a wrong slot or a skipped chunk differs.
                         let seq = self.read(c.pages, end);
@@ -191,6 +200,31 @@ impl BatchLanguageModel for PageModel {
     fn copy_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
         for &(from, to) in pairs {
             self.store[to as usize] = self.store[from as usize];
+        }
+        Ok(())
+    }
+    fn state_places(&self) -> usize {
+        self.places
+    }
+    fn copy_states(&mut self, pairs: &[(usize, usize)]) -> Result<(), GenerateError> {
+        for &(from, to) in pairs {
+            self.slots[to] = self.slots[from];
+        }
+        Ok(())
+    }
+    fn host_pages(&self) -> usize {
+        self.host.len()
+    }
+    fn move_pages(&mut self, moves: &[PageMove]) -> Result<(), GenerateError> {
+        for &m in moves {
+            match m {
+                PageMove::ToHost { page, host } => {
+                    self.host[host as usize] = self.store[page as usize];
+                }
+                PageMove::ToDevice { host, page } => {
+                    self.store[page as usize] = self.host[host as usize];
+                }
+            }
         }
         Ok(())
     }
@@ -293,10 +327,14 @@ fn run(
 }
 
 fn config(m: &PageModel, prefix_cache: bool, policy: Policy) -> SchedulerConfig {
+    let mut c = SchedulerConfig::for_model(m);
+    if let Some(states) = &mut c.states {
+        states.min_tokens = PAGE; // as often as can be
+    }
     SchedulerConfig {
         prefix_cache,
         policy,
-        ..SchedulerConfig::for_model(m)
+        ..c
     }
 }
 
@@ -432,6 +470,29 @@ fn the_least_recently_used_prefix_is_evicted_first() {
 }
 
 #[test]
+fn an_evicted_prefix_comes_back_from_the_hosts_memory() {
+    // 6 pages, and 8 more on the host. A leaves 2 full pages, which go there
+    // when B needs all 6. A takes its 8 tokens back from the host, then B
+    // its 20 that are still there, and A again.
+    let mut m = PageModel::new(1, 16, 6, 24);
+    m.host = vec![[None; PAGE]; 8];
+    let mut s = Scheduler::new(config(&m, true, Policy::Fcfs));
+    let a: Vec<u32> = (10..19).collect();
+    let b: Vec<u32> = (30..51).collect();
+    for (k, (p, cached)) in [(&a, 0), (&b, 0), (&a, 8), (&b, 20), (&a, 8)]
+        .into_iter()
+        .enumerate()
+    {
+        s.submit(greedy(0, p.clone(), 2)).unwrap();
+        let got = run(&mut s, &mut m, 1, &[], 100)[0].clone().unwrap();
+        assert_eq!(got.0, alone(&greedy(0, p.clone(), 2), 24), "request {k}");
+        assert_eq!(got.2, cached, "request {k}");
+    }
+    assert!(s.cache_stats().host_hit_tokens >= 16);
+    every_page_comes_back(&mut s, &mut m);
+}
+
+#[test]
 fn pages_in_use_are_never_evicted() {
     // Two long requests run at once and hold cached pages; a third whose
     // prompt matches neither needs room: it must wait or preempt, never take
@@ -558,6 +619,7 @@ fn random_traffic_gives_every_request_its_own_answer() {
     let mut preempted = 0;
     let mut hits = 0;
     let mut aborted = 0;
+    let (mut from_host, mut from_state) = (0, 0);
     for case in 0..300 {
         let max_context = 48;
         let pages = rng.range(max_context / PAGE, 40);
@@ -566,13 +628,19 @@ fn random_traffic_gives_every_request_its_own_answer() {
         let mut m = PageModel::new(max_batch, max_tokens, pages, max_context);
         m.recurrent = rng.chance(20);
         m.copies = !m.recurrent && case % 2 == 0;
+        if m.recurrent {
+            m.places = rng.range(0, 4);
+            m.slots = vec![None; max_batch + m.places];
+        } else if rng.chance(60) {
+            m.host = vec![[None; PAGE]; rng.range(1, 40)];
+        }
         let policy = if rng.chance(50) {
             Policy::Fcfs
         } else {
             Policy::LongestPrefix
         };
-        // A recurrent model takes no cached prefix (`for_model` turns it off).
-        let cache = rng.chance(70) && !m.recurrent;
+        // A recurrent model starts after cached pages only from a snapshot.
+        let cache = rng.chance(70) && (!m.recurrent || m.places > 0);
         let mut s = Scheduler::new(config(&m, cache, policy));
         // A few starts many prompts share.
         let starts: Vec<Vec<u32>> = (0..3)
@@ -641,6 +709,7 @@ fn random_traffic_gives_every_request_its_own_answer() {
                     );
                     preempted += p;
                     hits += cached;
+                    from_state += if m.recurrent { *cached } else { 0 };
                 }
                 None => {
                     assert!(
@@ -651,11 +720,15 @@ fn random_traffic_gives_every_request_its_own_answer() {
                 }
             }
         }
+        from_host += s.cache_stats().host_hit_tokens;
         every_page_comes_back(&mut s, &mut m);
     }
-    println!("300 cases: {preempted} preemptions, {hits} cached prompt tokens, {aborted} aborted");
+    println!(
+        "300 cases: {preempted} preemptions, {hits} cached prompt tokens ({from_state} from \
+         snapshots), {from_host} from the host's memory, {aborted} aborted"
+    );
     assert!(
-        preempted > 0 && hits > 0 && aborted > 0,
+        preempted > 0 && hits > 0 && aborted > 0 && from_host > 0 && from_state > 0,
         "the stress missed a path"
     );
 }

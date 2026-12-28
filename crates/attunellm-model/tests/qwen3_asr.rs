@@ -80,6 +80,7 @@ fn model() -> Qwen3Asr<CpuBackend> {
         max_batch: 4,
         max_tokens: 160,
         max_context: 256,
+        host_bytes: 0,
     };
     Qwen3Asr::new(
         CpuBackend,

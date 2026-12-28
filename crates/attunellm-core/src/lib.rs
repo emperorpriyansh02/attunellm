@@ -42,7 +42,7 @@ pub use kv_int8::{int8_cache_fits, round_head_to_int8, spread_head};
 pub use live::{Command, LiveIo, serve_live};
 pub use moe::{EXPERT_TILE, ExpertPicks, MAX_TOP_K, MoeRoute, TILE_FIELDS};
 pub use precision::{MIN_AGREEMENT, PrecisionCheck, compare_logits, logits_along};
-pub use prefix::{CacheStats, PrefixCache, StateHit};
+pub use prefix::{CacheStats, PageMove, PrefixCache, StateHit};
 pub use quant::{I8_GROUP, QuantCode, QuantMatrix, f8e4m3_to_f32, round_to_i8};
 pub use sampling::{
     Rng, Sampler, SamplingParams, TokenLogprobs, cut_loop, loop_length, token_logprobs,

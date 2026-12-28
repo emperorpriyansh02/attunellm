@@ -132,6 +132,7 @@ fn a_batch_on_the_gpu_matches_the_cpu() {
         max_batch: 3,
         max_tokens: 3,
         max_context: 64,
+        host_bytes: 0,
     };
     let mut on_gpu = gpu(layout);
     let mut on_cpu = tiny(CpuBackend, layout);
@@ -358,6 +359,7 @@ fn f16_on_the_gpu_matches_f16_on_the_cpu() {
         max_batch: 3,
         max_tokens: 16,
         max_context: 64,
+        host_bytes: 0,
     };
     let mut on_gpu = tiny_as(gpu_backend(), layout, half);
     let mut on_cpu = tiny_as(CpuBackend, layout, half);

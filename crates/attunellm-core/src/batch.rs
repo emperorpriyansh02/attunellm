@@ -9,6 +9,7 @@
 use crate::backend::AttentionKernel;
 use crate::generate::GenerateError;
 use crate::half::Precision;
+use crate::prefix::PageMove;
 use crate::sampling::SamplingParams;
 use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
 use crate::tune::{AttentionPlan, KernelCheck};
@@ -110,6 +111,18 @@ pub trait BatchLanguageModel {
     fn copy_pages(&mut self, _pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
         Err(GenerateError::Model(
             "this model cannot copy KV pages".to_string(),
+        ))
+    }
+
+    /// Pages the model can keep in the host's memory, beside its cache.
+    fn host_pages(&self) -> usize {
+        0
+    }
+
+    /// Makes these copies between the cache and the host's memory, in order.
+    fn move_pages(&mut self, _moves: &[PageMove]) -> Result<(), GenerateError> {
+        Err(GenerateError::Model(
+            "this model keeps no pages in the host's memory".to_string(),
         ))
     }
 

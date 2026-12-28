@@ -103,6 +103,8 @@ pub struct SchedulerConfig {
     /// sequence starts after cached pages only where there is one. `None`
     /// for a model whose state is all in its pages.
     pub states: Option<StatePlaces>,
+    /// Evicted pages the model keeps in the host's memory.
+    pub host_pages: usize,
 }
 
 /// Where a recurrent model keeps snapshots, and when one is worth taking.
@@ -136,6 +138,12 @@ impl SchedulerConfig {
             max_media: model.max_media(),
             page_copies: model.copies_pages() && !model.recurrent(),
             states,
+            // Pages without the state after them are no start.
+            host_pages: if model.recurrent() {
+                0
+            } else {
+                model.host_pages()
+            },
         }
     }
 }
@@ -276,7 +284,8 @@ impl Scheduler {
         Self {
             cache: {
                 let cache =
-                    PrefixCache::new(config.total_pages, config.page_size, config.prefix_cache);
+                    PrefixCache::new(config.total_pages, config.page_size, config.prefix_cache)
+                        .with_host_pages(config.host_pages);
                 match config.states {
                     Some(s) => cache.with_states(s.first..s.first + s.count),
                     None => cache,
@@ -696,6 +705,10 @@ impl Scheduler {
     /// The logits come back only if a request that finishes its chunk
     /// samples.
     fn run(&mut self, model: &mut dyn BatchLanguageModel) -> Result<(), GenerateError> {
+        let moves = self.cache.take_moves();
+        if !moves.is_empty() {
+            model.move_pages(&moves)?;
+        }
         let copies: Vec<(u32, u32)> = self
             .plan
             .iter()

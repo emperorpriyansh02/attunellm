@@ -58,6 +58,9 @@ options:
   --max-context N        most tokens per sequence (default 2048)
   --page-size N          tokens per KV cache page (default 16)
   --kv-pages N           KV cache pages (default: max-batch full sequences)
+  --kv-ram-gb N          keep KV pages the GPU has no room for in N GB of the computer's
+                         memory, and bring them back when a prompt starts with them
+                         (default 0: they are dropped)
   --no-prefix-cache      compute every prompt in full, keeping no pages for reuse
   --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
                          the default) or first come, first served
@@ -127,6 +130,7 @@ struct Args {
     attention: AttentionChoice,
     precision: PrecisionChoice,
     kv_cache: Option<Dtype>,
+    kv_ram_gb: f64,
     graphs: bool,
     sampling: SamplingParams,
     ignore_eos: bool,
@@ -185,6 +189,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         attention: AttentionChoice::Auto,
         precision: PrecisionChoice::Auto,
         kv_cache: None,
+        kv_ram_gb: 0.0,
         graphs: true,
         sampling: SamplingParams::default(),
         ignore_eos: false,
@@ -283,6 +288,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                         format!("unknown KV cache `{name}`: use f32, f16 or int8")
                     })?);
             }
+            "--kv-ram-gb" => a.kv_ram_gb = real(&arg, args.next())?,
             "--no-cuda-graphs" => a.graphs = false,
             "--shared-prefix" => {
                 a.shared_prefix = args.next().ok_or("--shared-prefix needs text")?;
@@ -367,6 +373,7 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         attention: a.attention,
         precision: a.precision,
         kv_cache: a.kv_cache,
+        kv_host_bytes: (a.kv_ram_gb * 1e9) as usize,
         graphs: a.graphs,
     };
     let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
@@ -1076,6 +1083,8 @@ mod tests {
         let a = args("--model-dir m --prompt b --kv-cache int8").unwrap();
         assert_eq!(a.kv_cache, Some(Dtype::I8));
         assert!(args("--model-dir m --prompt b --kv-cache int2").is_err());
+        let a = args("serve --model-dir m --kv-ram-gb 1.5").unwrap();
+        assert_eq!((d.kv_ram_gb, a.kv_ram_gb), (0.0, 1.5));
     }
 
     #[test]

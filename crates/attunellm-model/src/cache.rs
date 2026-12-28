@@ -2,7 +2,7 @@
 //! pool of equal pages on the backend. Which page belongs to which sequence
 //! is decided outside (`attunellm_core::PagePool`); this only holds the memory.
 
-use attunellm_core::{Backend, BackendError, Dtype, cache_bytes};
+use attunellm_core::{Backend, BackendError, Dtype, PageMove, cache_bytes};
 
 /// How the KV cache is laid out, and the batch the model is sized for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub struct KvLayout {
     pub max_tokens: usize,
     /// The most tokens one sequence can hold.
     pub max_context: usize,
+    /// Bytes of the host's memory for pages the cache has no room for.
+    pub host_bytes: usize,
 }
 
 /// The step budget `for_batch` gives when the batch is smaller: room for a
@@ -34,6 +36,7 @@ impl KvLayout {
             max_batch,
             max_tokens: max_batch.max(DEFAULT_STEP_TOKENS),
             max_context,
+            host_bytes: 0,
         }
     }
 }
@@ -41,6 +44,9 @@ impl KvLayout {
 pub struct PagedKvCache<B: Backend> {
     keys: Vec<B::Buffer>,
     values: Vec<B::Buffer>,
+    /// Each layer's keys and values of the pages in the host's memory.
+    host: Vec<[B::Buffer; 2]>,
+    host_pages: usize,
     page_size: usize,
     pages: usize,
     /// Each layer's values per token.
@@ -106,11 +112,55 @@ impl<B: Backend> PagedKvCache<B> {
         Ok(Self {
             keys,
             values,
+            host: Vec::new(),
+            host_pages: 0,
             page_size,
             pages,
             kv_dims: heads.iter().map(|&(n, dim)| n * dim).collect(),
             dtype,
         })
+    }
+
+    /// Adds room for `pages` pages in the host's memory.
+    pub fn with_host_pages(
+        mut self,
+        backend: &B,
+        heads: &[(usize, usize)],
+        pages: usize,
+    ) -> Result<Self, BackendError> {
+        let slots = pages * self.page_size;
+        for &(n, dim) in heads.iter().filter(|_| pages > 0) {
+            let alloc = || backend.alloc_host_cache(slots, n, dim, self.dtype);
+            self.host.push([alloc()?, alloc()?]);
+        }
+        self.host_pages = pages;
+        Ok(self)
+    }
+
+    pub fn host_pages(&self) -> usize {
+        self.host_pages
+    }
+
+    /// Every layer's keys and values of a page copied to the host's memory
+    /// or back.
+    pub fn move_page(&mut self, backend: &B, m: PageMove) -> Result<(), BackendError> {
+        let layers = self.keys.iter_mut().zip(&mut self.values);
+        for (((k, v), host), kv_dim) in layers.zip(&mut self.host).zip(&self.kv_dims) {
+            let len = self.page_size * kv_dim;
+            for (device, host) in [k, v].into_iter().zip(host) {
+                match m {
+                    PageMove::ToHost { page, host: to } => {
+                        let (from, to) = (page as usize * len, to as usize * len);
+                        backend.copy_cache(device, from, host, to, len)?;
+                    }
+                    PageMove::ToDevice { host: from, page } => {
+                        let (from, to) = (from as usize * len, page as usize * len);
+                        backend.copy_cache(host, from, device, to, len)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// How the values are stored.

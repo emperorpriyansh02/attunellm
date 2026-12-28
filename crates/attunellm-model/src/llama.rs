@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer, Dtype,
-    EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, KernelCheck, LanguageModel,
+    EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, KernelCheck, LanguageModel, PageMove,
     PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RowMix, SPAN, SeqChunk, WeightSource,
     attention_tiles, int8_cache_fits, pool, worst_head,
 };
@@ -899,7 +899,8 @@ impl<B: Backend> Llama<B> {
             layout.page_size,
             pages,
             precision.kv_cache,
-        )?;
+        )?
+        .with_host_pages(b, &kv_heads, layout.host_bytes / page_bytes.max(1))?;
         debug_assert!(n_attention == kv_heads.len());
         // A smaller cache may hold fewer tokens than one sequence wanted.
         let max_context = max_context.min(pages * layout.page_size);
@@ -2318,6 +2319,19 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
                     .copy_within(state, from * len, to * len, len)
                     .map_err(ModelError::from)?;
             }
+        }
+        Ok(())
+    }
+
+    fn host_pages(&self) -> usize {
+        self.cache.host_pages()
+    }
+
+    fn move_pages(&mut self, moves: &[PageMove]) -> Result<(), GenerateError> {
+        for &m in moves {
+            self.cache
+                .move_page(&self.backend, m)
+                .map_err(ModelError::from)?;
         }
         Ok(())
     }
