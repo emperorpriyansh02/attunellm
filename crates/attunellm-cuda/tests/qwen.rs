@@ -159,12 +159,14 @@ fn qwen_with_an_int8_cache_matches_the_cpu() {
     let name = "qwen3"; // heads of 64
     let (input, _, _) = reference(name);
     let mut on_cpu = tiny(CpuBackend, name, KvLayout::for_batch(1, 64, 4), precision);
+    let expected: Vec<Vec<f32>> = (input.iter().enumerate())
+        .map(|(pos, &token)| on_cpu.forward(token, pos).unwrap().to_vec())
+        .collect();
     for kernel in AttentionKernel::ALL {
         let mut on_gpu = tiny(gpu(), name, KvLayout::for_batch(1, 64, 4), precision);
         on_gpu.set_attention_plan(AttentionPlan::only(kernel));
         for (pos, &token) in input.iter().enumerate() {
-            let expected = on_cpu.forward(token, pos).unwrap().to_vec();
-            let diff = max_difference(on_gpu.forward(token, pos).unwrap(), &expected);
+            let diff = max_difference(on_gpu.forward(token, pos).unwrap(), &expected[pos]);
             assert!(diff < 1e-2, "{kernel:?}, position {pos}: {diff}");
         }
     }
