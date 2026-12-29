@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 
 use std::sync::Arc;
 
-use crate::batch::{BatchLanguageModel, Media, SeqChunk};
+use crate::batch::{BatchLanguageModel, HeadAsk, Media, SeqChunk};
 use crate::constraint::{drop_tokens, keep_allowed};
 use crate::draft::{Reading, Store, SuffixAutomaton};
 use crate::generate::{GenerateError, argmax};
@@ -129,6 +129,9 @@ pub struct Drafts {
     /// Tokens of finished answers kept for drafts in others, twice so many at
     /// most; 0 to draft from a sequence's own text alone.
     pub shared: usize,
+    /// The most tokens a model's own head guesses for a draft, a round each;
+    /// 0 to leave it unused.
+    pub head: usize,
 }
 
 impl Default for Drafts {
@@ -140,6 +143,7 @@ impl Default for Drafts {
             max: 16,
             step_cost: 130,
             shared: 1 << 18,
+            head: 5,
         }
     }
 }
@@ -164,6 +168,39 @@ const SHARED_MATCH: usize = 4;
 /// The end of a prompt that goes into the store before its answer: what an
 /// answer's first tokens are found by.
 const SHARED_PROMPT: usize = 16;
+
+/// How likely a head's guess is right, before it has guessed for a request
+/// (Qwen3-1.7B, five kinds of tasks: 0.47 to 0.89), for as much as
+/// `MATCH_WEIGHT` drafted tokens.
+const HEAD_CHANCE: f32 = 0.65;
+
+/// How a sequence's drafts went: tokens that were right and the first wrong
+/// ones, the older counting less (`DRAFT_MEMORY`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Luck {
+    right: f32,
+    wrong: f32,
+}
+
+impl Luck {
+    /// How likely the next is right, when `expected` is what else is known.
+    fn chance(&self, expected: f32) -> f32 {
+        (self.right + MATCH_WEIGHT * expected) / (self.right + self.wrong + MATCH_WEIGHT)
+    }
+}
+
+/// Rows of the last step that a head has to read: those of request `id` whose
+/// next token is known.
+#[derive(Clone, Copy, Debug)]
+struct Fresh {
+    id: usize,
+    /// The first one's place in the step, and its position.
+    row: usize,
+    pos: usize,
+    rows: usize,
+    /// How many tokens it was asked for.
+    guesses: usize,
+}
 
 /// The place a draft is copied from.
 #[derive(Clone, Copy, Debug)]
@@ -255,10 +292,11 @@ struct Sequence {
     phrases: Option<SuffixAutomaton>,
     /// How far it was followed among other requests' answers.
     reading: Reading,
-    /// Its drafted tokens that were right and the first wrong ones, the older
-    /// counting less (`DRAFT_MEMORY`).
-    right: f32,
-    wrong: f32,
+    /// How drafts from the text went, and how the head's.
+    luck: Luck,
+    head_luck: Luck,
+    /// Whether its draft is the head's.
+    by_head: bool,
     /// The length of the match its draft follows.
     matched: usize,
     prompt_len: usize,
@@ -409,21 +447,36 @@ impl Sequence {
     /// how the last ones went, and by the length of the match it follows
     /// (2 tokens: a third, 5: two thirds, 17: eight ninths).
     fn chance(&self) -> f32 {
+        if self.by_head {
+            return self.head_luck.chance(HEAD_CHANCE);
+        }
         let m = self.matched.max(1) as f32;
-        let expected = (m - 1.0) / (m + 1.0);
-        (self.right + MATCH_WEIGHT * expected) / (self.right + self.wrong + MATCH_WEIGHT)
+        self.luck.chance((m - 1.0) / (m + 1.0))
+    }
+
+    fn luck_of_draft(&mut self) -> &mut Luck {
+        match self.by_head {
+            true => &mut self.head_luck,
+            false => &mut self.luck,
+        }
+    }
+
+    /// The most tokens a draft can have: the last new one needs none, as
+    /// nothing follows it.
+    fn draft_room(&self) -> usize {
+        let new = self.text().len() - self.prompt_len;
+        (self.max_new - new).saturating_sub(1)
     }
 
     /// Appends the next tokens its text or `store` suggests, `max` at most, as
     /// far as its form allows them; `ahead` counts them.
     fn draft(&mut self, d: &Drafts, store: &Store, max: usize) {
+        let max = max.min(self.draft_room());
+        self.by_head = false;
         let phrases = self.phrases.get_or_insert_default();
         for &t in &self.tokens[phrases.len()..] {
             phrases.push(t);
         }
-        // Its last token needs no draft: nothing follows it.
-        let left = self.max_new - (self.tokens.len() - self.prompt_len);
-        let max = max.min(left.saturating_sub(1));
         let own = phrases.match_len();
         let mut from = (own >= d.min_match.max(1)).then(|| Source::Text(phrases.follows()));
         self.matched = own;
@@ -444,6 +497,12 @@ impl Sequence {
             }
             None => {}
         }
+        self.fit_draft(end);
+    }
+
+    /// Takes the tokens from `end` on as its draft, as far as its form allows
+    /// them.
+    fn fit_draft(&mut self, end: usize) {
         if let Some(c) = &self.sampling.constraint {
             let mut form = self.form;
             let fits = self.tokens[end..].iter().take_while(|&&t| {
@@ -566,6 +625,9 @@ pub struct Scheduler {
     drafting: Vec<usize>,
     /// Finished answers, for drafts in others.
     store: Store,
+    /// The last step's rows for the model's head, and its guesses.
+    fresh: Vec<Fresh>,
+    guesses: Vec<u32>,
     /// Requests left waiting this step because a running sequence computes
     /// their start (`SHARED_PREFIX_WAIT`).
     deferred: Vec<usize>,
@@ -598,6 +660,8 @@ impl Scheduler {
             events: Vec::new(),
             draft_stats: DraftStats::default(),
             drafting: Vec::with_capacity(config.max_batch),
+            fresh: Vec::new(),
+            guesses: Vec::new(),
             store: Store::new(config.drafts.map_or(0, |d| d.shared)),
             deferred: Vec::with_capacity(LPM_WINDOW),
             config,
@@ -677,8 +741,9 @@ impl Scheduler {
             ahead: 0,
             phrases: None,
             reading: Reading::default(),
-            right: 0.0,
-            wrong: 0.0,
+            luck: Luck::default(),
+            head_luck: Luck::default(),
+            by_head: false,
             matched: 0,
             max_new: r.max_new,
             stop: r.stop,
@@ -736,7 +801,7 @@ impl Scheduler {
             ));
         }
         if let Some(d) = self.config.drafts.filter(|_| model.checks_drafts()) {
-            self.add_drafts(&d);
+            self.add_drafts(&d, model)?;
         }
         self.run(model)?;
         self.apply();
@@ -829,28 +894,35 @@ impl Scheduler {
     /// a drafted token adds its chance to the one and 1 to the other, so it
     /// belongs in while its chance is above that ratio, which every token
     /// that belongs in raises.
-    fn add_drafts(&mut self, d: &Drafts) {
+    fn add_drafts(
+        &mut self,
+        d: &Drafts,
+        model: &mut dyn BatchLanguageModel,
+    ) -> Result<(), GenerateError> {
         let c = self.config;
         let rows = self.plan.iter().map(|p| p.1).sum::<usize>();
         let mut room = c.max_tokens.saturating_sub(rows);
         room = room.min(c.max_batch - self.plan.len());
-        if room == 0 {
-            return;
-        }
+        let (n, time) = (self.plan.len() as f32, (d.step_cost + rows) as f32);
+        let plain = n / time;
         let running = &self.running;
         self.drafting.clear();
         self.drafting
             .extend((self.plan.iter().map(|p| p.0)).filter(|&i| running[i].remaining() == 1));
-        for &i in &self.drafting {
+        for &i in self.drafting.iter().filter(|_| room > 0) {
             self.running[i].draft(d, &self.store, room.min(d.max));
+        }
+        if d.head > 0 && model.has_head() {
+            self.ask_head(d.head.min(room), plain, model)?;
         }
         let running = &self.running;
         self.drafting.retain(|&i| running[i].ahead > 0);
+        if self.drafting.is_empty() {
+            return Ok(());
+        }
         // Those whose drafts were right most often first.
         self.drafting
             .sort_by(|&a, &b| running[b].chance().total_cmp(&running[a].chance()));
-        let (n, time) = (self.plan.len() as f32, (d.step_cost + rows) as f32);
-        let plain = n / time;
         let mut ratio = plain;
         loop {
             let (mut right, mut fed) = (0.0, 0);
@@ -877,8 +949,9 @@ impl Scheduler {
             }
             room -= s.ahead;
             if s.ahead == 0 {
-                s.right *= DRAFT_FORGET;
-                s.wrong *= DRAFT_FORGET;
+                let luck = s.luck_of_draft();
+                luck.right *= DRAFT_FORGET;
+                luck.wrong *= DRAFT_FORGET;
             }
         }
         for (i, n) in &mut self.plan {
@@ -886,6 +959,72 @@ impl Scheduler {
         }
         // Single tokens first: a model may have a faster way for them.
         self.plan.sort_by_key(|p| p.1 > 1);
+        Ok(())
+    }
+
+    /// Lets the model's head read the last step's rows, and guess up to `most`
+    /// tokens for each sequence that has no draft as likely to be right, as
+    /// many as may be worth more than the `plain` step.
+    fn ask_head(
+        &mut self,
+        most: usize,
+        plain: f32,
+        model: &mut dyn BatchLanguageModel,
+    ) -> Result<(), GenerateError> {
+        let page_size = self.config.page_size;
+        let mut fresh = std::mem::take(&mut self.fresh);
+        // Those still where the step left them: finished and preempted ones
+        // have given their pages back.
+        fresh.retain_mut(|f| {
+            let Some(i) = self.running.iter().position(|s| s.id == f.id) else {
+                return false;
+            };
+            let s = &mut self.running[i];
+            if s.slot.is_none() || s.computed != f.pos + f.rows {
+                return false;
+            }
+            let chance = s.head_luck.chance(HEAD_CHANCE);
+            if self.drafting.contains(&i) && (s.ahead == 0 || s.chance() < chance) {
+                (f.guesses, _) = worth(chance, plain, most.min(s.draft_room()));
+                if f.guesses > 0 && !s.reserve(1 + f.guesses, page_size, &mut self.cache) {
+                    f.guesses = 0;
+                }
+                if f.guesses > 0 {
+                    s.cut_draft(0);
+                    s.by_head = true;
+                }
+            }
+            true
+        });
+        let of = |id: usize| self.running.iter().find(|s| s.id == id);
+        let asks: Vec<HeadAsk<'_>> = (fresh.iter())
+            .filter_map(|f| {
+                let s = of(f.id)?;
+                Some(HeadAsk {
+                    row: f.row,
+                    next: &s.tokens[f.pos + 1..][..f.rows],
+                    pos: f.pos,
+                    pages: s.pages.pages(),
+                    guesses: f.guesses,
+                })
+            })
+            .collect();
+        if !asks.is_empty() {
+            model.draft_ahead(&asks, &mut self.guesses)?;
+        }
+        let mut at = 0;
+        for f in fresh.iter().filter(|f| f.guesses > 0) {
+            if let Some(s) = self.running.iter_mut().find(|s| s.id == f.id) {
+                let end = s.tokens.len();
+                s.tokens
+                    .extend_from_slice(&self.guesses[at..at + f.guesses]);
+                s.fit_draft(end);
+            }
+            at += f.guesses;
+        }
+        fresh.clear();
+        self.fresh = fresh;
+        Ok(())
     }
 
     /// The index of the waiting request to admit next, if any, past those
@@ -1241,11 +1380,13 @@ impl Scheduler {
     /// Advances every planned sequence, appends the new tokens, and retires
     /// the finished ones, giving their pages back.
     fn apply(&mut self) {
-        let mut from = 0;
+        let (mut from, mut row) = (0, 0);
+        self.fresh.clear();
         for k in 0..self.plan.len() {
             let (i, n) = self.plan[k];
             let s = &mut self.running[i];
             let drafted = std::mem::take(&mut s.ahead);
+            let pos = s.computed;
             s.computed += n - drafted;
             if s.computed == s.tokens.len() - drafted {
                 let draft = s.tokens.split_off(s.computed);
@@ -1268,13 +1409,23 @@ impl Scheduler {
                 }
                 if drafted > 0 {
                     let failed = right < drafted && !s.is_finished();
-                    s.right = s.right * DRAFT_MEMORY + right as f32;
-                    s.wrong = s.wrong * DRAFT_MEMORY + f32::from(failed);
+                    let luck = s.luck_of_draft();
+                    luck.right = luck.right * DRAFT_MEMORY + right as f32;
+                    luck.wrong = luck.wrong * DRAFT_MEMORY + f32::from(failed);
                     self.draft_stats.drafts += 1;
                     self.draft_stats.tokens += drafted;
                     self.draft_stats.right += right;
                 }
             }
+            // Every token up to `computed` has one after it.
+            self.fresh.push(Fresh {
+                id: s.id,
+                row,
+                pos,
+                rows: s.computed - pos,
+                guesses: 0,
+            });
+            row += n;
             from += 1 + drafted;
             self.cache_full_pages(i);
             self.save_state(i);
@@ -2138,6 +2289,13 @@ mod tests {
         logits: Vec<f32>,
         steps: usize,
         most_outs: usize,
+        /// Its head's guesses are the model's own words, but for every
+        /// `slips`th; 0 for no head. And the rows of the last step it may read,
+        /// (position, token), and those it did in all.
+        slips: usize,
+        rows: Vec<(usize, u32)>,
+        guessed: usize,
+        read: usize,
     }
 
     const PAIRS_VOCAB: usize = 40;
@@ -2151,7 +2309,21 @@ mod tests {
                 logits: Vec::new(),
                 steps: 0,
                 most_outs: 0,
+                slips: 0,
+                rows: Vec::new(),
+                guessed: 0,
+                read: 0,
             }
+        }
+
+        fn logits_after(before: u32, token: u32) -> impl Iterator<Item = f32> {
+            let mut x = u64::from(before) << 32 | u64::from(token);
+            (0..PAIRS_VOCAB).map(move |_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 40) as f32 / (1u64 << 24) as f32 * 8.0
+            })
         }
     }
 
@@ -2177,6 +2349,37 @@ mod tests {
         fn checks_drafts(&self) -> bool {
             true
         }
+        fn has_head(&self) -> bool {
+            self.slips > 0
+        }
+        fn draft_ahead(
+            &mut self,
+            asks: &[HeadAsk<'_>],
+            out: &mut Vec<u32>,
+        ) -> Result<(), GenerateError> {
+            out.clear();
+            for a in asks {
+                let rows = &self.rows[a.row..][..a.next.len()];
+                for (k, &(pos, token)) in rows.iter().enumerate() {
+                    assert_eq!(pos, a.pos + k, "a row of another place");
+                    let slot = a.pages[pos / 4] as usize * 4 + pos % 4;
+                    assert_eq!(self.kv[slot], token, "a row that did not stand");
+                    assert!(k == 0 || a.next[k - 1] == token, "not what came next");
+                }
+                self.read += rows.len();
+                let last = a.pos + a.next.len() + a.guesses;
+                assert!(a.guesses == 0 || a.pages.len() * 4 >= last - 1);
+                let (mut before, mut token) = (rows[rows.len() - 1].1, a.next[rows.len() - 1]);
+                for _ in 0..a.guesses {
+                    let row: Vec<f32> = Self::logits_after(before, token).collect();
+                    self.guessed += 1;
+                    let slip = u32::from(self.guessed.is_multiple_of(self.slips));
+                    (before, token) = (token, (argmax(&row) + slip) % PAIRS_VOCAB as u32);
+                    out.push(token);
+                }
+            }
+            Ok(())
+        }
         fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
             self.step_logits(chunks)?;
             self.out = self.logits.chunks(PAIRS_VOCAB).map(argmax).collect();
@@ -2187,6 +2390,11 @@ mod tests {
             self.logits.clear();
             let outs = chunks.iter().map(|c| c.outs).sum::<usize>();
             self.most_outs = self.most_outs.max(outs);
+            self.rows.clear();
+            for c in chunks {
+                let at = c.tokens.iter().enumerate();
+                self.rows.extend(at.map(|(k, &t)| (c.pos + k, t)));
+            }
             assert!(outs <= 8 && chunks.iter().map(|c| c.tokens.len()).sum::<usize>() <= 32);
             for c in chunks {
                 let slot = |p: usize| c.pages[p / 4] as usize * 4 + p % 4;
@@ -2196,13 +2404,8 @@ mod tests {
                 let end = c.pos + c.tokens.len();
                 for p in end - c.outs..end {
                     let before = if p > 0 { self.kv[slot(p - 1)] } else { 0 };
-                    let mut x = u64::from(before) << 32 | u64::from(self.kv[slot(p)]);
-                    self.logits.extend((0..PAIRS_VOCAB).map(|_| {
-                        x = x
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        (x >> 40) as f32 / (1u64 << 24) as f32 * 8.0
-                    }));
+                    self.logits
+                        .extend(Self::logits_after(before, self.kv[slot(p)]));
                 }
             }
             Ok(&self.logits)
@@ -2420,6 +2623,7 @@ mod tests {
             max: 6,
             step_cost: 20,
             shared: 0,
+            head: 0,
         };
         c.drafts = Some(d);
         let mut s = Scheduler::new(c);
@@ -2429,7 +2633,7 @@ mod tests {
         }
         s.step(&mut m).unwrap();
         // Each has five tokens to offer after its last one, a 3.
-        let feed = |s: &mut Scheduler, past: [(f32, f32); 3], room: usize| {
+        let mut feed = |s: &mut Scheduler, past: [(f32, f32); 3], room: usize| {
             s.plan = (0..3).map(|i| (i, 1)).collect();
             s.config.max_tokens = 3 + room;
             s.config.max_batch = 3 + room;
@@ -2437,9 +2641,10 @@ mod tests {
                 // As if the text came round again, whatever the model said.
                 *r.tokens.last_mut().unwrap() = 3;
                 r.phrases = None;
-                (r.right, r.wrong) = (right, wrong);
+                r.luck = Luck { right, wrong };
             }
-            s.add_drafts(&d);
+            s.fresh.clear();
+            s.add_drafts(&d, &mut m).unwrap();
             let fed: Vec<usize> = s.running.iter().map(|r| r.ahead).collect();
             s.running.iter_mut().for_each(|r| r.cut_draft(0));
             fed
@@ -2453,7 +2658,7 @@ mod tests {
         assert_eq!(feed(&mut s, [(3.0, 1.0), good, (3.0, 1.0)], 7)[1], 6);
         // Nothing worth its time: none, and it is tried again some day.
         assert_eq!(feed(&mut s, [bad, bad, bad], 29), [0, 0, 0]);
-        assert!(s.running[0].wrong < 30.0);
+        assert!(s.running[0].luck.wrong < 30.0);
     }
 
     #[test]
@@ -2491,5 +2696,50 @@ mod tests {
         let shared = run(1000);
         assert_eq!(shared[0], alone[0]);
         assert!(shared[1] * 3 < shared[0], "{shared:?}");
+    }
+
+    #[test]
+    fn a_heads_drafts_change_no_answer_and_it_reads_every_row() {
+        let two = || kinds().into_iter().filter(|r| r.id == 0 || r.id == 9);
+        let few = || two().zip(0..).map(|(r, id)| Request { id, ..r }).collect();
+        for (requests, pages, slips) in [
+            (kinds(), 400, 1000),
+            (kinds(), 400, 3),
+            (kinds(), 45, 4),
+            (kinds(), 400, 1),
+            (few(), 400, 1000),
+        ] {
+            let run = |slips| {
+                let mut m = Pairs::new(pages, false);
+                m.slips = slips;
+                let mut c = SchedulerConfig::for_model(&m);
+                c.prefix_cache = false;
+                c.drafts = (slips > 0).then(|| Drafts {
+                    step_cost: 200,
+                    ..Drafts::default()
+                });
+                let mut s = Scheduler::new(c);
+                let got = all_of(&mut s, &mut m, requests.clone());
+                (got, m.steps, m.read, s.draft_stats())
+            };
+            let (plain, slow, ..) = run(0);
+            let (got, fast, read, stats) = run(slips);
+            assert_eq!(got, plain, "{pages} pages, a slip in {slips}");
+            assert!(stats.drafts > 0);
+            if requests.len() == 2 {
+                // It says what the greedy ones will.
+                assert!(fast * 2 < slow, "{fast} steps for {slow}, {stats:?}");
+                // It reads every token with one after it, but for a request's
+                // last step: it is over then.
+                let tokens: usize = (requests.iter().zip(&got))
+                    .map(|(r, g)| r.prompt.len() + g.1.len() - 1)
+                    .sum();
+                let unread = 2 * (1 + Drafts::default().head);
+                assert!(
+                    read <= tokens && read + unread >= tokens,
+                    "{read} of {tokens}"
+                );
+            }
+        }
     }
 }

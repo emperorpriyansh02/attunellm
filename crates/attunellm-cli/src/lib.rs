@@ -29,7 +29,10 @@ use attunellm_core::{
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
-use attunellm_model::{KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeightSet, ModelError};
+use attunellm_model::{
+    HeadConfig, HeadWeights, KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeightSet,
+    ModelError, WithHead,
+};
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
 
@@ -609,12 +612,46 @@ pub(crate) fn read(path: &Path) -> Result<String, EngineError> {
     })
 }
 
+/// The EAGLE-3 head in the folder `dir`, beside the weights of its `model`.
+fn read_head<'a>(
+    dir: &Path,
+    registry: &DequantRegistry,
+    config: &LlamaConfig,
+    model: &'a dyn LlamaWeightSet,
+) -> Result<WithHead<'a>, EngineError> {
+    let text = read(&dir.join("config.json"))?;
+    let head = HeadConfig::from_json(&text, config.n_layers, config.hidden_size)?;
+    if !dir.join("model.safetensors").exists() && dir.join("pytorch_model.bin").exists() {
+        return Err(EngineError::Model(ModelError::Unsupported(format!(
+            "{}: a pytorch_model.bin (tools/convert_head.py makes a model.safetensors of it)",
+            dir.display()
+        ))));
+    }
+    let file = open_model_weights(dir)?;
+    Ok(WithHead {
+        model,
+        weights: HeadWeights::load(file.as_ref(), registry, &head)?,
+        config: head,
+    })
+}
+
 impl Engine {
     /// Opens a Hugging Face model folder: `config.json`, `model.safetensors`
     /// (or shards with `model.safetensors.index.json`)
     /// and `tokenizer.json`, on `device`, with room for `limits`.
     pub fn open(
         dir: impl AsRef<Path>,
+        limits: Limits,
+        device: Device,
+    ) -> Result<Self, EngineError> {
+        Self::open_with_head(dir, None, limits, device)
+    }
+
+    /// `open`, with an EAGLE-3 head for the model from the folder `head`
+    /// (`config.json` and `model.safetensors`).
+    pub fn open_with_head(
+        dir: impl AsRef<Path>,
+        head: Option<&Path>,
         limits: Limits,
         device: Device,
     ) -> Result<Self, EngineError> {
@@ -631,14 +668,22 @@ impl Engine {
         // Read a layer at a time while the model uploads it: an 8B model is
         // 33 GB in f32, more than the host may have.
         let registry = DequantRegistry::with_defaults();
-        let weights = LazyLlamaWeights::new(file.as_ref(), &registry, &config);
+        let own = LazyLlamaWeights::new(file.as_ref(), &registry, &config);
+        let with_head = match head {
+            Some(dir) => Some(read_head(dir, &registry, &config, &own)?),
+            None => None,
+        };
+        let weights: &dyn LlamaWeightSet = match &with_head {
+            Some(both) => both,
+            None => &own,
+        };
         let layout = limits.layout();
         let (choice, kv) = (limits.precision, limits.kv_cache);
         let (mut model, device, precision_check, precision_note) = match device {
             Device::Cpu => build_on(
                 CpuBackend,
-                &weights,
-                config,
+                weights,
+                config.clone(),
                 layout,
                 choice.on_cpu(),
                 kv,
@@ -649,10 +694,11 @@ impl Engine {
                     .iter()
                     .map(|t| tokenizer.encode(t))
                     .collect::<Result<Vec<_>, _>>()?;
-                build_on_cuda(&weights, config, layout, choice, kv, &probes)?
+                build_on_cuda(weights, config.clone(), layout, choice, kv, &probes)?
             }
         };
-        drop(weights);
+        drop(with_head);
+        drop(own);
         model.set_graphs(limits.graphs);
         // A recurrent model may hold state for fewer sequences than asked.
         let batch = limits.max_batch.min(model.max_batch());
@@ -903,13 +949,18 @@ impl Engine {
     /// attention.
     pub fn description(&self) -> String {
         format!(
-            "{}, {}, cuda graphs {}, up to {} sequences, KV cache of {} tokens, attention: {}",
+            "{}, {}, cuda graphs {}, up to {} sequences, KV cache of {} tokens, attention: {}{}",
             self.device,
             self.precision().name(),
             if self.graphs_enabled() { "on" } else { "off" },
             self.batch,
             self.model.total_pages() * self.model.page_size(),
-            self.attention_plan().describe()
+            self.attention_plan().describe(),
+            match (self.model.has_head(), self.limits.drafts) {
+                (true, Some(_)) => ", drafts from an EAGLE-3 head and from the text",
+                (false, Some(_)) => ", drafts from the text",
+                (_, None) => "",
+            }
         )
     }
 

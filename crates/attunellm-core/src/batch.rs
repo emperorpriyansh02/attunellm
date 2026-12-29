@@ -49,6 +49,22 @@ pub struct SeqChunk<'a> {
     pub outs: usize,
 }
 
+/// Rows of the model's last step for its head to read, one sequence's, one
+/// after another, and how many tokens to guess after them.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadAsk<'a> {
+    /// The first of them among the step's rows.
+    pub row: usize,
+    /// The token that follows each: as many as rows.
+    pub next: &'a [u32],
+    /// The first one's position.
+    pub pos: usize,
+    /// The sequence's pages, with room for the guesses but the last.
+    pub pages: &'a [u32],
+    /// 0 to read alone.
+    pub guesses: usize,
+}
+
 /// A model that runs many sequences per step over a paged KV cache.
 pub trait BatchLanguageModel {
     fn vocab_size(&self) -> usize;
@@ -104,6 +120,26 @@ pub trait BatchLanguageModel {
     /// back (a recurrent layer's) rules it out.
     fn checks_drafts(&self) -> bool {
         false
+    }
+
+    /// Whether the model has a head that drafts for it from its own states
+    /// (EAGLE-3's): `draft_ahead` runs it.
+    fn has_head(&self) -> bool {
+        false
+    }
+
+    /// The head reads the asked rows of the last step and guesses what comes
+    /// after them: each ask's guesses, one ask after another, go into `out`.
+    /// It should read every row whose next token is known, prompts' too: what
+    /// it did not read makes its later guesses worse, though nothing else.
+    fn draft_ahead(
+        &mut self,
+        _asks: &[HeadAsk<'_>],
+        _out: &mut Vec<u32>,
+    ) -> Result<(), GenerateError> {
+        Err(GenerateError::Model(
+            "this model has no head that drafts".to_string(),
+        ))
     }
 
     /// The most chunks carrying media in one step (each runs the model's

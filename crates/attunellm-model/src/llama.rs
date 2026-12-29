@@ -31,9 +31,9 @@ use std::sync::Arc;
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, KernelCheck,
-    LanguageModel, PageMove, PagedAttention, Pooling, Precision, QkvLayout, QkvPrep, RankPlan,
-    Ranked, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, int8_cache_fits, pool,
+    DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, HeadAsk,
+    KernelCheck, LanguageModel, PageMove, PagedAttention, Pooling, Precision, QkvLayout, QkvPrep,
+    RankPlan, Ranked, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, int8_cache_fits, pool,
     worst_head,
 };
 use attunellm_quant::DequantRegistry;
@@ -43,7 +43,6 @@ use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
-pub use head::HeadAsk;
 use head::{DeviceHead, HeadRoom};
 
 use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights};
@@ -2512,6 +2511,18 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn checks_drafts(&self) -> bool {
         !self.config.recurrent()
+    }
+
+    fn has_head(&self) -> bool {
+        Llama::has_head(self)
+    }
+
+    fn draft_ahead(
+        &mut self,
+        asks: &[HeadAsk<'_>],
+        out: &mut Vec<u32>,
+    ) -> Result<(), GenerateError> {
+        Ok(self.draft(asks, out)?)
     }
 
     fn copies_pages(&self) -> bool {

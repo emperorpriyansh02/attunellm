@@ -21,6 +21,8 @@ use attunellm_cli::{
     AttentionChoice, BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec,
     PrecisionChoice,
 };
+use std::path::Path;
+
 use attunellm_core::{Drafts, Dtype, KernelCheck, Percentiles, Policy, SamplingParams};
 use attunellm_model::{Task, WhisperLayout};
 
@@ -68,6 +70,8 @@ options:
                          them there in one step, as many as are likely to be worth it
                          (default 0: off). Answers stay as they are; not for models with
                          recurrent layers
+  --draft-model DIR      an EAGLE-3 head trained for the model, which drafts new text where
+                         none is repeated; turns speculative decoding on by itself
   --draft-match N        how many last tokens must have stood in the text (default 2)
   --draft-own-text       draft from each request's own text alone, not from earlier answers
   --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
@@ -137,6 +141,8 @@ struct Args {
     kv_pages: Option<usize>,
     prefix_cache: bool,
     drafts: Option<Drafts>,
+    /// The folder of an EAGLE-3 head.
+    draft_model: Option<String>,
     policy: Policy,
     shared_prefix: String,
     attention: AttentionChoice,
@@ -205,6 +211,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         kv_pages: None,
         prefix_cache: true,
         drafts: None,
+        draft_model: None,
         policy: Policy::LongestPrefix,
         shared_prefix: String::new(),
         attention: AttentionChoice::Auto,
@@ -231,7 +238,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         max_media: 4,
         print_prompt: false,
     };
-    let (mut draft_tokens, mut draft_match) = (0, Drafts::default().min_match);
+    let (mut draft_tokens, mut draft_match) = (None, Drafts::default().min_match);
     let mut draft_shared = Drafts::default().shared;
     let mut first = true;
     while let Some(arg) = args.next() {
@@ -288,9 +295,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--page-size" => a.page_size = number(&arg, args.next())?,
             "--kv-pages" => a.kv_pages = Some(number(&arg, args.next())?),
             "--no-prefix-cache" => a.prefix_cache = false,
-            "--draft-tokens" => draft_tokens = whole(&arg, args.next())?,
+            "--draft-tokens" => draft_tokens = Some(whole(&arg, args.next())?),
             "--draft-match" => draft_match = number(&arg, args.next())?,
             "--draft-own-text" => draft_shared = 0,
+            "--draft-model" => {
+                a.draft_model = Some(args.next().ok_or("--draft-model needs a folder")?);
+            }
             "--policy" => {
                 a.policy = match args.next().as_deref() {
                     Some("lpm") => Policy::LongestPrefix,
@@ -342,6 +352,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         }
         first = false;
     }
+    let by_itself = a.draft_model.as_ref().map_or(0, |_| Drafts::default().max);
+    let draft_tokens = draft_tokens.unwrap_or(by_itself);
     a.drafts = (draft_tokens > 0).then_some(Drafts {
         min_match: draft_match,
         max: draft_tokens,
@@ -414,7 +426,12 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         kv_host_bytes: (a.kv_ram_gb * 1e9) as usize,
         graphs: a.graphs,
     };
-    let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
+    let mut engine = Engine::open_with_head(
+        a.dir.as_deref().unwrap_or_default(),
+        a.draft_model.as_deref().map(Path::new),
+        limits,
+        a.device,
+    )?;
     if a.max_batch == Some(BatchChoice::Auto) {
         let context = (a.max_context / 2).min(128);
         let c = engine.auto_batch(a.target_ms / 1e3, context)?;
@@ -578,7 +595,12 @@ fn calibrate(a: &Args) -> Result<(), EngineError> {
         graphs: a.graphs,
         ..Limits::default()
     };
-    let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
+    let mut engine = Engine::open_with_head(
+        a.dir.as_deref().unwrap_or_default(),
+        a.draft_model.as_deref().map(Path::new),
+        limits,
+        a.device,
+    )?;
     let c = engine.calibrate(&batch_sizes(max_batch), a.context, a.steps)?;
     println!("on {}, {} tokens of context:", engine.device(), a.context);
     println!("{}", storage(&engine));
@@ -624,7 +646,12 @@ fn tune(a: &Args) -> Result<(), EngineError> {
         graphs: a.graphs,
         ..Limits::default()
     };
-    let mut engine = Engine::open(a.dir.as_deref().unwrap_or_default(), limits, a.device)?;
+    let mut engine = Engine::open_with_head(
+        a.dir.as_deref().unwrap_or_default(),
+        a.draft_model.as_deref().map(Path::new),
+        limits,
+        a.device,
+    )?;
     let spec = attunellm_core::TuneSpec {
         context: a.context,
         steps: a.steps,
@@ -1123,6 +1150,10 @@ mod tests {
         assert_eq!(drafts("--draft-match 3 --draft-tokens 12"), want);
         let own = drafts("--draft-tokens 12 --draft-own-text").unwrap();
         assert_eq!((own.max, own.shared), (12, 0));
+        let with_head = args("serve --model-dir m --draft-model h").unwrap();
+        assert_eq!(with_head.draft_model.as_deref(), Some("h"));
+        assert_eq!(with_head.drafts, Some(Drafts::default()));
+        assert_eq!(drafts("--draft-model h --draft-tokens 0"), None);
         assert!(args("serve --model-dir m --draft-match 0").is_err());
         assert!(args("serve --model-dir m --draft-tokens x").is_err());
     }

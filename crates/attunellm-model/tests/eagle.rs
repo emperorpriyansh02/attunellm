@@ -4,12 +4,14 @@
 
 use std::path::PathBuf;
 
-use attunellm_core::{Dtype, Precision, SeqChunk};
+use attunellm_core::{
+    Drafts, Dtype, Event, HeadAsk, Precision, Request, SamplingParams, Scheduler, SchedulerConfig,
+    SeqChunk,
+};
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
 use attunellm_model::{
-    HeadAsk, HeadConfig, HeadWeights, KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError,
-    WithHead,
+    HeadConfig, HeadWeights, KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError, WithHead,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -167,4 +169,54 @@ fn f16_drafts_are_nearly_the_same() {
         same += usize::from(out == *want);
     }
     assert!(same + 2 >= want.len(), "{same} of {}", want.len());
+}
+
+/// Served by the scheduler, prompts in chunks and pages shared: with the head
+/// every answer is what it is without.
+#[test]
+fn a_head_leaves_the_models_answers_as_they_are() {
+    let run = |drafts| {
+        let mut model = tiny(false, Precision::default());
+        assert!(model.has_head());
+        let config = SchedulerConfig {
+            drafts,
+            max_tokens: 9,
+            ..SchedulerConfig::for_model(&model)
+        };
+        let mut s = Scheduler::new(config);
+        for id in 0..6 {
+            s.submit(Request {
+                id,
+                prompt: (0..4 + id as u32)
+                    .map(|j| (j * 7 + id as u32 % 2) % 96)
+                    .collect(),
+                max_new: 20,
+                stop: vec![],
+                sampling: SamplingParams {
+                    temperature: if id == 2 { 0.3 } else { 0.0 },
+                    ..SamplingParams::default()
+                },
+                media: None,
+            })
+            .unwrap();
+        }
+        let mut out = vec![Vec::new(); 6];
+        while !s.is_idle() {
+            for e in s.step(&mut model).unwrap() {
+                if let Event::Finished { id, tokens, .. } = e {
+                    out[*id] = tokens.clone();
+                }
+            }
+        }
+        (out, s.draft_stats())
+    };
+    let (plain, _) = run(None);
+    let (got, stats) = run(Some(Drafts {
+        min_match: 90,
+        shared: 0,
+        step_cost: 1000,
+        ..Drafts::default()
+    }));
+    assert_eq!(got, plain);
+    assert!(stats.tokens > 20, "the head drafted: {stats:?}");
 }
