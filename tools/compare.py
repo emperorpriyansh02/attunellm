@@ -15,7 +15,9 @@ Ollama; the script does not stop it. Three loads: one chat of a short prompt;
 request is about other names and numbers, so no prefix cache helps, and asks
 for the same number of tokens whatever the model would say (Ollama may stop
 earlier: its own tokens are counted). The answers to four plain questions are
-kept, to read side by side: a fast wrong answer is no answer.
+kept, to read side by side: a fast wrong answer is no answer. --gsm8k DIR adds
+a score on that many school maths --questions (tools/score.py says what DIR
+holds).
 """
 
 import argparse
@@ -29,6 +31,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import score  # noqa: E402
 
 QUESTIONS = [
     "The capital of Australia is",
@@ -110,6 +115,10 @@ def measure(url, model, args):
         load(url, model, [prompt(500 + i, words) for i in range(args.chats)], 8)
         out[name] = load(url, model, prompts, args.tokens)
     out["gpu_mb"] = gpu_memory()
+    if args.gsm8k:
+        questions = score.gsm8k(args.gsm8k, args.questions)
+        got = score.score(url, model, questions, args.chats, 256, ["Question:", "\n\n\n"], score.last_number)
+        out["gsm8k"] = {k: got[k] for k in ("questions", "right", "tokens_per_second")}
     out["answers"] = [ask(url, model, q, 40)[3] for q in QUESTIONS]
     return out
 
@@ -143,18 +152,19 @@ def stop(server):
 
 
 def table(files):
-    lines = ["| Model | Engine | One chat, tok/s | Short prompts, tok/s | Long prompts, tok/s | First token of a long one, s | GPU memory, GB | Start, s |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    lines = ["| Model | Engine | One chat, tok/s | Short prompts, tok/s | Long prompts, tok/s | First token of a long one, s | GPU memory, GB | Start, s | Maths right |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for name in files:
         with open(name) as f:
             run = json.load(f)
         for engine, r in run["engines"].items():
             if "error" in r:
-                lines.append(f"| {run['name']} | {engine} | {r['error'][:160].replace('|', '/')} | | | | | |")
+                lines.append(f"| {run['name']} | {engine} | {r['error'][:160].replace('|', '/')} | | | | | | |")
                 continue
             memory = f"{r['gpu_mb'] / 1000:.1f}" if r.get("gpu_mb") else ""
+            maths = f"{r['gsm8k']['right']} of {r['gsm8k']['questions']}" if "gsm8k" in r else ""
             lines.append(f"| {run['name']} | {engine} | {r['one']['tokens_per_s']} | {r['short']['tokens_per_s']} | "
-                         f"{r['long']['tokens_per_s']} | {r['long']['first_token_s']} | {memory} | {r.get('start_s', '')} |")
+                         f"{r['long']['tokens_per_s']} | {r['long']['first_token_s']} | {memory} | {r.get('start_s', '')} | {maths} |")
     return "\n".join(lines)
 
 
@@ -167,6 +177,8 @@ def main():
     p.add_argument("--tokens", type=int, default=128)
     p.add_argument("--port", type=int, default=8123)
     p.add_argument("--patience", type=float, default=1500, help="seconds a server may take to start")
+    p.add_argument("--gsm8k", metavar="DIR")
+    p.add_argument("--questions", type=int, default=100)
     p.add_argument("--out", default="compare.json")
     p.add_argument("--table", nargs="+", metavar="FILE")
     args = p.parse_args()

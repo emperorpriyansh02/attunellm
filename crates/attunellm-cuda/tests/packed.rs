@@ -268,6 +268,7 @@ fn nvfp4_reads_back_as_its_values() {
         let of = if i < 40 * 32 { 1.9e-4 } else { 0.0317 / 448.0 };
         *s = attunellm_core::f8e4m3_to_f32((i * 37 % 127) as u8) * of;
     }
+    m.scales[..32].fill(0.0); // an output that is nothing
     assert_eq!(pack(&m).unwrap().0.code, PackedCode::F4);
     check("nvfp4 with fp8 scales", &m, 1e-3);
     // A scale the kernel's f16 cannot hold 2^14 times over.

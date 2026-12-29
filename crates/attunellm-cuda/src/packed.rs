@@ -338,11 +338,16 @@ fn fp8_scales(scales: &[f32], across: usize) -> Option<(Vec<u8>, Vec<f32>)> {
     let (mut bytes, mut units) = (Vec::with_capacity(scales.len()), Vec::new());
     for row in scales.chunks_exact(across) {
         let largest = row.iter().fold(0.0f32, |a, &s| a.max(s));
-        if largest == 0.0 || row.iter().any(|&s| s < 0.0) {
+        if row.iter().any(|s| s.is_nan() || *s < 0.0) {
             return None;
         }
+        if largest == 0.0 {
+            bytes.resize(bytes.len() + across, 0);
+            units.push(0.0);
+            continue;
+        }
         // The number of the row before, most often this one's too.
-        let last = units.last().copied();
+        let last = units.last().copied().filter(|&u| u > 0.0);
         let others = (8..16).map(|m| largest / (m * if m < 15 { 32 } else { 16 }) as f32);
         let units_of = last.into_iter().chain(others);
         // What the kernel's f16 holds.
