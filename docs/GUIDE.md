@@ -17,7 +17,7 @@ The package brings the engine, already built for every GPU from Turing to Blackw
 With Docker:
 
 ```bash
-docker run --gpus all -p 8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingface ghcr.io/emperorpriyansh02/attunellm serve Qwen/Qwen3-4B --host 0.0.0.0
+docker run --gpus all -p 8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingface ghcr.io/priyanshbhatnagar02/attunellm serve Qwen/Qwen3-4B --host 0.0.0.0
 ```
 
 ## Name a model

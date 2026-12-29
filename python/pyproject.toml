@@ -27,7 +27,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/emperorpriyansh02/attunellm"
+Repository = "https://github.com/priyanshbhatnagar02/attunellm"
 
 [project.scripts]
 attunellm = "attunellm.cli:main"
