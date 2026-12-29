@@ -70,12 +70,18 @@ fn half(b: &[u8], at: usize) -> f32 {
 fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
     let mut w = vec![f32::NAN; l.rows.div_ceil(TILE) * TILE * l.cols];
     let groups = l.cols.div_ceil(l.group);
-    let loads = l.code.bits() / 4;
+    // Loads of a half's nibbles or bytes, and the bits a code has past them.
+    let (loads, past) = match l.code.bits() {
+        bits @ (5 | 6) => (1, bits - 4),
+        bits => (bits / 4, 0),
+    };
+    let chunk_bytes = 1024 * loads + 256 * past;
     for tile in 0..l.rows.div_ceil(TILE) {
         for chunk in 0..l.cols / CHUNK {
             for h in 0..2 {
                 for lane in 0..32 {
-                    let base = ((tile * (l.cols / CHUNK) + chunk) * 2 + h) * 512 * loads;
+                    let start = (tile * (l.cols / CHUNK) + chunk) * chunk_bytes;
+                    let base = start + h * 512 * loads;
                     let g = chunk * CHUNK / l.group;
                     let table = ((tile * groups + g) * 8 + lane / 4) * 16;
                     for sub in 0..8 {
@@ -83,7 +89,7 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                         let bias = l.bias_at.map(|at| half(bytes, at + table + 2 * sub));
                         // Q6_K and Q3_K: the second half's scale in the bias table.
                         let scale = match l.code {
-                            PackedCode::I8Halves
+                            PackedCode::U6Halves
                             | PackedCode::U4Halves
                             | PackedCode::F4Halves
                             | PackedCode::Iq2
@@ -101,7 +107,22 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                 };
                                 let q = if loads == 1 {
                                     let pair = word(sub / 2) >> (4 * (2 * (sub % 2) + register));
-                                    (pair >> (16 * second)) & 15
+                                    // Its other bits: 8 bytes a lane for each,
+                                    // pair by pair, a half after another.
+                                    let p = 2 * sub + register;
+                                    let (w, bit) = match past {
+                                        2 => (2 * h + p / 8, 2 * (p % 8)),
+                                        _ => (h, p),
+                                    };
+                                    let at = start + 1024 + 8 * past * lane + 4 * w;
+                                    let high = match past {
+                                        0 => 0,
+                                        _ => u32::from_le_bytes(
+                                            bytes[at..at + 4].try_into().unwrap(),
+                                        ),
+                                    };
+                                    let high = (high >> (bit + 16 * second)) & ((1 << past) - 1);
+                                    ((pair >> (16 * second)) & 15) | (high << 4)
                                 } else {
                                     (word(sub) >> (8 * register + 16 * second)) & 255
                                 } as f32;
@@ -109,12 +130,13 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                     PackedCode::U4 | PackedCode::U8 => {
                                         (1024.0 + q - bias.unwrap()) * scale
                                     }
-                                    PackedCode::I8 | PackedCode::I8Halves => (q - 128.0) * scale,
+                                    PackedCode::I8 => (q - 128.0) * scale,
+                                    PackedCode::U6Halves => (q - 32.0) * scale,
                                     PackedCode::F8 => {
                                         let b = q as u16;
                                         f16_to_f32((b & 0x80) << 8 | (b & 0x7F) << 7) * scale
                                     }
-                                    PackedCode::U4Min | PackedCode::U8Min => {
+                                    PackedCode::U4Min | PackedCode::U5Min | PackedCode::U8Min => {
                                         q * scale + bias.unwrap()
                                     }
                                     PackedCode::U4Halves => (q - 4.0) * scale,

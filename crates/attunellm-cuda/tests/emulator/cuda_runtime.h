@@ -1,4 +1,4 @@
-// Enough of CUDA to run attention.cu on a CPU (tests/emulated.rs): a block's
+// Enough of CUDA to run attention.cu and packed.cu on a CPU (tests/emulated.rs): a block's
 // threads take turns, each until it waits for its warp or its block. Blocks
 // run one after another, so races between blocks do not show. What shared
 // memory holds when a block starts is not a number, as on a GPU it may be.
@@ -21,6 +21,7 @@
 #define __align__(n) __attribute__((aligned(n)))
 #define __launch_bounds__(...)
 #define __shared__ static
+#define __constant__ static
 using std::max;
 using std::min;
 
@@ -33,13 +34,17 @@ struct alignas(2) char2 { signed char x, y; };
 struct alignas(4) char4 { signed char x, y, z, w; };
 inline float2 make_float2(float a, float b) { return {a, b}; }
 inline float4 make_float4(float a, float b, float c, float d) { return {a, b, c, d}; }
+inline int4 make_int4(int a, int b, int c, int d) { return {a, b, c, d}; }
 inline uint4 make_uint4(unsigned a, unsigned b, unsigned c, unsigned d) { return {a, b, c, d}; }
 struct dim3 {
     unsigned x, y, z;
     dim3(unsigned a = 1, unsigned b = 1, unsigned c = 1) : x(a), y(b), z(c) {}
 };
 typedef int cudaStream_t;
-enum { cudaErrorInvalidValue = 1 };
+enum cudaError_t { cudaSuccess = 0, cudaErrorInvalidValue = 1, cudaErrorNotSupported = 801 };
+enum { cudaDevAttrComputeCapabilityMajor = 75 };
+inline cudaError_t cudaGetDevice(int* d) { return *d = 0, cudaSuccess; }
+inline cudaError_t cudaDeviceGetAttribute(int* v, int, int) { return *v = 8, cudaSuccess; }  // an L4
 extern int emu_error;
 inline int cudaGetLastError() { return std::exchange(emu_error, 0); }
 
@@ -51,6 +56,8 @@ void emu_wait(int what);  // 1 for the warp, 2 for the block
 inline void __syncthreads() { emu_wait(2); }
 inline void __syncwarp() { emu_wait(1); }
 inline void __threadfence() {}
+template <typename T>
+T __ldg(const T* p) { return *p; }
 template <typename T>
 T emu_from(T v, int lane) {
     static_assert(sizeof(T) == 4);

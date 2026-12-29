@@ -74,6 +74,7 @@ fn every_family_reads_from_gguf_as_its_decoded_checkpoint() {
         "gemma4moe",
         "qwen35",
         "qwen35merged",
+        "qwen35mixed",
         "qwen35moe",
     ] {
         let (mut gguf, _) = gguf_model(name);

@@ -30,6 +30,17 @@ inline __half2 __hsub2(__half2 a, __half2 b) {
 inline __half2 __hmul2(__half2 a, __half2 b) {
     return __floats2half2_rn(h2f(a.x.b) * h2f(b.x.b), h2f(a.y.b) * h2f(b.y.b));
 }
+inline __half2 __hfma2(__half2 a, __half2 b, __half2 c) {
+    // In double, which holds the product and the sum: rounded once.
+    auto one = [](__half p, __half q, __half r) {
+        const _Float16 v = static_cast<_Float16>(double(h2f(p.b)) * h2f(q.b) + h2f(r.b));
+        __half h;
+        memcpy(&h, &v, 2);
+        return h;
+    };
+    return {one(a.x, b.x, c.x), one(a.y, b.y, c.y)};
+}
+inline __half __low2half(__half2 h) { return h.x; }
 
 // The tensor cores' 16 x 8 x 8 product and their loads, a warp together, as
 // the PTX manual lays the operands out: of lane l, g = l / 4 and t = l % 4.

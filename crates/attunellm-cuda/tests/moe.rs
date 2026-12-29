@@ -207,6 +207,8 @@ fn quant(
             NumberFormat::Q2_K => (84, &[80, 82]),
             NumberFormat::Q3_K => (110, &[108]),
             NumberFormat::Q6_K => (210, &[208]),
+            NumberFormat::IQ4_XS => (136, &[0]),
+            NumberFormat::IQ2_S => (82, &[0]),
             other => panic!("no blocks of {other:?} here"),
         };
         for b in m.codes.chunks_exact_mut(size) {
@@ -255,6 +257,9 @@ fn experts_multiply_as_the_reference() {
         ("Q5_K", blocks(NumberFormat::Q5_K), Dtype::F16),
         ("Q5_1", blocks(NumberFormat::Q5_1), Dtype::F16),
         ("Q3_K", blocks(NumberFormat::Q3_K), Dtype::F16),
+        ("nvfp4", Some(QuantCode::F4E2M1), Dtype::F16),
+        ("IQ4_XS", blocks(NumberFormat::IQ4_XS), Dtype::F16),
+        ("IQ2_S", blocks(NumberFormat::IQ2_S), Dtype::F16),
         // Does not pack: kept as f16.
         ("Q2_K", blocks(NumberFormat::Q2_K), Dtype::F16),
     ];

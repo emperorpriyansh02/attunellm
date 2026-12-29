@@ -309,6 +309,26 @@ QWEN35 = {
 }
 
 
+def quantize(w, t):
+    """gguf-py's quantizers, and IQ4_NL's and NVFP4's layouts rounded to nearest."""
+    runs = lambda n: w.reshape(-1, n)
+    if t == T.IQ4_NL:
+        table = np.array(quants.IQ4_NL.kvalues, dtype=np.float32)
+        g = runs(32)
+        d = (np.abs(g).max(-1, keepdims=True) / 113).astype(np.float16)
+        q = np.abs(g[..., None] / d[..., None].astype(np.float32) - table).argmin(-1).astype(np.uint8)
+        return np.concatenate([d.view(np.uint8), q[:, :16] | q[:, 16:] << 4], axis=1).reshape(w.shape[0], -1)
+    if t == T.NVFP4:
+        values = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+        g = w.reshape(-1, 4, 16)
+        code = quants.NVFP4.fp32_to_ue4m3(np.abs(g).max(-1) / 6)
+        d = quants.NVFP4.ue4m3_to_fp32(code) * 2  # half of it is there for doubled values
+        q = np.abs(np.abs(g)[..., None] / d[..., None, None] - values).argmin(-1).astype(np.uint8)
+        q |= np.where(g < 0, 8, 0).astype(np.uint8)
+        return np.concatenate([code, (q[..., :8] | q[..., 8:] << 4).reshape(-1, 32)], axis=1).reshape(w.shape[0], -1)
+    return quants.quantize(w, t)
+
+
 def qwen35(name, src, arch, types, merged):
     """Qwen3.5 as llama.cpp's _LinearAttentionVReorderBase writes it: the value heads of its linear layers from
     [key head 0's, key head 1's, ...] to [the first of each, the second of each, ...], -exp(A_log), norms with 1
@@ -370,7 +390,7 @@ def qwen35(name, src, arch, types, merged):
             if kind is None or "gate_inp" in gguf:
                 out[gguf], back = (g, None), g
             else:
-                q = quants.quantize(g, types[kind])
+                q = quantize(g, types[kind])
                 out[gguf], back = (q, types[kind]), quants.dequantize(q, types[kind]).reshape(g.shape)
             if rest.endswith("A_log"):
                 back = np.log(-back)
@@ -407,6 +427,10 @@ def main():
     qwen35("qwen35", "tiny_qwen35", "qwen35", {"attn_qkv": T.Q5_0, "attn_gate": T.Q8_0, "ssm_out": T.Q4_0, "attn": T.Q8_0, "ffn": T.Q5_1}, False)
     qwen35("qwen35merged", "tiny_qwen35", "qwen35", {"attn": T.Q8_0, "ssm": T.Q8_0, "ffn": T.Q4_0}, True)
     qwen35("qwen35moe", "tiny_qwen35_moe", "qwen35moe", {"attn": T.Q8_0, "ssm": T.Q8_0, "ffn": T.Q8_0, "output": T.Q8_0}, False)
+    # As the published Q4_K_M and "UD" files: no two matrices of a stack alike, alpha and beta as values.
+    qwen35("qwen35mixed", "tiny_qwen35", "qwen35", {
+        "attn_qkv": T.Q5_1, "attn_gate": T.IQ4_NL, "attn_q": T.Q8_0, "attn_k": T.NVFP4, "attn_v": T.Q5_0,
+        "attn_output": T.Q4_0, "ssm_out": T.IQ4_NL, "ffn_gate": T.IQ4_NL, "ffn_up": T.NVFP4, "ffn_down": T.Q4_1}, False)
     if sys.argv[1:] == ["qwen35"]:
         return
     for name, (src, arch, types) in FAMILIES.items():

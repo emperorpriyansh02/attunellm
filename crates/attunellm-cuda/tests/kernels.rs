@@ -463,7 +463,7 @@ fn random_quant(
     m.scales = (0..blocks)
         .map(|_| {
             let s = 0.002 + f32::from(byte()) / 255.0 * 0.03;
-            if code == QuantCode::F8E4M3 {
+            if code.floats() {
                 s / 20.0
             } else {
                 attunellm_core::round_to_f16(s)
@@ -475,6 +475,9 @@ fn random_quant(
         m.zeros = (0..blocks)
             .map(|_| (u32::from(byte()) % top) as u8)
             .collect();
+    }
+    if code == QuantCode::U8Min {
+        m.mins = m.scales.iter().map(|s| -110.0 * s).collect();
     }
     m.validate().unwrap();
     m
@@ -499,6 +502,7 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
         (1536, 576, 128, 1),
         (577, 1536, 128, 1),
         (64, 208, 32, 1),
+        (577, 1536, 16, 1), // NVFP4's
         (5, 10, 2, 1),
         (300, 384, 128, 128),
         (257, 200, 128, 128),
@@ -519,7 +523,9 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
         for (i, &(outs, cols, group, block_rows)) in layouts.iter().enumerate() {
             let m = random_quant(code, (outs, cols), (group, block_rows), 31 + i as u64);
             let gw = g.upload_quant(&m, Dtype::F16).unwrap();
-            assert_eq!((gw.dtype(), gw.len()), (Dtype::I8, outs * cols));
+            // uint8 with mins has packed kernels alone: else it becomes f16.
+            assert!(gw.dtype() == Dtype::I8 || code == QuantCode::U8Min);
+            assert_eq!(gw.len(), outs * cols);
             let cw = c.upload_quant(&m, Dtype::F16).unwrap();
             for rows in [1, 2, 5, 8, 9, 16, 17, 32, 64, 100, 256, 300] {
                 let x = data(rows * cols, 8 + rows as u64);
@@ -534,9 +540,7 @@ fn quantized_weights_match_the_cpu_for_every_code_the_gpu_reads() {
                 let got = down(&g, &out, rows * outs);
                 // Packed (packed.rs), activations round to f16 at any number
                 // of rows; the matvec for other shapes keeps them f32.
-                let packed = cols % 32 == 0
-                    && group.min(cols) % 32 == 0
-                    && (block_rows > 1 || cols % group == 0);
+                let packed = gw.dtype() == Dtype::F16 || g.matmul_parts(&gw);
                 if rows <= 4 && !packed {
                     assert_close(&what, &got, &expected, TOL);
                 } else {
@@ -567,6 +571,8 @@ fn random_blocks(format: NumberFormat, rows: usize, cols: usize, seed: u64) -> Q
         NumberFormat::Q2_K => &[80, 82],
         NumberFormat::Q3_K => &[108],
         NumberFormat::Q6_K => &[208],
+        NumberFormat::Nvfp4 => &[],
+        f if attunellm_core::IQ_FORMATS.contains(&f) => &[0],
         other => panic!("{other:?}"),
     };
     let blocks = rows * cols / info.block_values;
@@ -581,6 +587,10 @@ fn random_blocks(format: NumberFormat, rows: usize, cols: usize, seed: u64) -> Q
         .collect();
     let small = data(blocks * halves.len(), seed + 1);
     for (b, block) in codes.chunks_exact_mut(info.block_bytes).enumerate() {
+        if format == NumberFormat::Nvfp4 {
+            // Scales above 0, up to 0.06.
+            block[..4].iter_mut().for_each(|d| *d %= 0x18);
+        }
         for (k, &at) in halves.iter().enumerate() {
             let h = attunellm_core::f32_to_f16(small[b * halves.len() + k] * 0.02);
             block[at..at + 2].copy_from_slice(&h.to_le_bytes());
@@ -682,6 +692,55 @@ fn packed_weights_give_a_prompt_what_they_give_its_rows() {
                 1e-3,
             );
         }
+    }
+}
+
+/// Matrices that are a part of a row's outputs, one after another: each writes
+/// its own place, at every number of rows, and the row is that of the matrices
+/// stacked.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn matrices_of_different_codes_fill_one_row() {
+    let (g, c) = (gpu(), CpuBackend);
+    let cols = 512;
+    for rows in [1, 4, 5, 8, 9, 40, 64, 100, 1030] {
+        let x = data(rows * cols, 31);
+        // As a Qwen3.5 GGUF's linear layer: Q6_K, Q4_K, then f16.
+        let parts = [
+            random_blocks(NumberFormat::Q6_K, 640, cols, 41),
+            random_blocks(NumberFormat::Q4_K, 300, cols, 42),
+            random_blocks(NumberFormat::IQ4_XS, 77, cols, 43),
+            random_quant(QuantCode::F4E2M1, (130, cols), (16, 1), 44),
+        ];
+        let plain = data(96 * cols, 45);
+        let stride = 640 + 300 + 77 + 130 + 96;
+        let (gx, mut got) = (up(&g, &x), g.alloc(rows * stride).unwrap());
+        let mut want = vec![0.0; rows * stride];
+        let mut at = 0;
+        let mut one = |w: CudaBuffer, values: Vec<f32>| {
+            assert!(g.matmul_parts(&w));
+            g.matmul_part(&w, &gx, rows, cols, &mut got, at, stride)
+                .unwrap();
+            c.matmul_part(&values, &x, rows, cols, &mut want, at, stride)
+                .unwrap();
+            at += values.len() / cols;
+        };
+        for m in &parts {
+            one(g.upload_quant(m, Dtype::F16).unwrap(), m.dequantize());
+        }
+        one(g.upload_matrix(&plain, cols, Dtype::F16).unwrap(), plain);
+        assert_scaled(
+            &format!("parts, {rows} rows"),
+            &down(&g, &got, rows * stride),
+            &want,
+            5e-3,
+        );
+        // Past the row's end.
+        let w = g.upload_quant(&parts[0], Dtype::F16).unwrap();
+        assert!(
+            g.matmul_part(&w, &gx, rows, cols, &mut got, stride - 639, stride)
+                .is_err()
+        );
     }
 }
 

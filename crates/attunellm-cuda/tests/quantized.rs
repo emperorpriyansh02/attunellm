@@ -340,6 +340,74 @@ fn gguf<B: Backend>(backend: B, name: &str) -> Llama<B> {
     .unwrap()
 }
 
+/// The tiny Qwen3.5 and its mixture in every format their published
+/// checkpoints come in (attunellm-model's tests/qwen35_formats.rs has them
+/// against transformers), and GGUF files whose layers mix formats.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn every_qwen35_format_runs_as_on_the_cpu() {
+    let mut folders: Vec<String> = std::fs::read_dir(fixture("tiny_qwen35_quant"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.contains('.'))
+        .collect();
+    folders.sort();
+    assert_eq!(folders.len(), 23);
+    let mut misses = Vec::new();
+    let mut check = |what: String, g: &mut Llama<CudaBackend>, c: &mut Llama<CpuBackend>| {
+        let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 90).collect();
+        let pages: Vec<u32> = (16..26).collect();
+        let mut worst = 0.0f32;
+        for (pos, &t) in prompt[..8].iter().enumerate() {
+            let want = c.forward(t, pos).unwrap().to_vec();
+            worst = worst.max(relative(g.forward(t, pos).unwrap(), &want));
+        }
+        let chunk = [SeqChunk {
+            tokens: &prompt,
+            pos: 0,
+            pages: &pages,
+            near: None,
+            slot: 1,
+            media: None,
+            prompt_len: prompt.len(),
+            outs: 1,
+        }];
+        let want = c.step_logits(&chunk).unwrap().to_vec();
+        let long = relative(g.step_logits(&chunk).unwrap(), &want);
+        let said = format!(
+            "{what}: one token a step within {worst:.2e}, a 40-token prompt within {long:.2e}"
+        );
+        println!("{said}");
+        // These random layers magnify f16's rounding of the activations.
+        if worst >= 4e-2 || long >= 4e-2 {
+            misses.push(said);
+        }
+    };
+    for name in folders {
+        let folder = format!("tiny_qwen35_quant/{name}");
+        let (mut g, mut c) = (f16_model(gpu(), &folder), f16_model(CpuBackend, &folder));
+        check(name, &mut g, &mut c);
+    }
+    for name in ["qwen35", "qwen35merged", "qwen35mixed", "qwen35moe"] {
+        let (mut g, mut c) = (gguf(gpu(), name), gguf(CpuBackend, name));
+        check(format!("gguf {name}"), &mut g, &mut c);
+    }
+    // The embedding table of a model whose output layer is its own, read over
+    // the bus: the same tokens' rows, so the same logits.
+    let folder = "tiny_qwen35_quant/moe_modelopt";
+    // SAFETY (of the test): GPU tests run one at a time.
+    unsafe { std::env::set_var(attunellm_model::TABLE_ON_HOST, "1") };
+    let mut host = f16_model(gpu(), folder);
+    unsafe { std::env::set_var(attunellm_model::TABLE_ON_HOST, "0") };
+    let mut device = f16_model(gpu(), folder);
+    unsafe { std::env::remove_var(attunellm_model::TABLE_ON_HOST) };
+    for (pos, t) in [3u32, 14, 15].into_iter().enumerate() {
+        let want = device.forward(t, pos).unwrap().to_vec();
+        assert_eq!(host.forward(t, pos).unwrap(), want, "table on the host");
+    }
+    assert!(misses.is_empty(), "missed:\n{}", misses.join("\n"));
+}
+
 /// GGUF files of every family (and one of k-quants), their matrices in
 /// their blocks on the GPU, against the CPU.
 #[test]

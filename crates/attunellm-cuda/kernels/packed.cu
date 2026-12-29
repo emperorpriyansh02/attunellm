@@ -31,8 +31,8 @@
 
 namespace {
 
-enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4, P_I8HALVES = 5, P_U8MIN = 6, P_U4HALVES = 7, P_F16 = 8, P_U4EIGHT = 9, P_F4HALVES = 10,
-       P_IQ4 = 11, P_IQ3 = 12, P_IQ2 = 13 };
+enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4, P_U6HALVES = 5, P_U8MIN = 6, P_U4HALVES = 7, P_F16 = 8, P_U4EIGHT = 9, P_F4HALVES = 10,
+       P_IQ4 = 11, P_IQ3 = 12, P_IQ2 = 13, P_U5MIN = 14 };
 
 constexpr int P_OUTS = 64;   // outputs a tile
 constexpr int P_CHUNK = 32;  // inputs a chunk: two halves of 16
@@ -50,11 +50,14 @@ struct PMat {
 template <int C>
 struct PCode {
     static constexpr bool NIBBLES = C == P_U4 || C == P_U4MIN || C == P_U4HALVES || C == P_U4EIGHT || C == P_F4HALVES || C == P_IQ4 ||
-                                    C == P_IQ3 || C == P_IQ2;
+                                    C == P_IQ3 || C == P_IQ2 || C == P_U5MIN || C == P_U6HALVES;
+    static constexpr int HIGH = C == P_U5MIN ? 1 : C == P_U6HALVES ? 2 : 0;  // bits a code has besides its nibble
     static constexpr bool TABLE = C == P_IQ4 || C == P_IQ3 || C == P_IQ2;  // a code names a value
-    static constexpr bool HALVES = C == P_I8HALVES || C == P_U4HALVES || C == P_F4HALVES || C == P_IQ2;  // `bias` is a scale
+    static constexpr bool HALVES = C == P_U6HALVES || C == P_U4HALVES || C == P_F4HALVES || C == P_IQ2;  // `bias` is a scale
     static constexpr bool FLOATS = C == P_F8 || C == P_F4HALVES || TABLE;  // no zeros
     static constexpr int LOADS = NIBBLES ? 1 : 2;  // 16-byte loads of half a chunk, a lane
+    static constexpr int HIGH_AT = 2 * LOADS * WARP;  // where a chunk has its high bits, 8 HIGH bytes a lane
+    static constexpr int CHUNK = HIGH_AT + HIGH * WARP / 2;  // 16 bytes each
     static constexpr bool BIAS = HALVES || (!FLOATS && C != P_I8 && C != P_U4EIGHT);
 };
 
@@ -103,6 +106,20 @@ __device__ __forceinline__ __half2 p_both(const int4& v, int k) {
     return as_half2(h | (h << 16));
 }
 
+// The high bits of the pair of codes that is register r of output tile `sub`
+// in half chunk h, at bit `to` and 16 up: register 2 sub + r has bit 2 sub + r
+// of one word a half chunk, or two bits from twice that of two words.
+template <int C>
+__device__ __forceinline__ unsigned int p_high(const int4& high, int h, int sub, int r, int to) {
+    constexpr int HIGH = PCode<C>::HIGH;
+    if (HIGH == 0) return 0;
+    const int pair = 2 * sub + r;
+    const unsigned int w = p_word(high, HIGH == 1 ? h : 2 * h + pair / 8);
+    const int from = HIGH == 1 ? pair : 2 * (pair % 8);
+    const unsigned int mask = ((1u << HIGH) - 1) * 0x00010001u << to;
+    return (from >= to ? w >> (from - to) : w << (to - from)) & mask;
+}
+
 // The f16 values GGUF's IQ codes name (src/packed.rs puts IQ3_XXS's and IQ2's
 // grids in a nibble each, sign and magnitude), and every pair of them.
 constexpr unsigned int P_IQ4_HALVES[16] = {0xD7F0, 0xD680, 0xD530, 0xD410, 0xD220, 0xD060, 0xCD80, 0xC900, 0x3C00, 0x4A80, 0x4E40, 0x50C0, 0x52A0, 0x5450, 0x5590, 0x5710};
@@ -126,15 +143,17 @@ __device__ __forceinline__ unsigned int p_named(unsigned int w) {
 
 // Two weights: the word that has their codes, from bit `at`. An integer n < 1024 is
 // 1024 + n in an f16's mantissa; subtracting 1024 + zero is exact, so a
-// weight is rounded once, by its scale.
+// weight is rounded once, by its scale. `high`: the codes' bits past their
+// nibbles, in place.
 template <int C>
-__device__ __forceinline__ __half2 p_decode(unsigned int w, int at, __half2 scale, __half2 bias) {
+__device__ __forceinline__ __half2 p_decode(unsigned int w, int at, __half2 scale, __half2 bias, unsigned int high = 0) {
     w >>= at;
     // Sign, exponent and mantissa moved into an f16's: the value over 2^14.
     if (C == P_F4HALVES) return __hmul2(as_half2(((w & 0x00080008u) << 12) | ((w & 0x00070007u) << 9)), scale);
     if (PCode<C>::TABLE) return __hmul2(as_half2(p_named<C>(w)), scale);
     if (PCode<C>::NIBBLES) {
-        const __half2 n = as_half2((w & 0x000F000Fu) | 0x64006400u);
+        const __half2 n = as_half2((w & 0x000F000Fu) | 0x64006400u | high);
+        if (C == P_U6HALVES) return __hmul2(__hsub2(n, as_half2(0x64206420u)), scale);  // 1024 + 32
         if (C == P_U4) return __hmul2(__hsub2(n, bias), scale);
         if (C == P_U4HALVES) return __hmul2(__hsub2(n, as_half2(0x64046404u)), scale);  // 1024 + 4
         if (C == P_U4EIGHT) return __hmul2(__hsub2(n, as_half2(0x64086408u)), scale);  // 1024 + 8
@@ -150,23 +169,37 @@ __device__ __forceinline__ __half2 p_decode(unsigned int w, int at, __half2 scal
     return __hmul2(__hsub2(n, C == P_U8 ? bias : as_half2(0x64806480u)), scale);
 }
 
-// Register r of output tile `sub`, from its half chunk's loads.
+// Register r of output tile `sub` in half chunk h.
 template <int C>
-__device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __half2 scale, __half2 bias) {
-    if (PCode<C>::NIBBLES) return p_decode<C>(p_word(raw[0], sub / 2), 4 * (2 * (sub % 2) + r), scale, bias);
+__device__ __forceinline__ __half2 p_weights(const int4* raw, const int4& high, int h, int sub, int r, __half2 scale, __half2 bias) {
+    raw += h * PCode<C>::LOADS;
+    if (PCode<C>::NIBBLES)
+        return p_decode<C>(p_word(raw[0], sub / 2), 4 * (2 * (sub % 2) + r), scale, bias, p_high<C>(high, h, sub, r, 4));
     return p_decode<C>(p_word(raw[sub / 4], sub % 4), 8 * r, scale, bias);
+}
+
+// A lane's high bits of a chunk of codes `w`, if its codes have any.
+template <int C>
+__device__ __forceinline__ int4 p_load_high(const int4* w, int lane) {
+    w += PCode<C>::HIGH_AT;
+    if (PCode<C>::HIGH == 2) return w[lane];
+    if (PCode<C>::HIGH == 0) return make_int4(0, 0, 0, 0);
+    const uint2 two = reinterpret_cast<const uint2*>(w)[lane];
+    return make_int4(static_cast<int>(two.x), static_cast<int>(two.y), 0, 0);
 }
 
 // One chunk's codes, scales and biases, in flight or held by a lane.
 template <int C>
 struct PChunk {
     int4 raw[2 * PCode<C>::LOADS];
+    int4 high;
     int4 scale;
     int4 bias;
     __device__ __forceinline__ void fetch(const PMat& m, int chunks, int tile, int chunk, int lane) {
-        const int4* w = m.codes + (static_cast<size_t>(tile) * chunks + chunk) * (2 * PCode<C>::LOADS * WARP) + lane;
+        const int4* w = m.codes + (static_cast<size_t>(tile) * chunks + chunk) * PCode<C>::CHUNK;
 #pragma unroll
-        for (int j = 0; j < 2 * PCode<C>::LOADS; ++j) raw[j] = w[j * WARP];
+        for (int j = 0; j < 2 * PCode<C>::LOADS; ++j) raw[j] = w[j * WARP + lane];
+        high = p_load_high<C>(w, lane);
         const size_t g = (static_cast<size_t>(tile) * m.groups + chunk * P_CHUNK / m.group) * 8 + lane / 4;
         scale = m.scales[g];
         if (PCode<C>::BIAS) bias = m.bias[g];
@@ -245,7 +278,7 @@ __device__ __forceinline__ void p_many(const PMat& m, const __half* __restrict__
                 const __half2 bias = PCode<C>::BIAS ? p_both(now.bias, j) : scale;
 #pragma unroll
                 for (int r = 0; r < 2; ++r)
-                    w[j][r] = p_weights<C>(now.raw + h * PCode<C>::LOADS, j, r, scale, bias);
+                    w[j][r] = p_weights<C>(now.raw, now.high, h, j, r, scale, bias);
             }
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
@@ -308,7 +341,7 @@ __global__ void __launch_bounds__(NW * KW * WARP)
     p_many<C, MT, NW, KW>(m, x, out, rows, cols, outs, stride, blockIdx.y * NW, blockIdx.x * 16 * MT);
 }
 
-// Register r of output tile `sub`: two codes as the f16s that count from
+// Register r of output tile `sub` in half chunk h: two codes as the f16s that count from
 // BASE, 64 + n in 4 bits and 1024 + n in 8, whose mantissas hold n where some
 // of the codes already are; fp8 as its value over 2^8. `base` is BASE in a
 // register (see the kernel).
@@ -316,18 +349,19 @@ template <int C>
 struct PCount {
     static constexpr bool NIBBLES = PCode<C>::NIBBLES;
     static constexpr unsigned int BASE = NIBBLES ? 0x54005400u : 0x64006400u;
-    static constexpr bool MIN = C == P_U4MIN || C == P_U8MIN;  // `bias` is added
+    static constexpr bool MIN = C == P_U4MIN || C == P_U5MIN || C == P_U8MIN;  // `bias` is added
     // What a code of weight 0 counts, less `bias` (1024 + zero) where it has one.
     static constexpr float ZERO = C == P_U4 ? 64.0f - 1024.0f : C == P_U8 ? 0.0f
-                                : C == P_U4EIGHT ? 64.0f + 8.0f : C == P_U4MIN ? 64.0f : C == P_U8MIN ? 1024.0f : 1024.0f + 128.0f;
+                                : C == P_U4EIGHT ? 64.0f + 8.0f : C == P_U4MIN || C == P_U5MIN ? 64.0f : C == P_U8MIN ? 1024.0f : 1024.0f + 128.0f;
 };
 template <int C>
-__device__ __forceinline__ unsigned int p_counts(const int4* raw, int sub, int r, unsigned int base) {
+__device__ __forceinline__ unsigned int p_counts(const int4* raw, const int4& high, int h, int sub, int r, unsigned int base) {
+    raw += h * PCode<C>::LOADS;
     if (PCount<C>::NIBBLES) {
         const unsigned int w = p_word(raw[0], sub / 2);
         const int at = 4 * (2 * (sub % 2) + r);  // to bits 4-7
         if (PCode<C>::TABLE) return p_named<C>(w >> at);
-        return ((at == 0 ? w << 4 : w >> (at - 4 & 31)) & 0x00F000F0u) | base;
+        return ((at == 0 ? w << 4 : w >> (at - 4 & 31)) & 0x00F000F0u) | base | p_high<C>(high, h, sub, r, 8);
     }
     const unsigned int w = p_word(raw[sub / 4], sub % 4);
     if (C == P_F8) {  // the sign to bit 15, where the high codes have it
@@ -383,7 +417,7 @@ __device__ __forceinline__ void p_few(const PMat& m, const __half* __restrict__ 
     // register, and `(w & mask) | base` is one LOP3, which has room for one
     // constant, where two constants would make it two.
     const unsigned int base = PCount<C>::BASE | blockIdx.z;
-    int4 x_next, raw_next[LOADS];
+    int4 x_next, raw_next[LOADS], high_next;
     auto fetch = [&](int step) {
         const int chunk = (step / RUN * KW + team) * RUN + step % RUN;
         const bool real = chunk < chunks;
@@ -391,9 +425,10 @@ __device__ __forceinline__ void p_few(const PMat& m, const __half* __restrict__ 
             x_next = real && lane / 4 < rows
                          ? *reinterpret_cast<const int4*>(x + static_cast<size_t>(lane / 4) * cols + chunk * P_CHUNK + 8 * (lane % 4))
                          : make_int4(0, 0, 0, 0);
-        const int4* w = m.codes + (static_cast<size_t>(tile) * chunks + (real ? chunk : 0)) * (LOADS * WARP) + lane;
+        const int4* w = m.codes + (static_cast<size_t>(tile) * chunks + (real ? chunk : 0)) * PCode<C>::CHUNK;
 #pragma unroll
-        for (int j = 0; j < LOADS; ++j) raw_next[j] = w[j * WARP];
+        for (int j = 0; j < LOADS; ++j) raw_next[j] = w[j * WARP + lane];
+        high_next = p_load_high<C>(w, lane);
     };
     fetch(0);
     for (int step = 0; step < steps; step += RUN) {
@@ -414,6 +449,7 @@ __device__ __forceinline__ void p_few(const PMat& m, const __half* __restrict__ 
             int4 raw[LOADS];
 #pragma unroll
             for (int j = 0; j < LOADS; ++j) raw[j] = raw_next[j];
+            const int4 high = high_next;
             team_sync();
             if (step + c + 1 < steps) fetch(step + c + 1);
             // Four matrices of 8 rows by 8 inputs: this lane's of each is row
@@ -425,9 +461,9 @@ __device__ __forceinline__ void p_few(const PMat& m, const __half* __restrict__ 
                 const __half2 b0 = as_half2(b[2 * h]), b1 = as_half2(b[2 * h + 1]);
 #pragma unroll
                 for (int j = 0; j < PAIRS; ++j) {
-                    const int4* half = raw + h * PCode<C>::LOADS;
-                    const unsigned int a[4] = {p_counts<C>(half, 2 * j, 0, base), p_counts<C>(half, 2 * j + 1, 0, base),
-                                               p_counts<C>(half, 2 * j, 1, base), p_counts<C>(half, 2 * j + 1, 1, base)};
+                    const unsigned int a[4] = {
+                        p_counts<C>(raw, high, h, 2 * j, 0, base), p_counts<C>(raw, high, h, 2 * j + 1, 0, base),
+                        p_counts<C>(raw, high, h, 2 * j, 1, base), p_counts<C>(raw, high, h, 2 * j + 1, 1, base)};
                     p_mma(a, b0, b1, sum[j]);
                 }
                 if (!PCode<C>::FLOATS) {
@@ -688,7 +724,7 @@ __global__ void __launch_bounds__(UNPACK_WARPS * WARP)
 #pragma unroll
                 for (int r = 0; r < 2; ++r)
                     *reinterpret_cast<__half2*>(&s[8 * j + lane / 4][P_CHUNK / 2 * h + 8 * r + 2 * (lane % 4)]) =
-                        p_weights<C>(now.raw + h * PCode<C>::LOADS, j, r, scale, bias);
+                        p_weights<C>(now.raw, now.high, h, j, r, scale, bias);
             }
         __syncwarp();
         for (int i = lane; i < P_OUTS * (P_CHUNK / 8); i += WARP) {
@@ -709,7 +745,7 @@ constexpr int LOOKUP_WARPS = 4;
 template <int C>
 __global__ void __launch_bounds__(LOOKUP_WARPS * WARP)
     lookup_kernel(PMat m, const unsigned int* __restrict__ ids, float* __restrict__ out, int cols) {
-    constexpr int LOADS = PCode<C>::LOADS;
+    constexpr int LOADS = PCode<C>::LOADS, HIGH = PCode<C>::HIGH;
     const int lane = threadIdx.x % WARP;
     const int id = static_cast<int>(ids[blockIdx.x]);
     const int sub = id % P_OUTS / 8;
@@ -726,15 +762,20 @@ __global__ void __launch_bounds__(LOOKUP_WARPS * WARP)
         return as_half2(h | (h << 16));
     };
     for (int chunk = threadIdx.x / WARP; chunk < chunks; chunk += LOOKUP_WARPS) {
-        const int4* codes = m.codes + (static_cast<size_t>(tile) * chunks + chunk) * (2 * LOADS * WARP) + lane;
+        const int4* codes = m.codes + (static_cast<size_t>(tile) * chunks + chunk) * PCode<C>::CHUNK;
         const size_t g = (static_cast<size_t>(tile) * m.groups + chunk * P_CHUNK / m.group) * 8 + lane / 4;
         for (int h = 0; h < 2; ++h) {
             const __half2 scale = both(PCode<C>::HALVES && h == 1 ? m.bias : m.scales, g);
             const __half2 bias = PCode<C>::BIAS ? both(m.bias, g) : scale;
-            const unsigned int w = reinterpret_cast<const unsigned int*>(codes + (h * LOADS + load) * WARP)[word];
+            const unsigned int w = reinterpret_cast<const unsigned int*>(codes + (h * LOADS + load) * WARP + lane)[word];
+            // And the word of high bits, where there are any.
+            const unsigned int more =
+                HIGH == 0 ? 0
+                          : reinterpret_cast<const unsigned int*>(codes + PCode<C>::HIGH_AT)[2 * HIGH * lane + HIGH * h + (HIGH == 2 ? sub / 4 : 0)];
             for (int r = 0; r < 2; ++r)
                 *reinterpret_cast<float2*>(row + chunk * P_CHUNK + P_CHUNK / 2 * h + 8 * r + 2 * (lane % 4)) =
-                    __half22float2(p_decode<C>(w, at + (PCode<C>::NIBBLES ? 4 : 8) * r, scale, bias));
+                    __half22float2(p_decode<C>(w, at + (PCode<C>::NIBBLES ? 4 : 8) * r, scale, bias,
+                                               (more >> (HIGH == 2 ? 2 * ((2 * sub + r) % 8) : 2 * sub + r) & ((1u << HIGH) - 1) * 0x00010001u) << 4));
         }
     }
 }
@@ -937,7 +978,7 @@ int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales
         case P_I8: return matmul_p_experts<P_I8>(m, e, n_tiles, x, out, cols, outs);
         case P_F8: return matmul_p_experts<P_F8>(m, e, n_tiles, x, out, cols, outs);
         case P_U4MIN: return matmul_p_experts<P_U4MIN>(m, e, n_tiles, x, out, cols, outs);
-        case P_I8HALVES: return matmul_p_experts<P_I8HALVES>(m, e, n_tiles, x, out, cols, outs);
+        case P_U6HALVES: return matmul_p_experts<P_U6HALVES>(m, e, n_tiles, x, out, cols, outs);
         case P_U8MIN: return matmul_p_experts<P_U8MIN>(m, e, n_tiles, x, out, cols, outs);
         case P_U4HALVES: return matmul_p_experts<P_U4HALVES>(m, e, n_tiles, x, out, cols, outs);
         case P_U4EIGHT: return matmul_p_experts<P_U4EIGHT>(m, e, n_tiles, x, out, cols, outs);
@@ -945,6 +986,7 @@ int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales
         case P_IQ4: return matmul_p_experts<P_IQ4>(m, e, n_tiles, x, out, cols, outs);
         case P_IQ3: return matmul_p_experts<P_IQ3>(m, e, n_tiles, x, out, cols, outs);
         case P_IQ2: return matmul_p_experts<P_IQ2>(m, e, n_tiles, x, out, cols, outs);
+        case P_U5MIN: return matmul_p_experts<P_U5MIN>(m, e, n_tiles, x, out, cols, outs);
         default: return cudaErrorNotSupported;
     }
 }
@@ -965,7 +1007,7 @@ int atl_gather_rows_p(int code, const void* codes, const void* scales, const voi
         LOOKUP_CASE(P_I8)
         LOOKUP_CASE(P_F8)
         LOOKUP_CASE(P_U4MIN)
-        LOOKUP_CASE(P_I8HALVES)
+        LOOKUP_CASE(P_U6HALVES)
         LOOKUP_CASE(P_U8MIN)
         LOOKUP_CASE(P_U4HALVES)
         LOOKUP_CASE(P_U4EIGHT)
@@ -973,6 +1015,7 @@ int atl_gather_rows_p(int code, const void* codes, const void* scales, const voi
         LOOKUP_CASE(P_IQ4)
         LOOKUP_CASE(P_IQ3)
         LOOKUP_CASE(P_IQ2)
+        LOOKUP_CASE(P_U5MIN)
         default: return cudaErrorNotSupported;
     }
 #undef LOOKUP_CASE
@@ -993,7 +1036,7 @@ int atl_matmul_p(int code, const void* codes, const void* scales, const void* bi
         case P_I8: return matmul_p<P_I8>(m, in, to, rows, cols, outs, stride);
         case P_F8: return matmul_p<P_F8>(m, in, to, rows, cols, outs, stride);
         case P_U4MIN: return matmul_p<P_U4MIN>(m, in, to, rows, cols, outs, stride);
-        case P_I8HALVES: return matmul_p<P_I8HALVES>(m, in, to, rows, cols, outs, stride);
+        case P_U6HALVES: return matmul_p<P_U6HALVES>(m, in, to, rows, cols, outs, stride);
         case P_U8MIN: return matmul_p<P_U8MIN>(m, in, to, rows, cols, outs, stride);
         case P_U4HALVES: return matmul_p<P_U4HALVES>(m, in, to, rows, cols, outs, stride);
         case P_U4EIGHT: return matmul_p<P_U4EIGHT>(m, in, to, rows, cols, outs, stride);
@@ -1001,6 +1044,7 @@ int atl_matmul_p(int code, const void* codes, const void* scales, const void* bi
         case P_IQ4: return matmul_p<P_IQ4>(m, in, to, rows, cols, outs, stride);
         case P_IQ3: return matmul_p<P_IQ3>(m, in, to, rows, cols, outs, stride);
         case P_IQ2: return matmul_p<P_IQ2>(m, in, to, rows, cols, outs, stride);
+        case P_U5MIN: return matmul_p<P_U5MIN>(m, in, to, rows, cols, outs, stride);
         case P_F16: return matmul_f16(reinterpret_cast<const __half*>(m.codes), in, to, rows, cols, outs, stride);
         default: return cudaErrorNotSupported;
     }

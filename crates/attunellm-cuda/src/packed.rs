@@ -10,6 +10,7 @@
 //! The matrix is cut into tiles of 64 outputs (the last padded with zeros)
 //! and each tile into chunks of 32 inputs, two halves of 16. A half is 512
 //! bytes of 4-bit codes, 16 a lane, or 1,024 of 8-bit codes, in two loads.
+//! 5- and 6-bit codes are the nibbles of two halves, then the bits past them.
 //! Scales, and zeros or mins (`bias`), are f16, one per output and group of inputs,
 //! 16 bytes a lane: those of its 8 outputs.
 //!
@@ -41,20 +42,20 @@ pub enum PackedCode {
     F8 = 3,
     /// code · scale + `bias`, 4 bits: GGUF's Q4_1 and Q4_K.
     U4Min = 4,
-    /// As `I8`, with a scale for each half chunk: the first half's in the
-    /// scales, the second's in `bias`. GGUF's Q6_K, its codes plus 96.
-    I8Halves = 5,
-    /// As `U4Min` with 8 bits: GGUF's 5-bit codes, a byte each (Q5_1, Q5_K).
+    /// (code - 32) · scale, 6 bits, with a scale for each half chunk: the
+    /// first half's in the scales, the second's in `bias`. GGUF's Q6_K.
+    U6Halves = 5,
+    /// As `U4Min` with 8 bits: MLX's 6- and 8-bit codes.
     U8Min = 6,
     /// (code - 4) · scale, 4 bits, with a scale for each half chunk as
-    /// `I8Halves`: GGUF's Q3_K.
+    /// `U6Halves`: GGUF's Q3_K.
     U4Halves = 7,
     /// The weight itself, as f16.
     F16 = 8,
     /// (code - 8) · scale, 4 bits: GGUF's Q4_0, and any uint4 whose zeros are
     /// all 8. No `bias`, a tenth of what `U4` reads.
     U4Eight = 9,
-    /// fp4 e2m1 · scale, with a scale for each half chunk as `I8Halves`
+    /// fp4 e2m1 · scale, with a scale for each half chunk as `U6Halves`
     /// (NVFP4). They hold 2^14 times theirs, the kernel decoding a code to
     /// its value over 2^14.
     F4Halves = 10,
@@ -64,6 +65,8 @@ pub enum PackedCode {
     Iq3 = 12,
     /// One of IQ2's 6 values, with a scale for each half chunk.
     Iq2 = 13,
+    /// As `U4Min` with 5 bits: GGUF's Q5_0, Q5_1 and Q5_K.
+    U5Min = 14,
 }
 
 impl PackedCode {
@@ -77,7 +80,9 @@ impl PackedCode {
             | Self::Iq4
             | Self::Iq3
             | Self::Iq2 => 4,
-            Self::U8 | Self::I8 | Self::F8 | Self::I8Halves | Self::U8Min => 8,
+            Self::U5Min => 5,
+            Self::U6Halves => 6,
+            Self::U8 | Self::I8 | Self::F8 | Self::U8Min => 8,
             Self::F16 => 16,
         }
     }
@@ -103,7 +108,8 @@ pub struct PackedLayout {
     pub bias_at: Option<usize>,
 }
 
-/// Where a code goes: its byte in the tile's half, and its lowest bit.
+/// Where a code's nibble or byte goes: its byte in the tile's half, and its
+/// lowest bit.
 fn place(bits: usize, n: usize, k: usize) -> (usize, usize) {
     let (sub, lane) = (n / 8, 4 * (n % 8) + (k % 8) / 2);
     let (register, second) = (k / 8, k % 2);
@@ -119,6 +125,21 @@ fn place(bits: usize, n: usize, k: usize) -> (usize, usize) {
             0,
         )
     }
+}
+
+/// Where the bits a code has past its nibble go (one of a 5-bit code, two of
+/// a 6-bit one): the byte in those of a tile's chunk, which follow its two
+/// halves, and the lowest bit. A lane has 8 bytes a bit; register r of its
+/// output tile `sub` is pair 2 sub + r of them, the second code 16 bits up.
+fn place_high(high: usize, half: usize, n: usize, k: usize) -> (usize, usize) {
+    let (sub, lane) = (n / 8, 4 * (n % 8) + (k % 8) / 2);
+    let (pair, second) = (2 * sub + k / 8, k % 2);
+    let (word, bit) = match high {
+        1 => (half, pair),
+        _ => (2 * half + pair / 8, 2 * (pair % 8)),
+    };
+    let bit = bit + 16 * second;
+    (8 * high * lane + 4 * word + bit / 8, bit % 8)
 }
 
 /// Rows of `cols` values as packed f16, or `None` if inputs are not whole
@@ -302,8 +323,8 @@ fn pack_blocks_of_32(m: &QuantMatrix, f: NumberFormat) -> Option<(PackedLayout, 
     const VALUES: usize = 32;
     let (code, five, min) = match f {
         NumberFormat::Q4_1 => (PackedCode::U4Min, false, true),
-        NumberFormat::Q5_0 => (PackedCode::I8, true, false),
-        NumberFormat::Q5_1 => (PackedCode::U8Min, true, true),
+        NumberFormat::Q5_0 => (PackedCode::U5Min, true, false),
+        NumberFormat::Q5_1 => (PackedCode::U5Min, true, true),
         _ => return None,
     };
     let low_at = 2 + 2 * usize::from(min) + 4 * usize::from(five);
@@ -312,8 +333,6 @@ fn pack_blocks_of_32(m: &QuantMatrix, f: NumberFormat) -> Option<(PackedLayout, 
         let at = (r * m.cols / VALUES + g) * bytes;
         &m.codes[at..at + bytes]
     };
-    // Int8 counts from 128.
-    let shift = if min { 0 } else { 128 - 16 };
     let row = |r: usize, out: &mut [u8]| {
         for (g, values) in out.chunks_exact_mut(VALUES).enumerate() {
             let b = block(r, g);
@@ -324,7 +343,7 @@ fn pack_blocks_of_32(m: &QuantMatrix, f: NumberFormat) -> Option<(PackedLayout, 
                 } else {
                     0
                 };
-                *v = (low | (high << 4)) + shift;
+                *v = low | (high << 4);
             }
         }
     };
@@ -334,7 +353,10 @@ fn pack_blocks_of_32(m: &QuantMatrix, f: NumberFormat) -> Option<(PackedLayout, 
         VALUES,
         row,
         |r, g| f32_to_f16(half(block(r, g), 0)),
-        |r, g| f32_to_f16(half(block(r, g), 2)),
+        |r, g| {
+            let b = block(r, g);
+            f32_to_f16(if min { half(b, 2) } else { -16.0 * half(b, 0) })
+        },
     ))
 }
 
@@ -385,7 +407,7 @@ fn pack_k_mins(m: &QuantMatrix, five: bool) -> Option<(PackedLayout, Vec<u8>)> {
         }
     };
     let code = if five {
-        PackedCode::U8Min
+        PackedCode::U5Min
     } else {
         PackedCode::U4Min
     };
@@ -433,9 +455,8 @@ fn pack_q3_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
     ))
 }
 
-/// Q6_K's 6-bit codes, 32 below their value, a byte each: the tensor cores
-/// want them faster than six bits can be put together. A scale covers 16
-/// values, d · sc of a super-block of 256.
+/// Q6_K's 6-bit codes, 32 below their value. A scale covers 16 values, d · sc
+/// of a super-block of 256.
 fn pack_q6_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
     const VALUES: usize = 256;
     const BYTES: usize = 210;
@@ -460,12 +481,12 @@ fn pack_q6_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
                 let (side, run, l) = (c / 128, c % 128 / 32, c % 32);
                 let low = (b[64 * side + 32 * (run % 2) + l] >> (4 * (run / 2))) & 15;
                 let high = (b[128 + 32 * side + l] >> (2 * run)) & 3;
-                *v = (low | (high << 4)) + 128 - 32;
+                *v = low | (high << 4);
             }
         }
     };
     Some(assemble(
-        PackedCode::I8Halves,
+        PackedCode::U6Halves,
         (m.rows, m.cols),
         CHUNK,
         row,
@@ -485,8 +506,14 @@ fn assemble(
     bias: impl Fn(usize, usize) -> u16 + Sync,
 ) -> (PackedLayout, Vec<u8>) {
     let tiles = rows.div_ceil(TILE);
-    let half_bytes = TILE * HALF * code.bits() / 8;
-    let tile_bytes = cols / HALF * half_bytes;
+    // A code's nibble (or byte), then the bits it has past that.
+    let (low, high) = match code.bits() {
+        bits @ (5 | 6) => (4, bits - 4),
+        bits => (bits, 0),
+    };
+    let half_bytes = TILE * HALF * low / 8;
+    let chunk_bytes = 2 * half_bytes + TILE * CHUNK * high / 8;
+    let tile_bytes = cols / CHUNK * chunk_bytes;
     let groups = cols.div_ceil(group);
     let table = tiles * groups * TILE * 2;
     let scales_at = tiles * tile_bytes;
@@ -496,9 +523,10 @@ fn assemble(
     let mut places = [[(0usize, 0usize); HALF]; TILE];
     for (n, of_n) in places.iter_mut().enumerate() {
         for (k, p) in of_n.iter_mut().enumerate() {
-            *p = place(code.bits(), n, k);
+            *p = place(low, n, k);
         }
     }
+    let mask = if low == 4 { 15 } else { 255 };
     let (codes, tables) = bytes.split_at_mut(scales_at);
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let share = tiles.div_ceil(workers).max(1);
@@ -514,12 +542,23 @@ fn assemble(
                             break;
                         }
                         row(r, &mut values);
-                        for (half, v) in tile
-                            .chunks_exact_mut(half_bytes)
-                            .zip(values.chunks_exact(HALF))
+                        for (chunk, v) in tile
+                            .chunks_exact_mut(chunk_bytes)
+                            .zip(values.chunks_exact(CHUNK))
                         {
-                            for (&(byte, bit), &q) in of_n.iter().zip(v) {
-                                half[byte] |= q << bit;
+                            for (h, v) in v.chunks_exact(HALF).enumerate() {
+                                let half = &mut chunk[h * half_bytes..];
+                                for (&(byte, bit), &q) in of_n.iter().zip(v) {
+                                    half[byte] |= (q & mask) << bit;
+                                }
+                                if high == 0 {
+                                    continue;
+                                }
+                                let past = &mut chunk[2 * half_bytes..];
+                                for (k, &q) in v.iter().enumerate() {
+                                    let (byte, bit) = place_high(high, h, n, k);
+                                    past[byte] |= (q >> 4) << bit;
+                                }
                             }
                         }
                     }
