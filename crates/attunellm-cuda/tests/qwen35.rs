@@ -76,6 +76,8 @@ fn assert_close(what: &str, gpu: &[f32], cpu: &[f32], tolerance: f32) {
 /// Runs the convolution, the delta rule and the gated norm on both backends
 /// for some steps over the same states, and compares outputs and states.
 fn delta_net_matches_the_cpu(net: DeltaNet) {
+    // Matrices in f16 are rounded as they are rewritten.
+    let state_tolerance = if net.half_state { 2e-3 } else { TOLERANCE };
     let (g, c) = (gpu(), CpuBackend);
     let slots = 3;
     // Step 1: a fresh 5-token chunk in slot 2 and a fresh 1-token one in
@@ -154,7 +156,7 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
             &format!("{what}: delta rule"),
             &down(&g, &gcore, n),
             &ccore[..n],
-            TOLERANCE,
+            state_tolerance,
         );
         let mut cnorm = vec![0.0; rows * net.value_dim()];
         let mut gnorm = g.alloc(rows * net.value_dim()).unwrap();
@@ -166,7 +168,7 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
             &format!("{what}: gated norm"),
             &down(&g, &gnorm, n),
             &cnorm[..n],
-            TOLERANCE,
+            state_tolerance,
         );
     }
     assert_close(
@@ -179,7 +181,7 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
         "recurrent states",
         &recurrent_matrices(net, &down(&g, &gs.1, on_gpu)),
         &cs.1,
-        TOLERANCE,
+        state_tolerance,
     );
 }
 
@@ -197,6 +199,7 @@ fn the_delta_net_kernels_match_the_cpu() {
             v_dim: 16,
             conv_kernel: 4,
             tiled: false,
+            half_state: false,
         },
         DeltaNet {
             n_k_heads: 16,
@@ -205,10 +208,25 @@ fn the_delta_net_kernels_match_the_cpu() {
             v_dim: 128,
             conv_kernel: 4,
             tiled: false,
+            half_state: false,
+        },
+        // Qwen3.6 27B's.
+        DeltaNet {
+            n_k_heads: 16,
+            n_v_heads: 48,
+            k_dim: 128,
+            v_dim: 128,
+            conv_kernel: 4,
+            tiled: false,
+            half_state: true,
         },
     ] {
         delta_net_matches_the_cpu(net);
         delta_net_matches_the_cpu(DeltaNet { tiled: true, ..net });
+        delta_net_matches_the_cpu(DeltaNet {
+            half_state: true,
+            ..net
+        });
     }
 }
 

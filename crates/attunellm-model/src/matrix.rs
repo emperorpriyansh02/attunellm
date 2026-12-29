@@ -420,6 +420,45 @@ fn words(source: &dyn WeightSource, name: &str, shape: &[usize]) -> Result<Vec<u
         .collect())
 }
 
+/// The codes of `outs` rows of `ins` values as `kind` keeps them, `code` giving
+/// the one of a row and column: over the machine's cores, a large model's
+/// feed-forward having 90 million a matrix.
+pub(crate) fn gather_codes(
+    kind: QuantCode,
+    [outs, ins]: [usize; 2],
+    code: impl Fn(usize, usize) -> u8 + Sync,
+) -> Vec<u8> {
+    let mut codes = vec![0u8; kind.code_bytes(outs * ins).unwrap_or(0)];
+    let two = kind == QuantCode::U4;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // Even numbers of rows: whole bytes, whatever a row's length.
+    let share = outs.div_ceil(workers).next_multiple_of(2);
+    let bytes = share * ins / if two { 2 } else { 1 };
+    if bytes == 0 {
+        return codes;
+    }
+    std::thread::scope(|s| {
+        for (w, part) in codes.chunks_mut(bytes).enumerate() {
+            let code = &code;
+            s.spawn(move || {
+                let first = w * share;
+                for o in first..(first + share).min(outs) {
+                    let row = (o - first) * ins;
+                    for i in 0..ins {
+                        let (at, v) = (row + i, code(o, i));
+                        if two {
+                            part[at / 2] |= v << (4 * (at % 2));
+                        } else {
+                            part[at] = v;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    codes
+}
+
 /// AWQ's GEMM packing (AutoAWQ; transformers' `dequantize_gemm`): `qweight`
 /// `[in, out/8]` and `qzeros` `[in/group, out/8]` pack 8 outputs a word in
 /// the order 0, 2, 4, 6, 1, 3, 5, 7 (output `t` of a word in nibble
@@ -447,14 +486,7 @@ fn awq(
     let nibble = |w: &[u32], row: usize, o: usize| {
         ((w[row * (outs / 8) + o / 8] >> (4 * NIBBLE[o % 8])) & 15) as u8
     };
-    let mut codes = vec![0u8; (outs * ins).div_ceil(2)];
-    for o in 0..outs {
-        for i in 0..ins {
-            let v = nibble(&q, i, o);
-            let at = o * ins + i;
-            codes[at / 2] |= v << (4 * (at % 2));
-        }
-    }
+    let codes = gather_codes(QuantCode::U4, [outs, ins], |o, i| nibble(&q, i, o));
     let mut m = QuantMatrix {
         code: QuantCode::U4,
         rows: outs,
@@ -516,18 +548,9 @@ fn gptq(
     } else {
         QuantCode::U8
     };
-    let mut codes = vec![0u8; code.code_bytes(outs * ins).unwrap_or(0)];
-    for o in 0..outs {
-        for i in 0..ins {
-            let v = ((q[(i / per) * outs + o] >> (bits * (i % per))) & mask) as u8;
-            let at = o * ins + i;
-            if bits == 4 {
-                codes[at / 2] |= v << (4 * (at % 2));
-            } else {
-                codes[at] = v;
-            }
-        }
-    }
+    let codes = gather_codes(code, [outs, ins], |o, i| {
+        ((q[(i / per) * outs + o] >> (bits * (i % per))) & mask) as u8
+    });
     let mut m = QuantMatrix {
         code,
         rows: outs,

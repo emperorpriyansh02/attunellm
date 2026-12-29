@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <type_traits>
 #include <utility>
@@ -22,6 +23,7 @@
 #define __launch_bounds__(...)
 #define __shared__ static
 #define __constant__ static
+inline float rsqrtf(float v) { return 1.0f / sqrtf(v); }
 using std::max;
 using std::min;
 

@@ -2176,6 +2176,7 @@ impl Backend for CudaBackend {
                         sl,
                         mr,
                         one_token as i32,
+                        i32::from(net.half_state),
                         state.as_mut_ptr(),
                         out.as_mut_ptr(),
                     )

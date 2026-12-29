@@ -178,6 +178,7 @@ mod tests {
         v_dim: 1,
         conv_kernel: 2,
         tiled: false,
+        half_state: false,
     };
 
     #[test]
@@ -277,6 +278,7 @@ mod tests {
             v_dim: 1,
             conv_kernel: 2,
             tiled: false,
+            half_state: false,
         };
         let conv = [0.6, 0.8, 1.0, 0.0, 5.0, 5.0]; // q (2), k (2), v (2)
         let input = vec![0.0; net.in_width()];
@@ -304,6 +306,7 @@ mod tests {
             v_dim: 2,
             conv_kernel: 2,
             tiled: false,
+            half_state: false,
         };
         let x = [3.0, 4.0, 1.0, -1.0];
         let mut input = vec![0.0; net.in_width()];

@@ -842,6 +842,7 @@ impl LlamaConfig {
                 v_dim: need(raw.linear_value_head_dim, "linear_value_head_dim")?,
                 conv_kernel: need(raw.linear_conv_kernel_dim, "linear_conv_kernel_dim")?,
                 tiled: raw.gguf_tiled_value_heads,
+                half_state: false,
             };
             if !net.valid() {
                 return Err(ModelError::Unsupported(format!(

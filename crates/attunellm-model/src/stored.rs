@@ -21,7 +21,7 @@ use attunellm_core::{
 use attunellm_quant::DequantRegistry;
 
 use crate::error::ModelError;
-use crate::matrix::{Matrix, raw, shape_error};
+use crate::matrix::{Matrix, gather_codes, raw, shape_error};
 
 /// Values a scale of NVFP4 covers.
 const FP4_GROUP: usize = 16;
@@ -128,7 +128,7 @@ impl Tensors<'_> {
     fn ints(
         &self,
         bits: usize,
-        code: impl Fn(usize, usize) -> u8,
+        code: impl Fn(usize, usize) -> u8 + Sync,
         zeros: Option<Vec<u8>>,
     ) -> Result<Matrix, ModelError> {
         let [outs, ins] = self.shape;
@@ -140,16 +140,7 @@ impl Tensors<'_> {
             (Some(_), _) => (QuantCode::U8, 0),
             (None, _) => (QuantCode::I8, middle),
         };
-        let mut codes = vec![0u8; kind.code_bytes(outs * ins).unwrap_or(0)];
-        for o in 0..outs {
-            for i in 0..ins {
-                let (at, v) = (o * ins + i, code(o, i).wrapping_sub(flip));
-                match kind {
-                    QuantCode::U4 => codes[at / 2] |= v << (4 * (at % 2)),
-                    _ => codes[at] = v,
-                }
-            }
-        }
+        let codes = gather_codes(kind, self.shape, |o, i| code(o, i).wrapping_sub(flip));
         let zeros = match (zeros, kind) {
             (_, QuantCode::I8) => Vec::new(),
             (Some(z), _) => z,
@@ -296,14 +287,14 @@ impl Tensors<'_> {
                 group,
             )));
         }
-        let codes = (0..outs * ins).map(|at| q.code(w, at / ins, at % ins));
+        let codes = gather_codes(QuantCode::U8Min, self.shape, |o, i| q.code(w, o, i));
         Ok(Matrix::Quantized(QuantMatrix {
             code: QuantCode::U8Min,
             rows: outs,
             cols: ins,
             group,
             block_rows: 1,
-            codes: codes.collect(),
+            codes,
             scales: scales.into_iter().map(round_to_f16).collect(),
             zeros: Vec::new(),
             mins: biases,
@@ -323,19 +314,33 @@ impl Tensors<'_> {
         const VALUES: usize = 32;
         let [outs, ins] = self.shape;
         let five = q.bits == 5;
-        let mut blocks = Vec::with_capacity(outs * ins / VALUES * if five { 24 } else { 20 });
-        for at in (0..outs * ins).step_by(VALUES) {
-            let (o, i) = (at / ins, at % ins);
-            let g = o * (ins / group) + i / group;
-            blocks.extend(f32_to_f16(scales[g]).to_le_bytes());
-            blocks.extend(f32_to_f16(biases[g]).to_le_bytes());
-            let code = |j: usize| q.code(w, o, i + j);
-            if five {
-                let high = (0..VALUES).fold(0u32, |h, j| h | (u32::from(code(j) >> 4) << j));
-                blocks.extend(high.to_le_bytes());
+        let size = if five { 24 } else { 20 };
+        let row = ins / VALUES * size;
+        let mut blocks = vec![0u8; outs * row];
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let share = outs.div_ceil(workers).max(1);
+        std::thread::scope(|s| {
+            for (k, part) in blocks.chunks_mut(share * row).enumerate() {
+                s.spawn(move || {
+                    for (at, b) in part.chunks_exact_mut(size).enumerate() {
+                        let o = k * share + at / (ins / VALUES);
+                        let i = at % (ins / VALUES) * VALUES;
+                        let g = o * (ins / group) + i / group;
+                        b[..2].copy_from_slice(&f32_to_f16(scales[g]).to_le_bytes());
+                        b[2..4].copy_from_slice(&f32_to_f16(biases[g]).to_le_bytes());
+                        let codes: [u8; VALUES] = std::array::from_fn(|j| q.code(w, o, i + j));
+                        if five {
+                            let high =
+                                (0..VALUES).fold(0u32, |h, j| h | (u32::from(codes[j] >> 4) << j));
+                            b[4..8].copy_from_slice(&high.to_le_bytes());
+                        }
+                        for (j, two) in b[size - 16..].iter_mut().enumerate() {
+                            *two = (codes[j] & 15) | (codes[j + 16] << 4);
+                        }
+                    }
+                });
             }
-            blocks.extend((0..16).map(|j| (code(j) & 15) | (code(j + 16) << 4)));
-        }
+        });
         let format = if five {
             NumberFormat::Q5_1
         } else {

@@ -148,27 +148,34 @@ __global__ void conv1d_state_kernel(const float* input, int in_width, int conv_d
 // Every PENDING-th token, a sequence's first, and any token when `scale` gets
 // small, adds them to M.
 //
-// A slot holds its heads' matrices, then each head's scale, number of pending
-// products, two spare values, and their k_c and w_c.
+// A slot holds its heads' matrices (T: floats, or halves, which take half the
+// memory and half the reads, and are rounded once in PENDING tokens), then each
+// head's scale, number of pending products, two spare values, and their k_c and
+// w_c, all floats.
 constexpr int PENDING = 8;       // must match PENDING in src/deltanet.rs
 constexpr int PENDING_HEAD = 4;  // must match PENDING_HEAD there
 constexpr float SCALE_MIN = 1.0f / 64.0f;
 
+template <class T>
 struct HeadState {
-    float* m;     // [k_dim][v_dim]
+    T* m;         // [k_dim][v_dim]
     float* head;  // scale, count
     float* k;     // [PENDING][k_dim]
     float* w;     // [PENDING][v_dim]
     __device__ HeadState(float* state, int slot, int h, int heads, int k_dim, int v_dim) {
         const size_t per = static_cast<size_t>(k_dim) * v_dim;
         const size_t more = PENDING_HEAD + static_cast<size_t>(PENDING) * (k_dim + v_dim);
-        float* at = state + slot * heads * (per + more);
-        m = at + h * per;
-        head = at + heads * per + h * more;
+        const size_t words = per * sizeof(T) / sizeof(float);
+        float* at = state + slot * heads * (words + more);
+        m = reinterpret_cast<T*>(at) + h * per;
+        head = at + heads * words + h * more;
         k = head + PENDING_HEAD;
         w = k + PENDING * k_dim;
     }
 };
+
+__device__ __forceinline__ void put(float* p, float v) { *p = v; }
+__device__ __forceinline__ void put(__half* p, float v) { *p = __float2half_rn(v); }
 
 // A token's q and k of one key head, and the head's gates. Everything is a
 // function of the token's rows `cr` and `ir`.
@@ -182,7 +189,7 @@ struct DeltaGates {
 
 // Chunks of one token: one block per (value head, chunk), one thread per
 // column j of M. Skips any other chunk.
-template <int DK>
+template <int DK, class T>
 __global__ void delta_rule_token_kernel(const float* conv, const float* input, int in_width,
                                         int n_k_heads, int n_v_heads, int v_dim, int tiled,
                                         const float* a_log, const float* dt_bias,
@@ -204,7 +211,7 @@ __global__ void delta_rule_token_kernel(const float* conv, const float* input, i
     const int kh = tiled ? h % n_k_heads : h / (n_v_heads / n_k_heads);
     const int key_dim = n_k_heads * DK;
     const int conv_dim = 2 * key_dim + n_v_heads * v_dim;
-    const HeadState st(state, slot, h, n_v_heads, DK, v_dim);
+    const HeadState<T> st(state, slot, h, n_v_heads, DK, v_dim);
     const float* cr = conv + row * conv_dim;
     const float* ir = input + row * in_width;
     const float scale = fresh ? 1.0f : st.head[0];
@@ -254,7 +261,7 @@ __global__ void delta_rule_token_kernel(const float* conv, const float* input, i
         for (int i0 = 0; i0 < DK; i0 += AHEAD) {
             float v[AHEAD];
 #pragma unroll
-            for (int i = 0; i < AHEAD; ++i) v[i] = st.m[static_cast<size_t>(i0 + i) * v_dim + j];
+            for (int i = 0; i < AHEAD; ++i) v[i] = ld(st.m + static_cast<size_t>(i0 + i) * v_dim + j);
 #pragma unroll
             for (int i = 0; i < AHEAD; ++i) {
                 rk += v[i] * k[i0 + i];
@@ -290,12 +297,12 @@ __global__ void delta_rule_token_kernel(const float* conv, const float* input, i
     if (col) {
 #pragma unroll 8
         for (int i = 0; i < DK; ++i) {
-            float* at = st.m + static_cast<size_t>(i) * v_dim + j;
-            float sum = fresh ? 0.0f : *at;
+            T* at = st.m + static_cast<size_t>(i) * v_dim + j;
+            float sum = fresh ? 0.0f : ld(at);
 #pragma unroll
             for (int c = 0; c < PENDING; ++c)
                 if (c < count) sum += kc[c][i] * wc[c];
-            *at = now * sum + k[i] * k_inv * delta;
+            put(at, now * sum + k[i] * k_inv * delta);
         }
     }
     if (threadIdx.x == 0) {
@@ -329,7 +336,7 @@ static_assert(2 * RUN == COLS, "X and S are walked with one stride");
 
 __device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
 
-template <int DK>
+template <int DK, class T>
 __global__ void delta_rule_run_kernel(const float* conv, const float* input, int in_width, int n_k_heads,
                                       int n_v_heads, int v_dim, int tiled, const float* a_log, const float* dt_bias,
                                       const unsigned int* spans, int slots, int max_rows, float* state, float* out) {
@@ -351,7 +358,7 @@ __global__ void delta_rule_run_kernel(const float* conv, const float* input, int
     const int kh = tiled ? h % n_k_heads : h / (n_v_heads / n_k_heads);
     const int key_dim = n_k_heads * DK;
     const int conv_dim = 2 * key_dim + n_v_heads * v_dim;
-    const HeadState st(state, slot, h, n_v_heads, DK, v_dim);
+    const HeadState<T> st(state, slot, h, n_v_heads, DK, v_dim);
     {
         // The matrix with what is pending on it. `settle_kernel` marks it as
         // added once every block of the head has read it.
@@ -370,7 +377,7 @@ __global__ void delta_rule_run_kernel(const float* conv, const float* input, int
 #pragma unroll
             for (int a = 0; a < AT_ONCE; ++a) {
                 const int d = d0 + a * ROWS;
-                sum[a] = kept && d < DK ? st.m[static_cast<size_t>(d) * v_dim + j] : 0.0f;
+                sum[a] = kept && d < DK ? ld(st.m + static_cast<size_t>(d) * v_dim + j) : 0.0f;
             }
             if (kept && count > 0) {
 #pragma unroll
@@ -525,17 +532,18 @@ __global__ void delta_rule_run_kernel(const float* conv, const float* input, int
     }
     for (int i = me; i < DK * COLS; i += RUN_THREADS) {
         const int j = j0 + i % COLS;
-        if (j < v_dim) st.m[static_cast<size_t>(i / COLS) * v_dim + j] = S[i / COLS][i % COLS];
+        if (j < v_dim) put(st.m + static_cast<size_t>(i / COLS) * v_dim + j, S[i / COLS][i % COLS]);
     }
 }
 
 // After `delta_rule_run_kernel`: nothing is pending on its chunks' heads.
+template <class T>
 __global__ void settle_kernel(const unsigned int* spans, int n_spans, int slots, int n_v_heads, int k_dim, int v_dim,
                               float* state) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_spans * n_v_heads; i += gridDim.x * blockDim.x) {
         const unsigned int* s = spans + 4 * (i / n_v_heads);
         if (static_cast<int>(s[2]) >= slots || s[1] < 2) continue;
-        const HeadState st(state, static_cast<int>(s[2]), i % n_v_heads, n_v_heads, k_dim, v_dim);
+        const HeadState<T> st(state, static_cast<int>(s[2]), i % n_v_heads, n_v_heads, k_dim, v_dim);
         st.head[0] = 1.0f;
         st.head[1] = 0.0f;
     }
@@ -587,27 +595,24 @@ int atl_conv1d_silu(const float* input, int in_width, int conv_dim, int kernel,
     return launch_status();
 }
 
-int atl_gated_delta_rule(const float* conv, const float* input, int in_width, int n_k_heads,
-                         int n_v_heads, int k_dim, int v_dim, int tiled, const float* a_log,
-                         const float* dt_bias, const unsigned int* spans, int n_spans, int slots,
-                         int max_rows, int one_token, float* state, float* out) {
-    if (v_dim < 1 || v_dim > 1024 || n_k_heads == 0 || n_v_heads % n_k_heads != 0)
-        return static_cast<int>(cudaErrorInvalidValue);
-    if (n_spans == 0) return 0;
+template <class T>
+static int delta_rule(const float* conv, const float* input, int in_width, int n_k_heads, int n_v_heads, int k_dim,
+                      int v_dim, int tiled, const float* a_log, const float* dt_bias, const unsigned int* spans,
+                      int n_spans, int slots, int max_rows, int one_token, float* state, float* out) {
     const dim3 grid(n_v_heads, n_spans);
     const dim3 shares(n_v_heads, n_spans, (v_dim + COLS - 1) / COLS);
     int threads = (v_dim + WARP - 1) / WARP * WARP;
     switch (k_dim) {
-#define DELTA_CASE(D)                                                                         \
-    case D:                                                                                   \
-        if (one_token || n_spans > 1)  /* skips longer chunks */                              \
-            delta_rule_token_kernel<D><<<grid, threads, 0, g_stream>>>(                       \
-                conv, input, in_width, n_k_heads, n_v_heads, v_dim, tiled, a_log, dt_bias,     \
-                spans, slots, max_rows, state, out);                                                 \
-        if (!one_token) /* skips chunks of one */                                             \
-            delta_rule_run_kernel<D><<<shares, RUN_THREADS, 0, g_stream>>>(                   \
-                conv, input, in_width, n_k_heads, n_v_heads, v_dim, tiled, a_log, dt_bias,     \
-                spans, slots, max_rows, state, out);                                                 \
+#define DELTA_CASE(D)                                                                                              \
+    case D:                                                                                                        \
+        if (one_token || n_spans > 1) /* skips longer chunks */                                                    \
+            delta_rule_token_kernel<D, T><<<grid, threads, 0, g_stream>>>(                                         \
+                conv, input, in_width, n_k_heads, n_v_heads, v_dim, tiled, a_log, dt_bias, spans, slots, max_rows, \
+                state, out);                                                                                       \
+        if (!one_token) /* skips chunks of one */                                                                  \
+            delta_rule_run_kernel<D, T><<<shares, RUN_THREADS, 0, g_stream>>>(                                     \
+                conv, input, in_width, n_k_heads, n_v_heads, v_dim, tiled, a_log, dt_bias, spans, slots, max_rows, \
+                state, out);                                                                                       \
         break;
         DELTA_CASE(16)
         DELTA_CASE(32)
@@ -622,9 +627,21 @@ int atl_gated_delta_rule(const float* conv, const float* input, int in_width, in
             return static_cast<int>(cudaErrorInvalidValue);
     }
     if (!one_token)
-        settle_kernel<<<blocks_for(n_spans * n_v_heads), BLOCK, 0, g_stream>>>(spans, n_spans, slots, n_v_heads, k_dim,
-                                                                               v_dim, state);
+        settle_kernel<T><<<blocks_for(n_spans * n_v_heads), BLOCK, 0, g_stream>>>(spans, n_spans, slots, n_v_heads,
+                                                                                  k_dim, v_dim, state);
     return launch_status();
+}
+
+int atl_gated_delta_rule(const float* conv, const float* input, int in_width, int n_k_heads,
+                         int n_v_heads, int k_dim, int v_dim, int tiled, const float* a_log,
+                         const float* dt_bias, const unsigned int* spans, int n_spans, int slots,
+                         int max_rows, int one_token, int half, float* state, float* out) {
+    if (v_dim < 1 || v_dim > 1024 || n_k_heads == 0 || n_v_heads % n_k_heads != 0)
+        return static_cast<int>(cudaErrorInvalidValue);
+    if (n_spans == 0) return 0;
+    const auto rule = half ? delta_rule<__half> : delta_rule<float>;
+    return rule(conv, input, in_width, n_k_heads, n_v_heads, k_dim, v_dim, tiled, a_log, dt_bias, spans, n_spans, slots,
+                max_rows, one_token, state, out);
 }
 
 int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_at,

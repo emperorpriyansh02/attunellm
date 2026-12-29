@@ -1,0 +1,42 @@
+# Weight formats
+
+AttuneLLM finds a model's format by itself. Each matrix stays in the format its file has it in, also when one model mixes several.
+
+## Safetensors
+
+| Format | Made by | Bits |
+| --- | --- | --- |
+| f32, f16, bf16 | the model's makers | 32, 16 |
+| NVFP4 | NVIDIA ModelOpt, llm-compressor | 4 |
+| FP8 (E4M3) | Qwen and others, ModelOpt, llm-compressor; a scale per block, per output or per matrix | 8 |
+| AWQ | AutoAWQ and others | 4 |
+| GPTQ | GPTQModel, AutoGPTQ; not with reordered groups (`desc_act`) | 4, 8 |
+| Packed integers | compressed-tensors: with or without zero points | 2 to 8 |
+| int8 | compressed-tensors, `int-quantized` | 8 |
+| MLX | `mlx_lm`, mode `affine` | 2 to 6, 8 |
+
+Activations stay in 16 bits. A checkpoint made to round them too (NVFP4, FP8, "W4A4") runs with its weights alone rounded, which is closer to the original model.
+
+Not read: MXFP4 and MXFP8, sparse weights, weights under a transform (SpinQuant, QuIP), bitsandbytes, MLX's own `nvfp4` mode.
+
+## GGUF
+
+`Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `NVFP4`, `F16`, `BF16` and `F32`, in any mix: also the files whose names have `_S`, `_M`, `_L` or `UD-`.
+
+Not read: `IQ1`, `TQ1`, `TQ2`, and files split in parts (`-00001-of-00002`).
+
+## Qwen3.6 27B on a 24 GB GPU
+
+Sizes of the weights on the GPU. The rest of the memory holds the chats.
+
+| Model | Weights |
+| --- | --- |
+| `unsloth/Qwen3.6-27B-GGUF:IQ4_XS` | 16.4 GB |
+| `cyankiwi/Qwen3.6-27B-AWQ-INT4`, `QuantTrio/Qwen3.6-27B-AWQ` | 17.8 GB |
+| `unsloth/Qwen3.6-27B-GGUF:Q4_K_M` | 18.4 GB |
+| `nvidia/Qwen3.6-27B-NVFP4` | 18.8 GB |
+| `unsloth/Qwen3.6-27B-GGUF:UD-Q4_K_XL` | 19.1 GB |
+| `unsloth/Qwen3.6-27B-NVFP4` | 20.0 GB |
+| `unsloth/Qwen3.6-27B-GGUF:Q5_K_M` | 21.1 GB |
+
+`Q6_K` (23.8 GB), `Qwen/Qwen3.6-27B-FP8` (27.3 GB) and `Q8_0` need a larger GPU. When an embedding table would take more than a quarter of the memory left, it stays in the computer's memory, and the GPU reads the few rows a step needs from there.

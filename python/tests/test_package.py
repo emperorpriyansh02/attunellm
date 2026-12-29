@@ -124,6 +124,13 @@ class Package(unittest.TestCase):
         self.assertEqual(hub.pick_gguf("r", ["only.gguf"], ""), "only.gguf")
         with self.assertRaisesRegex(hub.ModelNotFound, "Q8_0"):
             hub.pick_gguf("r", files, "Q2_K")
+        # As ggml-org's and unsloth's repositories of Qwen3.6 27B are.
+        files = [f"Qwen3.6-27B-{q}.gguf" for q in ("Q4_K_M", "UD-Q4_K_XL", "Q8_0", "IQ4_XS")]
+        files += ["mtp-Qwen3.6-27B-Q4_0.gguf", "dflash-Qwen3.6-27B-Q8_0.gguf", "mmproj-F16.gguf", "a-imatrix.gguf"]
+        self.assertEqual(hub.pick_gguf("r", files, "UD-Q4_K_XL"), "Qwen3.6-27B-UD-Q4_K_XL.gguf")
+        self.assertEqual(hub.pick_gguf("r", files, "Q8_0"), "Qwen3.6-27B-Q8_0.gguf")
+        with self.assertRaises(hub.ModelNotFound):  # a drafter's alone
+            hub.pick_gguf("r", files, "Q4_0")
 
     def test_a_half_download_is_not_whole(self):
         folder = Path(self.model)

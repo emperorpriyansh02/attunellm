@@ -740,6 +740,8 @@ pub struct DeltaNet {
     /// llama.cpp's order of the value heads: the first of every key head,
     /// then the second of each. Else a key head's stand side by side.
     pub tiled: bool,
+    /// Whether a backend may keep the recurrent matrices in f16.
+    pub half_state: bool,
 }
 
 impl DeltaNet {

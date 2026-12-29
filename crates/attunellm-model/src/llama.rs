@@ -783,7 +783,7 @@ impl<B: Backend> Llama<B> {
         let n_attention = kv_heads.len();
         let net = match (c.delta_net, n_linear) {
             (_, 0) => None,
-            (Some(net), _) => Some(net),
+            (Some(net), _) => Some(stored_as(net, wd)),
             (None, _) => {
                 return Err(ModelError::Config(
                     "linear layers without a Gated DeltaNet shape".to_string(),
@@ -1557,7 +1557,7 @@ impl<B: Backend> Llama<B> {
         let d = c.hidden_size;
         let eps = c.rms_norm_eps;
         let kv_dtype = self.precision.kv_cache;
-        let net: Option<DeltaNet> = c.delta_net;
+        let net = (c.delta_net).map(|net| stored_as(net, self.precision.weights));
 
         let b = &self.backend;
         let layers = &self.weights.layers;
@@ -2556,6 +2556,14 @@ fn normal_quantile(p: f64) -> f64 {
         let r = q * q;
         (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
             / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    }
+}
+
+/// `net` with its recurrent matrices in f16 unless the weights are f32.
+fn stored_as(net: DeltaNet, weights: Dtype) -> DeltaNet {
+    DeltaNet {
+        half_state: weights != Dtype::F32,
+        ..net
     }
 }
 

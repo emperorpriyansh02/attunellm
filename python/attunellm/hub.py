@@ -8,6 +8,8 @@ WANTED = ["*.json", "*.safetensors", "*.txt", "*.jinja", "*.model"]
 # The same weights again in other forms.
 UNWANTED = ["original/*", "consolidated*", "onnx/*", "openvino/*", "metal/*", "coreml/*", "*.gguf"]
 GGUF_FIRST = ["Q4_K_M", "Q4_K_S", "Q5_K_M", "Q6_K", "Q8_0", "F16"]
+# GGUF files that go with a model and are none: its vision tower, drafters, statistics.
+BESIDE = r"mmproj|imatrix|(^|/)(mtp|dflash|draft)-"
 
 
 class ModelNotFound(Exception):
@@ -49,7 +51,7 @@ def _download(repo, quant):
         except LocalEntryNotFoundError:
             pass
     files = HfApi().list_repo_files(repo)
-    ggufs = sorted(f for f in files if f.endswith(".gguf") and "mmproj" not in f.lower())
+    ggufs = sorted(f for f in files if f.endswith(".gguf"))
     if quant or (ggufs and "config.json" not in files):
         return hf_hub_download(repo, pick_gguf(repo, ggufs, quant))
     return snapshot_download(repo, allow_patterns=WANTED, ignore_patterns=UNWANTED)
@@ -70,6 +72,7 @@ def _whole(folder):
 
 def pick_gguf(repo, files, quant):
     """The file of quantization `quant`, or the first usual one."""
+    files = [f for f in files if not re.search(BESIDE, f, re.IGNORECASE)]
     single = [f for f in files if not re.search(r"-\d{5}-of-\d{5}", f)]
     for want in [quant] if quant else GGUF_FIRST:
         # Q4_K_M must not find IQ4_K_M or Q4_K_M_L.

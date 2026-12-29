@@ -5,9 +5,10 @@
 //! writes one product and not the whole matrix (kernels/deltanet.cu). A slot
 //! holds its heads' matrices, then for each head `PENDING_HEAD` values (the
 //! scale, the products pending, two spare), the products' keys and their
-//! values.
+//! values. The matrices may be f16 (`DeltaNet::half_state`): a chat of Qwen3.6
+//! 27B's then takes 100 MB where it took 176, and a token reads half.
 
-use attunellm_core::DeltaNet;
+use attunellm_core::{DeltaNet, f16_to_f32};
 
 /// Tokens between two rewrites of a matrix (the kernel's PENDING).
 const PENDING: usize = 8;
@@ -18,9 +19,17 @@ fn pending_len(net: DeltaNet) -> usize {
     PENDING_HEAD + PENDING * (net.k_dim + net.v_dim)
 }
 
-/// Values a slot holds.
+/// f32s a slot's matrices take.
+fn matrices_len(net: DeltaNet) -> usize {
+    match net.half_state {
+        true => net.recurrent_state().div_ceil(2),
+        false => net.recurrent_state(),
+    }
+}
+
+/// f32s a slot takes.
 pub(crate) fn state_len(net: DeltaNet) -> usize {
-    net.recurrent_state() + net.n_v_heads * pending_len(net)
+    matrices_len(net) + net.n_v_heads * pending_len(net)
 }
 
 /// Bytes a chunk moves: its slot read and written, or for one token read
@@ -28,9 +37,9 @@ pub(crate) fn state_len(net: DeltaNet) -> usize {
 pub(crate) fn step_bytes(net: DeltaNet, one_token: bool) -> usize {
     if one_token {
         let products = net.n_v_heads * PENDING / 2 * (net.k_dim + net.v_dim);
-        4 * (net.recurrent_state() * (PENDING + 2) / PENDING + products)
+        4 * (matrices_len(net) * (PENDING + 2) / PENDING + products)
     } else {
-        8 * net.recurrent_state()
+        8 * matrices_len(net)
     }
 }
 
@@ -40,7 +49,14 @@ pub fn recurrent_matrices(net: DeltaNet, state: &[f32]) -> Vec<f32> {
     let (dk, dv, per) = (net.k_dim, net.v_dim, net.k_dim * net.v_dim);
     let mut all = Vec::new();
     for slot in state.chunks_exact(state_len(net)) {
-        let (matrices, pending) = slot.split_at(net.recurrent_state());
+        let (matrices, pending) = slot.split_at(matrices_len(net));
+        let matrices: Vec<f32> = match net.half_state {
+            true => (matrices.iter())
+                .flat_map(|v| [v.to_bits() as u16, (v.to_bits() >> 16) as u16])
+                .map(f16_to_f32)
+                .collect(),
+            false => matrices.to_vec(),
+        };
         for (m, more) in matrices
             .chunks_exact(per)
             .zip(pending.chunks_exact(pending_len(net)))
@@ -72,6 +88,7 @@ mod tests {
             v_dim: 2,
             conv_kernel: 2,
             tiled: false,
+            half_state: false,
         };
         let mut state = vec![0.0; 2 * state_len(net)];
         state[..4].copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
@@ -85,5 +102,15 @@ mod tests {
             recurrent_matrices(net, &state),
             [1.5, 2.5, 11.5, 17.0, 0.0, 0.0, 0.0, 0.0]
         );
+        // The same with 1, 2, 3 and 4 as f16.
+        let half = DeltaNet {
+            half_state: true,
+            ..net
+        };
+        let two = |a: u32, b: u32| f32::from_bits(a | b << 16);
+        let halves = [two(0x3C00, 0x4000), two(0x4200, 0x4400)];
+        let state = [&halves, &state[4..state_len(net)]].concat();
+        assert_eq!(state.len(), state_len(half));
+        assert_eq!(recurrent_matrices(half, &state), [1.5, 2.5, 11.5, 17.0]);
     }
 }

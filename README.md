@@ -43,7 +43,7 @@ You need Linux on x86-64, Python 3.10 or newer, and an NVIDIA GPU from Turing (T
 - **Many users at once:** continuous batching, a prefix cache that reuses what prompts share, and paged keys and values in f16, int8 or int4.
 - **Speculative decoding:** from the text itself (`--draft-tokens 16`) or with an EAGLE-3 model (`--draft-model NAME`). It times its own steps and guesses only where that pays.
 - **Tools and structured output:** tool calls, JSON schemas, regular expressions and grammars.
-- **Formats:** safetensors in f32, f16 and bf16; AWQ, GPTQ and FP8 checkpoints; GGUF files.
+- **Formats:** safetensors in f32, f16 and bf16; quantized checkpoints in NVFP4, FP8, AWQ, GPTQ, compressed-tensors, ModelOpt and MLX; GGUF files from 2 to 8 bits. [The full list](docs/FORMATS.md).
 - **More than chat:** embeddings, and speech to text.
 
 ## Speed
@@ -64,7 +64,7 @@ With Qwen3.5-0.8B and 64 long prompts, vLLM is ahead: 1,374 against 1,206.
 
 | Family | Models |
 | --- | --- |
-| Qwen | Qwen 1.5, 2, 2.5, 3 and 3.5, and their mixtures of experts |
+| Qwen | Qwen 1.5, 2, 2.5, 3, 3.5 and 3.6 (text), and their mixtures of experts |
 | Llama | Llama 2 and 3, SmolLM2 and other models of `model_type` `llama` (RoPE scaling of Llama 3.1 and later is not supported yet) |
 | Mistral | Mistral 7B, Ministral, Ministral 3, Mixtral |
 | Gemma | Gemma 1, 2, 3, 3n and 4 (text) |

@@ -26,6 +26,7 @@ docker run --gpus all -p 8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingf
 | --- | --- |
 | `Qwen/Qwen3-4B` | a repository on Hugging Face, downloaded once |
 | `Qwen/Qwen3-4B-GGUF:Q4_K_M` | one GGUF file of a repository |
+| `nvidia/Qwen3.6-27B-NVFP4` | a quantized model: its format is found by itself ([all formats](FORMATS.md)) |
 | `./my-model` | a folder on this computer |
 | `./model.gguf` | a GGUF file on this computer |
 
@@ -71,7 +72,7 @@ The `model` a client sends is the name you served; `--served-model-name` changes
 | Twice the chats in the same memory | `--kv-cache int8` |
 | Faster code edits and quotes | `--draft-tokens 16` |
 | Faster answers of every kind, for few users | `--draft-model` with an EAGLE-3 model trained for yours |
-| A model too large for the GPU | an AWQ, GPTQ or GGUF version of it |
+| A model too large for the GPU | [a quantized version of it](FORMATS.md) |
 | Steps no longer than 20 ms | `--max-batch auto --target-ms 20` |
 
 ## Common errors

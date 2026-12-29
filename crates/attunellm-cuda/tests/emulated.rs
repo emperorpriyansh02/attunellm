@@ -1,4 +1,4 @@
-//! The attention kernels and the packed matmuls run on the CPU, by an emulator of what they use of
+//! The attention kernels, the packed matmuls and the delta rule run on the CPU, by an emulator of what they use of
 //! CUDA (tests/emulator): no GPU needed. A block finds its shared memory full
 //! of NaNs, which a GPU's holds now and then and no test on one can count on:
 //! tensor-prefill multiplied by such a left-over and lost short prompts.
@@ -187,6 +187,17 @@ fn emulator(name: &str) -> Option<PathBuf> {
 #[test]
 fn attention_kernels_run_right_whatever_shared_memory_holds() {
     let Some(program) = emulator("attention") else {
+        return;
+    };
+    let ran = Command::new(&program).output().unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    println!("{said}");
+    assert!(ran.status.success(), "{said}{:?}", ran.status);
+}
+
+#[test]
+fn recurrent_matrices_in_halves_stay_by_those_in_floats() {
+    let Some(program) = emulator("deltanet") else {
         return;
     };
     let ran = Command::new(&program).output().unwrap();
