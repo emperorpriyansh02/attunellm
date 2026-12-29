@@ -9,6 +9,7 @@ pub mod batch;
 pub mod calibrate;
 pub mod clip;
 pub mod constraint;
+pub mod draft;
 pub mod embed;
 pub mod generate;
 pub mod half;
