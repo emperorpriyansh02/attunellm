@@ -48,9 +48,11 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xj -C /usr/local bin/micromamba
           micromamba create -y -q -r /opt/mamba -n cuda -c conda-forge \
-            cuda-nvcc-tools=12.9 cuda-nvvm-impl=12.9 cuda-crt-dev_linux-64=12.9 cuda-cudart-dev_linux-64=12.9 \
+            cuda-nvcc-impl=12.9 cuda-nvcc-tools=12.9 cuda-nvvm-impl=12.9 cuda-crt-dev_linux-64=12.9 cuda-cudart-dev_linux-64=12.9 \
             cuda-cudart-static_linux-64=12.9 libcublas-dev=12.9
           T=/opt/mamba/envs/cuda/targets/x86_64-linux
+          [ -e $T/nvvm ] || ln -s ../../nvvm $T/nvvm
+          ls /opt/mamba/envs/cuda/nvvm/bin/cicc
           mkdir -p /opt/cuda/lib64
           ln -s /opt/mamba/envs/cuda/bin /opt/cuda/bin
           ln -s $T/include /opt/cuda/include
