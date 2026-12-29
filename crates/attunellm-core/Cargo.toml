@@ -7,3 +7,6 @@ edition.workspace = true
 [dependencies]
 attunellm-quant.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true

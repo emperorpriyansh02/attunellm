@@ -34,3 +34,6 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 unicode-normalization = "0.1"
 unicode-general-category = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+
+[lints]
+workspace = true

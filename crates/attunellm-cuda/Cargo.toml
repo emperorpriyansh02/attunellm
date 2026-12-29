@@ -22,3 +22,6 @@ attunellm-loader.workspace = true
 attunellm-model.workspace = true
 attunellm-quant.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

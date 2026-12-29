@@ -14,3 +14,6 @@ thiserror.workspace = true
 [dev-dependencies]
 attunellm-cpu.workspace = true
 attunellm-loader.workspace = true
+
+[lints]
+workspace = true

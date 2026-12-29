@@ -14,3 +14,6 @@ thiserror.workspace = true
 attunellm-loader.workspace = true
 attunellm-quant.workspace = true
 attunellm-core.workspace = true
+
+[lints]
+workspace = true

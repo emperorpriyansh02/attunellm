@@ -6,6 +6,12 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 
+[workspace.lints.rust]
+unknown_lints = "allow" # Clippy's of newer versions than one's own
+
+[workspace.lints.clippy]
+chunks_exact_to_as_chunks = "allow" # a matter of taste, in a hundred places
+
 [workspace.dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"
