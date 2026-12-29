@@ -125,9 +125,11 @@ pub struct Drafts {
 }
 
 impl Default for Drafts {
+    /// Twenty answers of Qwen3-1.7B, replayed, took the fewest steps with 1
+    /// or 2; with 1, chats had more than twice as many wrong drafts.
     fn default() -> Self {
         Self {
-            min_match: 5,
+            min_match: 2,
             max: 16,
         }
     }

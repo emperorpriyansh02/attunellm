@@ -67,7 +67,7 @@ options:
                          check up to N of those that followed them there in one step
                          (default 0: off). Answers stay as they are; not for models with
                          recurrent layers
-  --draft-match N        how many last tokens must have stood before (default 5)
+  --draft-match N        how many last tokens must have stood before (default 2)
   --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
                          the default) or first come, first served
   --shared-prefix TEXT   put TEXT before every prompt (a system prompt)
