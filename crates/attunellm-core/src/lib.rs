@@ -24,6 +24,7 @@ pub mod rank;
 pub mod sampling;
 pub mod scheduler;
 pub mod serve;
+mod step_time;
 pub mod tokenizer;
 pub mod tune;
 pub mod weights;
@@ -60,7 +61,8 @@ pub use sampling::{
     Rng, Sampler, SamplingParams, TokenLogprobs, cut_loop, loop_length, token_logprobs,
 };
 pub use scheduler::{
-    DraftStats, Drafts, Event, LPM_WINDOW, Policy, Request, Scheduler, SchedulerConfig, StatePlaces,
+    DraftStats, Drafts, Event, LPM_WINDOW, Policy, Request, Scheduler, SchedulerConfig,
+    StatePlaces, StepCosts,
 };
 pub use serve::{
     Arrival, Clock, LoadReport, Percentiles, RequestStats, SystemClock, percentile,

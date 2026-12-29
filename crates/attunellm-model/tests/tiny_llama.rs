@@ -431,6 +431,7 @@ fn drafts_leave_the_models_answers_as_they_are() {
     let (got, fast, stats) = run(Some(Drafts {
         min_match,
         max,
+        measure: false,
         ..Drafts::default()
     }));
     assert_eq!(got, plain);

@@ -6,7 +6,7 @@
 
 use crate::batch::BatchLanguageModel;
 use crate::generate::GenerateError;
-use crate::scheduler::{Event, Request, Scheduler, SchedulerConfig};
+use crate::scheduler::{DraftStats, Event, Request, Scheduler, SchedulerConfig, StepCosts};
 
 /// What the outside asks of the serving loop.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +39,10 @@ pub trait LiveIo {
     /// A step failed, and with it every open request: the engine's fault,
     /// not theirs. Nothing more comes for them.
     fn fail(&mut self, ids: &[usize], error: GenerateError);
+
+    /// Everything asked is answered, some of it with drafts: what they did
+    /// since the start, and what steps cost.
+    fn drafted(&mut self, _stats: DraftStats, _costs: StepCosts) {}
 }
 
 /// Serves commands from `io` on `model` until a `Stop` comes. A request the
@@ -53,7 +57,12 @@ pub fn serve_live(
     let mut scheduler = Scheduler::new(config);
     let mut commands = Vec::new();
     let mut gone = Vec::new();
+    let mut told = DraftStats::default();
     loop {
+        if scheduler.is_idle() && scheduler.draft_stats() != told {
+            told = scheduler.draft_stats();
+            io.drafted(told, scheduler.step_costs());
+        }
         io.receive(scheduler.is_idle(), &mut commands);
         for command in commands.drain(..) {
             match command {

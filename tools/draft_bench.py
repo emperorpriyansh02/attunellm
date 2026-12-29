@@ -202,7 +202,7 @@ def run(args):
     asked = 0  # no task comes twice, nor again with more users
     for users in (int(u) for u in args.users.split(",")):
         n = max(4, users)
-        for kind in KINDS:
+        for kind in args.kinds.split(","):
             prompts = [f"Task {i + 1}. {tasks(kind, asked + i, args.same_tasks)}" for i in range(n)]
             with concurrent.futures.ThreadPoolExecutor(users) as pool:
                 start = time.perf_counter()
@@ -240,6 +240,7 @@ if __name__ == "__main__":
     p.add_argument("--max-tokens", type=int, default=320)
     p.add_argument("--out")
     p.add_argument("--same-tasks", action="store_true")
+    p.add_argument("--kinds", default=",".join(KINDS))
     p.add_argument("--compare", nargs=2, metavar="FILE")
     args = p.parse_args()
     if args.compare:

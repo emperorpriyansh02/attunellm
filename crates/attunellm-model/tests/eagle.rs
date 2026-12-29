@@ -215,6 +215,7 @@ fn a_head_leaves_the_models_answers_as_they_are() {
         min_match: 90,
         shared: 0,
         step_cost: 1000,
+        measure: false,
         ..Drafts::default()
     }));
     assert_eq!(got, plain);
