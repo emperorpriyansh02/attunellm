@@ -21,7 +21,7 @@ jobs:
     outputs:
       build: ${{ steps.look.outputs.build }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: look
         run: |
           if [ "${{ github.event_name }}" = schedule ] && [ -z "$(git log -1 --since='25 hours ago' --format=%h)" ]; then
@@ -36,7 +36,7 @@ jobs:
     container: quay.io/pypa/manylinux_2_28_x86_64
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: The tag is the version
         if: startsWith(github.ref, 'refs/tags/v')
         run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"$" Cargo.toml
@@ -66,7 +66,7 @@ jobs:
           /opt/python/cp313-cp313/bin/pip install -q build
           ATTUNELLM_PLATFORM=manylinux_2_28_x86_64 /opt/python/cp313-cp313/bin/python -m build --wheel --outdir dist python
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel
           path: dist/*.whl
@@ -74,11 +74,11 @@ jobs:
     needs: wheel
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: wheel
           path: dist
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install dist/*.whl
@@ -96,8 +96,8 @@ jobs:
       id-token: write
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: wheel
           path: dist
