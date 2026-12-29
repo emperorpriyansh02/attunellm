@@ -347,6 +347,11 @@ struct LayerProbe {
     /// (first position, tokens, pages) of each chunk.
     decode: Vec<Chunk>,
     prefill: Vec<Chunk>,
+    /// A prompt in a step of its own, as a first question comes: less than a
+    /// tile of the lowest token ids, where models keep those that begin a
+    /// text or a turn. Made-up tokens in a full step do not show all that
+    /// can go wrong there. Empty if the cache has no room.
+    short: Vec<Chunk>,
     /// The long sequence's tokens before all this, and its pages.
     long: Vec<u32>,
     long_pages: Vec<u32>,
@@ -360,6 +365,9 @@ struct Chunk {
 
 /// Tokens of the long sequence before the compared steps.
 const LONG: usize = 300;
+
+/// Tokens of the short prompt.
+const SHORT: usize = 25;
 
 impl LayerProbe {
     fn new(model: &dyn BatchLanguageModel) -> Result<Self, GenerateError> {
@@ -462,9 +470,18 @@ impl LayerProbe {
                 });
             }
         }
+        let n = inside(0, SHORT.min(rows).min(max).min(vocab));
+        let short = pages_for(n, ps, &mut pool).map_or(Vec::new(), |pages| {
+            vec![Chunk {
+                pos: 0,
+                tokens: (0..n as u32).collect(),
+                pages: pages.pages().to_vec(),
+            }]
+        });
         Ok(Self {
             decode,
             prefill,
+            short,
             long: tokens(1, 0, long),
             long_pages,
         })
@@ -540,9 +557,15 @@ fn check_layers(
     let Some(decode) = LayerProbe::compare(model, kernels, &p.decode, false)? else {
         return Ok(None);
     };
-    let Some(prefill) = LayerProbe::compare(model, kernels, &p.prefill, true)? else {
-        return Ok(None);
-    };
+    let mut prefill = vec![KernelCheck::within(0.0, LAYER_LIMIT); kernels.len()];
+    for chunks in [&p.prefill, &p.short] {
+        let Some(found) = LayerProbe::compare(model, kernels, chunks, true)? else {
+            return Ok(None);
+        };
+        for (check, new) in prefill.iter_mut().zip(found) {
+            *check = std::mem::take(check).worse(new);
+        }
+    }
     Ok(Some((decode, prefill)))
 }
 
@@ -997,6 +1020,8 @@ mod tests {
         IgnoresTheWindow,
         /// The last rows of a prompt's second tile are left out.
         SecondTileZero,
+        /// A head is left out in steps of one prompt shorter than a tile.
+        ShortPromptAloneZero,
         CannotRun,
     }
 
@@ -1187,6 +1212,13 @@ mod tests {
                         error: Some("no room".to_string()),
                     };
                 }
+                let alone = matches!(chunks, [c] if c.tokens.len() < TENSOR_PREFILL_ROWS);
+                let wrong = match wrong {
+                    Some(Wrong::ShortPromptAloneZero) => {
+                        (alone && prompts).then_some(Wrong::OneHeadZero)
+                    }
+                    other => other,
+                };
                 KernelCheck {
                     diff: Some(worst_head(&all(wrong), &want, HEADS, DIM)),
                     error: None,
@@ -1232,7 +1264,11 @@ mod tests {
 
     #[test]
     fn a_kernel_wrong_in_prompt_chunks_only_still_decodes() {
-        for wrong in [Wrong::SeesOneFutureToken, Wrong::SecondTileZero] {
+        for wrong in [
+            Wrong::SeesOneFutureToken,
+            Wrong::SecondTileZero,
+            Wrong::ShortPromptAloneZero,
+        ] {
             assert_eq!(passes(wrong, None), (true, false), "{wrong:?}");
         }
     }
