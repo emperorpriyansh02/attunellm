@@ -10,7 +10,10 @@
 
 use std::path::PathBuf;
 
-use attunellm_core::{AttentionKernel, AttentionPlan, Dtype, Precision, generate_batch};
+use attunellm_core::{
+    AttentionKernel, AttentionPlan, BatchLanguageModel, Dtype, NearLayout, Precision,
+    generate_batch,
+};
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::CudaBackend;
 use attunellm_loader::WeightFile;
@@ -39,13 +42,22 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn tiny<B: attunellm_core::Backend>(backend: B, name: &str, precision: Precision) -> Llama<B> {
+    tiny_as(backend, name, precision, KvLayout::for_batch(4, 64, 16))
+}
+
+fn tiny_as<B: attunellm_core::Backend>(
+    backend: B,
+    name: &str,
+    precision: Precision,
+    layout: KvLayout,
+) -> Llama<B> {
     let c = LlamaConfig::from_json(
         &std::fs::read_to_string(fixture(name).join("config.json")).unwrap(),
     )
     .unwrap();
     let file = WeightFile::open(fixture(name).join("model.safetensors")).unwrap();
     let w = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &c).unwrap();
-    Llama::with_precision(backend, c, &w, KvLayout::for_batch(4, 64, 16), precision).unwrap()
+    Llama::with_precision(backend, c, &w, layout, precision).unwrap()
 }
 
 #[test]
@@ -116,4 +128,46 @@ fn gemma4_tokens_on_the_gpu_match_transformers() {
     unsafe { std::env::remove_var(attunellm_model::PLE_ON_HOST) };
     assert_eq!(got, on_cpu, "f16, tables on the host");
     println!("{name}: transformers' tokens on the GPU with every plan; f16 as on the CPU");
+}
+
+/// Layers with a sliding window on pages of their own, as many as the windows
+/// of the batch reach: the tokens are those with every page, in texts long
+/// enough for wider page tables and new graphs on the way (`table_width`).
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn few_pages_for_sliding_layers_change_no_token() {
+    let prompts: Vec<Vec<u32>> = [250usize, 3, 40, 251]
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            (0..n)
+                .map(|k| ((i * 37 + k * 11 + k * k) % 90 + 3) as u32)
+                .collect()
+        })
+        .collect();
+    let shape = NearLayout {
+        pages: 0,
+        window: 8,
+    };
+    for name in ["tiny_gemma2", "tiny_gemma3_long", "tiny_gemma4"] {
+        for kv_cache in [Dtype::F16, Dtype::I8] {
+            let run = |near_pages: Option<usize>| {
+                let precision = Precision {
+                    kv_cache,
+                    ..Precision::all(Dtype::F16)
+                };
+                let layout = KvLayout {
+                    near_pages,
+                    max_tokens: 100,
+                    ..KvLayout::for_batch(4, 320, 4)
+                };
+                let mut m = tiny_as(CudaBackend::new().unwrap(), name, precision, layout);
+                assert_eq!(m.near_pages().map(|n| n.pages), near_pages);
+                generate_batch(&mut m, &prompts, 40, &[]).unwrap()
+            };
+            let near = shape.for_batch(4, 100, 4);
+            assert_eq!(run(Some(near)), run(None), "{name}, {}", kv_cache.name());
+        }
+        println!("{name}: the same tokens with few near pages");
+    }
 }
