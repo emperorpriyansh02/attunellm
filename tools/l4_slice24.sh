@@ -43,7 +43,7 @@ measured() { [ -s "$W/$1.json" ] && ! grep -Pzq '"attunellm": \{\s*"error"' "$W/
 model() {
     local name=$1 gb=$2 repo=$3 chats=$4; shift 4
     measured "$name" && { say "have $name"; return; }
-    room $((gb + 3)) "$name" || return
+    room $((gb + 1)) "$name" || return
     say "$name: $repo"
     if ! fetch "$repo" "$W/m/$name" > "$W/$name.fetch.log" 2>&1; then say "SKIP $name: $(tail -1 "$W/$name.fetch.log")"; rm -rf "$W/m/$name"; return; fi
     quiet_gpu
@@ -68,7 +68,7 @@ file() {
     say "$name: $repo"
     local had=1
     if ! ollama show "$repo" > /dev/null 2>&1; then
-        had=0; room $((gb + 3)) "$name" || return
+        had=0; room $((gb + 1)) "$name" || return
         ollama pull "$repo" > "$W/$name.fetch.log" 2>&1 || { say "SKIP $name: $(tail -c 300 "$W/$name.fetch.log" | tr '\r' '\n' | tail -1)"; return; }
     fi
     local blob; blob=$(ollama show --modelfile "$repo" | awk '$1 == "FROM" && $2 ~ /^\// {print $2; exit}')
@@ -120,6 +120,14 @@ if ! [ -s "$W/gputests.done" ]; then
     awk '/^test result/{p+=$4; f+=$6} END{print "GPU TESTS: " p " passed, " f " failed"}' "$W/gputests.log" | tee "$W/gputests.done"
 fi
 
+# The build's own files are done with, and the models need the disk; the engine stays.
+if [ "$(tail -c 9 "$W/gputests.done")" = "0 failed" ]; then
+    rm -rf "$HERE/target/release/deps" "$HERE/target/release/build" "$HERE/target/release/examples"
+fi
+free=$(df --output=avail -BG "$W" | tail -1 | tr -dc 0-9)
+say "$free GB of disk are free"
+[ "$free" -ge 22 ] || say "WARNING: the 27B models need 22 GB free, and some will be skipped: make room and run this again"
+
 # Nothing that ran before may be slower.
 same old-qwen3-4b "$T/models/Qwen3-4B-Instruct-2507"
 same old-qwen35-08b "$T/models/Qwen3.5-0.8B"
@@ -130,16 +138,16 @@ same old-qwen35-08b "$T/models/Qwen3.5-0.8B"
 # The model asked for first, then its formats from the most used on.
 model nvfp4-27b 21 nvidia/Qwen3.6-27B-NVFP4 16 ours vllm sglang maths
 file q4km-27b 18 hf.co/unsloth/Qwen3.6-27B-GGUF:Q4_K_M 4 maths
-model int4-27b 21 cyankiwi/Qwen3.6-27B-AWQ-INT4 16 ours vllm sglang maths
-file q5km-27b 21 hf.co/unsloth/Qwen3.6-27B-GGUF:Q5_K_M 4 maths
+model int4-27b 20 cyankiwi/Qwen3.6-27B-AWQ-INT4 16 ours vllm sglang maths
+file q5km-27b 20 hf.co/unsloth/Qwen3.6-27B-GGUF:Q5_K_M 4 maths
 model nvfp4-9b 10 RedHatAI/Qwen3.5-9B-NVFP4 16 ours vllm sglang
-model fp4mix-27b 24 unsloth/Qwen3.6-27B-NVFP4 16 ours vllm
+model fp4mix-27b 22 unsloth/Qwen3.6-27B-NVFP4 16 ours vllm
 model int8int4-4b 5 cyankiwi/Qwen3.5-4B-AWQ-INT8-INT4 16 ours vllm
 model int8-4b 7 cyankiwi/Qwen3.5-4B-AWQ-BF16-INT8 16 ours vllm
-model awq-9b 13 QuantTrio/Qwen3.5-9B-AWQ 16 ours vllm
+model awq-9b 12 QuantTrio/Qwen3.5-9B-AWQ 16 ours vllm
 file udq4-9b 7 hf.co/unsloth/Qwen3.5-9B-GGUF:UD-Q4_K_XL 4
 file iq4xs-4b 4 hf.co/unsloth/Qwen3.5-4B-GGUF:IQ4_XS 4
-model bf16-2b 6 Qwen/Qwen3.5-2B 16 ours vllm sglang
+model bf16-2b 5 Qwen/Qwen3.5-2B 16 ours vllm sglang
 model mlx8-08b 2 lmstudio-community/Qwen3.5-0.8B-MLX-8bit 4 ours
 say "RESULTS"
 "$PY" tools/compare.py --table "$W"/*.json
