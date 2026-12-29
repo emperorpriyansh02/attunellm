@@ -67,6 +67,7 @@ pub fn profile_decode(
     context: usize,
     steps: usize,
     prompts: bool,
+    (tokens, short): (usize, Option<usize>),
 ) -> Result<ProfileReport, EngineError> {
     let config = LlamaConfig::from_json(&read(&dir.join("config.json"))?)?;
     let file = attunellm_loader::open_model_weights(dir)?;
@@ -85,8 +86,13 @@ pub fn profile_decode(
     let backend = CudaBackend::new()?;
     let device = attunellm_core::Backend::name(&backend);
     let layout = crate::Limits {
-        max_batch: batch,
-        max_context: limits.max_context.max(context + steps + 8),
+        // Every token has a result, as those of a draft do.
+        max_batch: batch * tokens,
+        max_context: limits.max_context.max(context + (steps + 8) * tokens),
+        kv_pages: (limits.kv_pages).or_else(|| {
+            let full = limits.max_context.max(context + (steps + 8) * tokens);
+            (tokens > 1).then(|| batch * full.div_ceil(limits.page_size))
+        }),
         ..limits
     }
     .layout();
@@ -101,8 +107,14 @@ pub fn profile_decode(
     };
     let plan = tune_attention(&mut model, &spec)?.plan;
 
+    if let Some(short) = short {
+        model.set_short_chunk(short);
+    }
     model.set_graphs(true);
-    let run = if prompts { prefill } else { decode };
+    let run = |model: &mut _, batch, context, steps, timed| match prompts {
+        true => prefill(model, batch, context, steps, timed),
+        false => decode(model, batch, tokens, context, steps, timed),
+    };
     let step_ms_graphs = run(&mut model, batch, context, steps, false)?.0;
     model.set_graphs(false);
     let step_ms_plain = run(&mut model, batch, context, steps, false)?.0;
@@ -206,10 +218,12 @@ fn prefill(
 
 /// Fills `batch` sequences with `context` tokens, warms up with 4 decode
 /// steps, then times `steps` more. Returns the wall milliseconds per timed
-/// step and, when `timed`, every op of the timed steps.
+/// step and, when `timed`, every op of the timed steps. Each sequence feeds
+/// `feed` tokens a step, as with drafts.
 fn decode(
     model: &mut Llama<CudaBackend>,
     batch: usize,
+    feed: usize,
     context: usize,
     steps: usize,
     timed: bool,
@@ -220,7 +234,7 @@ fn decode(
     let chunk = attunellm_core::BatchLanguageModel::max_tokens(model).max(1);
     let mut pool = PagePool::new(attunellm_core::BatchLanguageModel::total_pages(model));
     let mut seqs: Vec<SeqPages> = (0..batch).map(|_| SeqPages::new()).collect();
-    let full = context + WARM + steps;
+    let full = context + (WARM + steps) * feed;
     for s in &mut seqs {
         if !s.ensure(full - 1, ps, &mut pool) {
             return Err(ModelError::Batch(format!(
@@ -244,17 +258,17 @@ fn decode(
             }])?;
         }
     }
-    let mut next: Vec<u32> = vec![1; batch];
+    let mut next: Vec<u32> = vec![1; batch * feed];
     let mut wall = 0.0;
     for k in 0..WARM + steps {
         if k == WARM && timed {
             model.backend().profile_start()?;
         }
-        let pos = context + k;
-        let tokens: Vec<[u32; 1]> = next.iter().map(|&t| [t]).collect();
+        let pos = context + k * feed;
+        let tokens = next.clone();
         let chunks: Vec<SeqChunk<'_>> = seqs
             .iter()
-            .zip(&tokens)
+            .zip(tokens.chunks_exact(feed))
             .enumerate()
             .map(|(slot, (s, t))| SeqChunk {
                 tokens: t,
@@ -263,7 +277,7 @@ fn decode(
                 slot,
                 media: None,
                 prompt_len: 0,
-                outs: 1,
+                outs: feed,
             })
             .collect();
         let start = Instant::now();

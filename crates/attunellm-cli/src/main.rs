@@ -34,6 +34,8 @@ usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
        attunellm serve --model-dir DIR [--host H] [--port P] [options]
        attunellm profile --model-dir DIR --device cuda [--max-batch B] [--context C] [--steps N]
                          [--prefill]   times reading prompts of C tokens in, not decoding
+                         [--feed N]    each sequence feeds N tokens a step, as with drafts
+                         [--short N]   chunks up to N tokens take the decode attention kernel
        attunellm embed --model-dir DIR --prompt TEXT [--prompt TEXT ...] [--requests N] [--json]
        attunellm transcribe --model-dir DIR --audio FILE [--audio FILE ...] [--language L]
                             [--task transcribe|translate] [--requests N] [--json]
@@ -160,6 +162,9 @@ struct Args {
     context: usize,
     steps: usize,
     prefill: bool,
+    /// profile: tokens each sequence feeds, and `Llama::set_short_chunk`.
+    feed: usize,
+    short: Option<usize>,
     host: String,
     port: u16,
     served_name: Option<String>,
@@ -228,6 +233,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         context: 128,
         steps: 16,
         prefill: false,
+        feed: 1,
+        short: None,
         host: "127.0.0.1".to_string(),
         port: 8000,
         served_name: None,
@@ -331,6 +338,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--kv-ram-gb" => a.kv_ram_gb = real(&arg, args.next())?,
             "--no-cuda-graphs" => a.graphs = false,
             "--prefill" => a.prefill = true,
+            "--feed" => a.feed = number(&arg, args.next())?,
+            "--short" => a.short = Some(number(&arg, args.next())?),
             "--shared-prefix" => {
                 a.shared_prefix = args.next().ok_or("--shared-prefix needs text")?;
             }
@@ -709,8 +718,15 @@ fn profile(a: &Args) -> Result<(), EngineError> {
         ..Limits::default()
     };
     let dir = std::path::Path::new(a.dir.as_deref().unwrap_or_default());
-    let r =
-        attunellm_cli::profile::profile_decode(dir, limits, batch, a.context, a.steps, a.prefill)?;
+    let r = attunellm_cli::profile::profile_decode(
+        dir,
+        limits,
+        batch,
+        a.context,
+        a.steps,
+        a.prefill,
+        (a.feed, a.short),
+    )?;
     let what = if r.prompts {
         "prompt(s) read in at once, each of"
     } else {

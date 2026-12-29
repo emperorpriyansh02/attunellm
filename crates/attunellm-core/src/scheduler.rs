@@ -1041,8 +1041,8 @@ impl Scheduler {
         for (i, n) in &mut self.plan {
             *n += self.running[*i].ahead;
         }
-        // Single tokens first: a model may have a faster way for them.
-        self.plan.sort_by_key(|p| p.1 > 1);
+        // Short chunks first: a model may have a faster way for them.
+        self.plan.sort_by_key(|p| p.1);
         Ok((reads, rounds))
     }
 

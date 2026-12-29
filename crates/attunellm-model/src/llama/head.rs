@@ -301,7 +301,8 @@ impl<B: Backend> Llama<B> {
             return Ok(());
         };
         let rows = head.host.ids.len();
-        let decode = head.host.chunks.iter().all(|&n| n == 1);
+        let short = self.short_chunk;
+        let decode = rows <= self.max_batch && head.host.chunks.iter().all(|&n| n <= short);
         let shape = (ps, self.max_pages, kv);
         let attn = head.attention(self.plan, shape, rows, decode, self.scores.len())?;
         let h = &mut head.host;

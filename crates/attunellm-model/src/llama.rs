@@ -427,11 +427,13 @@ pub struct Llama<B: Backend> {
     last_rows: B::Indices,
     /// (first row, rows) pairs for the tiled attention kernels.
     tiles: B::Indices,
-    /// The attention of the step's first rows when each is a chunk of one
-    /// token and the step's own kernel takes tiles: such a row would fill a
-    /// tile alone, at the cost of a full one. Their rows of `table` and
+    /// The attention of the step's first rows when they are short chunks and
+    /// the step's own kernel takes tiles: such a chunk would fill a tile
+    /// alone, at the cost of a full one. Their rows of `table` and
     /// `lens` stand in `alone_table` and `alone_lens`.
     alone: Option<PagedAttention>,
+    /// See `PagedAttention::short_chunk`.
+    short_chunk: usize,
     alone_table: B::Indices,
     alone_lens: B::Indices,
     /// Each chunk's first row, rows, state slot and whether it starts its
@@ -980,7 +982,7 @@ impl<B: Backend> Llama<B> {
         // A smaller cache may hold fewer tokens than one sequence wanted.
         let max_context = max_context.min(pages * layout.page_size);
         let max_pages = max_context.div_ceil(layout.page_size);
-        Ok(Self {
+        let mut model = Self {
             weights,
             cache,
             x,
@@ -1020,6 +1022,7 @@ impl<B: Backend> Llama<B> {
             last_rows: b.alloc_indices(n)?,
             tiles: b.alloc_indices(2 * rows)?,
             alone: None,
+            short_chunk: 1,
             alone_table: b.alloc_indices(n * max_pages)?,
             alone_lens: b.alloc_indices(n)?,
             spans: b.alloc_indices(SPAN * n)?,
@@ -1053,7 +1056,9 @@ impl<B: Backend> Llama<B> {
             precision,
             config,
             backend,
-        })
+        };
+        model.short_chunk = model.attention(AttentionKernel::Reference).short_chunk();
+        Ok(model)
     }
 
     /// Loads the weights through the port, then builds the model on `backend`.
@@ -1071,6 +1076,11 @@ impl<B: Backend> Llama<B> {
     /// How the weights and the KV cache are stored.
     pub fn precision(&self) -> Precision {
         self.precision
+    }
+
+    /// Up to how many tokens a chunk goes through the decode attention kernel.
+    pub fn set_short_chunk(&mut self, tokens: usize) {
+        self.short_chunk = tokens.max(1);
     }
 
     /// Turns the recording of decode steps as graphs on or off. Off drops
@@ -1133,10 +1143,18 @@ impl<B: Backend> Llama<B> {
                 self.max_batch
             )));
         }
-        let decode = !prefill && rows == chunks.len(); // every chunk is one token
+        // The short chunks at the front, and their rows.
+        let (mut short, mut leading) = (0, 0);
+        for c in chunks {
+            let end = leading + c.tokens.len();
+            if c.tokens.len() > self.short_chunk || end > self.max_batch {
+                break;
+            }
+            (short, leading) = (short + 1, end);
+        }
+        let decode = !prefill && short == chunks.len();
         let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
-        let leading = chunks.iter().take_while(|c| c.tokens.len() == 1).count();
-        self.alone = if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&leading) {
+        self.alone = if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&short) {
             let own = self.fit_kernel(self.plan.kernel_for(leading, true), leading)?;
             (!own.kernel.takes_tiles()).then_some(own)
         } else {
@@ -1222,9 +1240,11 @@ impl<B: Backend> Llama<B> {
         b.write_indices(&h.lens, max_len + 1, &mut self.lens)?;
         b.write_indices(&h.last_rows, rows as u32, &mut self.last_rows)?;
         attention_tiles(chunks.iter().map(|c| c.tokens.len()), tile, &mut h.tiles);
-        // Rows with a kernel of their own come first, a tile each.
+        // Rows with a kernel of their own come first.
         let own = self.alone.map_or(0, |_| leading);
-        b.write_indices(&h.tiles[2 * own..], rows as u32 + 1, &mut self.tiles)?;
+        let own_tiles = h.tiles.iter().step_by(2).take_while(|&&t| t < own as u32);
+        let own_tiles = own_tiles.count();
+        b.write_indices(&h.tiles[2 * own_tiles..], rows as u32 + 1, &mut self.tiles)?;
         if own > 0 {
             let table = &h.table[..own * self.max_pages];
             b.write_indices(table, self.cache.pages() as u32, &mut self.alone_table)?;

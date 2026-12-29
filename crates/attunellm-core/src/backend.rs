@@ -366,6 +366,15 @@ impl PagedAttention {
         self.n_heads / self.n_kv_heads.max(1)
     }
 
+    /// Up to how many tokens a chunk (a token and its draft) runs a row at a
+    /// time, as single tokens do, and not as a tile. A decode kernel reads a
+    /// sequence's keys and values once a row for a whole group of query heads,
+    /// tensor-prefill once a query head for all the rows of a chunk; and of a
+    /// short tile most of its warps have nothing to do.
+    pub fn short_chunk(&self) -> usize {
+        (self.group() * 3 / 2).max(1)
+    }
+
     /// The longest sequence a row of the page table can hold.
     pub fn max_len(&self) -> usize {
         self.max_pages * self.page_size

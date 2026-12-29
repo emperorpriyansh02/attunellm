@@ -345,6 +345,67 @@ fn prompt_chunks_and_generating_sequences_share_a_step() {
     }
 }
 
+/// Short chunks run a row at a time, longer ones as tiles: the logits are the
+/// same wherever the line is drawn, beside a prompt or not.
+#[test]
+fn short_chunks_run_as_rows_or_tiles_with_the_same_logits() {
+    let texts: [&[u32]; 3] = [
+        &[1, 5, 9, 13, 17, 21, 2],
+        &[3, 6, 9, 12, 7],
+        &[2, 4, 6, 8, 10, 12, 14],
+    ];
+    let pages: [&[u32]; 3] = [&[3, 0], &[5, 1], &[2, 4]];
+    let solo = texts.map(solo_logits);
+    let chunk = |s: usize, from: usize, outs: usize| SeqChunk {
+        tokens: &texts[s][from..],
+        pos: from,
+        pages: pages[s],
+        slot: s,
+        media: None,
+        prompt_len: 0,
+        outs,
+    };
+    for prefill in [AttentionKernel::Tiled, AttentionKernel::TensorPrefill] {
+        for short in [1, 2, 3, 7] {
+            for with_prompt in [false, true] {
+                let mut model = tiny_with(KvLayout::for_batch(6, 32, 4));
+                model.set_attention_plan(AttentionPlan {
+                    decode: AttentionKernel::Grouped,
+                    decode_one: AttentionKernel::Reference,
+                    prefill,
+                });
+                model.set_short_chunk(short);
+                for s in 0..2 {
+                    let whole = chunk(s, 0, 1);
+                    model
+                        .step(&[SeqChunk {
+                            tokens: &whole.tokens[..3],
+                            ..whole
+                        }])
+                        .unwrap();
+                }
+                // Two tokens of the second text, four of the first.
+                let mut chunks = vec![chunk(1, 3, 2), chunk(0, 3, 3)];
+                let mut want = vec![&solo[1][3], &solo[1][4]];
+                want.extend(&solo[0][4..]);
+                if with_prompt {
+                    chunks.push(chunk(2, 0, 1));
+                    want.push(&solo[2][6]);
+                }
+                let logits = model.step_logits(&chunks).unwrap();
+                assert_eq!(logits.len(), want.len() * 96);
+                for (k, (got, want)) in logits.chunks_exact(96).zip(want).enumerate() {
+                    let diff = max_difference(got, want);
+                    assert!(
+                        diff < TOLERANCE,
+                        "row {k}, {prefill:?}, {short} short, prompt {with_prompt}: {diff}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Chunks with a draft at their end: the logits after each drafted token are
 /// those of feeding them one at a time, also when the tokens before were a
 /// draft that failed, written over in the cache.
