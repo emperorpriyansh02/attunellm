@@ -1,0 +1,99 @@
+# User guide
+
+## Install
+
+```bash
+pip install attunellm
+```
+
+To update to the newest version:
+
+```bash
+pip install -U attunellm
+```
+
+The package brings the engine, already built for every GPU from Turing to Blackwell, and NVIDIA's cuBLAS library (about 580 MB). You need the NVIDIA driver, not the CUDA toolkit.
+
+With Docker:
+
+```bash
+docker run --gpus all -p 8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingface ghcr.io/emperorpriyansh02/attunellm serve Qwen/Qwen3-4B --host 0.0.0.0
+```
+
+## Name a model
+
+| You write | It is |
+| --- | --- |
+| `Qwen/Qwen3-4B` | a repository on Hugging Face, downloaded once |
+| `Qwen/Qwen3-4B-GGUF:Q4_K_M` | one GGUF file of a repository |
+| `./my-model` | a folder on this computer |
+| `./model.gguf` | a GGUF file on this computer |
+
+Some models ask you to accept a licence. Do that on the model's page, then sign in once:
+
+```bash
+hf auth login
+```
+
+`attunellm pull NAME` downloads a model without starting it.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `attunellm serve MODEL` | serves the model on `http://127.0.0.1:8000` |
+| `attunellm run MODEL` | chats in the terminal; `attunellm run MODEL "a question"` answers once |
+| `attunellm pull MODEL` | downloads the model |
+| `attunellm bench MODEL --prompt TEXT` | measures speed and latency |
+| `attunellm calibrate MODEL` | times steps by batch size, to choose `--max-batch` |
+| `attunellm embed MODEL --prompt TEXT` | embeds texts |
+| `attunellm transcribe MODEL --audio FILE` | writes down speech |
+| `attunellm help` | lists every option |
+
+## Use the server
+
+Point any client of these APIs at `http://localhost:8000`:
+
+| API | Paths |
+| --- | --- |
+| OpenAI | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/transcriptions`, `/v1/models` |
+| Anthropic | `/v1/messages`, `/v1/messages/count_tokens` |
+| Ollama | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps` |
+
+The `model` a client sends is the name you served; `--served-model-name` changes it. The server listens on this computer only: `--host 0.0.0.0` opens it to your network. It has no passwords, so put it behind something that does before you open it to others.
+
+## Choose settings
+
+| You want | Use |
+| --- | --- |
+| Longer chats | `--max-context 8192`: the most tokens of a prompt and its answer (default 2048) |
+| Fewer users, longer chats | `--max-batch 8`: the most requests in one step (default 256) |
+| Twice the chats in the same memory | `--kv-cache int8` |
+| Faster code edits and quotes | `--draft-tokens 16` |
+| Faster answers of every kind, for few users | `--draft-model` with an EAGLE-3 model trained for yours |
+| A model too large for the GPU | an AWQ, GPTQ or GGUF version of it |
+| Steps no longer than 20 ms | `--max-batch auto --target-ms 20` |
+
+## Common errors
+
+| Message | What to do |
+| --- | --- |
+| `built for sm_…` | this build does not know your GPU: update, or [build it yourself](GPUS.md) |
+| `asks you to accept its licence` | accept it on the model's page, then `hf auth login` |
+| `libcublas.so.12: cannot open shared object file` | run `attunellm` from the pip package, which finds the library, or set `LD_LIBRARY_PATH` |
+| out of memory at start-up | lower `--max-batch` and `--max-context`, or take a 4-bit version of the model |
+| a prompt is too long | raise `--max-context` |
+
+## Python
+
+```python
+from attunellm import LLM, SamplingParams
+
+with LLM("Qwen/Qwen3-4B", max_context=8192, draft_tokens=16) as llm:
+    params = SamplingParams(temperature=0.7, max_tokens=200)
+    for out in llm.generate(["Write a haiku.", "Name three rivers."], params):
+        print(out.outputs[0].text)
+    print(llm.chat([{"role": "user", "content": "Hello!"}])[0].outputs[0].text)
+```
+
+`LLM` takes `serve`'s options with underscores. It starts the engine beside your program and stops it with it. `max_tokens` is 16 if you do not set it, as in vLLM.

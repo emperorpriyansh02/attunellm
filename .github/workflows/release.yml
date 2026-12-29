@@ -1,0 +1,113 @@
+# Builds the pip package for every GPU. A tag v1.2.3 builds a release, every
+# night a changed main builds one to try, and "Run workflow" builds by hand.
+#
+# Nothing is published unless the repository variable PUBLISH is "true" and
+# the tag is a release's: then PyPI (trusted publishing, environment "pypi"),
+# the Docker image and a GitHub release. The GPU tests run on no GitHub
+# machine: run them on a GPU before tagging (docs/GPUS.md).
+name: Release
+on:
+  push:
+    tags: ["v*"]
+    branches: ["phase23/package"]
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  changed:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.look.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: look
+        run: |
+          if [ "${{ github.event_name }}" = schedule ] && [ -z "$(git log -1 --since='25 hours ago' --format=%h)" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+  wheel:
+    needs: changed
+    if: needs.changed.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"$" Cargo.toml
+      - name: Rust and CUDA
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xj -C /usr/local bin/micromamba
+          micromamba create -y -q -r /opt/mamba -n cuda -c conda-forge \
+            cuda-nvcc-tools=12.9 cuda-nvvm-impl=12.9 cuda-crt-dev_linux-64=12.9 cuda-cudart-dev_linux-64=12.9 \
+            cuda-cudart-static_linux-64=12.9 libcublas-dev=12.9
+          T=/opt/mamba/envs/cuda/targets/x86_64-linux
+          mkdir -p /opt/cuda/lib64
+          ln -s /opt/mamba/envs/cuda/bin /opt/cuda/bin
+          ln -s $T/include /opt/cuda/include
+          for lib in $T/lib/stubs/libcublas.so $T/lib/libcudart_static.a; do ln -s $lib /opt/cuda/lib64/; done
+      - name: The engine
+        run: cargo build --release -p attunellm-cli --features cuda
+        env:
+          ATTUNELLM_CUDA_ARCH: all
+          CUDA_PATH: /opt/cuda
+          NVCC_PREPEND_FLAGS: -ccbin g++
+          CARGO_INCREMENTAL: "0"
+          PATH: /opt/cuda/bin:/root/.cargo/bin:/opt/rh/gcc-toolset-14/root/usr/bin:/usr/local/bin:/usr/bin:/bin
+      - name: The package
+        run: |
+          strip target/release/attunellm
+          /opt/python/cp313-cp313/bin/pip install -q build
+          ATTUNELLM_PLATFORM=manylinux_2_28_x86_64 /opt/python/cp313-cp313/bin/python -m build --wheel --outdir dist python
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
+  try:
+    needs: wheel
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install dist/*.whl
+      - name: A small model on the CPU
+        run: |
+          attunellm --version
+          attunellm run HuggingFaceTB/SmolLM2-135M-Instruct "Say hello." --max-batch 1 --max-context 256
+  publish:
+    needs: try
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: The Docker image
+        run: |
+          image=ghcr.io/${{ github.repository }}
+          echo "${{ github.token }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker build --build-arg WHEEL="$(ls dist/*.whl)" -t $image:${GITHUB_REF_NAME#v} -t $image:latest .
+          docker push --all-tags $image
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.whl --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
