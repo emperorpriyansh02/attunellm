@@ -3,6 +3,8 @@ name = "attunellm-model"
 description = "AttuneLLM model architectures: Llama, run one token at a time on any backend"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 attunellm-core.workspace = true

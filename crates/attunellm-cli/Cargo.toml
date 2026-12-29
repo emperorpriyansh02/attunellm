@@ -3,6 +3,8 @@ name = "attunellm-cli"
 description = "The attunellm command: load a model folder and generate text"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "attunellm"

@@ -3,6 +3,8 @@ name = "attunellm-loader"
 description = "AttuneLLM weight-file adapters: safetensors and GGUF behind the WeightSource port"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 attunellm-core.workspace = true

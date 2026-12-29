@@ -3,6 +3,8 @@ name = "attunellm-audio"
 description = "Audio for AttuneLLM's speech models: decoding, resampling and log-mel features"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 rustfft = "6"

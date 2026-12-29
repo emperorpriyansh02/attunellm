@@ -5,6 +5,7 @@
 __pycache__/
 /dist/
 /python/dist/
+/python/THIRD_PARTY_LICENSES.txt
 
 # Model weights and downloads: never commit these
 /models/

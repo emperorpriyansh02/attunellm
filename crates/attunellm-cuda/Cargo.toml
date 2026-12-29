@@ -3,6 +3,8 @@ name = "attunellm-cuda"
 description = "AttuneLLM CUDA backend: GPU kernels in CUDA C++ behind a C ABI, served through the Backend port"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 # Off by default: the crate is empty without it, so machines without CUDA

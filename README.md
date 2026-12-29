@@ -75,3 +75,7 @@ With Qwen3.5-0.8B and 64 long prompts, vLLM is ahead: 1,374 against 1,206.
 
 - [User guide](docs/GUIDE.md): commands, options, choosing settings, common errors.
 - [GPUs](docs/GPUS.md): building it yourself, and checking a new GPU.
+
+## Licence
+
+[Apache 2.0](LICENSE). The pip package also holds libraries under their own licences, listed in its `THIRD_PARTY_LICENSES.txt`. Models have licences of their own: check yours.

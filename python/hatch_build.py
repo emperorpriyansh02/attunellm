@@ -26,3 +26,7 @@ class CustomBuildHook(BuildHookInterface):
         # Any Python 3: the engine is a program of its own.
         build_data["tag"] = f"py3-none-{name}"
         build_data["force_include"][str(binary)] = "attunellm/bin/attunellm"
+        # What the engine contains: written by tools/third_party.py.
+        others = Path(self.root) / "THIRD_PARTY_LICENSES.txt"
+        if others.is_file():
+            build_data["force_include"][str(others)] = "attunellm/THIRD_PARTY_LICENSES.txt"

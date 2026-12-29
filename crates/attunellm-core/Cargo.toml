@@ -3,6 +3,8 @@ name = "attunellm-core"
 description = "AttuneLLM core: the engine's ports and use cases, free of files, GPUs and networks"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 attunellm-quant.workspace = true

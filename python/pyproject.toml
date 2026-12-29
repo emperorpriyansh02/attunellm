@@ -7,6 +7,8 @@ name = "attunellm"
 description = "A fast LLM inference engine that tunes itself to your model and GPU, with OpenAI, Anthropic and Ollama APIs"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dynamic = ["version"]
 dependencies = [
     "huggingface_hub>=0.34",

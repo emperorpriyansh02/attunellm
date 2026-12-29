@@ -3,6 +3,8 @@ name = "attunellm-tokenizer"
 description = "AttuneLLM tokenizer adapter: Hugging Face tokenizer.json files behind the TextTokenizer port"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 attunellm-core.workspace = true

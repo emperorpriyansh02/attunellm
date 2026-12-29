@@ -73,6 +73,7 @@ jobs:
       - name: The package
         run: |
           strip target/release/attunellm
+          PATH=$CARGO_HOME/bin:$PATH /opt/python/cp313-cp313/bin/python tools/third_party.py python/THIRD_PARTY_LICENSES.txt
           /opt/python/cp313-cp313/bin/pip install -q build
           ATTUNELLM_PLATFORM=manylinux_2_28_x86_64 /opt/python/cp313-cp313/bin/python -m build --wheel --outdir dist python
           ls -l dist

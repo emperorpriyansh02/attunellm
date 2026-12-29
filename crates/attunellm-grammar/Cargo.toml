@@ -3,6 +3,8 @@ name = "attunellm-grammar"
 description = "AttuneLLM structured output: JSON schemas, regular expressions and tool calls as constraints on the next token"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 attunellm-core.workspace = true
