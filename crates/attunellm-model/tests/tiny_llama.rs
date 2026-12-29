@@ -428,7 +428,11 @@ fn drafts_leave_the_models_answers_as_they_are() {
     };
     let (plain, slow, _) = run(None);
     let (min_match, max) = (2, 8);
-    let (got, fast, stats) = run(Some(Drafts { min_match, max }));
+    let (got, fast, stats) = run(Some(Drafts {
+        min_match,
+        max,
+        ..Drafts::default()
+    }));
     assert_eq!(got, plain);
     assert!(
         stats.right > 0 && fast < slow,

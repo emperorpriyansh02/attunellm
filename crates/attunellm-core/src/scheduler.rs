@@ -122,6 +122,9 @@ pub struct Drafts {
     pub min_match: usize,
     /// The most tokens of a draft.
     pub max: usize,
+    /// The most tokens of a step with drafts, everyone's together: a GPU
+    /// takes about as long for 64 as for 5, and longer for more.
+    pub step: usize,
 }
 
 impl Default for Drafts {
@@ -131,9 +134,22 @@ impl Default for Drafts {
         Self {
             min_match: 2,
             max: 16,
+            step: 64,
         }
     }
 }
+
+/// A step with drafts takes about this much longer than one without (a T4,
+/// Qwen3-4B, 8 chats: 0.18), so its drafts are fed only if they promise so
+/// many tokens more for each the step gives anyway.
+const DRAFT_COST: f32 = 0.2;
+
+/// What a sequence's drafts promise: a mean of how many of their tokens were
+/// right, the last one counting `HOPE_STEP`. Each draft not fed adds
+/// `HOPE_BACK`, up to the first promise, so that all are tried again.
+const FIRST_HOPE: f32 = 1.0;
+const HOPE_STEP: f32 = 0.3;
+const HOPE_BACK: f32 = 0.02;
 
 /// The length of a sequence's first draft. A draft that is right to its end
 /// doubles the next one's, another cuts it to a token more than was right.
@@ -222,6 +238,8 @@ struct Sequence {
     phrases: Option<SuffixAutomaton>,
     /// The longest draft to try next.
     reach: usize,
+    /// How many tokens of its next draft will be right, going by the last.
+    hope: f32,
     prompt_len: usize,
     max_new: usize,
     stop: Vec<u32>,
@@ -476,6 +494,8 @@ pub struct Scheduler {
     ranked: Ranked,
     events: Vec<Event>,
     draft_stats: DraftStats,
+    /// The sequences a step may feed drafts for, in the order they are asked.
+    drafting: Vec<usize>,
     /// Requests left waiting this step because a running sequence computes
     /// their start (`SHARED_PREFIX_WAIT`).
     deferred: Vec<usize>,
@@ -507,6 +527,7 @@ impl Scheduler {
             ranked: Ranked::default(),
             events: Vec::new(),
             draft_stats: DraftStats::default(),
+            drafting: Vec::with_capacity(config.max_batch),
             deferred: Vec::with_capacity(LPM_WINDOW),
             config,
         }
@@ -585,6 +606,7 @@ impl Scheduler {
             ahead: 0,
             phrases: None,
             reach: FIRST_DRAFT,
+            hope: FIRST_HOPE,
             max_new: r.max_new,
             stop: r.stop,
             rng: Rng::new(r.sampling.seed),
@@ -727,30 +749,55 @@ impl Scheduler {
     }
 
     /// Drafts for the planned sequences that are generating, in the tokens,
-    /// results and pages the plan leaves free: nobody waits for a draft.
+    /// results and pages the plan leaves free: nobody waits for a draft. None
+    /// if together they promise less than they cost.
     fn add_drafts(&mut self, d: &Drafts) {
         let c = self.config;
-        let mut tokens = c.max_tokens - self.plan.iter().map(|p| p.1).sum::<usize>();
+        let planned = self.plan.iter().map(|p| p.1).sum::<usize>();
+        let mut tokens = c.max_tokens.min(d.step).saturating_sub(planned);
         let mut outs = c.max_batch - self.plan.len();
-        for (i, n) in &mut self.plan {
+        if tokens == 0 || outs == 0 {
+            return;
+        }
+        // Those whose drafts were right most often first.
+        let running = &self.running;
+        self.drafting.clear();
+        self.drafting
+            .extend((self.plan.iter().map(|p| p.0)).filter(|&i| running[i].remaining() == 1));
+        self.drafting
+            .sort_by(|&a, &b| running[b].hope.total_cmp(&running[a].hope));
+        let mut promised = 0.0;
+        for &i in &self.drafting {
             let room = tokens.min(outs).min(d.max);
             if room == 0 {
                 break;
             }
-            let s = &mut self.running[*i];
-            if s.remaining() != 1 {
-                continue;
-            }
+            let s = &mut self.running[i];
             let draft = s.draft(d, room);
-            let k = draft.len();
-            if k == 0 || !s.reserve(1 + k, c.page_size, &mut self.cache) {
+            if draft.is_empty() {
                 continue;
             }
+            promised += s.hope.min(draft.len() as f32);
+            s.ahead = draft.len();
+            tokens -= s.ahead;
+            outs -= s.ahead;
             s.tokens.extend(draft);
-            s.ahead = k;
-            *n += k;
-            tokens -= k;
-            outs -= k;
+        }
+        let feeds = promised >= DRAFT_COST * self.plan.len() as f32;
+        for (i, n) in &mut self.plan {
+            let s = &mut self.running[*i];
+            if s.ahead == 0 {
+                continue;
+            }
+            if feeds && s.reserve(1 + s.ahead, c.page_size, &mut self.cache) {
+                *n += s.ahead;
+                continue;
+            }
+            s.tokens.truncate(s.tokens.len() - s.ahead);
+            s.ahead = 0;
+            if s.hope < FIRST_HOPE {
+                s.hope = (s.hope + HOPE_BACK).min(FIRST_HOPE);
+            }
         }
         // Single tokens first: a model may have a faster way for them.
         self.plan.sort_by_key(|p| p.1 > 1);
@@ -1139,6 +1186,7 @@ impl Scheduler {
                         true => (2 * s.reach).min(self.config.drafts.map_or(1, |d| d.max)),
                         false => right + 1,
                     };
+                    s.hope += HOPE_STEP * (right as f32 - s.hope);
                     self.draft_stats.drafts += 1;
                     self.draft_stats.tokens += drafted;
                     self.draft_stats.right += right;
@@ -2219,7 +2267,11 @@ mod tests {
                 let (plain, _, none) = run(None);
                 assert_eq!(none, DraftStats::default());
                 for (min_match, max) in [(1, 1), (1, 7), (2, 4), (3, 16)] {
-                    let (got, _, stats) = run(Some(Drafts { min_match, max }));
+                    let (got, _, stats) = run(Some(Drafts {
+                        min_match,
+                        max,
+                        ..Drafts::default()
+                    }));
                     let what = format!("ranks {ranks}, {pages} pages, {min_match}, {max}");
                     for (id, (g, p)) in got.iter().zip(&plain).enumerate() {
                         assert_eq!(g, p, "request {id}, {what}");
@@ -2260,11 +2312,53 @@ mod tests {
         c.drafts = Some(Drafts {
             min_match: 1,
             max: 8,
+            ..Drafts::default()
         });
         let mut s = Scheduler::new(c);
         let requests = (0..8).map(|id| request(id, vec![id as u32, 1], 60));
         all_of(&mut s, &mut m, requests.collect());
         assert_eq!(s.draft_stats(), DraftStats::default());
         assert_eq!(m.most_outs, 8);
+    }
+
+    #[test]
+    fn a_step_takes_few_drafts_and_the_best_guessers_first() {
+        let mut m = Pairs::new(400, false);
+        let mut c = SchedulerConfig::for_model(&m);
+        let d = Drafts {
+            min_match: 1,
+            max: 8,
+            step: 6,
+        };
+        c.drafts = Some(d);
+        let mut s = Scheduler::new(c);
+        for id in 0..3 {
+            s.submit(request(id, vec![1, 2, 3, 4, 5, 6, 1, 2], 40))
+                .unwrap();
+        }
+        // The prompts' step has no room; then each has a draft to offer.
+        s.step(&mut m).unwrap();
+        assert_eq!(s.draft_stats(), DraftStats::default());
+        let feed = |s: &mut Scheduler, hopes: [f32; 3]| {
+            s.plan = (0..3).map(|i| (i, 1)).collect();
+            for (r, hope) in s.running.iter_mut().zip(hopes) {
+                // As if the text came round again, whatever the model said.
+                *r.tokens.last_mut().unwrap() = 3;
+                r.phrases = None;
+                r.hope = hope;
+            }
+            s.add_drafts(&d);
+            let fed: Vec<usize> = s.running.iter().map(|r| r.ahead).collect();
+            for r in &mut s.running {
+                r.tokens.truncate(r.tokens.len() - r.ahead);
+                r.ahead = 0;
+            }
+            fed
+        };
+        // 6 tokens in all, 3 of them planned: the rest is for the second.
+        assert_eq!(feed(&mut s, [0.4, 2.0, 0.5]), [0, 3, 0]);
+        // Too little promised for a step that all three wait for.
+        assert_eq!(feed(&mut s, [0.0, 0.1, 0.2]), [0, 0, 0]);
+        assert!(s.running[2].hope > 0.2, "it is tried again some day");
     }
 }

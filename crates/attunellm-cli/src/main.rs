@@ -65,8 +65,9 @@ options:
   --no-prefix-cache      compute every prompt in full, keeping no pages for reuse
   --draft-tokens N       speculative decoding: when the last words stood in the text before,
                          check up to N of those that followed them there in one step
-                         (default 0: off). Answers stay as they are; not for models with
-                         recurrent layers
+                         (default 0: off). Answers stay as they are. A step with many
+                         chats takes few or no drafts; not for models with recurrent
+                         layers
   --draft-match N        how many last tokens must have stood before (default 2)
   --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
                          the default) or first come, first served
@@ -341,6 +342,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     a.drafts = (draft_tokens > 0).then_some(Drafts {
         min_match: draft_match,
         max: draft_tokens,
+        ..Drafts::default()
     });
     let Some(dir) = &a.dir else {
         return Err("--model-dir is required".to_string());
@@ -1101,8 +1103,19 @@ mod tests {
         assert_eq!(drafts(""), None);
         assert_eq!(drafts("--draft-tokens 0 --draft-match 3"), None);
         let (max, min_match) = (12, Drafts::default().min_match);
-        assert_eq!(drafts("--draft-tokens 12"), Some(Drafts { min_match, max }));
-        let want = Some(Drafts { min_match: 3, max });
+        assert_eq!(
+            drafts("--draft-tokens 12"),
+            Some(Drafts {
+                min_match,
+                max,
+                ..Drafts::default()
+            })
+        );
+        let want = Some(Drafts {
+            min_match: 3,
+            max,
+            ..Drafts::default()
+        });
         assert_eq!(drafts("--draft-match 3 --draft-tokens 12"), want);
         assert!(args("serve --model-dir m --draft-match 0").is_err());
         assert!(args("serve --model-dir m --draft-tokens x").is_err());
