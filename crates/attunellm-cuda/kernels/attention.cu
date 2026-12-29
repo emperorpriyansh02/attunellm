@@ -1279,14 +1279,21 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
             int t = t0 + key;
             uint4 kv = zero;
             uint4 vv = zero;
+            // Past the last key the units are 0 too: what another kernel left
+            // there may be no number, and 0 times that is none either.
+            float k_scale = 0.0f, v_scale = 0.0f;
             if (t < max_len) {
                 size_t at = slot_of(pages, t, page_size) * kv_dim + kvh * HD + part * 8;
                 kv = ld16(k_cache + at);
                 vv = ld16(v_cache + at);
                 if (UNITS && part == 0) {
-                    k_unit[key] = unit_of(k_cache + at);
-                    v_unit[key] = unit_of(v_cache + at) * UNIT_LIFT<V>;
+                    k_scale = unit_of(k_cache + at);
+                    v_scale = unit_of(v_cache + at) * UNIT_LIFT<V>;
                 }
+            }
+            if (UNITS && part == 0) {
+                k_unit[key] = k_scale;
+                v_unit[key] = v_scale;
             }
             *reinterpret_cast<uint4*>(ks + key * STRIDE + part * 8) = kv;
             *reinterpret_cast<uint4*>(vs + key * STRIDE + part * 8) = vv;
