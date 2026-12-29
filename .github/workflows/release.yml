@@ -58,16 +58,16 @@ jobs:
       - name: The engine
         shell: bash
         run: |
+          export PATH=/opt/cuda/bin:$CARGO_HOME/bin:$PATH NVCC_PREPEND_FLAGS="-ccbin $(command -v g++)"
+          g++ --version | head -1
           cargo build --release -p attunellm-cli --features cuda > build.log 2>&1 && exit 0
           cat build.log
-          echo "::error::$(grep -m 3 -A 25 '^error' build.log | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
+          echo "::error::$(g++ --version | head -1)%0A$(grep -v 'rerun-if\|= None$' build.log | tail -n 40 | tail -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
           exit 1
         env:
           ATTUNELLM_CUDA_ARCH: all
           CUDA_PATH: /opt/cuda
-          NVCC_PREPEND_FLAGS: -ccbin g++
           CARGO_INCREMENTAL: "0"
-          PATH: /opt/cuda/bin:/root/.cargo/bin:/opt/rh/gcc-toolset-14/root/usr/bin:/usr/local/bin:/usr/bin:/bin
       - name: The package
         run: |
           strip target/release/attunellm
