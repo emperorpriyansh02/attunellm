@@ -15,8 +15,8 @@ int main() {
     std::uniform_real_distribution<float> uniform(-1.7f, 1.7f);
     constexpr int PAGE = 16, MAX_PAGES = 32;
     const unsigned own[] = {3, 7, 1, 9, 5, 2, 8, 6};
-    // Gemma 4 12B's two kinds of layers, and Qwen3-4B's.
-    const Shape shapes[] = {{16, 8, 256, 40, 1.0f}, {16, 1, 512, 0, 1.0f}, {32, 8, 128, 0, 0.0f}};
+    // Gemma 4 12B's two kinds of layers, Qwen3-4B's, and Qwen3.6 27B's.
+    const Shape shapes[] = {{16, 8, 256, 40, 1.0f}, {16, 1, 512, 0, 1.0f}, {32, 8, 128, 0, 0.0f}, {24, 4, 256, 0, 0.0f}};
     int cases = 0, wrong = 0;
     for (const Shape& s : shapes)
         for (int rows : {1, 16, 25, 45, 69}) {

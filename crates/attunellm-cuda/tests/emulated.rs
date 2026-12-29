@@ -450,7 +450,7 @@ fn every_matrix() -> Vec<(String, QuantMatrix)> {
             .collect();
         for block in codes.chunks_exact_mut(info.block_bytes) {
             if f == NumberFormat::Nvfp4 {
-                block[..4].iter_mut().for_each(|d| *d %= 0x48);
+                block[..4].iter_mut().for_each(|d| *d %= 0x38);
             }
             for &at in halves {
                 let d = f32_to_f16((next() % 1000) as f32 * 1e-5);

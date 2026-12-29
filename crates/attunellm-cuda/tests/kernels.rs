@@ -1756,7 +1756,13 @@ fn the_score_rules_match_the_cpu() {
             scale: 0.0625,
         },
     ];
-    for (n_heads, n_kv_heads, head_dim) in [(8, 2, 256), (4, 1, 256), (8, 1, 256), (8, 8, 128)] {
+    for (n_heads, n_kv_heads, head_dim) in [
+        (8, 2, 256),
+        (24, 4, 256), // Qwen3.6 27B's
+        (4, 1, 256),
+        (8, 1, 256),
+        (8, 8, 128),
+    ] {
         let (page_size, max_pages) = (16, 40);
         // Prefill-like rows (lengths 1..) and decode rows of up to 600.
         let lens: Vec<u32> = [1u32, 5, 7, 8, 33, 64, 257, 300, 301, 599, 600]

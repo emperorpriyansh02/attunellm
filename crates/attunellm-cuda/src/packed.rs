@@ -42,20 +42,21 @@ pub enum PackedCode {
     F8 = 3,
     /// code · scale + `bias`, 4 bits: GGUF's Q4_1 and Q4_K.
     U4Min = 4,
-    /// (code - 32) · scale, 6 bits, with a scale for each half chunk: the
-    /// first half's in the scales, the second's in `bias`. GGUF's Q6_K.
-    U6Halves = 5,
+    /// (code - 32) · scale, 6 bits: GGUF's Q6_K. A half chunk's scale is a
+    /// signed byte times an f16 of 256 inputs: `scales` has two bytes an
+    /// output and chunk (128 more than they are), `bias` the f16s.
+    K6 = 5,
     /// As `U4Min` with 8 bits: MLX's 6- and 8-bit codes.
     U8Min = 6,
-    /// (code - 4) · scale, 4 bits, with a scale for each half chunk as
-    /// `U6Halves`: GGUF's Q3_K.
+    /// (code - 4) · scale, 4 bits, with a scale for each half chunk: the
+    /// first half's in the scales, the second's in `bias`. GGUF's Q3_K.
     U4Halves = 7,
     /// The weight itself, as f16.
     F16 = 8,
     /// (code - 8) · scale, 4 bits: GGUF's Q4_0, and any uint4 whose zeros are
     /// all 8. No `bias`, a tenth of what `U4` reads.
     U4Eight = 9,
-    /// fp4 e2m1 · scale, with a scale for each half chunk as `U6Halves`
+    /// fp4 e2m1 · scale, with a scale for each half chunk as `U4Halves`
     /// (NVFP4). They hold 2^14 times theirs, the kernel decoding a code to
     /// its value over 2^14.
     F4Halves = 10,
@@ -65,8 +66,17 @@ pub enum PackedCode {
     Iq3 = 12,
     /// One of IQ2's 6 values, with a scale for each half chunk.
     Iq2 = 13,
-    /// As `U4Min` with 5 bits: GGUF's Q5_0, Q5_1 and Q5_K.
+    /// As `U4Min` with 5 bits: GGUF's Q5_0 and Q5_1.
     U5Min = 14,
+    /// GGUF's Q4_K: as `U4Min`, a chunk's scale and min being bytes times two
+    /// f16s of 256 inputs, as `K6`'s; `bias` has them, the mins' negative.
+    K4 = 15,
+    /// Q5_K: the same with 5 bits.
+    K5 = 16,
+    /// As `F4Halves`, a scale being an fp8 e4m3 byte times an f16 of 256
+    /// inputs, as in NVFP4 files: 4.5 bits a weight and not 5. The f16s hold
+    /// 2^22 times theirs, the kernel decoding a byte to its value over 2^8.
+    F4 = 17,
 }
 
 impl PackedCode {
@@ -79,11 +89,22 @@ impl PackedCode {
             | Self::F4Halves
             | Self::Iq4
             | Self::Iq3
-            | Self::Iq2 => 4,
-            Self::U5Min => 5,
-            Self::U6Halves => 6,
+            | Self::Iq2
+            | Self::K4
+            | Self::F4 => 4,
+            Self::U5Min | Self::K5 => 5,
+            Self::K6 => 6,
             Self::U8 | Self::I8 | Self::F8 | Self::U8Min => 8,
             Self::F16 => 16,
+        }
+    }
+
+    /// f16s an output has for each 256 inputs, where its scales are bytes.
+    fn wide(self) -> Option<usize> {
+        match self {
+            Self::K4 | Self::K5 => Some(2),
+            Self::K6 | Self::F4 => Some(1),
+            _ => None,
         }
     }
 
@@ -258,6 +279,23 @@ fn pack_f4(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
             *v = m.code_at(r * m.cols + c);
         }
     };
+    if m.group == HALF
+        && m.cols.is_multiple_of(256)
+        && let Some((bytes, units)) = fp8_scales(&m.scales, m.cols / HALF)
+    {
+        let across = m.cols / HALF;
+        return Some(assemble(
+            PackedCode::F4,
+            (m.rows, m.cols),
+            CHUNK,
+            row,
+            |r, g| {
+                let at = r * across + 2 * g;
+                u16::from_le_bytes([bytes[at], bytes[at + 1]])
+            },
+            |r, _| f32_to_f16(UNIT * units[r]),
+        ));
+    }
     Some(assemble(
         PackedCode::F4Halves,
         (m.rows, m.cols),
@@ -266,6 +304,58 @@ fn pack_f4(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         |r, g| scale(r, g * CHUNK),
         |r, g| scale(r, g * CHUNK + HALF),
     ))
+}
+
+/// 2^22: what the kernel's decoding of `F4`'s bytes and codes leaves out.
+const UNIT: f32 = 4_194_304.0;
+
+/// Rows of `across` scales as fp8 e4m3 bytes times a number a row, if that is
+/// what they are: a matrix of an NVFP4 file has one number, and a stack of two
+/// has two. A row's largest scale is one of the 8 mantissas in the highest
+/// place it has (448 is the most; 480 would be the NaN), times that number.
+fn fp8_scales(scales: &[f32], across: usize) -> Option<(Vec<u8>, Vec<f32>)> {
+    let byte = |v: f32| -> Option<u8> {
+        // v is m · 2^(e - 10) for m from 8 to 15 and e from 1 to 15, or for less m
+        // and e = 1.
+        if v == 0.0 {
+            return Some(0);
+        }
+        let e = (v.log2().floor() as i32 + 7).clamp(1, 15);
+        let m = v * 2f32.powi(10 - e);
+        // A hair under a power of two rounds up to the next place's first.
+        let (e, whole) = match m.round() {
+            16.0 => (e + 1, 8.0),
+            whole => (e, whole),
+        };
+        let near = (v * 2f32.powi(10 - e) - whole).abs() <= 1e-4 * whole;
+        match whole as u8 {
+            _ if !near || e > 15 || (e == 15 && whole == 15.0) => None,
+            m if m < 8 => Some(m),
+            m if m < 16 => Some(((e as u8) << 3) | (m - 8)),
+            _ => None,
+        }
+    };
+    let (mut bytes, mut units) = (Vec::with_capacity(scales.len()), Vec::new());
+    for row in scales.chunks_exact(across) {
+        let largest = row.iter().fold(0.0f32, |a, &s| a.max(s));
+        if largest == 0.0 || row.iter().any(|&s| s < 0.0) {
+            return None;
+        }
+        // The number of the row before, most often this one's too.
+        let last = units.last().copied();
+        let others = (8..16).map(|m| largest / (m * if m < 15 { 32 } else { 16 }) as f32);
+        let units_of = last.into_iter().chain(others);
+        // What the kernel's f16 holds.
+        let mut held = units_of.filter(|u| u * UNIT <= 65504.0);
+        let found = held.find_map(|unit| {
+            let of: Option<Vec<u8>> = row.iter().map(|&s| byte(s / unit)).collect();
+            Some((of?, unit))
+        });
+        let (of, unit) = found?;
+        bytes.extend(of);
+        units.push(unit);
+    }
+    Some((bytes, units))
 }
 
 /// GGUF's IQ formats, a nibble a value whatever grid it came from: the
@@ -386,13 +476,18 @@ fn pack_k_mins(m: &QuantMatrix, five: bool) -> Option<(PackedLayout, Vec<u8>)> {
             )
         }
     };
-    let scale = |r: usize, g: usize| {
-        let b = block(r, g * SUB);
-        f32_to_f16(half(b, 0) * f32::from(sixes(b, g % 8).0))
+    // A run's two bytes, and the f16s of a block.
+    let bytes_of = |r: usize, g: usize| {
+        let (scale, min) = sixes(block(r, g * SUB), g % 8);
+        u16::from_le_bytes([scale, min])
     };
-    let bias = |r: usize, g: usize| {
-        let b = block(r, g * SUB);
-        f32_to_f16(-half(b, 2) * f32::from(sixes(b, g % 8).1))
+    let wide = |r: usize, w: usize| {
+        let b = block(r, w / 2 * VALUES);
+        f32_to_f16(if w.is_multiple_of(2) {
+            half(b, 0)
+        } else {
+            -half(b, 2)
+        })
     };
     let row = |r: usize, out: &mut [u8]| {
         for (i, values) in out.chunks_exact_mut(VALUES).enumerate() {
@@ -406,12 +501,8 @@ fn pack_k_mins(m: &QuantMatrix, five: bool) -> Option<(PackedLayout, Vec<u8>)> {
             }
         }
     };
-    let code = if five {
-        PackedCode::U5Min
-    } else {
-        PackedCode::U4Min
-    };
-    Some(assemble(code, (m.rows, m.cols), SUB, row, scale, bias))
+    let code = if five { PackedCode::K5 } else { PackedCode::K4 };
+    Some(assemble(code, (m.rows, m.cols), SUB, row, bytes_of, wide))
 }
 
 /// Q3_K's 3-bit codes, 4 below their value, a nibble each. A scale covers 16
@@ -467,11 +558,12 @@ fn pack_q6_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         let at = (r * m.cols + c) / VALUES * BYTES;
         &m.codes[at..at + BYTES]
     };
-    // The scale of the 16 values from input `c`.
-    let scale = |r: usize, c: usize| {
-        let b = block(r, c);
-        f32_to_f16(half(b, 208) * f32::from(b[192 + c % VALUES / HALF] as i8))
+    // The bytes of a chunk's two halves, and the f16 of a block.
+    let bytes_of = |r: usize, g: usize| {
+        let (b, i) = (block(r, g * CHUNK), g * CHUNK % VALUES / HALF);
+        u16::from_le_bytes([b[192 + i] ^ 0x80, b[193 + i] ^ 0x80])
     };
+    let wide = |r: usize, w: usize| f32_to_f16(half(block(r, w * VALUES), 208));
     let row = |r: usize, out: &mut [u8]| {
         for (i, values) in out.chunks_exact_mut(VALUES).enumerate() {
             let b = block(r, i * VALUES);
@@ -486,15 +578,16 @@ fn pack_q6_k(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         }
     };
     Some(assemble(
-        PackedCode::U6Halves,
+        PackedCode::K6,
         (m.rows, m.cols),
         CHUNK,
         row,
-        |r, g| scale(r, g * CHUNK),
-        |r, g| scale(r, g * CHUNK + HALF),
+        bytes_of,
+        wide,
     ))
 }
 
+/// `scale` and `bias` give the two tables' 16 bits for an output and entry.
 /// Lays the parts out, a tile a task over the machine's cores: an 8B
 /// model has 8 billion codes to place.
 fn assemble(
@@ -515,10 +608,17 @@ fn assemble(
     let chunk_bytes = 2 * half_bytes + TILE * CHUNK * high / 8;
     let tile_bytes = cols / CHUNK * chunk_bytes;
     let groups = cols.div_ceil(group);
+    // The table of `bias` has an entry a group too, or `wide` of them each 256
+    // inputs, an output's in 8 lots of 16 bytes one after another.
     let table = tiles * groups * TILE * 2;
+    let entries = match code.wide() {
+        Some(wide) => cols / 256 * wide,
+        None => groups,
+    };
     let scales_at = tiles * tile_bytes;
     let bias_at = code.has_bias().then_some(scales_at + table);
-    let mut bytes = vec![0u8; bias_at.unwrap_or(scales_at) + table];
+    let end = bias_at.map_or(scales_at + table, |at| at + tiles * entries * TILE * 2);
+    let mut bytes = vec![0u8; end];
 
     let mut places = [[(0usize, 0usize); HALF]; TILE];
     for (n, of_n) in places.iter_mut().enumerate() {
@@ -566,7 +666,7 @@ fn assemble(
             });
         }
     });
-    let mut fill = |from: usize, value: &dyn Fn(usize, usize) -> u16| {
+    let mut fill = |from: usize, groups: usize, value: &dyn Fn(usize, usize) -> u16| {
         for r in 0..rows {
             let n = r % TILE;
             for g in 0..groups {
@@ -576,9 +676,9 @@ fn assemble(
             }
         }
     };
-    fill(0, &scale);
+    fill(0, groups, &scale);
     if code.has_bias() {
-        fill(table, &bias);
+        fill(table, entries, &bias);
     }
     let layout = PackedLayout {
         code,

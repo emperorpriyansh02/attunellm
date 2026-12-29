@@ -159,9 +159,11 @@ impl CudaBackend {
             PackedCode::I8 => "matmul int8",
             PackedCode::F8 => "matmul fp8",
             PackedCode::F16 => "matmul f16",
-            PackedCode::F4Halves => "matmul nvfp4",
+            PackedCode::F4 | PackedCode::F4Halves => "matmul nvfp4",
             PackedCode::U4Min
-            | PackedCode::U6Halves
+            | PackedCode::K4
+            | PackedCode::K5
+            | PackedCode::K6
             | PackedCode::U5Min
             | PackedCode::U8Min
             | PackedCode::U4Halves

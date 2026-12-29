@@ -85,14 +85,39 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                     let g = chunk * CHUNK / l.group;
                     let table = ((tile * groups + g) * 8 + lane / 4) * 16;
                     for sub in 0..8 {
-                        let scale = half(bytes, l.scales_at + table + 2 * sub);
-                        let bias = l.bias_at.map(|at| half(bytes, at + table + 2 * sub));
-                        // Q6_K and Q3_K: the second half's scale in the bias table.
+                        let mut scale = half(bytes, l.scales_at + table + 2 * sub);
+                        let mut bias = l.bias_at.map(|at| {
+                            // K formats have fewer: past them, not read here.
+                            let at = at + table + 2 * sub;
+                            if at + 2 <= bytes.len() {
+                                half(bytes, at)
+                            } else {
+                                0.0
+                            }
+                        });
+                        // Their scales and mins: a byte times an f16 of 256 inputs.
+                        let k = |which: usize, lots: usize, less: f32| {
+                            let two = &bytes[l.scales_at + table + 2 * sub..];
+                            let lot = (tile * (groups / 8) + chunk / 8) * lots + which % lots;
+                            let at = l.bias_at.unwrap() + (lot * 8 + lane / 4) * 16 + 2 * sub;
+                            (f32::from(two[which]) - less) * half(bytes, at)
+                        };
+                        match l.code {
+                            PackedCode::K4 | PackedCode::K5 => {
+                                (scale, bias) = (k(0, 2, 0.0), Some(k(1, 2, 0.0)));
+                            }
+                            PackedCode::K6 => scale = k(h, 1, 128.0),
+                            PackedCode::F4 => {
+                                let two = &bytes[l.scales_at + table + 2 * sub..];
+                                let lot = tile * (groups / 8) + chunk / 8;
+                                let at = l.bias_at.unwrap() + (lot * 8 + lane / 4) * 16 + 2 * sub;
+                                scale = f16_to_f32(u16::from(two[h]) << 7) * half(bytes, at);
+                            }
+                            _ => {}
+                        }
+                        // Q3_K and others: the second half's scale in the bias table.
                         let scale = match l.code {
-                            PackedCode::U6Halves
-                            | PackedCode::U4Halves
-                            | PackedCode::F4Halves
-                            | PackedCode::Iq2
+                            PackedCode::U4Halves | PackedCode::F4Halves | PackedCode::Iq2
                                 if h == 1 =>
                             {
                                 bias.unwrap()
@@ -131,17 +156,19 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                         (1024.0 + q - bias.unwrap()) * scale
                                     }
                                     PackedCode::I8 => (q - 128.0) * scale,
-                                    PackedCode::U6Halves => (q - 32.0) * scale,
+                                    PackedCode::K6 => (q - 32.0) * scale,
                                     PackedCode::F8 => {
                                         let b = q as u16;
                                         f16_to_f32((b & 0x80) << 8 | (b & 0x7F) << 7) * scale
                                     }
-                                    PackedCode::U4Min | PackedCode::U5Min | PackedCode::U8Min => {
-                                        q * scale + bias.unwrap()
-                                    }
+                                    PackedCode::U4Min
+                                    | PackedCode::U5Min
+                                    | PackedCode::U8Min
+                                    | PackedCode::K4
+                                    | PackedCode::K5 => q * scale + bias.unwrap(),
                                     PackedCode::U4Halves => (q - 4.0) * scale,
                                     PackedCode::U4Eight => (q - 8.0) * scale,
-                                    PackedCode::F4Halves => {
+                                    PackedCode::F4 | PackedCode::F4Halves => {
                                         let b = q as u16;
                                         f16_to_f32((b & 8) << 12 | (b & 7) << 9) * scale
                                     }
@@ -234,6 +261,15 @@ fn nvfp4_reads_back_as_its_values() {
         assert_eq!(pack(&m).unwrap().0.code, PackedCode::F4Halves);
         check(&format!("nvfp4 {rows}x{cols} by {group}"), &m, 5e-4);
     }
+    // As a file has it: fp8 scales times one number for the matrix, and a
+    // stack of two matrices with numbers of their own.
+    let mut m = random(QuantCode::F4E2M1, 100, 512, 16, 1);
+    for (i, s) in m.scales.iter_mut().enumerate() {
+        let of = if i < 40 * 32 { 1.9e-4 } else { 0.0317 / 448.0 };
+        *s = attunellm_core::f8e4m3_to_f32((i * 37 % 127) as u8) * of;
+    }
+    assert_eq!(pack(&m).unwrap().0.code, PackedCode::F4);
+    check("nvfp4 with fp8 scales", &m, 1e-3);
     // A scale the kernel's f16 cannot hold 2^14 times over.
     let mut m = random(QuantCode::F4E2M1, 1, 32, 16, 1);
     m.scales[0] = 4.0;
@@ -299,8 +335,8 @@ fn gguf_blocks_read_back_as_their_values() {
             .collect();
         for block in codes.chunks_exact_mut(size) {
             if format == NumberFormat::Nvfp4 {
-                // Scales of less than 4 and above 0.
-                block[..4].iter_mut().for_each(|d| *d %= 0x48);
+                // Scales of less than 1.
+                block[..4].iter_mut().for_each(|d| *d %= 0x38);
             }
             for &at in halves {
                 let d = f32_to_f16((n.next() % 1000) as f32 * 1e-6);
@@ -310,6 +346,9 @@ fn gguf_blocks_read_back_as_their_values() {
         let m = QuantMatrix::block_format(format, rows, cols, codes);
         let m = m.as_scaled().unwrap_or(m);
         check(&format!("{format:?}"), &m, 1e-3);
+        if format == NumberFormat::Nvfp4 {
+            assert_eq!(pack(&m).unwrap().0.code, PackedCode::F4);
+        }
     }
 }
 

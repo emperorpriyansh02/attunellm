@@ -31,12 +31,12 @@ Sizes of the weights on the GPU. The rest of the memory holds the chats.
 
 | Model | Weights |
 | --- | --- |
-| `unsloth/Qwen3.6-27B-GGUF:IQ4_XS` | 16.4 GB |
+| `unsloth/Qwen3.6-27B-GGUF:IQ4_XS` | 16.1 GB |
+| `unsloth/Qwen3.6-27B-GGUF:Q4_K_M` | 17.1 GB |
+| `nvidia/Qwen3.6-27B-NVFP4` | 17.6 GB |
 | `cyankiwi/Qwen3.6-27B-AWQ-INT4`, `QuantTrio/Qwen3.6-27B-AWQ` | 17.8 GB |
-| `unsloth/Qwen3.6-27B-GGUF:Q4_K_M` | 18.4 GB |
-| `nvidia/Qwen3.6-27B-NVFP4` | 18.8 GB |
-| `unsloth/Qwen3.6-27B-GGUF:UD-Q4_K_XL` | 19.1 GB |
-| `unsloth/Qwen3.6-27B-NVFP4` | 20.0 GB |
-| `unsloth/Qwen3.6-27B-GGUF:Q5_K_M` | 21.1 GB |
+| `unsloth/Qwen3.6-27B-GGUF:UD-Q4_K_XL` | 17.9 GB |
+| `unsloth/Qwen3.6-27B-NVFP4` | 19.1 GB |
+| `unsloth/Qwen3.6-27B-GGUF:Q5_K_M` | 19.8 GB |
 
-`Q6_K` (23.8 GB), `Qwen/Qwen3.6-27B-FP8` (27.3 GB) and `Q8_0` need a larger GPU. When an embedding table would take more than a quarter of the memory left, it stays in the computer's memory, and the GPU reads the few rows a step needs from there.
+`Q6_K` (22.5 GB), `Qwen/Qwen3.6-27B-FP8` (27.3 GB) and `Q8_0` need a larger GPU. When an embedding table would take more than a quarter of the memory left, it stays in the computer's memory, and the GPU reads the few rows a step needs from there.
