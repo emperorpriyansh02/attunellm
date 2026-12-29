@@ -1636,13 +1636,14 @@ fn the_score_rules_match_the_cpu() {
                 .unwrap();
                 for kernel in AttentionKernel::ALL {
                     p.kernel = kernel;
-                    // Windows alone: these take no cap and no scale.
-                    let windows_only = matches!(
-                        kernel,
-                        AttentionKernel::Tiled | AttentionKernel::TensorPrefill
-                    );
-                    if windows_only && !rules.plain_scores() {
-                        assert!(!p.supported(), "{kernel:?} has no caps or scales");
+                    // Neither takes a cap, and tiled no scale.
+                    let refused = match kernel {
+                        AttentionKernel::Tiled => !rules.plain_scores(),
+                        AttentionKernel::TensorPrefill => rules.softcap != 0.0,
+                        _ => false,
+                    };
+                    if refused {
+                        assert!(!p.supported(), "{kernel:?} has no {rules:?}");
                         continue;
                     }
                     if !p.supported() {

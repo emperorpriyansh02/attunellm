@@ -374,9 +374,11 @@ impl PagedAttention {
     /// time, as single tokens do, and not as a tile. A decode kernel reads a
     /// sequence's keys and values once a row for a whole group of query heads,
     /// tensor-prefill once a query head for all the rows of a chunk; and of a
-    /// short tile most of its warps have nothing to do.
+    /// short tile most of its warps have nothing to do. On an L4 with 64
+    /// chunks, rows and tiles took the same time at 8 tokens a chunk for groups
+    /// of 4, at 4 to 5 for groups of 2, and at 1 to 3 without groups.
     pub fn short_chunk(&self) -> usize {
-        (self.group() * 3 / 2).max(1)
+        self.group() * 2
     }
 
     /// The longest sequence a row of the page table can hold.
