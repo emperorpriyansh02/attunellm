@@ -35,7 +35,7 @@ pub use backend::{
     RowMix, SPAN, ScoreRules, attention_tiles, cache_bytes, cache_code_bytes, cache_scale_bytes,
     check_mix_rows,
 };
-pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};
+pub use batch::{BatchLanguageModel, HeadAsk, Media, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use clip::{ClipModel, serve_clip_live, transcribe_all};
 pub use constraint::{Constraint, SharedConstraint, keep_allowed};

@@ -10,7 +10,7 @@
 //! checks.
 
 use attunellm_core::{
-    AttentionPlan, Backend, DeviceBuffer, Dtype, PagedAttention, QkvLayout, QkvPrep,
+    AttentionPlan, Backend, DeviceBuffer, Dtype, HeadAsk, PagedAttention, QkvLayout, QkvPrep,
     attention_tiles, int8_cache_fits,
 };
 
@@ -18,22 +18,6 @@ use super::{DeviceMlp, LAYER_FALLBACKS, Llama, scratch_of};
 use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{table_dtype, upload_values};
-
-/// Rows of the model's last step for the head to read, one sequence's, one
-/// after another, and how many tokens to guess after them.
-#[derive(Clone, Copy, Debug)]
-pub struct HeadAsk<'a> {
-    /// The first of them among the step's rows.
-    pub row: usize,
-    /// The token that follows each: as many as rows.
-    pub next: &'a [u32],
-    /// The first one's position.
-    pub pos: usize,
-    /// The sequence's pages, with room for the guesses but the last.
-    pub pages: &'a [u32],
-    /// 0 to read alone.
-    pub guesses: usize,
-}
 
 /// The head on the device.
 pub(super) struct DeviceHead<B: Backend> {
