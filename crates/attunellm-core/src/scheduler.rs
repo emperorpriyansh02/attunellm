@@ -30,11 +30,11 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
-use crate::batch::{BatchLanguageModel, HeadAsk, Media, SeqChunk};
+use crate::batch::{BatchLanguageModel, HeadAsk, Media, NearLayout, SeqChunk};
 use crate::constraint::{drop_tokens, keep_allowed};
 use crate::draft::{Reading, Store, SuffixAutomaton};
 use crate::generate::{GenerateError, argmax};
-use crate::kv::{PageSource, SeqPages};
+use crate::kv::{NearPages, PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
 use crate::rank::{NO_MASK, RankAsk, RankPlan, Ranked, mask_words};
 use crate::sampling::loop_length;
@@ -112,6 +112,8 @@ pub struct SchedulerConfig {
     pub states: Option<StatePlaces>,
     /// Evicted pages the model keeps in the host's memory.
     pub host_pages: usize,
+    /// Pages the model keeps apart for layers with a sliding window.
+    pub near: Option<NearLayout>,
     /// Speculative decoding with drafts from the text itself, for a model
     /// that checks them. Off unless set.
     pub drafts: Option<Drafts>,
@@ -290,6 +292,7 @@ impl SchedulerConfig {
             } else {
                 model.host_pages()
             },
+            near: model.near_pages(),
             drafts: None,
         }
     }
@@ -361,6 +364,10 @@ struct Sequence {
     /// A cached page to copy into one of its own before its next step:
     /// `(cached page, own page)`. It holds a reference to the cached one.
     copy_from: Option<(u32, u32)>,
+    /// Its pages for layers with a sliding window, where those are apart, and
+    /// such a page to copy with `copy_from`.
+    near: NearPages,
+    near_copy: Option<(u32, u32)>,
     /// The place of the snapshot to copy into its slot before its next step.
     restore: Option<usize>,
     /// Where in the prompt to stop and take a snapshot, the next one last.
@@ -580,11 +587,22 @@ impl Sequence {
     /// Takes the pages for `n` more tokens. All or nothing: on failure the
     /// sequence keeps only the pages it had.
     fn reserve(&mut self, n: usize, page_size: usize, pool: &mut PrefixCache) -> bool {
-        let had = self.pages.pages().len();
-        if self.pages.ensure(self.computed + n - 1, page_size, pool) {
+        let (had, near_had) = (self.pages.pages().len(), self.near.pages().len());
+        let last = self.computed + n - 1;
+        // What its window has passed goes first: it may be what is missing.
+        let from = pool.near_from(self.computed);
+        if let Some(mut behind) = pool.near_behind() {
+            self.near.drop_before(from, &mut behind);
+        }
+        if self.pages.ensure(last, page_size, pool)
+            && (pool.near()).is_none_or(|mut near| self.near.ensure(last, page_size, &mut near))
+        {
             return true;
         }
         self.pages.truncate(had, pool);
+        if let Some(mut near) = pool.near() {
+            self.near.truncate(near_had, &mut near);
+        }
         false
     }
 
@@ -594,6 +612,12 @@ impl Sequence {
     fn release(&mut self, cache: &mut PrefixCache, slots: &mut Vec<usize>) {
         if let Some((from, _)) = self.copy_from.take() {
             cache.release(from);
+        }
+        if let Some(mut near) = cache.near() {
+            if let Some((from, _)) = self.near_copy.take() {
+                near.release(from);
+            }
+            self.near.release(&mut near);
         }
         self.pages.release(cache);
         slots.extend(self.slot.take());
@@ -727,6 +751,10 @@ impl Scheduler {
                 let cache =
                     PrefixCache::new(config.total_pages, config.page_size, config.prefix_cache)
                         .with_host_pages(config.host_pages);
+                let cache = match config.near {
+                    Some(n) => cache.with_near_pages(n.pages, n.window),
+                    None => cache,
+                };
                 match config.states {
                     Some(s) => cache.with_states(s.first..s.first + s.count),
                     None => cache,
@@ -876,6 +904,8 @@ impl Scheduler {
             preemptions: 0,
             slot: None,
             copy_from: None,
+            near: NearPages::default(),
+            near_copy: None,
             restore: None,
             stops: Vec::new(),
         });
@@ -1363,6 +1393,7 @@ impl Scheduler {
         for page in self.cache.lookup(&s.tokens[..whole]) {
             s.pages.adopt(page);
         }
+        s.near = self.cache.take_near(s.pages.pages());
         s.cached = s.pages.pages().len();
         s.computed = s.cached * ps;
         // Then part of a page: the cached page after these whose tokens
@@ -1372,13 +1403,29 @@ impl Scheduler {
             let rest = &s.tokens[s.computed..s.tokens.len() - 1];
             let after = s.pages.pages().last().copied();
             if let Some((from, k)) = self.cache.lookup_partial(after, rest) {
-                match self.cache.alloc() {
-                    Some(to) => {
+                let near = self.cache.hold_near(from);
+                let to = self.cache.alloc();
+                let near_to = self.cache.near().map(|mut n| n.alloc());
+                match (to, near_to) {
+                    (Some(to), None | Some(Some(_))) => {
                         s.pages.adopt(to);
                         s.copy_from = Some((from, to));
                         s.computed += k;
+                        if let (Some(from), Some(to)) = (near, near_to.flatten()) {
+                            s.near.adopt(to);
+                            s.near_copy = Some((from, to));
+                        }
                     }
-                    None => self.cache.release(from),
+                    _ => {
+                        for page in [Some(from), to].into_iter().flatten() {
+                            self.cache.release(page);
+                        }
+                        if let Some(mut source) = self.cache.near() {
+                            for page in [near, near_to.flatten()].into_iter().flatten() {
+                                source.release(page);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1404,6 +1451,15 @@ impl Scheduler {
             if used != mine {
                 s.pages.replace(j, used);
                 self.cache.release(mine);
+            }
+            if let Some(mine) = s.near.get(j) {
+                let kept = self.cache.insert_near(used, mine);
+                if kept != mine {
+                    s.near.replace(j, kept);
+                    if let Some(mut near) = self.cache.near() {
+                        near.release(mine);
+                    }
+                }
             }
             s.cached += 1;
         }
@@ -1442,10 +1498,20 @@ impl Scheduler {
             .collect();
         if !copies.is_empty() {
             model.copy_pages(&copies)?;
+            let near: Vec<(u32, u32)> = (self.plan.iter())
+                .filter_map(|&(i, _)| self.running[i].near_copy)
+                .collect();
+            if !near.is_empty() {
+                model.copy_near_pages(&near)?;
+            }
             for k in 0..self.plan.len() {
                 let i = self.plan[k].0;
                 if let Some((from, _)) = self.running[i].copy_from.take() {
                     self.cache.release(from);
+                }
+                let near = self.running[i].near_copy.take();
+                if let (Some((from, _)), Some(mut source)) = (near, self.cache.near()) {
+                    source.release(from);
                 }
             }
         }
@@ -1494,6 +1560,7 @@ impl Scheduler {
             (s.ahead, s.form) = (drafted, form);
         }
         let running = &self.running;
+        let apart = self.config.near.is_some();
         let chunks: Vec<SeqChunk<'_>> = self
             .plan
             .iter()
@@ -1503,6 +1570,7 @@ impl Scheduler {
                     tokens: &s.tokens[s.computed..s.computed + n],
                     pos: s.computed,
                     pages: s.pages.pages(),
+                    near: apart.then_some(s.near.pages()),
                     slot: s.slot.expect("a running sequence holds a slot"),
                     media: if s.computed == 0 {
                         s.media.as_deref()
@@ -1963,6 +2031,64 @@ mod tests {
         assert_eq!(tokens(&cached), tokens(&computed));
         let hits: Vec<usize> = cached.iter().map(|r| r.2).collect();
         assert_eq!(hits, vec![0, 6, 6]);
+    }
+
+    #[test]
+    fn near_pages_hold_what_every_window_reaches() {
+        // Chats that share starts of any length and go on for turns, with
+        // near pages for all of them, for a few windows, and for hardly one:
+        // the model checks each token a window reaches, and the answers are
+        // those without near pages.
+        let mut rng = Rng::new(5);
+        let mut below = move |n: usize| (rng.next_u64() % n as u64) as usize;
+        let starts: Vec<Vec<u32>> = (0..3)
+            .map(|_| (0..5 + below(40)).map(|_| below(9) as u32).collect())
+            .collect();
+        let prompts: Vec<Vec<u32>> = (0..40)
+            .map(|_| {
+                let start = &starts[below(3)];
+                let mut p = start[..1 + below(start.len())].to_vec();
+                p.extend((0..below(12)).map(|_| below(9) as u32));
+                p
+            })
+            .collect();
+        let run = |near: Option<(usize, usize)>, pages: usize, cache: bool| {
+            let mut m = Counter::new(4, pages);
+            m.max_tokens = 10;
+            m.kv = Some(vec![u32::MAX; pages * 4]);
+            m.near = near
+                .map(|(pages, window)| (NearLayout { pages, window }, vec![u32::MAX; pages * 4]));
+            let mut s = Scheduler::new(config(&m, cache, Policy::LongestPrefix));
+            for (id, prompt) in prompts.iter().enumerate() {
+                s.submit(request(id, prompt.clone(), 1 + id % 13)).unwrap();
+            }
+            let out = run_all_cached(&mut s, &mut m, prompts.len());
+            assert_eq!(s.cache.available(), pages, "every page given back");
+            assert_eq!(s.cache.near_available(), near.map_or(0, |n| n.0));
+            let hits: usize = out.iter().map(|o| o.2).sum();
+            let preempted: usize = out.iter().map(|o| o.1).sum();
+            let tokens: Vec<Vec<u32>> = out.into_iter().map(|o| o.0).collect();
+            (tokens, hits, preempted)
+        };
+        let (plain, most, _) = run(None, 200, true);
+        assert!(most > 100);
+        for window in [1, 3, 4, 9, 16] {
+            let least = (NearLayout { pages: 0, window }).for_batch(1, 10, 4);
+            for near in [200, 4 * least, least] {
+                for (pages, cache) in [(200, true), (30, true), (200, false)] {
+                    let (tokens, hits, preempted) = run(Some((near, window)), pages, cache);
+                    let what = format!("window {window}, {near} of {pages} pages, {cache}");
+                    assert_eq!(tokens, plain, "{what}");
+                    assert_eq!(hits > 0, cache, "{what}");
+                    if near == least && window > 4 && cache {
+                        assert!(preempted > 0, "{what}");
+                    }
+                }
+            }
+        }
+        // Room for a few windows keeps nearly every start.
+        let (_, few, _) = run(Some((40, 9)), 200, true);
+        assert!(few * 10 > most * 8, "{few} of {most}");
     }
 
     #[test]

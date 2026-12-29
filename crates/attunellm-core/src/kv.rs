@@ -120,6 +120,75 @@ impl SeqPages {
     }
 }
 
+/// The pages one sequence holds for layers with a sliding window, where a
+/// model keeps those apart: numbered as `SeqPages` are, but only the ones its
+/// window still reaches. The entries before them are 0 and stand for nothing.
+#[derive(Debug, Default)]
+pub struct NearPages {
+    pages: Vec<u32>,
+    from: usize,
+}
+
+impl NearPages {
+    /// None of the first `from` pages, then `held`.
+    pub fn after(from: usize, held: impl IntoIterator<Item = u32>) -> Self {
+        let mut pages = vec![0; from];
+        pages.extend(held);
+        Self { pages, from }
+    }
+
+    pub fn pages(&self) -> &[u32] {
+        &self.pages
+    }
+
+    /// Page `i`, if it is held.
+    pub fn get(&self, i: usize) -> Option<u32> {
+        self.pages.get(i).copied().filter(|_| i >= self.from)
+    }
+
+    /// As `SeqPages::ensure`.
+    pub fn ensure(&mut self, pos: usize, page_size: usize, pool: &mut dyn PageSource) -> bool {
+        while self.pages.len() <= pos / page_size {
+            match pool.alloc() {
+                Some(page) => self.pages.push(page),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    pub fn adopt(&mut self, page: u32) {
+        self.pages.push(page);
+    }
+
+    /// Puts `page` in place of page `i` and returns the page it replaced.
+    pub fn replace(&mut self, i: usize, page: u32) -> u32 {
+        std::mem::replace(&mut self.pages[i], page)
+    }
+
+    /// Gives the pages before `i` back to `pool`.
+    pub fn drop_before(&mut self, i: usize, pool: &mut dyn PageSource) {
+        let end = i.min(self.pages.len()).max(self.from);
+        for page in &mut self.pages[self.from..end] {
+            pool.release(std::mem::take(page));
+        }
+        self.from = end;
+    }
+
+    /// Keeps the first `len` entries and gives the rest back to `pool`.
+    pub fn truncate(&mut self, len: usize, pool: &mut dyn PageSource) {
+        for page in self.pages.drain(len.max(self.from).min(self.pages.len())..) {
+            pool.release(page);
+        }
+    }
+
+    /// Gives every page back to `pool`.
+    pub fn release(&mut self, pool: &mut dyn PageSource) {
+        self.truncate(0, pool);
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +236,28 @@ mod tests {
         seq.adopt(3);
         assert_eq!(seq.replace(1, 9), 3);
         assert_eq!(seq.pages(), &[7, 9]);
+    }
+
+    #[test]
+    fn near_pages_behind_the_window_go_back() {
+        let mut pool = PagePool::new(4);
+        let mut near = NearPages::default();
+        assert!(near.ensure(15, 4, &mut pool));
+        assert!(!near.ensure(16, 4, &mut pool));
+        near.drop_before(2, &mut pool);
+        assert_eq!((near.pages(), pool.free_pages()), (&[0, 0, 2, 3][..], 2));
+        assert_eq!((near.get(1), near.get(2)), (None, Some(2)));
+        near.drop_before(1, &mut pool); // behind already: nothing changes
+        assert!(near.ensure(23, 4, &mut pool));
+        near.truncate(5, &mut pool);
+        assert_eq!((near.pages().len(), pool.free_pages()), (5, 1));
+        near.release(&mut pool);
+        assert_eq!((near.pages().len(), pool.free_pages()), (0, 4));
+        // One that starts after cached pages.
+        let mut near = NearPages::after(3, [1]);
+        assert_eq!((near.pages(), near.get(2)), (&[0, 0, 0, 1][..], None));
+        near.truncate(1, &mut pool);
+        assert_eq!(near.pages(), &[0, 0, 0]);
     }
 
     #[test]

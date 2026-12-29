@@ -25,13 +25,19 @@
 //! page goes there, and a lookup that finds it brings it back. It keeps its
 //! host copy, so evicting it again costs nothing. The cache only decides:
 //! `take_moves` gives the copies to make, in order, before the next step.
+//!
+//! A model may keep the pages of its layers with a sliding window apart
+//! (`with_near_pages`): far fewer, as a sequence needs only those its window
+//! still reaches. A node then has a near page beside its page, or had one,
+//! and a sequence can start after a node only while the nodes its window
+//! reaches back to have theirs. Those a sequence left behind go first.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use crate::kv::{PagePool, PageSource};
+use crate::kv::{NearPages, PagePool, PageSource};
 
-/// A node that holds no page of the device.
+/// A node that holds no page of the device (or no near page).
 const NO_PAGE: u32 = u32::MAX;
 
 /// A page's contents to copy between the device's cache and the host's.
@@ -71,6 +77,39 @@ struct Node {
     last_used: u64,
     /// The snapshot of the state after this page, if it is kept.
     state: Option<Snapshot>,
+    near: NearPage,
+}
+
+/// A node's page for the layers with a sliding window.
+#[derive(Clone, Copy, Debug)]
+struct NearPage {
+    /// `NO_PAGE` if it has none.
+    page: u32,
+    refs: usize,
+    last_used: u64,
+    /// The last sequence that held it went on past its window, and none has
+    /// started within reach of it.
+    behind: bool,
+    started: bool,
+}
+
+impl NearPage {
+    const NONE: Self = Self {
+        page: NO_PAGE,
+        refs: 0,
+        last_used: 0,
+        behind: false,
+        started: false,
+    };
+}
+
+/// The pool of the pages of layers with a sliding window.
+#[derive(Debug)]
+struct NearPool {
+    pool: PagePool,
+    /// The node that owns each page, if one does.
+    owner: Vec<Option<usize>>,
+    window: usize,
 }
 
 /// What a recurrent model can start from.
@@ -114,6 +153,7 @@ pub struct PrefixCache {
     moves: Vec<PageMove>,
     /// For a recurrent model: its snapshot places nobody uses.
     free_states: Option<Vec<usize>>,
+    near: Option<NearPool>,
 }
 
 impl PrefixCache {
@@ -129,6 +169,7 @@ impl PrefixCache {
             refs: 0,
             last_used: 0,
             state: None,
+            near: NearPage::NONE,
         };
         Self {
             pool: PagePool::new(total),
@@ -142,7 +183,138 @@ impl PrefixCache {
             free_host: None,
             moves: Vec::new(),
             free_states: None,
+            near: None,
         }
+    }
+
+    /// The same for a model that keeps the pages of its layers with a sliding
+    /// window of up to `window` tokens apart, `pages` of them.
+    pub fn with_near_pages(mut self, pages: usize, window: usize) -> Self {
+        self.near = Some(NearPool {
+            pool: PagePool::new(pages),
+            owner: vec![None; pages],
+            window,
+        });
+        self
+    }
+
+    /// The near pages, if the model has them.
+    pub fn near(&mut self) -> Option<NearSource<'_>> {
+        self.near.is_some().then_some(NearSource {
+            cache: self,
+            behind: false,
+        })
+    }
+
+    /// The same, for giving back those a sequence's window has passed.
+    pub fn near_behind(&mut self) -> Option<NearSource<'_>> {
+        self.near.is_some().then_some(NearSource {
+            cache: self,
+            behind: true,
+        })
+    }
+
+    /// The first near page a sequence needs that goes on at position `pos`.
+    pub fn near_from(&self, pos: usize) -> usize {
+        let window = self.near.as_ref().map_or(0, |n| n.window);
+        (pos + 1).saturating_sub(window) / self.page_size
+    }
+
+    /// Near pages that can be handed out now.
+    pub fn near_available(&self) -> usize {
+        self.near.as_ref().map_or(0, |near| {
+            let unheld = near.owner.iter().flatten();
+            near.pool.free_pages() + unheld.filter(|&&n| self.nodes[n].near.refs == 0).count()
+        })
+    }
+
+    /// After how many of the cached pages `path` a sequence can start: all,
+    /// or with near pages the most after which its window has them.
+    fn start_after(&self, path: &[usize]) -> usize {
+        if self.near.is_none() {
+            return path.len();
+        }
+        let (mut run, mut most) = (0, 0);
+        for (i, &n) in path.iter().enumerate() {
+            let has = self.nodes[n].near.page != NO_PAGE;
+            run = if has { run + 1 } else { 0 };
+            let pages = i + 1;
+            if run >= pages - self.near_from(pages * self.page_size) {
+                most = pages;
+            }
+        }
+        most
+    }
+
+    /// The near pages of a sequence that starts after `pages`, just looked
+    /// up: a reference to each its window reaches.
+    pub fn take_near(&mut self, pages: &[u32]) -> NearPages {
+        if self.near.is_none() {
+            return NearPages::default();
+        }
+        let from = self.near_from(pages.len() * self.page_size);
+        let held: Vec<u32> = (pages.iter().skip(from))
+            .filter_map(|&p| self.hold_near(p))
+            .collect();
+        debug_assert_eq!(held.len(), pages.len().saturating_sub(from));
+        NearPages::after(from.min(pages.len()), held)
+    }
+
+    /// A reference to the near page beside the cached page `page`, for a
+    /// sequence that starts there.
+    pub fn hold_near(&mut self, page: u32) -> Option<u32> {
+        let id = self.owner[page as usize]?;
+        self.clock += 1;
+        let near = &mut self.nodes[id].near;
+        if near.page == NO_PAGE {
+            return None;
+        }
+        near.refs += 1;
+        near.started = true;
+        near.last_used = self.clock;
+        Some(near.page)
+    }
+
+    /// Caches the near page beside `page`, which `insert` has just returned.
+    /// Returns the near page to use from now on, as `insert` does.
+    pub fn insert_near(&mut self, page: u32, mine: u32) -> u32 {
+        let (Some(id), Some(pool)) = (self.owner[page as usize], &mut self.near) else {
+            return mine;
+        };
+        self.clock += 1;
+        let near = &mut self.nodes[id].near;
+        if near.page == NO_PAGE {
+            *near = NearPage {
+                page: mine,
+                ..NearPage::NONE
+            };
+            pool.owner[mine as usize] = Some(id);
+        }
+        near.refs += 1;
+        near.last_used = self.clock;
+        near.page
+    }
+
+    /// Frees the near page no sequence holds that is likely needed last:
+    /// first those left behind, then the least recently used.
+    fn evict_near(&mut self) -> bool {
+        let Some(pool) = &mut self.near else {
+            return false;
+        };
+        let victim = (pool.owner.iter().flatten())
+            .copied()
+            .filter(|&n| self.nodes[n].near.refs == 0)
+            .min_by_key(|&n| {
+                let near = &self.nodes[n].near;
+                (!near.behind || near.started, near.last_used)
+            });
+        let Some(id) = victim else {
+            return false;
+        };
+        let gone = std::mem::replace(&mut self.nodes[id].near, NearPage::NONE);
+        pool.owner[gone.page as usize] = None;
+        pool.pool.release(gone.page);
+        true
     }
 
     /// The same with room for `pages` evicted pages in the host's memory.
@@ -186,6 +358,9 @@ impl PrefixCache {
 
     /// The tokens a lookup of `tokens` would find, without taking them.
     pub fn match_len(&self, tokens: &[u32]) -> usize {
+        if self.near.is_some() {
+            return self.start_after(&self.path(tokens)) * self.page_size;
+        }
         let mut node = ROOT;
         let (mut len, mut usable) = (0, 0);
         for page in tokens.chunks_exact(self.page_size) {
@@ -203,6 +378,17 @@ impl PrefixCache {
         usable
     }
 
+    /// The nodes of the whole pages `tokens` starts with.
+    fn path(&self, tokens: &[u32]) -> Vec<usize> {
+        let mut node = ROOT;
+        (tokens.chunks_exact(self.page_size))
+            .map_while(|page| {
+                node = *self.nodes[node].children.get(page)?;
+                Some(node)
+            })
+            .collect()
+    }
+
     /// `lookup` for a recurrent model: the pages up to the deepest snapshot
     /// along the cached pages `tokens` starts with.
     pub fn lookup_state(&mut self, tokens: &[u32]) -> StateHit {
@@ -210,15 +396,7 @@ impl PrefixCache {
         if !self.enabled {
             return hit;
         }
-        let mut path = Vec::new();
-        let mut node = ROOT;
-        for page in tokens.chunks_exact(self.page_size) {
-            let Some(&child) = self.nodes[node].children.get(page) else {
-                break;
-            };
-            path.push(child);
-            node = child;
-        }
+        let path = self.path(tokens);
         hit.matched = path.len() * self.page_size;
         let Some(last) = path.iter().rposition(|&n| self.nodes[n].state.is_some()) else {
             return hit;
@@ -301,7 +479,8 @@ impl PrefixCache {
             .collect()
     }
 
-    /// The longest run of whole cached pages that `tokens` starts with. Takes
+    /// The longest run of whole cached pages that `tokens` starts with and a
+    /// sequence can start after. Takes
     /// a reference to each page found; the caller adopts them in order and
     /// gives each back through `release`.
     pub fn lookup(&mut self, tokens: &[u32]) -> Vec<u32> {
@@ -310,8 +489,12 @@ impl PrefixCache {
             return pages;
         }
         self.clock += 1;
+        let most = match self.near {
+            Some(_) => self.start_after(&self.path(tokens)),
+            None => usize::MAX,
+        };
         let mut node = ROOT;
-        for page in tokens.chunks_exact(self.page_size) {
+        for page in tokens.chunks_exact(self.page_size).take(most) {
             let Some(&child) = self.nodes[node].children.get(page) else {
                 break;
             };
@@ -362,7 +545,10 @@ impl PrefixCache {
         let (child, len) = self.nodes[parent]
             .children
             .iter()
-            .filter(|&(_, &child)| self.nodes[child].page != NO_PAGE)
+            .filter(|&(_, &child)| {
+                let n = &self.nodes[child];
+                n.page != NO_PAGE && (self.near.is_none() || n.near.page != NO_PAGE)
+            })
             .map(|(key, &child)| {
                 let len = key
                     .iter()
@@ -419,6 +605,7 @@ impl PrefixCache {
             refs: 1,
             last_used: self.clock,
             state: None,
+            near: NearPage::NONE,
         };
         let id = match self.free_nodes.pop() {
             Some(id) => {
@@ -503,6 +690,7 @@ impl PrefixCache {
             page,
             host,
             state,
+            near,
             ..
         } = std::mem::replace(&mut self.nodes[id], free_node());
         if let (Some(gone), Some(free)) = (state, &mut self.free_states) {
@@ -510,6 +698,11 @@ impl PrefixCache {
         }
         if let (Some(host), Some(free)) = (host, &mut self.free_host) {
             free.push(host);
+        }
+        if let Some(pool) = self.near.as_mut().filter(|_| near.page != NO_PAGE) {
+            debug_assert_eq!(near.refs, 0, "who holds a near page holds its page");
+            pool.owner[near.page as usize] = None;
+            pool.pool.release(near.page);
         }
         self.nodes[parent].children.remove(&tokens);
         self.free_nodes.push(id);
@@ -536,6 +729,43 @@ fn free_node() -> Node {
         refs: 0,
         last_used: 0,
         state: None,
+        near: NearPage::NONE,
+    }
+}
+
+/// The near pages of a `PrefixCache` as a source.
+pub struct NearSource<'a> {
+    cache: &'a mut PrefixCache,
+    behind: bool,
+}
+
+impl PageSource for NearSource<'_> {
+    fn alloc(&mut self) -> Option<u32> {
+        let free = |c: &mut PrefixCache| c.near.as_mut()?.pool.alloc();
+        free(self.cache).or_else(|| {
+            if self.cache.evict_near() {
+                free(self.cache)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn release(&mut self, page: u32) {
+        let Some(pool) = &mut self.cache.near else {
+            return;
+        };
+        match pool.owner[page as usize] {
+            Some(id) => {
+                self.cache.clock += 1;
+                let near = &mut self.cache.nodes[id].near;
+                debug_assert!(near.refs > 0, "near page {page} released twice");
+                near.refs -= 1;
+                near.behind = self.behind;
+                near.last_used = self.cache.clock;
+            }
+            None => pool.pool.release(page),
+        }
     }
 }
 
@@ -763,6 +993,80 @@ mod tests {
         let pages = cache_sequence(&mut c, &[3, 4]); // evicts the first
         assert_eq!(c.save_state(pages[0]), Some(5));
         assert_eq!(c.match_len(&[1, 2]), 0);
+    }
+
+    /// `cache_sequence` with near pages, given back once the window passed.
+    fn cache_near(c: &mut PrefixCache, tokens: &[u32]) -> (Vec<u32>, NearPages) {
+        let ps = c.page_size();
+        let (mut pages, mut near) = (Vec::new(), NearPages::default());
+        for (j, chunk) in tokens.chunks_exact(ps).enumerate() {
+            let from = c.near_from(j * ps);
+            near.drop_before(from, &mut c.near_behind().unwrap());
+            assert!(near.ensure(j * ps, ps, &mut c.near().unwrap()));
+            let mine = c.alloc().unwrap();
+            let used = c.insert(pages.last().copied(), chunk, mine);
+            let kept = c.insert_near(used, near.pages()[j]);
+            let own = near.replace(j, kept);
+            if used != mine {
+                c.release(mine);
+            }
+            if kept != own {
+                c.near().unwrap().release(own);
+            }
+            pages.push(used);
+        }
+        (pages, near)
+    }
+
+    fn give_back(c: &mut PrefixCache, (pages, mut near): (Vec<u32>, NearPages)) {
+        near.release(&mut c.near().unwrap());
+        for p in pages {
+            c.release(p);
+        }
+    }
+
+    #[test]
+    fn a_sequence_starts_only_where_its_window_has_near_pages() {
+        // Pages of 2, a window of 4, 4 near pages for 6 pages of tokens.
+        let mut c = PrefixCache::new(12, 2, true).with_near_pages(4, 4);
+        let tokens: Vec<u32> = (0..12).collect();
+        let held = cache_near(&mut c, &tokens);
+        assert_eq!(held.0.len(), 6);
+        // To go on at 12 it reads 9 to 11 and itself: pages 4 and 5. The
+        // first two went when their room was needed.
+        assert_eq!((c.near_from(12), c.near_from(11)), (4, 4));
+        assert_eq!(c.match_len(&tokens), 12);
+        assert_eq!(c.match_len(&tokens[..8]), 8);
+        assert_eq!(c.match_len(&tokens[..6]), 0, "page 1 has no near page");
+        assert!(c.lookup(&tokens[..6]).is_empty());
+        let pages = c.lookup(&tokens);
+        let near = c.take_near(&pages);
+        assert_eq!(pages, held.0);
+        assert_eq!((near.get(3), near.get(4)), (None, held.1.get(4)));
+        give_back(&mut c, held);
+        give_back(&mut c, (pages, near));
+        assert_eq!((c.available(), c.near_available()), (12, 4));
+    }
+
+    #[test]
+    fn near_pages_left_behind_make_room_before_those_at_an_end() {
+        let mut c = PrefixCache::new(20, 2, true).with_near_pages(6, 4);
+        let first: Vec<u32> = (0..6).collect();
+        let held = cache_near(&mut c, &first);
+        give_back(&mut c, held);
+        // The second leaves pages behind; they go, not the first's end.
+        let second: Vec<u32> = (50..62).collect();
+        let held = cache_near(&mut c, &second);
+        assert_eq!(c.match_len(&first), 6);
+        assert_eq!(c.match_len(&second), 12);
+        // One left behind that a sequence started from stays longer.
+        let pages = c.lookup(&second[..10]);
+        let near = c.take_near(&pages);
+        give_back(&mut c, (pages, near));
+        give_back(&mut c, held);
+        // A page evicted takes its near page with it.
+        while c.alloc().is_some() {}
+        assert_eq!((c.cached_pages(), c.near_available()), (0, 6));
     }
 
     #[test]

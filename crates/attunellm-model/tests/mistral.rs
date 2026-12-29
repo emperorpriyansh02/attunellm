@@ -64,6 +64,7 @@ fn logits_match(folder: &str, name: &str) {
                     tokens: std::slice::from_ref(t),
                     pos: k,
                     pages: &pages,
+                    near: None,
                     slot: 0,
                     media: None,
                     prompt_len: 0,

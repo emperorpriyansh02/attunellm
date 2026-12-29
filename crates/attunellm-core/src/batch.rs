@@ -32,6 +32,12 @@ pub struct SeqChunk<'a> {
     pub pos: usize,
     /// The sequence's KV pages; they must cover every position of the chunk.
     pub pages: &'a [u32],
+    /// Its pages for the layers with a sliding window, for a model that keeps
+    /// those apart (`near_pages`): as many entries as `pages`, of which those
+    /// the window does not reach stand for nothing. `None`: the model takes
+    /// each of `pages` modulo its near pages, which holds for a caller whose
+    /// sequences' pages follow one another, with the whole cache to itself.
+    pub near: Option<&'a [u32]>,
     /// The sequence's place for state of its own (a recurrent layer's), below
     /// `max_batch`: the same for every chunk of the sequence while it runs,
     /// and no other running sequence's. A chunk at position 0 starts the
@@ -63,6 +69,24 @@ pub struct HeadAsk<'a> {
     pub pages: &'a [u32],
     /// 0 to read alone.
     pub guesses: usize,
+}
+
+/// Pages a model keeps apart for its layers with a sliding window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NearLayout {
+    pub pages: usize,
+    /// The longest window, in tokens.
+    pub window: usize,
+}
+
+impl NearLayout {
+    /// The most near pages `batch` sequences hold in a step of `tokens` with
+    /// this window: what each one's window reaches, with a page begun at
+    /// either end and one to copy the start of another from, and the step's
+    /// own tokens.
+    pub fn for_batch(&self, batch: usize, tokens: usize, page_size: usize) -> usize {
+        batch * (self.window / page_size + 3) + tokens.div_ceil(page_size)
+    }
 }
 
 /// A model that runs many sequences per step over a paged KV cache.
@@ -181,6 +205,19 @@ pub trait BatchLanguageModel {
     fn copy_pages(&mut self, _pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
         Err(GenerateError::Model(
             "this model cannot copy KV pages".to_string(),
+        ))
+    }
+
+    /// The pages the model keeps apart for its layers with a sliding window,
+    /// if it does: a sequence then needs only those its window reaches.
+    fn near_pages(&self) -> Option<NearLayout> {
+        None
+    }
+
+    /// `copy_pages` for the near pages, which that leaves alone.
+    fn copy_near_pages(&mut self, _pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
+        Err(GenerateError::Model(
+            "this model keeps no near pages".to_string(),
         ))
     }
 
@@ -327,6 +364,9 @@ pub(crate) mod tests {
         /// through its pages), so a page holding the wrong tokens shows. The
         /// model then copies pages.
         pub kv: Option<Vec<u32>>,
+        /// Near pages, with each slot's token: every row must find there the
+        /// tokens its window reaches.
+        pub near: Option<(NearLayout, Vec<u32>)>,
         out: Vec<u32>,
         logits: Vec<f32>,
     }
@@ -353,6 +393,7 @@ pub(crate) mod tests {
                 ranks: false,
                 whole_rows: 0,
                 kv: None,
+                near: None,
                 out: Vec::new(),
                 logits: Vec::new(),
             }
@@ -407,6 +448,20 @@ pub(crate) mod tests {
                 self.states[c.slot] = Some((c.pos + c.tokens.len(), hash));
                 let last = c.pos + c.tokens.len() - 1;
                 assert!(c.pages.len() > last / 4, "pages do not cover {last}");
+                if let (Some((layout, held)), Some(pages)) = (&mut self.near, c.near) {
+                    let slot = |p: usize| pages[p / 4] as usize * 4 + p % 4;
+                    for (k, &t) in c.tokens.iter().enumerate() {
+                        held[slot(c.pos + k)] = t;
+                    }
+                    let kv = self.kv.as_mut().expect("near pages beside whole ones");
+                    for (k, &t) in c.tokens.iter().enumerate() {
+                        kv[c.pages[(c.pos + k) / 4] as usize * 4 + (c.pos + k) % 4] = t;
+                    }
+                    for p in (c.pos + 1).saturating_sub(layout.window)..=last {
+                        let whole = kv[c.pages[p / 4] as usize * 4 + p % 4];
+                        assert_eq!(held[slot(p)], whole, "near position {p} of {last}");
+                    }
+                }
                 if let Some(kv) = &mut self.kv {
                     let slot = |p: usize| c.pages[p / 4] as usize * 4 + p % 4;
                     for (k, &t) in c.tokens.iter().enumerate() {
@@ -470,6 +525,17 @@ pub(crate) mod tests {
                     true => self.restored += 1,
                     false => self.saved += 1,
                 }
+            }
+            Ok(())
+        }
+        fn near_pages(&self) -> Option<NearLayout> {
+            self.near.as_ref().map(|n| n.0)
+        }
+        fn copy_near_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
+            let (_, held) = self.near.as_mut().expect("near pages");
+            for &(from, to) in pairs {
+                let (from, to) = (from as usize * 4, to as usize * 4);
+                held.copy_within(from..from + 4, to);
             }
             Ok(())
         }

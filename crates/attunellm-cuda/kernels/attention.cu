@@ -1106,11 +1106,15 @@ static int tensor_decode(const float* q, K k_cache, V v_cache,
 
 // ---------------------------------------------------------------- tensor-prefill
 
-constexpr int TP_WARPS = 4;             // warps per block, 16 rows each
-constexpr int TP_ROWS = TP_WARPS * 16;  // must match attunellm_core::backend::TENSOR_PREFILL_ROWS
-constexpr int TP_KEYS = 64;             // keys per shared-memory tile, for the parts of a head
+// 16 rows each: must match attunellm_core::backend::TENSOR_PREFILL_ROWS.
+constexpr int TP_WARPS = 4;   // warps for a tile's rows
+constexpr int TP_KEYS = 64;   // keys per shared-memory tile, for the parts of a head
 template <int HD>
-constexpr int TP_PARTS = HD > 128 ? 2 : 1;  // warps that share 16 rows
+constexpr int TP_PARTS = HD > 256 ? 4 : HD > 128 ? 2 : 1;  // warps that share 16 rows
+template <int HD>
+constexpr int TP_ROW_WARPS = HD > 256 ? 2 : TP_WARPS;  // times 16 rows in a block
+template <int HD>
+constexpr int TP_THREADS = TP_ROW_WARPS<HD> * TP_PARTS<HD> * WARP;
 
 // D (16x8, f32) += A (16x8, f16, row) x B (8x8, f16, col), with all 16 rows
 // of A: rows 0-7 in a0, rows 8-15 in a1.
@@ -1161,7 +1165,7 @@ __device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row
                  : "memory");
 }
 
-// Flash-attention 2 for a tile of up to TP_ROWS consecutive rows of one chunk
+// Flash-attention 2 for a tile of up to 64 consecutive rows of one chunk
 // (they share its page table), one query head per block. Warp w owns rows
 // 16 w to 16 w + 15. In mma terms they are the M rows; for the scores 8 keys
 // are the N columns and the head is the K reduction, for the output 8 head
@@ -1182,13 +1186,18 @@ __device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row
 // A head of 256 is more than a warp's registers hold: TP_PARTS warps share 16
 // rows, each with its part of the head's values. They add their scores up in
 // shared memory, work out the same weights, and give their part of the output.
+// With a head of 512 (Gemma 4's full-attention layers) four warps share 16
+// rows, and as 64 rows would need more registers than a GPU has for a block,
+// two blocks halve a tile.
 template <typename K, typename V, int HD>
-__global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
+__global__ void __launch_bounds__(TP_THREADS<HD>)
     tensor_prefill_kernel(const float* q, K k_cache, V v_cache,
                           const unsigned int* page_table, const unsigned int* seq_lens,
                           const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
                           int page_size, int max_pages, int rows, int window, float scale) {
     constexpr int PARTS = TP_PARTS<HD>;
+    constexpr int WARPS = TP_ROW_WARPS<HD>;
+    constexpr int ROWS = WARPS * 16;     // a block's rows of the tile
     constexpr int HP = HD / PARTS;       // values of a warp's part of the head
     constexpr int KS = HP / 8;           // 8-value steps of it
     constexpr int STRIDE = HD + 8;       // halves per shared row
@@ -1201,13 +1210,16 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
     constexpr bool UNITS = std::is_same<K, Int8Cache>::value;
     __shared__ float k_unit[UNITS ? KEYS : 1];
     __shared__ float v_unit[UNITS ? KEYS : 1];
-    __shared__ int lens_of[TP_WARPS];
-    __shared__ float4 score_of[PARTS > 1 ? TP_WARPS : 1][PARTS > 1 ? NT : 1][PARTS > 1 ? WARP : 1];
+    __shared__ int lens_of[WARPS];
+    constexpr int KEPT = PARTS > 2 ? PARTS : 1;  // parts whose scores stand side by side
+    __shared__ float4 score_of[PARTS > 1 ? WARPS : 1][KEPT][PARTS > 1 ? NT : 1][PARTS > 1 ? WARP : 1];
     int h = blockIdx.x;
-    int first = static_cast<int>(tiles[2 * blockIdx.y]);
-    int count = static_cast<int>(tiles[2 * blockIdx.y + 1]);
+    const int tile = blockIdx.y / (TP_WARPS / WARPS);
+    const int skip = blockIdx.y % (TP_WARPS / WARPS) * ROWS;
+    int first = static_cast<int>(tiles[2 * tile]) + skip;
+    int count = static_cast<int>(tiles[2 * tile + 1]) - skip;
     if (first >= rows) return;
-    count = min(min(count, rows - first), TP_ROWS);  // never past the rows or the warps
+    count = min(min(count, rows - first), ROWS);  // never past the rows or the warps
     if (count <= 0) return;
     int kvh = h / (n_heads / n_kv_heads);
     int kv_dim = n_kv_heads * HD;
@@ -1235,7 +1247,7 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
     __syncthreads();
     int max_len = 0;
 #pragma unroll
-    for (int w = 0; w < TP_WARPS; ++w) max_len = max(max_len, lens_of[w]);
+    for (int w = 0; w < WARPS; ++w) max_len = max(max_len, lens_of[w]);
 
     // A fragments of the scaled query: rows r0 (a0) and r1 (a1), head values
     // 8 s + 2 t and + 1.
@@ -1261,7 +1273,7 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
 
     for (int t0 = tile_window_start(seq_lens, first, count, window); t0 < max_len; t0 += KEYS) {
         __syncthreads();  // every warp is done with the previous tile
-        for (int c = threadIdx.x; c < KEYS * (HD / 8); c += TP_WARPS * PARTS * WARP) {
+        for (int c = threadIdx.x; c < KEYS * (HD / 8); c += TP_THREADS<HD>) {
             int key = c / (HD / 8);
             int part = c % (HD / 8);
             int t = t0 + key;
@@ -1281,10 +1293,8 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
         }
         __syncthreads();
         if (t0 >= warp_len) {  // past every row of this warp (the same for the warp)
-            if (PARTS > 1) {  // the barriers of the warps that go on
-                __syncthreads();
-                __syncthreads();
-            }
+            if (PARTS > 1) __syncthreads();  // the barriers of the warps that go on
+            if (PARTS == 2) __syncthreads();
             continue;
         }
 
@@ -1309,14 +1319,38 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
                 }
             }
         }
-        if constexpr (PARTS > 1) {
+        if constexpr (PARTS > 2) {
+            // Every part's scores side by side; each warp adds them in the
+            // same order, so all have the same sums.
+#pragma unroll
+            for (int n = 0; n < NT; ++n)
+                score_of[warp][head_part][n][lane] =
+                    make_float4(sc[n][0], sc[n][1], sc[n][2], sc[n][3]);
+            __syncthreads();
+#pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                float4 sum = score_of[warp][0][n][lane];
+#pragma unroll
+                for (int part = 1; part < PARTS; ++part) {
+                    const float4 more = score_of[warp][part][n][lane];
+                    sum.x += more.x;
+                    sum.y += more.y;
+                    sum.z += more.z;
+                    sum.w += more.w;
+                }
+                sc[n][0] = sum.x;
+                sc[n][1] = sum.y;
+                sc[n][2] = sum.z;
+                sc[n][3] = sum.w;
+            }
+        } else if constexpr (PARTS > 1) {
             static_assert(PARTS == 2, "one warp adds, the other waits");
             // The second part's scores, then the sums, in one place.
             for (int turn = 1; turn >= 0; --turn) {
                 if (head_part == turn) {
 #pragma unroll
                     for (int n = 0; n < NT; ++n) {
-                        float4& at = score_of[warp][n][lane];
+                        float4& at = score_of[warp][0][n][lane];
                         if (turn == 0) {
                             const float4 other = at;
                             sc[n][0] += other.x;
@@ -1332,7 +1366,7 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
             if (head_part == 1) {
 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
-                    const float4 sum = score_of[warp][n][lane];
+                    const float4 sum = score_of[warp][0][n][lane];
                     sc[n][0] = sum.x;
                     sc[n][1] = sum.y;
                     sc[n][2] = sum.z;
@@ -1438,7 +1472,7 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
     }
 }
 
-// One block per (query head, tile).
+// One block per (query head, tile), or two (TP_ROW_WARPS).
 template <typename K, typename V>
 static int tensor_prefill(const float* q, K k_cache, V v_cache,
                           const unsigned int* page_table, const unsigned int* seq_lens,
@@ -1478,7 +1512,13 @@ static int tensor_prefill(const float* q, K k_cache, V v_cache,
                     page_size, max_pages, rows, window, scale);
                 break;
             case 256:
-                tensor_prefill_kernel<K, V, 256><<<grid, TP_WARPS * TP_PARTS<256> * WARP, 0, g_stream>>>(
+                tensor_prefill_kernel<K, V, 256><<<grid, TP_THREADS<256>, 0, g_stream>>>(
+                    q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
+                    page_size, max_pages, rows, window, scale);
+                break;
+            case 512:
+                grid.y = n_tiles * (TP_WARPS / TP_ROW_WARPS<512>);
+                tensor_prefill_kernel<K, V, 512><<<grid, TP_THREADS<512>, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
                     page_size, max_pages, rows, window, scale);
                 break;

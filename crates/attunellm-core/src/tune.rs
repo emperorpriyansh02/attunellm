@@ -267,6 +267,7 @@ fn fill(
             tokens: chunk,
             pos: k * max,
             pages: pages.pages(),
+            near: None,
             slot,
             media: None,
             prompt_len: 0,
@@ -305,6 +306,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             tokens: &b_tokens[long..],
             pos: long,
             pages: pages_b.pages(),
+            near: None,
             slot: 0,
             media: None,
             prompt_len: 0,
@@ -314,6 +316,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             tokens: &a_tokens,
             pos: 0,
             pages: pages_a.pages(),
+            near: None,
             slot: 1,
             media: None,
             prompt_len: 0,
@@ -323,6 +326,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             tokens: &c_token,
             pos: 0,
             pages: pages_c.pages(),
+            near: None,
             slot: 2,
             media: None,
             prompt_len: 0,
@@ -495,6 +499,7 @@ impl LayerProbe {
                     tokens: &c.tokens,
                     pos: c.pos,
                     pages: &c.pages,
+                    near: None,
                     slot,
                     media: None,
                     prompt_len: 0,
@@ -745,6 +750,7 @@ pub fn tune_attention(
                         tokens: &one,
                         pos: context + i,
                         pages: p.pages(),
+                        near: None,
                         slot,
                         media: None,
                         prompt_len: 0,
@@ -778,6 +784,7 @@ pub fn tune_attention(
                 tokens: &prompt,
                 pos: 0,
                 pages: pages.pages(),
+                near: None,
                 slot: 0,
                 media: None,
                 prompt_len: 0,
@@ -1441,7 +1448,8 @@ mod tests {
         let cpu = AttentionPlan::default_for(&[AttentionKernel::Reference], &shape(64, Dtype::F16));
         assert_eq!(cpu, AttentionPlan::only(AttentionKernel::Reference));
         // A head of 256 (Qwen3.5) is too wide for the tiled kernel, not for
-        // those of the tensor cores; one of 512 is too wide for these too.
+        // those of the tensor cores; one of 512 (Gemma 4's) runs prompts on
+        // them, and one of 1,024 nothing.
         let wide = AttentionPlan::default_for(&all, &shape(256, Dtype::F16));
         assert_eq!(
             (wide.prefill, wide.decode),
@@ -1450,8 +1458,9 @@ mod tests {
                 AttentionKernel::TensorDecode
             )
         );
-        let wider = AttentionPlan::default_for(&all, &shape(512, Dtype::F16));
-        assert_eq!(wider.prefill, AttentionKernel::Reference);
+        let prefill = |dim| AttentionPlan::default_for(&all, &shape(dim, Dtype::F16)).prefill;
+        assert_eq!(prefill(512), AttentionKernel::TensorPrefill);
+        assert_eq!(prefill(1024), AttentionKernel::Reference);
     }
 
     #[test]

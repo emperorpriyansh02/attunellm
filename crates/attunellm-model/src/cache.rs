@@ -20,6 +20,10 @@ pub struct KvLayout {
     pub max_context: usize,
     /// Bytes of the host's memory for pages the cache has no room for.
     pub host_bytes: usize,
+    /// Pages for the layers with a sliding window, apart from the others'.
+    /// `None`: the model keeps them apart where not every page fits, and
+    /// gives them what the others leave.
+    pub near_pages: Option<usize>,
 }
 
 /// The step budget `for_batch` gives when the batch is smaller: room for a
@@ -37,6 +41,7 @@ impl KvLayout {
             max_tokens: max_batch.max(DEFAULT_STEP_TOKENS),
             max_context,
             host_bytes: 0,
+            near_pages: None,
         }
     }
 }
@@ -49,6 +54,9 @@ pub struct PagedKvCache<B: Backend> {
     host_pages: usize,
     page_size: usize,
     pages: usize,
+    /// The layers whose pages are kept apart, `near_pages` of them.
+    near: Vec<bool>,
+    near_pages: usize,
     /// Each layer's values per token.
     kv_dims: Vec<usize>,
     dtype: Dtype,
@@ -104,10 +112,25 @@ impl<B: Backend> PagedKvCache<B> {
         pages: usize,
         dtype: Dtype,
     ) -> Result<Self, BackendError> {
+        let none = vec![false; heads.len()];
+        Self::with_near(backend, heads, &none, page_size, [pages, 0], dtype)
+    }
+
+    /// The same with the pages of the layers in `near` apart: `pages[0]` for
+    /// the others, `pages[1]` for them.
+    pub fn with_near(
+        backend: &B,
+        heads: &[(usize, usize)],
+        near: &[bool],
+        page_size: usize,
+        [pages, near_pages]: [usize; 2],
+        dtype: Dtype,
+    ) -> Result<Self, BackendError> {
         let (key_dtype, value_dtype) = dtype.cache_pair();
         let mut keys = Vec::with_capacity(heads.len());
         let mut values = Vec::with_capacity(heads.len());
-        for &(n, dim) in heads {
+        for (&(n, dim), &near) in heads.iter().zip(near) {
+            let pages = if near { near_pages } else { pages };
             keys.push(backend.alloc_cache(pages * page_size, n, dim, key_dtype)?);
             values.push(backend.alloc_cache(pages * page_size, n, dim, value_dtype)?);
         }
@@ -118,6 +141,8 @@ impl<B: Backend> PagedKvCache<B> {
             host_pages: 0,
             page_size,
             pages,
+            near: near.to_vec(),
+            near_pages,
             kv_dims: heads.iter().map(|&(n, dim)| n * dim).collect(),
             dtype,
         })
@@ -181,6 +206,16 @@ impl<B: Backend> PagedKvCache<B> {
         self.pages
     }
 
+    /// Pages of the layers kept apart; 0 if none are.
+    pub fn near_pages(&self) -> usize {
+        self.near_pages
+    }
+
+    /// Whether layer `l`'s pages are apart.
+    pub fn is_near(&self, l: usize) -> bool {
+        self.near[l]
+    }
+
     /// Token slots in the whole cache: `pages × page_size`.
     pub fn slots(&self) -> usize {
         self.pages * self.page_size
@@ -191,14 +226,21 @@ impl<B: Backend> PagedKvCache<B> {
         (&self.keys[l], &self.values[l])
     }
 
-    /// Every layer's keys and values of page `from` copied to page `to`.
+    /// Every layer's keys and values of page `from` copied to page `to`,
+    /// but for the layers whose pages are apart.
     pub fn copy_page(&mut self, backend: &B, from: u32, to: u32) -> Result<(), BackendError> {
-        for ((keys, values), kv_dim) in self
-            .keys
-            .iter_mut()
-            .zip(&mut self.values)
-            .zip(&self.kv_dims)
-        {
+        self.copy(backend, false, from, to)
+    }
+
+    /// The same for those: `from` and `to` are near pages.
+    pub fn copy_near_page(&mut self, backend: &B, from: u32, to: u32) -> Result<(), BackendError> {
+        self.copy(backend, true, from, to)
+    }
+
+    fn copy(&mut self, backend: &B, near: bool, from: u32, to: u32) -> Result<(), BackendError> {
+        let layers = self.keys.iter_mut().zip(&mut self.values);
+        let layers = layers.zip(&self.kv_dims).zip(&self.near);
+        for (((keys, values), kv_dim), _) in layers.filter(|(_, n)| **n == near) {
             let page = self.page_size * kv_dim;
             for buffer in [keys, values] {
                 backend.copy_within(buffer, from as usize * page, to as usize * page, page)?;
@@ -245,6 +287,24 @@ mod tests {
             let (k, v) = c.layer(l);
             assert_eq!((k, v), (&want[2 * l], &want[2 * l + 1]), "layer {l}");
         }
+    }
+
+    #[test]
+    fn near_layers_have_pages_of_their_own() {
+        let (heads, near) = ([(1, 2), (1, 3), (1, 2)], [true, false, true]);
+        let b = CpuBackend;
+        let mut c = PagedKvCache::with_near(&b, &heads, &near, 2, [5, 3], Dtype::F32).unwrap();
+        assert_eq!((c.pages(), c.near_pages()), (5, 3));
+        for l in 0..3 {
+            let pages = if near[l] { 3 } else { 5 };
+            assert_eq!(c.layer(l).0.len(), pages * 2 * heads[l].1, "layer {l}");
+            c.layer_mut(l).0[0] = 1.0;
+        }
+        c.copy_near_page(&b, 0, 2).unwrap();
+        let first = |c: &PagedKvCache<CpuBackend>, l: usize| c.layer(l).0[4 * heads[l].1];
+        assert_eq!([0, 1, 2].map(|l| first(&c, l)), [1.0, 0.0, 1.0]);
+        c.copy_page(&b, 0, 2).unwrap();
+        assert_eq!(first(&c, 1), 1.0);
     }
 
     #[test]

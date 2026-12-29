@@ -69,6 +69,7 @@ fn model() -> Qwen3Asr<CpuBackend> {
         max_tokens: 160,
         max_context: 256,
         host_bytes: 0,
+        near_pages: None,
     };
     let mut m = Qwen3Asr::new(
         CpuBackend,
@@ -195,6 +196,7 @@ mod release {
             max_tokens: 160,
             max_context: 256,
             host_bytes: 0,
+            near_pages: None,
         };
         let mut m = Qwen3Asr::new(
             CpuBackend,

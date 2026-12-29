@@ -13,7 +13,8 @@
 
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, Conv2d, DeviceBuffer,
-    GenerateError, KernelCheck, Media, PagedAttention, Precision, SeqChunk, WeightSource, load_f32,
+    GenerateError, KernelCheck, Media, NearLayout, PagedAttention, Precision, SeqChunk,
+    WeightSource, load_f32,
 };
 use attunellm_quant::DequantRegistry;
 use serde_json::Value;
@@ -909,6 +910,14 @@ impl<B: Backend> BatchLanguageModel for Qwen3Asr<B> {
 
     fn attention_window(&self) -> Option<usize> {
         BatchLanguageModel::attention_window(&self.llm)
+    }
+
+    fn near_pages(&self) -> Option<NearLayout> {
+        self.llm.near_pages()
+    }
+
+    fn copy_near_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
+        self.llm.copy_near_pages(pairs)
     }
 
     fn compare_attention(

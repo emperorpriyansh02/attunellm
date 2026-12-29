@@ -185,6 +185,7 @@ fn whisper_transcribes_with_int8_weights_close_to_f32() {
             tokens: std::slice::from_ref(t),
             pos,
             pages: &[0],
+            near: None,
             slot: 0,
             media: (pos == 0).then_some(&audio),
             prompt_len: 0,

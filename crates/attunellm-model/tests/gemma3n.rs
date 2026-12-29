@@ -83,6 +83,7 @@ fn every_position_s_logits_match_transformers() {
                     tokens: std::slice::from_ref(t),
                     pos: k,
                     pages: &pages,
+                    near: None,
                     slot: 0,
                     media: None,
                     prompt_len: 0,

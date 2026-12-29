@@ -66,6 +66,7 @@ fn chunk<'a>(text: &'a [u32], from: usize, to: usize, slot: usize) -> SeqChunk<'
         tokens: &text[from..to],
         pos: from,
         pages: PAGES[slot],
+        near: None,
         slot,
         media: None,
         prompt_len: 0,

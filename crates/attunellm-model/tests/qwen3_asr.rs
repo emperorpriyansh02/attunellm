@@ -81,6 +81,7 @@ fn model() -> Qwen3Asr<CpuBackend> {
         max_tokens: 160,
         max_context: 256,
         host_bytes: 0,
+        near_pages: None,
     };
     Qwen3Asr::new(
         CpuBackend,
@@ -141,6 +142,7 @@ fn chunk<'a>(
         tokens,
         pos,
         pages,
+        near: None,
         slot,
         media,
         prompt_len: 0,

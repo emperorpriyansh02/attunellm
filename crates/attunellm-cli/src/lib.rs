@@ -949,12 +949,20 @@ impl Engine {
     /// attention.
     pub fn description(&self) -> String {
         format!(
-            "{}, {}, cuda graphs {}, up to {} sequences, KV cache of {} tokens, attention: {}{}",
+            "{}, {}, cuda graphs {}, up to {} sequences, KV cache of {} tokens{}, attention: {}{}",
             self.device,
             self.precision().name(),
             if self.graphs_enabled() { "on" } else { "off" },
             self.batch,
             self.model.total_pages() * self.model.page_size(),
+            match self.model.near_pages() {
+                Some(n) => format!(
+                    " ({} in the layers with a window of {})",
+                    n.pages * self.model.page_size(),
+                    n.window
+                ),
+                None => String::new(),
+            },
             self.attention_plan().describe(),
             match (self.model.has_head(), self.limits.drafts) {
                 (true, Some(_)) => ", drafts from an EAGLE-3 head and from the text",

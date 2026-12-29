@@ -98,6 +98,7 @@ fn chunk<'a>(
         tokens,
         pos,
         pages,
+        near: None,
         slot,
         media,
         prompt_len: 0,

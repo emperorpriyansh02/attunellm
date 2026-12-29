@@ -127,6 +127,7 @@ pub fn measure_steps(
                     tokens: &[1],
                     pos,
                     pages: s.pages(),
+                    near: None,
                     slot,
                     media: None,
                     prompt_len: 0,

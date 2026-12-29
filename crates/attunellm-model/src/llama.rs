@@ -32,9 +32,9 @@ use std::sync::Arc;
 use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer,
     DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, HeadAsk,
-    KernelCheck, LanguageModel, PageMove, PagedAttention, Pooling, Precision, QkvLayout, QkvPrep,
-    RankPlan, Ranked, RowMix, SPAN, SeqChunk, WeightSource, attention_tiles, int8_cache_fits, pool,
-    worst_head,
+    KernelCheck, LanguageModel, NearLayout, PageMove, PagedAttention, Pooling, Precision,
+    QkvLayout, QkvPrep, RankPlan, Ranked, RowMix, SPAN, SeqChunk, TENSOR_PREFILL_ROWS,
+    WeightSource, attention_tiles, int8_cache_fits, pool, worst_head,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -304,7 +304,7 @@ const MAX_GRAPHS: usize = 1024;
 
 /// A decode step's shape: its batch size and attention kernel. Steps with the
 /// same shape launch the same kernels with the same arguments.
-type GraphKey = (usize, AttentionKernel);
+type GraphKey = (usize, AttentionKernel, usize);
 
 /// What is known about recording one decode shape.
 enum Recording<G> {
@@ -325,6 +325,9 @@ struct HostSteps {
     positions: Vec<u32>,
     slots: Vec<u32>,
     table: Vec<u32>,
+    /// Slots and table of the layers whose pages are apart.
+    near_slots: Vec<u32>,
+    near_table: Vec<u32>,
     lens: Vec<u32>,
     last_rows: Vec<u32>,
     tiles: Vec<u32>,
@@ -377,6 +380,8 @@ pub struct Llama<B: Backend> {
     max_tokens: usize,
     max_context: usize,
     max_pages: usize,
+    /// The entries a row of this step's page tables has: see `table_width`.
+    width: usize,
     // Scratch buffers on the backend: one row per token...
     x: B::Buffer,
     xb: B::Buffer,
@@ -436,6 +441,9 @@ pub struct Llama<B: Backend> {
     short_chunk: usize,
     alone_table: B::Indices,
     alone_lens: B::Indices,
+    /// The layers with a sliding window have pages of their own, if not all
+    /// pages fitted.
+    near: Option<NearIndices<B>>,
     /// Each chunk's first row, rows, state slot and whether it starts its
     /// sequence (`SPAN` values), for the linear layers.
     spans: B::Indices,
@@ -453,6 +461,14 @@ pub struct Llama<B: Backend> {
     /// The EAGLE-3 head that drafts for it, if one was loaded.
     head: Option<DeviceHead<B>>,
     graphs: HashMap<GraphKey, Recording<B::Graph>>,
+}
+
+/// `slots`, `table` and `alone_table` for the layers whose pages are apart.
+struct NearIndices<B: Backend> {
+    layout: NearLayout,
+    slots: B::Indices,
+    table: B::Indices,
+    alone_table: B::Indices,
 }
 
 /// Attention kernels being compared with the reference in one step.
@@ -571,7 +587,8 @@ impl<B: Backend> Llama<B> {
             .min(layout.pages * layout.page_size);
         let max_pages = max_context.div_ceil(layout.page_size);
         let mut layout = layout;
-        if row_limited(&config, layout.page_size, max_pages, precision.kv_cache) {
+        let limited = row_limited(&config, layout.page_size, max_pages, precision.kv_cache);
+        if limited {
             // Some layer's heads (Gemma 4's 512) have only kernels whose
             // scratch grows with the rows: steps of at most SCRATCH_ROWS.
             layout.max_batch = layout.max_batch.min(SCRATCH_ROWS);
@@ -587,6 +604,9 @@ impl<B: Backend> Llama<B> {
         // and values, each its own heads and values a head.
         let hidden = c.hidden_size;
         let mut kv_heads = Vec::new();
+        // The longest window each is read through; `None` once a layer that
+        // does not slide reads it.
+        let mut windows: Vec<Option<usize>> = Vec::new();
         let mut cache_of = vec![0; weights.layer_count()];
         for i in 0..weights.layer_count() {
             let l = weights.layer(i)?;
@@ -597,8 +617,14 @@ impl<B: Backend> Llama<B> {
                         Some(from) => cache_of[from],
                         None => {
                             kv_heads.push((c.kv_heads_of(i), c.head_dim_of(i)));
+                            windows.push(Some(0));
                             kv_heads.len() - 1
                         }
+                    };
+                    let longest = &mut windows[cache_of[i]];
+                    *longest = match c.layer_rules(i).window {
+                        0 => None,
+                        window => longest.map(|w| w.max(window)),
                     };
                     DeviceMixer::Attention {
                         cache_layer: cache_of[i],
@@ -736,6 +762,7 @@ impl<B: Backend> Llama<B> {
         let head_room = head.as_ref().map(|(c, _)| HeadRoom::of(c));
         if let Some(room) = &head_room {
             kv_heads.push(room.kv_heads);
+            windows.push(None);
         }
         let head = match head {
             Some((h, w)) => {
@@ -828,10 +855,18 @@ impl<B: Backend> Llama<B> {
         let qkv = b.alloc(rows * with_head(c.max_q_dim() + 2 * c.max_kv_dim(), |h| h.qkv))?;
         let q = b.alloc(rows * q_dim)?;
         let att = b.alloc(rows * q_dim)?;
-        let scores = attention_scratch(&config, layout.page_size, max_pages, rows).max(
-            head.as_ref().map_or(0, |h| {
-                HeadRoom::scratch(&h.config, layout.page_size, max_pages, rows)
-            }),
+        let room = ScratchRoom {
+            page_size: layout.page_size,
+            max_pages,
+            rows,
+            batch: n,
+            limited,
+            kv_dtype: precision.kv_cache,
+        };
+        let scores = attention_scratch(&config, room);
+        let scores = scores.max(
+            head.as_ref()
+                .map_or(0, |h| HeadRoom::scratch(&h.config, room)),
         );
         let scores = b.alloc(scores)?;
         let gate_up = b.alloc(rows * 2 * widest_ff)?;
@@ -964,17 +999,59 @@ impl<B: Backend> Llama<B> {
             0 => free,
             bytes => kv_room(free, bytes, max_pages * page_bytes),
         });
-        let pages = pages_that_fit(layout.pages, page_bytes, free);
+        let near: Vec<bool> = windows.iter().map(Option::is_some).collect();
+        let split = {
+            let of = |apart: bool| {
+                let heads: Vec<_> = (kv_heads.iter().zip(&near))
+                    .filter(|(_, n)| **n == apart)
+                    .map(|(h, _)| *h)
+                    .collect();
+                PagedKvCache::<B>::page_bytes(&heads, layout.page_size, precision.kv_cache)
+            };
+            let window = windows.iter().flatten().copied().max();
+            let window = window.filter(|&w| w < max_context && !c.recurrent());
+            // The host's memory has whole pages only.
+            window
+                .filter(|_| layout.host_bytes == 0)
+                .and_then(|window| {
+                    let shape = NearLayout { pages: 0, window };
+                    let need = shape.for_batch(n, rows, layout.page_size);
+                    let least = shape.for_batch(1, rows, layout.page_size);
+                    let room = free.map(|free| free.saturating_sub(reserve(free)));
+                    let [pages, near] = match layout.near_pages {
+                        Some(near) => [layout.pages, near.max(least)],
+                        None => {
+                            split_pages(layout.pages, [of(false), of(true)], [least, need], room?)?
+                        }
+                    };
+                    Some((
+                        pages,
+                        NearLayout {
+                            pages: near,
+                            window,
+                        },
+                    ))
+                })
+        };
+        let pages = match split {
+            Some((pages, _)) => pages,
+            None => pages_that_fit(layout.pages, page_bytes, free),
+        };
         if pages == 0 {
             return Err(ModelError::Batch(format!(
                 "no room on the device for even one KV page of {page_bytes} bytes"
             )));
         }
-        let cache = PagedKvCache::with_layer_heads(
+        let apart = split.map(|(_, near)| near);
+        let cache = PagedKvCache::with_near(
             b,
             &kv_heads,
+            &match apart {
+                Some(_) => near,
+                None => vec![false; kv_heads.len()],
+            },
             layout.page_size,
-            pages,
+            [pages, apart.map_or(0, |a| a.pages)],
             precision.kv_cache,
         )?
         .with_host_pages(b, &kv_heads, layout.host_bytes / page_bytes.max(1))?;
@@ -1025,6 +1102,15 @@ impl<B: Backend> Llama<B> {
             short_chunk: 1,
             alone_table: b.alloc_indices(n * max_pages)?,
             alone_lens: b.alloc_indices(n)?,
+            near: match apart {
+                Some(layout) => Some(NearIndices {
+                    layout,
+                    slots: b.alloc_indices(rows)?,
+                    table: b.alloc_indices(rows * max_pages)?,
+                    alone_table: b.alloc_indices(n * max_pages)?,
+                }),
+                None => None,
+            },
             spans: b.alloc_indices(SPAN * n)?,
             plan: AttentionPlan::default(),
             comparing: None,
@@ -1046,6 +1132,7 @@ impl<B: Backend> Llama<B> {
             max_tokens: rows,
             max_context,
             max_pages,
+            width: max_pages,
             use_graphs: true,
             embed_spec: EmbedSpec {
                 pooling: Pooling::LastToken,
@@ -1153,6 +1240,7 @@ impl<B: Backend> Llama<B> {
             (short, leading) = (short + 1, end);
         }
         let decode = !prefill && short == chunks.len();
+        self.width = table_width(chunks.iter().map(|c| c.pages.len()), self.max_pages);
         let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
         self.alone = if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&short) {
             let own = self.fit_kernel(self.plan.kernel_for(leading, true), leading)?;
@@ -1162,13 +1250,15 @@ impl<B: Backend> Llama<B> {
         };
         let ps = self.cache.page_size();
         let vocab = self.config.vocab_size;
-        let tile = attn.tile_rows();
+        let width = self.width;
         let recurrent = self.config.recurrent();
         let h = &mut self.host;
         h.ids.clear();
         h.positions.clear();
         h.slots.clear();
         h.table.clear();
+        h.near_slots.clear();
+        h.near_table.clear();
         h.lens.clear();
         h.last_rows.clear();
         h.spans.clear();
@@ -1207,6 +1297,31 @@ impl<B: Backend> Llama<B> {
                     self.max_pages
                 )));
             }
+            if let Some(near) = &self.near {
+                let total = near.layout.pages as u32;
+                if c.near
+                    .is_some_and(|n| n.len() <= (end - 1) / ps || n.len() > self.max_pages)
+                {
+                    return Err(ModelError::Batch(format!(
+                        "near pages do not cover position {}",
+                        end - 1
+                    )));
+                }
+                // One row's entries, then the same for the chunk's others.
+                let first = h.near_table.len();
+                match c.near {
+                    Some(pages) => h.near_table.extend_from_slice(pages),
+                    None => h.near_table.extend(c.pages.iter().map(|p| p % total)),
+                }
+                h.near_table.resize(first + width, 0);
+                for _ in 1..c.tokens.len() {
+                    h.near_table.extend_from_within(first..first + width);
+                }
+                h.near_slots.extend(
+                    (c.pos..end)
+                        .map(|pos| h.near_table[first + pos / ps] * ps as u32 + (pos % ps) as u32),
+                );
+            }
             for (i, &token) in c.tokens.iter().enumerate() {
                 if token as usize >= vocab {
                     return Err(ModelError::TokenOutOfRange { token, vocab });
@@ -1217,8 +1332,7 @@ impl<B: Backend> Llama<B> {
                 h.slots
                     .push(c.pages[pos / ps] * ps as u32 + (pos % ps) as u32);
                 h.table.extend_from_slice(c.pages);
-                h.table
-                    .resize(h.table.len() + self.max_pages - c.pages.len(), 0);
+                h.table.resize(h.table.len() + width - c.pages.len(), 0);
                 h.lens.push(pos as u32 + 1);
             }
             if c.outs == 0 || c.outs > c.tokens.len() {
@@ -1236,19 +1350,32 @@ impl<B: Backend> Llama<B> {
         b.write_indices(&h.positions, self.max_context as u32, &mut self.positions)?;
         b.write_indices(&h.slots, self.cache.slots() as u32, &mut self.slots)?;
         b.write_indices(&h.table, self.cache.pages() as u32, &mut self.table)?;
-        let max_len = (self.max_pages * ps) as u32;
+        if let Some(near) = &mut self.near {
+            let pages = near.layout.pages as u32;
+            b.write_indices(&h.near_slots, pages * ps as u32, &mut near.slots)?;
+            b.write_indices(&h.near_table, pages, &mut near.table)?;
+        }
+        let max_len = (width * ps) as u32;
         b.write_indices(&h.lens, max_len + 1, &mut self.lens)?;
         b.write_indices(&h.last_rows, rows as u32, &mut self.last_rows)?;
-        attention_tiles(chunks.iter().map(|c| c.tokens.len()), tile, &mut h.tiles);
+        attention_tiles(
+            chunks.iter().map(|c| c.tokens.len()),
+            tiles_for(&attn),
+            &mut h.tiles,
+        );
         // Rows with a kernel of their own come first.
         let own = self.alone.map_or(0, |_| leading);
         let own_tiles = h.tiles.iter().step_by(2).take_while(|&&t| t < own as u32);
         let own_tiles = own_tiles.count();
         b.write_indices(&h.tiles[2 * own_tiles..], rows as u32 + 1, &mut self.tiles)?;
         if own > 0 {
-            let table = &h.table[..own * self.max_pages];
+            let table = &h.table[..own * width];
             b.write_indices(table, self.cache.pages() as u32, &mut self.alone_table)?;
             b.write_indices(&h.lens[..own], max_len + 1, &mut self.alone_lens)?;
+            if let Some(near) = &mut self.near {
+                let table = &h.near_table[..own * width];
+                b.write_indices(table, near.layout.pages as u32, &mut near.alone_table)?;
+            }
         }
         let span_limit = self.max_tokens.max(self.max_batch) as u32 + 1;
         b.write_indices(&h.spans, span_limit, &mut self.spans)?;
@@ -1302,7 +1429,7 @@ impl<B: Backend> Llama<B> {
         if decode
             && inject.is_none()
             && self.use_graphs
-            && self.replay((rows, attn.kernel), &attn)?
+            && self.replay((rows, attn.kernel, attn.max_pages), &attn)?
         {
             return Ok(outs);
         }
@@ -1494,6 +1621,11 @@ impl<B: Backend> Llama<B> {
                         b.matmul(w, &self.xb, n, d, gate)?;
                     }
                     b.store_as(&mut self.xb, Dtype::F32)?;
+                    let near = (self.near.as_ref()).filter(|_| self.cache.is_near(*cache_layer));
+                    let (slots, table, alone_table) = match near {
+                        Some(n) => (&n.slots, &n.table, &n.alone_table),
+                        None => (&self.slots, &self.table, &self.alone_table),
+                    };
                     let (k_cache, v_cache) = self.cache.layer_mut(*cache_layer);
                     let prep = QkvPrep {
                         bias: bqkv.as_ref(),
@@ -1514,7 +1646,7 @@ impl<B: Backend> Llama<B> {
                         prep,
                         &self.positions,
                         c.theta(l),
-                        &self.slots,
+                        slots,
                         &mut self.q,
                         k_cache,
                         v_cache,
@@ -1531,7 +1663,7 @@ impl<B: Backend> Llama<B> {
                             k_cache,
                             v_cache,
                             &fit_layer(c, &own, l, rows, max_room)?,
-                            &self.alone_table,
+                            alone_table,
                             &self.alone_lens,
                             &self.tiles,
                             &mut self.scores,
@@ -1543,7 +1675,7 @@ impl<B: Backend> Llama<B> {
                         k_cache,
                         v_cache,
                         &layer_attn,
-                        &self.table,
+                        table,
                         &self.lens,
                         &self.tiles,
                         &mut self.scores,
@@ -1565,7 +1697,7 @@ impl<B: Backend> Llama<B> {
                                 k_cache,
                                 v_cache,
                                 &p,
-                                &self.table,
+                                table,
                                 &self.lens,
                                 tiles,
                                 &mut self.scores,
@@ -1902,7 +2034,7 @@ impl<B: Backend> Llama<B> {
             let mut tiles = Vec::new();
             attention_tiles(
                 chunks.iter().map(|c| c.tokens.len()),
-                p.tile_rows(),
+                tiles_for(&p),
                 &mut tiles,
             );
             let mut on_device = self.backend.alloc_indices(tiles.len())?;
@@ -1966,7 +2098,7 @@ impl<B: Backend> Llama<B> {
             n_kv_heads: c.n_kv_heads,
             head_dim: c.head_dim,
             page_size: self.cache.page_size(),
-            max_pages: self.max_pages,
+            max_pages: self.width,
             kernel,
             kv_dtype: self.precision.kv_cache,
             // Every layer's rules together, so that the kernel can run them all.
@@ -2090,6 +2222,7 @@ impl<B: Backend> Llama<B> {
                 tokens: &[token],
                 pos,
                 pages: &pages[..used],
+                near: None,
                 slot: 0,
                 media: None,
                 prompt_len: 0,
@@ -2128,6 +2261,35 @@ fn pages_that_fit(asked: usize, page_bytes: usize, free: Option<usize>) -> usize
     }
 }
 
+/// Pages for the layers that attend to everything and for those with a
+/// sliding window (`bytes` each) in `room` bytes, if two kinds of page hold
+/// longer texts than one. `None` if every page asked for fits in both kinds:
+/// then nothing is won, and any start stays cached; or if there is less than
+/// `least` for the second kind, what one sequence needs.
+///
+/// The first kind has what was asked for, or what is left once the second
+/// has enough for a whole batch (`need`) and half as much again for the
+/// starts of finished sequences; the second the rest.
+fn split_pages(
+    asked: usize,
+    [whole, near]: [usize; 2],
+    [least, need]: [usize; 2],
+    room: usize,
+) -> Option<[usize; 2]> {
+    let together = room / (whole + near).max(1);
+    if near == 0 || together >= asked {
+        return None;
+    }
+    // At most half the room for more than a batch needs, or for the batch.
+    let half = room / 2 / near;
+    let kept = (need + need / 2).min(half.max(need)).min(room / near);
+    let pages = asked.min((room - kept * near) / whole.max(1));
+    if kept < least || pages <= together {
+        return None;
+    }
+    Some([pages, ((room - pages * whole) / near).min(asked)])
+}
+
 /// Sequences whose recurrent state (`slot_bytes` each) to keep: as many as
 /// asked, or as many as fit in half of what is free after the reserve (the
 /// KV cache takes the other half), if the backend knows.
@@ -2164,15 +2326,35 @@ const FALLBACKS: [AttentionKernel; 4] = [
 ];
 
 /// The kernels a layer whose heads the step's kernel cannot run falls back
-/// to, in order (Gemma 4's full-attention layers, heads of 512). None takes
-/// tiles, which the step wrote for its own kernel.
-const LAYER_FALLBACKS: [AttentionKernel; 5] = [
+/// to, in order (Gemma 4's full-attention layers, heads of 512). Of those
+/// with tiles only tensor-prefill, for steps split-KV has no room for: it
+/// takes the step's, whatever kernel they were written for (`tiles_for`).
+const LAYER_FALLBACKS: [AttentionKernel; 6] = [
     AttentionKernel::BatchDecode,
     AttentionKernel::FlashDecode,
     AttentionKernel::SplitKv,
+    AttentionKernel::TensorPrefill,
     AttentionKernel::Grouped,
     AttentionKernel::Reference,
 ];
+
+/// Rows per tile in a step that runs `p`: its own, or tensor-prefill's for a
+/// layer that falls back to it.
+fn tiles_for(p: &PagedAttention) -> usize {
+    match p.kernel.takes_tiles() {
+        true => p.tile_rows(),
+        false => TENSOR_PREFILL_ROWS,
+    }
+}
+
+/// The entries a row of a step's page tables gets, of at most `max`: room for
+/// its longest sequence, in powers of two so that few recorded graphs do for
+/// a growing one. A server for texts of 128K tokens would otherwise send
+/// 8,192 entries a row, and start kernels for as many, whatever it is asked.
+fn table_width(pages: impl Iterator<Item = usize>, max: usize) -> usize {
+    let longest = pages.max().unwrap_or(1);
+    longest.next_power_of_two().max(64).min(max)
+}
 
 /// The kernels whose scratch does not grow with a step's rows.
 const ROW_FREE: [AttentionKernel; 5] = [
@@ -2346,9 +2528,29 @@ const PLE_MARGIN: usize = 3 << 30;
 /// fits, or 0 to put them on the device; otherwise they go where they fit.
 pub const PLE_ON_HOST: &str = "ATTUNELLM_PLE_ON_HOST";
 
+/// The longest sequences the kernels whose scratch grows with rows and
+/// positions have room for in a step of `SCRATCH_ROWS`, where other kernels
+/// can run longer ones: at 128K tokens they would take gigabytes.
+const SCRATCH_TOKENS: usize = 8192;
+
+/// What the attention's scratch must have room for.
+#[derive(Clone, Copy)]
+struct ScratchRoom {
+    page_size: usize,
+    max_pages: usize,
+    /// The most tokens and sequences in a step.
+    rows: usize,
+    batch: usize,
+    /// See `row_limited`: no other kernel runs every layer.
+    limited: bool,
+    kv_dtype: Dtype,
+}
+
 /// Scratch values for steps of up to `rows` rows: every kernel's need, with
-/// the row-hungry ones counted for at most `SCRATCH_ROWS` rows.
-fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: usize) -> usize {
+/// the row-hungry ones counted for at most `SCRATCH_ROWS` rows and
+/// `SCRATCH_TOKENS` positions. But if no other decodes for some heads
+/// (Gemma 4's of 512), split-KV has room for a whole batch of the longest.
+fn attention_scratch(c: &LlamaConfig, room: ScratchRoom) -> usize {
     let heads = [
         (c.n_kv_heads, c.head_dim),
         (
@@ -2356,37 +2558,48 @@ fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: 
             c.global_head_dim.unwrap_or(c.head_dim),
         ),
     ];
-    scratch_of(c.n_heads, &heads, page_size, max_pages, rows)
+    scratch_of(c.n_heads, &heads, room)
 }
 
 /// The same for query heads and the kinds of key and value heads they read.
-fn scratch_of(
-    n_heads: usize,
-    heads: &[(usize, usize)],
-    page_size: usize,
-    max_pages: usize,
-    rows: usize,
-) -> usize {
+fn scratch_of(n_heads: usize, heads: &[(usize, usize)], room: ScratchRoom) -> usize {
+    use AttentionKernel::{BatchDecode, FlashDecode, Grouped, Reference, SplitKv, TensorDecode};
+    let rows = room.rows;
     AttentionKernel::ALL
         .into_iter()
         .flat_map(|kernel| heads.iter().map(move |&h| (kernel, h)))
         .filter_map(|(kernel, (n_kv_heads, head_dim))| {
-            let p = PagedAttention {
+            let p = |kernel, max_pages| PagedAttention {
                 n_heads,
                 n_kv_heads,
                 head_dim,
-                page_size,
+                page_size: room.page_size,
                 max_pages,
                 kernel,
-                kv_dtype: Dtype::F32,
+                kv_dtype: room.kv_dtype,
                 rules: Default::default(),
             };
-            match kernel {
-                AttentionKernel::Reference
-                | AttentionKernel::Grouped
-                | AttentionKernel::SplitKv => p.scratch(rows.min(SCRATCH_ROWS)),
-                _ => p.scratch(rows),
+            let whole = p(kernel, room.max_pages);
+            if !matches!(kernel, Reference | Grouped | SplitKv) {
+                return whole.scratch(rows);
             }
+            if room.limited {
+                return whole.scratch(rows.min(SCRATCH_ROWS));
+            }
+            // Split-KV decodes; the others are compared with, prompts too.
+            let some = if kernel == SplitKv { room.batch } else { rows };
+            let some = some.min(SCRATCH_ROWS);
+            let short = room.max_pages.min(SCRATCH_TOKENS / room.page_size);
+            let need = p(kernel, short).scratch(some)?;
+            let decodes = |k| p(k, room.max_pages).supported();
+            let alone = ![BatchDecode, FlashDecode, TensorDecode]
+                .into_iter()
+                .any(decodes);
+            let last = if decodes(SplitKv) { SplitKv } else { Reference };
+            if alone && kernel == last {
+                return Some(need.max(whole.scratch(room.batch)?));
+            }
+            Some(need)
         })
         .max()
         .unwrap_or(0)
@@ -2453,6 +2666,7 @@ impl<B: Backend> EmbeddingModel for Llama<B> {
                 tokens,
                 pos: 0,
                 pages,
+                near: None,
                 slot,
                 media: None,
                 prompt_len: 0,
@@ -2585,6 +2799,19 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
         Ok(())
     }
 
+    fn near_pages(&self) -> Option<NearLayout> {
+        self.near.as_ref().map(|n| n.layout)
+    }
+
+    fn copy_near_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
+        for &(from, to) in pairs {
+            self.cache
+                .copy_near_page(&self.backend, from, to)
+                .map_err(ModelError::from)?;
+        }
+        Ok(())
+    }
+
     fn copy_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {
         for &(from, to) in pairs {
             self.cache
@@ -2704,6 +2931,74 @@ mod tests {
         // 600 MiB free: 512 MiB kept.
         assert_eq!(pages_that_fit(1000, 1 << 20, Some(600 << 20)), 88);
         assert_eq!(pages_that_fit(1000, 1 << 20, Some(100 << 20)), 0);
+    }
+
+    #[test]
+    fn tables_are_as_wide_as_a_step_needs() {
+        let width = |pages: &[usize], max| table_width(pages.iter().copied(), max);
+        assert_eq!(width(&[1, 3], 8192), 64);
+        assert_eq!(width(&[65, 3], 8192), 128);
+        assert_eq!(width(&[128], 8192), 128);
+        assert_eq!(width(&[5000], 6000), 6000);
+        assert_eq!(width(&[1], 16), 16);
+    }
+
+    #[test]
+    fn scratch_stays_small_for_long_contexts() {
+        // Gemma 4 12B's heads, 4 sequences of up to 128K tokens.
+        let heads = [(8, 256), (1, 512)];
+        let room = |tokens: usize, batch| ScratchRoom {
+            page_size: 16,
+            max_pages: tokens / 16,
+            rows: 256,
+            batch,
+            limited: false,
+            kv_dtype: Dtype::I8,
+        };
+        let long = scratch_of(16, &heads, room(131_072, 4));
+        assert!(long < 40 << 20, "{long} values");
+        // Its layers of heads of 512 decode, a whole batch of the longest.
+        let split = PagedAttention {
+            n_heads: 16,
+            n_kv_heads: 1,
+            head_dim: 512,
+            page_size: 16,
+            max_pages: 8192,
+            kernel: AttentionKernel::SplitKv,
+            kv_dtype: Dtype::I8,
+            rules: Default::default(),
+        };
+        assert!(split.supported() && long >= split.scratch(4).unwrap());
+        // As before for contexts up to 8K.
+        let reference = 256 * 16 * 8192;
+        assert!(scratch_of(16, &heads, room(8192, 4)) >= reference);
+    }
+
+    #[test]
+    fn two_kinds_of_page_hold_longer_texts_than_one() {
+        // Gemma 4 12B in f16 with pages of 16: 256 KiB for its 8 full layers,
+        // 5 MiB for the 40 that slide, over 1,024 tokens.
+        let bytes = [256 << 10, 5 << 20];
+        let shape = NearLayout {
+            pages: 0,
+            window: 1024,
+        };
+        let split = |batch: usize, context: usize, gib: usize| {
+            let needs = [1, batch].map(|n| shape.for_batch(n, 256, 16));
+            split_pages(batch * context / 16, bytes, needs, gib << 30)
+        };
+        // 4 of 128K tokens in 13 GiB, where one kind held 40K tokens in all.
+        let [pages, near] = split(4, 131_072, 13).unwrap();
+        assert_eq!(pages, 4 * 8192);
+        assert!((13 << 30) >= pages * bytes[0] + near * bytes[1]);
+        assert!(near > shape.for_batch(4, 256, 16), "{near}");
+        // Less room: shorter texts, still enough for four windows.
+        let [pages, near] = split(4, 131_072, 6).unwrap();
+        assert!(pages > 3 * 4096 && pages < 4 * 8192, "{pages}");
+        assert!(near >= shape.for_batch(4, 256, 16), "{near}");
+        // Everything fits, or not even one window does.
+        assert_eq!(split(4, 2048, 13), None);
+        assert_eq!(split_pages(1000, bytes, [82, 300], 80 * (5 << 20)), None);
     }
 
     #[test]

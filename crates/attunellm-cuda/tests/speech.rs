@@ -172,6 +172,7 @@ fn tiny_whisper_on_the_gpu_matches_transformers() {
                     tokens: std::slice::from_ref(t),
                     pos: i,
                     pages: &[0],
+                    near: None,
                     slot: 0,
                     media: first.then_some(&a),
                     prompt_len: 0,
@@ -181,6 +182,7 @@ fn tiny_whisper_on_the_gpu_matches_transformers() {
                     tokens: std::slice::from_ref(t),
                     pos: i,
                     pages: &[1],
+                    near: None,
                     slot: 1,
                     media: first.then_some(&b),
                     prompt_len: 0,
@@ -330,6 +332,7 @@ fn tiny_qwen3_asr_on_the_gpu_matches_transformers() {
             max_tokens: 160,
             max_context: 256,
             host_bytes: 0,
+            near_pages: None,
         };
         Qwen3Asr::new(
             gpu(),

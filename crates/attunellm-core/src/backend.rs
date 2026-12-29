@@ -222,8 +222,9 @@ pub const FLASH_MAX_GROUP: usize = 8;
 pub const FLASH_MAX_HEAD_DIM: usize = 256;
 
 /// The head sizes the tensor-prefill kernel is built for: 16 values a step,
-/// MMS-1B's 80 (1,280 over 16 heads) among them.
-pub const TENSOR_PREFILL_HEAD_DIMS: [usize; 5] = [64, 80, 96, 128, 256];
+/// MMS-1B's 80 (1,280 over 16 heads) and the 512 of Gemma 4's full-attention
+/// layers among them.
+pub const TENSOR_PREFILL_HEAD_DIMS: [usize; 6] = [64, 80, 96, 128, 256, 512];
 /// Head sizes the tensor-core decode kernel runs: Gemma's 256 as well.
 pub const TENSOR_DECODE_HEAD_DIMS: [usize; 3] = [64, 128, 256];
 
@@ -2791,7 +2792,7 @@ mod tests {
     }
 
     #[test]
-    fn tensor_prefill_runs_half_caches_with_heads_of_64_to_256() {
+    fn tensor_prefill_runs_half_caches_with_heads_of_64_to_512() {
         let p = |head_dim, kv_dtype| PagedAttention {
             n_heads: 16,
             n_kv_heads: 4,
@@ -2806,9 +2807,10 @@ mod tests {
             assert!(p(head_dim, Dtype::F16).supported(), "heads of {head_dim}");
         }
         assert!(!p(64, Dtype::F32).supported()); // tensor cores read halves
-        // Heads of 16 values a step only (MMS's 80, not 72), at most 256.
+        // Heads of 16 values a step only (MMS's 80, not 72), at most 512.
         assert!(p(256, Dtype::F16).supported()); // Qwen3.5
-        assert!(!p(72, Dtype::F16).supported() && !p(512, Dtype::F16).supported());
+        assert!(p(512, Dtype::I8).supported()); // Gemma 4's full attention
+        assert!(!p(72, Dtype::F16).supported() && !p(1024, Dtype::F16).supported());
         // Any group: a block runs one query head.
         let mha = PagedAttention {
             n_kv_heads: 16,

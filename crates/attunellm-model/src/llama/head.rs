@@ -14,7 +14,7 @@ use attunellm_core::{
     attention_tiles, int8_cache_fits,
 };
 
-use super::{DeviceMlp, LAYER_FALLBACKS, Llama, scratch_of};
+use super::{DeviceMlp, LAYER_FALLBACKS, Llama, ScratchRoom, scratch_of, table_width, tiles_for};
 use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{table_dtype, upload_values};
@@ -208,9 +208,9 @@ impl HeadRoom {
         }
     }
 
-    pub fn scratch(c: &HeadConfig, page_size: usize, max_pages: usize, rows: usize) -> usize {
+    pub fn scratch(c: &HeadConfig, room: ScratchRoom) -> usize {
         let heads = [(c.n_kv_heads, c.head_dim)];
-        scratch_of(c.n_heads, &heads, page_size, max_pages, rows)
+        scratch_of(c.n_heads, &heads, room)
     }
 }
 
@@ -303,7 +303,8 @@ impl<B: Backend> Llama<B> {
         let rows = head.host.ids.len();
         let short = self.short_chunk;
         let decode = rows <= self.max_batch && head.host.chunks.iter().all(|&n| n <= short);
-        let shape = (ps, self.max_pages, kv);
+        let width = table_width(asks.iter().map(|a| a.pages.len()), self.max_pages);
+        let shape = (ps, width, kv);
         let attn = head.attention(self.plan, shape, rows, decode, self.scores.len())?;
         let h = &mut head.host;
         for v in [&mut h.positions, &mut h.slots, &mut h.table, &mut h.lens] {
@@ -314,8 +315,7 @@ impl<B: Backend> Llama<B> {
             h.slots
                 .push(a.pages[pos / ps] * ps as u32 + (pos % ps) as u32);
             h.table.extend_from_slice(a.pages);
-            h.table
-                .resize(h.table.len() + self.max_pages - a.pages.len(), 0);
+            h.table.resize(h.table.len() + width - a.pages.len(), 0);
             h.lens.push(pos as u32 + 1);
         };
         if round == 0 {
@@ -327,14 +327,14 @@ impl<B: Backend> Llama<B> {
                 row(&asks[k], asks[k].pos + asks[k].next.len() - 1 + round);
             }
         }
-        attention_tiles(h.chunks.iter().copied(), attn.tile_rows(), &mut h.tiles);
+        attention_tiles(h.chunks.iter().copied(), tiles_for(&attn), &mut h.tiles);
         let b = &self.backend;
         let pages = self.cache.pages() as u32;
         b.write_indices(&h.ids, self.config.vocab_size as u32, &mut self.ids)?;
         b.write_indices(&h.positions, self.max_context as u32, &mut self.positions)?;
         b.write_indices(&h.slots, self.cache.slots() as u32, &mut self.slots)?;
         b.write_indices(&h.table, pages, &mut self.table)?;
-        let limit = (self.max_pages * ps) as u32 + 1;
+        let limit = (width * ps) as u32 + 1;
         b.write_indices(&h.lens, limit, &mut self.lens)?;
         b.write_indices(&h.tiles, rows as u32 + 1, &mut self.tiles)?;
 
