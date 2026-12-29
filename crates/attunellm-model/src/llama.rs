@@ -24,6 +24,8 @@
 //!   valid; only the indices change between steps, and they are written to
 //!   the same device buffers before the replay.
 
+mod head;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -41,6 +43,9 @@ use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
+pub use head::HeadAsk;
+use head::{DeviceHead, HeadRoom};
+
 use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
@@ -444,6 +449,8 @@ pub struct Llama<B: Backend> {
     comparing: Option<Comparison<B>>,
     /// How `embed` turns hidden states into a vector.
     embed_spec: EmbedSpec,
+    /// The EAGLE-3 head that drafts for it, if one was loaded.
+    head: Option<DeviceHead<B>>,
     graphs: HashMap<GraphKey, Recording<B::Graph>>,
 }
 
@@ -716,6 +723,26 @@ impl<B: Backend> Llama<B> {
                     .map(|p| normal_quantile(f64::from(p)) as f32),
             });
         }
+        // An EAGLE-3 head's keys and values are one more layer.
+        let head = weights.head()?;
+        if head.is_some()
+            && (c.recurrent() || c.altup.is_some() || c.embed_scale.is_some() || c.yarn.is_some())
+        {
+            return Err(ModelError::Unsupported(
+                "an EAGLE-3 head for this family of models".to_string(),
+            ));
+        }
+        let head_room = head.as_ref().map(|(c, _)| HeadRoom::of(c));
+        if let Some(room) = &head_room {
+            kv_heads.push(room.kv_heads);
+        }
+        let head = match head {
+            Some((h, w)) => {
+                let stored = (wd, precision.kv_cache);
+                Some(DeviceHead::new(b, h, &w, kv_heads.len() - 1, rows, stored)?)
+            }
+            None => None,
+        };
         let n_attention = kv_heads.len();
         let net = match (c.delta_net, n_linear) {
             (_, 0) => None,
@@ -793,17 +820,21 @@ impl<B: Backend> Llama<B> {
         };
         let x = b.alloc(rows * c.hidden_size)?;
         let xb = b.alloc(rows * c.hidden_size)?;
-        let qkv = b.alloc(rows * (c.max_q_dim() + 2 * c.max_kv_dim()))?;
-        let q = b.alloc(rows * c.max_q_dim())?;
-        let att = b.alloc(rows * c.max_q_dim())?;
-        let scores = b.alloc(attention_scratch(
-            &config,
-            layout.page_size,
-            max_pages,
-            rows,
-        ))?;
-        let gate_up = b.alloc(rows * 2 * c.max_intermediate())?;
-        let ffn = b.alloc(rows * c.max_intermediate())?;
+        let with_head =
+            |own: usize, of: fn(&HeadRoom) -> usize| own.max(head_room.as_ref().map_or(0, of));
+        let q_dim = with_head(c.max_q_dim(), |h| h.q);
+        let widest_ff = with_head(c.max_intermediate(), |h| h.ff);
+        let qkv = b.alloc(rows * with_head(c.max_q_dim() + 2 * c.max_kv_dim(), |h| h.qkv))?;
+        let q = b.alloc(rows * q_dim)?;
+        let att = b.alloc(rows * q_dim)?;
+        let scores = attention_scratch(&config, layout.page_size, max_pages, rows).max(
+            head.as_ref().map_or(0, |h| {
+                HeadRoom::scratch(&h.config, layout.page_size, max_pages, rows)
+            }),
+        );
+        let scores = b.alloc(scores)?;
+        let gate_up = b.alloc(rows * 2 * widest_ff)?;
+        let ffn = b.alloc(rows * widest_ff)?;
         let (ple_in, ple_tmp, ple_gate) = match c.per_layer_input {
             Some(dim) => (
                 (0..c.n_layers)
@@ -1018,6 +1049,7 @@ impl<B: Backend> Llama<B> {
                 pooling: Pooling::LastToken,
                 normalize: true,
             },
+            head,
             graphs: HashMap::new(),
             precision,
             config,
@@ -1243,6 +1275,9 @@ impl<B: Backend> Llama<B> {
         inject: Option<Injection<'_, B>>,
     ) -> Result<usize, ModelError> {
         let (rows, attn) = self.prepare(chunks, false)?;
+        if let Some(head) = &mut self.head {
+            head.stepped(rows);
+        }
         let outs = self.host.last_rows.len();
         let decode = rows == chunks.len(); // every chunk is one token
         if decode
@@ -1384,6 +1419,9 @@ impl<B: Backend> Llama<B> {
             b.store_as(scratch, Dtype::F32)?; // after a step that failed
         }
         for (l, layer) in layers.iter().enumerate() {
+            if let Some(head) = &mut self.head {
+                head.read_state(b, l, &self.x, n, &mut self.proj)?;
+            }
             // Gemma 3n: predict every stream, then run the layer on stream
             // 0's prediction, with LAuReL beside it.
             if let (Some(alt), Some(a)) = (&mut self.altup, &layer.altup) {
@@ -1762,6 +1800,9 @@ impl<B: Backend> Llama<B> {
             if let Some(next) = layers.get(l + 1) {
                 b.rms_norm(&self.x, &next.attn_norm, eps, n, &mut self.xb)?;
             }
+        }
+        if let Some(head) = &mut self.head {
+            head.read_state(b, layers.len(), &self.x, n, &mut self.proj)?;
         }
         // Gemma 3n: streams 1 to k - 1 projected back at stream 0's
         // magnitude, and the mean of all k in `x`.
@@ -2296,12 +2337,23 @@ fn attention_scratch(c: &LlamaConfig, page_size: usize, max_pages: usize, rows: 
             c.global_head_dim.unwrap_or(c.head_dim),
         ),
     ];
+    scratch_of(c.n_heads, &heads, page_size, max_pages, rows)
+}
+
+/// The same for query heads and the kinds of key and value heads they read.
+fn scratch_of(
+    n_heads: usize,
+    heads: &[(usize, usize)],
+    page_size: usize,
+    max_pages: usize,
+    rows: usize,
+) -> usize {
     AttentionKernel::ALL
         .into_iter()
-        .flat_map(|kernel| heads.map(|h| (kernel, h)))
+        .flat_map(|kernel| heads.iter().map(move |&h| (kernel, h)))
         .filter_map(|(kernel, (n_kv_heads, head_dim))| {
             let p = PagedAttention {
-                n_heads: c.n_heads,
+                n_heads,
                 n_kv_heads,
                 head_dim,
                 page_size,

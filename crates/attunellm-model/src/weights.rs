@@ -14,6 +14,7 @@ use attunellm_core::{WeightSource, f16_to_f32, f32_to_f16, load_f32};
 use attunellm_quant::{DequantRegistry, NumberFormat};
 
 use crate::config::{Architecture, LayerKind, LlamaConfig, MoeConfig};
+use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack};
 
@@ -922,6 +923,50 @@ pub trait LlamaWeightSet {
     /// Gemma 3n's AltUp projections, into its streams and back.
     fn altup(&self) -> Result<AltUpProjections, ModelError> {
         Ok((Vec::new(), Vec::new()))
+    }
+    /// An EAGLE-3 head to load beside the model (`WithHead`).
+    fn head(&self) -> Result<Option<(HeadConfig, HeadWeights)>, ModelError> {
+        Ok(None)
+    }
+}
+
+/// A model's weights with an EAGLE-3 head's.
+pub struct WithHead<'a> {
+    pub model: &'a dyn LlamaWeightSet,
+    pub config: HeadConfig,
+    pub weights: HeadWeights,
+}
+
+impl LlamaWeightSet for WithHead<'_> {
+    fn layer_count(&self) -> usize {
+        self.model.layer_count()
+    }
+    fn layer(&self, i: usize) -> Result<LoadedLayer, ModelError> {
+        self.model.layer(i)
+    }
+    fn experts(&self, i: usize) -> Result<Vec<Mlp<Matrix>>, ModelError> {
+        self.model.experts(i)
+    }
+    fn embed(&self) -> Result<Held<'_, [f32]>, ModelError> {
+        self.model.embed()
+    }
+    fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError> {
+        self.model.final_norm()
+    }
+    fn lm_head(&self) -> Result<Option<Matrix>, ModelError> {
+        self.model.lm_head()
+    }
+    fn values(&self) -> usize {
+        self.model.values()
+    }
+    fn ple(&self) -> Result<Option<PleWeights>, ModelError> {
+        self.model.ple()
+    }
+    fn altup(&self) -> Result<AltUpProjections, ModelError> {
+        self.model.altup()
+    }
+    fn head(&self) -> Result<Option<(HeadConfig, HeadWeights)>, ModelError> {
+        Ok(Some((self.config.clone(), self.weights.clone())))
     }
 }
 
