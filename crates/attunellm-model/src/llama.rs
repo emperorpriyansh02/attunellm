@@ -1744,6 +1744,29 @@ impl<B: Backend> Llama<B> {
                                     error: Some(e.to_string()),
                                 },
                             };
+                            if std::env::var("DIAG").is_ok() {
+                                eprintln!(
+                                    "  layer {l:2} step {:14} ran {:14} heads {}x{} diff {:?} {}",
+                                    step.kernel.name(),
+                                    p.kernel.name(),
+                                    p.n_kv_heads,
+                                    p.head_dim,
+                                    found.diff,
+                                    found.error.clone().unwrap_or_default()
+                                );
+                                if found.diff.is_none_or(|d| d > 1e-3) {
+                                    let w = p.n_heads * p.head_dim;
+                                    let rows =
+                                        cmp.got.chunks_exact(w).zip(cmp.want.chunks_exact(w));
+                                    for (r, (g, w)) in rows.enumerate() {
+                                        let d = worst_head(g, w, p.n_heads, p.head_dim);
+                                        let n =
+                                            |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                                        eprint!(" r{r}:{d:.1e}({:.3}/{:.3})", n(g), n(w));
+                                    }
+                                    eprintln!();
+                                }
+                            }
                             *check = std::mem::take(check).worse(found);
                         }
                     }

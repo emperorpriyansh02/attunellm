@@ -98,6 +98,9 @@ pub fn profile_decode(
     .layout();
     let mut model = Llama::with_precision(backend, config.clone(), &weights, layout, precision)?;
     drop(weights);
+    if let Ok(prompts) = std::env::var("DIAG") {
+        diag(&mut model, &prompts)?;
+    }
     let spec = TuneSpec {
         decode_batch: batch,
         context,
@@ -105,7 +108,15 @@ pub fn profile_decode(
         tolerance: tune_tolerance(precision),
         ..TuneSpec::default()
     };
-    let plan = tune_attention(&mut model, &spec)?.plan;
+    let report = tune_attention(&mut model, &spec)?;
+    if std::env::var("DIAG").is_ok() {
+        for r in &report.results {
+            eprintln!("tuned {:?}", r);
+        }
+        eprintln!("plan {:?}", report.plan);
+        std::process::exit(0);
+    }
+    let plan = report.plan;
 
     if let Some(short) = short {
         model.set_short_chunk(short);
@@ -159,6 +170,79 @@ pub fn profile_decode(
         busy_ms,
         ops,
     })
+}
+
+fn diag(model: &mut Llama<CudaBackend>, prompts: &str) -> Result<(), EngineError> {
+    use attunellm_core::AttentionKernel as K;
+    let t0 = Instant::now();
+    let ps = attunellm_core::BatchLanguageModel::page_size(model);
+    let prompts: Vec<Vec<u32>> = prompts
+        .split(';')
+        .map(|p| p.split(',').map(|t| t.trim().parse().unwrap()).collect())
+        .collect();
+    fn chunk<'a>(tokens: &'a [u32], pos: usize, pages: &'a [u32]) -> SeqChunk<'a> {
+        SeqChunk {
+            tokens,
+            pos,
+            pages,
+            near: None,
+            slot: 0,
+            media: None,
+            prompt_len: 0,
+            outs: 1,
+        }
+    }
+    let mut pool = PagePool::new(attunellm_core::BatchLanguageModel::total_pages(model));
+    for (i, p) in prompts.iter().enumerate() {
+        let mut s = SeqPages::new();
+        assert!(s.ensure(p.len() + 40, ps, &mut pool));
+        eprintln!(
+            "[{:.1}s] prompt {i}: {} tokens",
+            t0.elapsed().as_secs_f64(),
+            p.len()
+        );
+        let kernels = [
+            K::TensorPrefill,
+            K::SplitKv,
+            K::BatchDecode,
+            K::TensorDecode,
+            K::Reference,
+        ];
+        let checks = model.compare_attention(&[chunk(p, 0, s.pages())], &kernels)?;
+        for (k, c) in kernels.iter().zip(&checks) {
+            eprintln!("prompt {i} {}: {:?} {:?}", k.name(), c.diff, c.error);
+        }
+        for (name, prefill, one) in [
+            ("reference", K::Reference, K::Reference),
+            (
+                "tensor-prefill then reference",
+                K::TensorPrefill,
+                K::Reference,
+            ),
+            ("split-kv then reference", K::SplitKv, K::Reference),
+            (
+                "reference then tensor-decode",
+                K::Reference,
+                K::TensorDecode,
+            ),
+        ] {
+            model.set_attention_plan(AttentionPlan {
+                decode: one,
+                decode_one: one,
+                prefill,
+            });
+            let mut out = vec![model.step(&[chunk(p, 0, s.pages())])?[0]];
+            for k in 0..14 {
+                let last = [out[k]];
+                out.push(model.step(&[chunk(&last, p.len() + k, s.pages())])?[0]);
+            }
+            eprintln!(
+                "[{:.1}s] prompt {i} {name}: {out:?}",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Reads `batch` prompts of `context` tokens in at once, 2 times to warm up
