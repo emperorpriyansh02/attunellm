@@ -100,20 +100,19 @@ __device__ __forceinline__ __half2 p_both(const int4& v, int k) {
     return as_half2(h | (h << 16));
 }
 
-// Register r of output tile `sub`: two weights. An integer n < 1024 is
+// Two weights: the word that has their codes, from bit `at`. An integer n < 1024 is
 // 1024 + n in an f16's mantissa; subtracting 1024 + zero is exact, so a
 // weight is rounded once, by its scale.
 template <int C>
-__device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __half2 scale, __half2 bias) {
+__device__ __forceinline__ __half2 p_decode(unsigned int w, int at, __half2 scale, __half2 bias) {
+    w >>= at;
     if (PCode<C>::NIBBLES) {
-        const unsigned int w = p_word(raw[0], sub / 2) >> (4 * (2 * (sub % 2) + r));
         const __half2 n = as_half2((w & 0x000F000Fu) | 0x64006400u);
         if (C == P_U4) return __hmul2(__hsub2(n, bias), scale);
         if (C == P_U4HALVES) return __hmul2(__hsub2(n, as_half2(0x64046404u)), scale);  // 1024 + 4
         if (C == P_U4EIGHT) return __hmul2(__hsub2(n, as_half2(0x64086408u)), scale);  // 1024 + 8
         return __hfma2(__hsub2(n, as_half2(0x64006400u)), scale, bias);
     }
-    const unsigned int w = p_word(raw[sub / 4], sub % 4) >> (8 * r);
     if (C == P_F8) {
         // Sign, exponent and mantissa moved into an f16's: the value over 2^8.
         return __hmul2(as_half2(((w & 0x00800080u) << 8) | ((w & 0x007F007Fu) << 7)), scale);
@@ -122,6 +121,13 @@ __device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __
     if (C == P_U8MIN) return __hfma2(__hsub2(n, as_half2(0x64006400u)), scale, bias);
     // 0x6480 is 1024 + 128.
     return __hmul2(__hsub2(n, C == P_U8 ? bias : as_half2(0x64806480u)), scale);
+}
+
+// Register r of output tile `sub`, from its half chunk's loads.
+template <int C>
+__device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __half2 scale, __half2 bias) {
+    if (PCode<C>::NIBBLES) return p_decode<C>(p_word(raw[0], sub / 2), 4 * (2 * (sub % 2) + r), scale, bias);
+    return p_decode<C>(p_word(raw[sub / 4], sub % 4), 8 * r, scale, bias);
 }
 
 // One chunk's codes, scales and biases, in flight or held by a lane.
@@ -664,6 +670,44 @@ __global__ void __launch_bounds__(UNPACK_WARPS * WARP)
     }
 }
 
+// Row ids[b] of quantized weights as floats, a row a block: an embedding
+// table is read so, and by the output layer as any matrix. Four lanes of a
+// warp hold what a row has of a chunk; the others rest.
+constexpr int LOOKUP_WARPS = 4;
+
+template <int C>
+__global__ void __launch_bounds__(LOOKUP_WARPS * WARP)
+    lookup_kernel(PMat m, const unsigned int* __restrict__ ids, float* __restrict__ out, int cols) {
+    constexpr int LOADS = PCode<C>::LOADS;
+    const int lane = threadIdx.x % WARP;
+    const int id = static_cast<int>(ids[blockIdx.x]);
+    const int sub = id % P_OUTS / 8;
+    if (lane / 4 != id % 8) return;
+    const int chunks = cols / P_CHUNK;
+    const int tile = id / P_OUTS;
+    // Of each load of 16 bytes, the word with this row's codes.
+    const int load = PCode<C>::NIBBLES ? 0 : sub / 4;
+    const int word = PCode<C>::NIBBLES ? sub / 2 : sub % 4;
+    const int at = PCode<C>::NIBBLES ? 8 * (sub % 2) : 0;
+    float* row = out + static_cast<size_t>(blockIdx.x) * cols;
+    auto both = [&](const int4* table, size_t g) {
+        const unsigned int h = reinterpret_cast<const unsigned short*>(table + g)[sub];
+        return as_half2(h | (h << 16));
+    };
+    for (int chunk = threadIdx.x / WARP; chunk < chunks; chunk += LOOKUP_WARPS) {
+        const int4* codes = m.codes + (static_cast<size_t>(tile) * chunks + chunk) * (2 * LOADS * WARP) + lane;
+        const size_t g = (static_cast<size_t>(tile) * m.groups + chunk * P_CHUNK / m.group) * 8 + lane / 4;
+        for (int h = 0; h < 2; ++h) {
+            const __half2 scale = both(PCode<C>::HALVES && h == 1 ? m.bias : m.scales, g);
+            const __half2 bias = PCode<C>::BIAS ? both(m.bias, g) : scale;
+            const unsigned int w = reinterpret_cast<const unsigned int*>(codes + (h * LOADS + load) * WARP)[word];
+            for (int r = 0; r < 2; ++r)
+                *reinterpret_cast<float2*>(row + chunk * P_CHUNK + P_CHUNK / 2 * h + 8 * r + 2 * (lane % 4)) =
+                    __half22float2(p_decode<C>(w, at + (PCode<C>::NIBBLES ? 4 : 8) * r, scale, bias));
+        }
+    }
+}
+
 // Experts (moe.cu): every block of blockIdx.y multiplies one tile's rows by
 // its expert's matrix, whose address `table` has. `m` has the shape they all
 // share, `scales_at` and `bias_at` where their parts are.
@@ -868,6 +912,31 @@ int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales
         case P_U4EIGHT: return matmul_p_experts<P_U4EIGHT>(m, e, n_tiles, x, out, cols, outs);
         default: return cudaErrorNotSupported;
     }
+}
+
+int atl_gather_rows_p(int code, const void* codes, const void* scales, const void* bias, int group, int cols,
+                      int outs, const unsigned int* ids, int rows, float* out) {
+    if (rows == 0) return 0;
+    if (group <= 0 || group % P_CHUNK != 0 || cols % P_CHUNK != 0) return cudaErrorInvalidValue;
+    const PMat m{static_cast<const int4*>(codes), static_cast<const int4*>(scales), static_cast<const int4*>(bias),
+                 group, (cols + group - 1) / group, (outs + P_OUTS - 1) / P_OUTS};
+#define LOOKUP_CASE(C)                                                                        \
+    case C:                                                                                   \
+        lookup_kernel<C><<<rows, LOOKUP_WARPS * WARP, 0, g_stream>>>(m, ids, out, cols);       \
+        return launch_status();
+    switch (code) {
+        LOOKUP_CASE(P_U4)
+        LOOKUP_CASE(P_U8)
+        LOOKUP_CASE(P_I8)
+        LOOKUP_CASE(P_F8)
+        LOOKUP_CASE(P_U4MIN)
+        LOOKUP_CASE(P_I8HALVES)
+        LOOKUP_CASE(P_U8MIN)
+        LOOKUP_CASE(P_U4HALVES)
+        LOOKUP_CASE(P_U4EIGHT)
+        default: return cudaErrorNotSupported;
+    }
+#undef LOOKUP_CASE
 }
 
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group, const void* x,

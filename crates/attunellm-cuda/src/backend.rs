@@ -675,6 +675,37 @@ impl Backend for CudaBackend {
         let op = "gather_rows";
         let (len, rows) = (int(op, row_len)?, int(op, ids.count())?);
         int(op, ids.count() * row_len)?; // the kernel's value count fits an int
+        if let Some(Quant::Packed(p)) = table.quant()
+            && p.code != PackedCode::F16
+        {
+            if p.cols != row_len {
+                return Err(BackendError::Shape {
+                    op,
+                    detail: format!("a table packed in rows of {}, not {row_len}", p.cols),
+                });
+            }
+            let (group, outs) = (int(op, p.group)?, int(op, p.rows)?);
+            let bias = p.bias_at.map_or(std::ptr::null(), |at| table.raw_at(at));
+            let bytes = ids.count() * row_len * (p.code.bits() + 32) / 8;
+            // SAFETY: `table` holds what `p` describes, every id is below its
+            // rows and `out` holds a row per id (checked above).
+            return self.timed("gather rows", [ids.count(), row_len, 1], bytes, || {
+                check(unsafe {
+                    ffi::atl_gather_rows_p(
+                        p.code as i32,
+                        table.raw(),
+                        table.raw_at(p.scales_at),
+                        bias,
+                        group,
+                        len,
+                        outs,
+                        ids.as_ptr(),
+                        rows,
+                        out.as_mut_ptr(),
+                    )
+                })
+            });
+        }
         let half = match (table.dtype(), table.quant()) {
             (Dtype::F16, None) => true,
             // Its f16 rows are plain ones.
@@ -899,6 +930,10 @@ impl Backend for CudaBackend {
             }
             _ => w.dtype() == Dtype::F16 && rows > FLOAT_ROWS,
         }
+    }
+
+    fn looks_up(&self, matrix: &CudaBuffer) -> bool {
+        matches!(matrix.quant(), Some(Quant::Packed(_)))
     }
 
     fn store_as(&self, scratch: &mut CudaBuffer, dtype: Dtype) -> Result<(), BackendError> {

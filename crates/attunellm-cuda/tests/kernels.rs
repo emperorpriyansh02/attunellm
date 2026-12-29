@@ -1078,6 +1078,44 @@ fn long_prompts_through_gemma_4_s_heads() {
     }
 }
 
+/// Tokens looked up in an embedding table as a checkpoint quantized it.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn gather_rows_reads_quantized_tables() {
+    let g = gpu();
+    let (rows, len) = (200, 512);
+    let ids: Vec<u32> = vec![3, 0, 199, 3, 64, 63, 135, 100];
+    let gi = indices(&g, &ids, rows as u32).0;
+    let mut tables: Vec<(String, QuantMatrix)> = [
+        NumberFormat::Q4_0,
+        NumberFormat::Q4_1,
+        NumberFormat::Q5_1,
+        NumberFormat::Q8_0,
+        NumberFormat::Q3_K,
+        NumberFormat::Q4_K,
+        NumberFormat::Q5_K,
+        NumberFormat::Q6_K,
+    ]
+    .map(|f| (format!("{f:?}"), random_blocks(f, rows, len, 7)))
+    .into();
+    for code in [QuantCode::U4, QuantCode::U8, QuantCode::I8] {
+        let m = random_quant(code, (rows, len), (128, 1), 8);
+        tables.push((code.name().to_string(), m));
+    }
+    for (name, m) in tables {
+        let on_gpu = g.upload_quant(&m, Dtype::F16).unwrap();
+        assert!(g.looks_up(&on_gpu), "{name} is not packed");
+        let all = m.dequantize();
+        let want: Vec<f32> = (ids.iter())
+            .flat_map(|&i| all[i as usize * len..][..len].iter().copied())
+            .collect();
+        let mut got = g.alloc(ids.len() * len).unwrap();
+        g.gather_rows(&on_gpu, len, &gi, &mut got).unwrap();
+        // Each weight is rounded to f16.
+        assert_scaled(&name, &down(&g, &got, ids.len() * len), &want, 1e-3);
+    }
+}
+
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn gather_rows_reads_an_f16_table() {

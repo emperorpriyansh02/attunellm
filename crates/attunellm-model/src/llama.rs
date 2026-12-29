@@ -787,39 +787,53 @@ impl<B: Backend> Llama<B> {
         // f16 weights one table serves both. Gemma scales the table when it
         // looks tokens up, not when the output layer reads it: a step then
         // scales the rows it looks up (in f32, as a scaled copy would: the
-        // same values). A table quantized in the checkpoint is the output
-        // layer as it is, where the backend stores it smaller than f16: Gemma
-        // 4 12B's took a sixth of a decode step as 2 GB of f16.
+        // same values). A table quantized in the checkpoint stays as it is
+        // where the backend stores it smaller than f16 and looks tokens up in
+        // it, or at least as a tied output layer: Gemma 4 12B's was 2 GB of
+        // f16, and took a sixth of a decode step.
         let lm_head = weights.lm_head()?;
-        let tied_scaled = c.embed_scale.is_some() && lm_head.is_none();
-        let shared = lm_head.is_none() && table_dtype(wd) == wd;
-        let quantized = match (&lm_head, wd) {
-            (Some(_), _) | (None, Dtype::F32) => None,
-            _ => match weights.quantized_table()? {
-                Some(table) => {
-                    let m = upload_matrix(b, &[&table], wd, hidden)?;
-                    Some(m).filter(|m| m.bytes() < c.vocab_size * hidden * 3 / 2)
+        let tied = lm_head.is_none();
+        let small = |m: &B::Buffer| m.bytes() < c.vocab_size * hidden * 3 / 2;
+        let quantized = match weights.quantized_table()? {
+            Some(table) if wd != Dtype::F32 => {
+                let m = upload_matrix(b, &[&table], wd, hidden)?;
+                Some(m).filter(|m| small(m) && (tied || b.looks_up(m)))
+            }
+            _ => None,
+        };
+        let looks_up = quantized.as_ref().is_some_and(|m| b.looks_up(m));
+        let scales_rows = c.embed_scale.is_some() && (tied || looks_up);
+        let shared = tied && table_dtype(wd) == wd;
+        let mut embed = None;
+        let output = match (lm_head, quantized) {
+            (Some(head), table) => {
+                embed = table;
+                Some(upload_matrix(b, &[&head], wd, hidden)?)
+            }
+            (None, Some(table)) if looks_up => {
+                embed = Some(table);
+                None
+            }
+            (None, Some(table)) => Some(table),
+            (None, None) if shared => None,
+            (None, None) => Some(upload_values(b, &weights.embed()?, wd, hidden)?),
+        };
+        let embed = match embed {
+            Some(table) => table,
+            None => {
+                let table = weights.embed()?;
+                let scaled = match (c.embed_scale, scales_rows) {
+                    (Some(scale), false) => {
+                        Some(table.iter().map(|v| v * scale).collect::<Vec<f32>>())
+                    }
+                    _ => None,
+                };
+                let table: &[f32] = scaled.as_deref().unwrap_or(&table);
+                if shared {
+                    b.upload_matrix(table, hidden, table_dtype(wd))?
+                } else {
+                    b.upload_as(table, table_dtype(wd))?
                 }
-                None => None,
-            },
-        };
-        let output = match lm_head {
-            Some(head) => Some(upload_matrix(b, &[&head], wd, hidden)?),
-            None if quantized.is_some() => quantized,
-            None if shared => None,
-            None => Some(upload_values(b, &weights.embed()?, wd, hidden)?),
-        };
-        let embed = {
-            let table = weights.embed()?;
-            let scaled = match (c.embed_scale, tied_scaled) {
-                (Some(scale), false) => Some(table.iter().map(|v| v * scale).collect::<Vec<f32>>()),
-                _ => None,
-            };
-            let table: &[f32] = scaled.as_deref().unwrap_or(&table);
-            if shared {
-                b.upload_matrix(table, hidden, table_dtype(wd))?
-            } else {
-                b.upload_as(table, table_dtype(wd))?
             }
         };
         let ple = match (weights.ple()?, c.per_layer_input) {
@@ -845,7 +859,7 @@ impl<B: Backend> Llama<B> {
         };
         let weights = DeviceWeights {
             embed,
-            embed_scale: c.embed_scale.filter(|_| tied_scaled),
+            embed_scale: c.embed_scale.filter(|_| scales_rows),
             altup_in: altup_in
                 .iter()
                 .map(|w| b.upload_as(w, wd))

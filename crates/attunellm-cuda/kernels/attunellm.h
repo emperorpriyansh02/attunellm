@@ -94,6 +94,9 @@ int atl_matmul_q(int code, const void* codes, const void* scales, const void* ze
 // up to 4 rows by them keep f32 activations.
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group,
                  const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs);
+// Row ids[r] of such weights, but f16 ones, as `cols` floats at out + r * cols.
+int atl_gather_rows_p(int code, const void* codes, const void* scales, const void* bias, int group, int cols,
+                      int outs, const unsigned int* ids, int rows, float* out);
 // A quantized matrix (as atl_matmul_q reads it) as outs × cols halves.
 int atl_dequantize(int code, const void* codes, const void* scales, const void* zeros, int group, int block_rows,
                    int cols, int outs, void* out);

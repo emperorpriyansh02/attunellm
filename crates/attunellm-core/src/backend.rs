@@ -985,6 +985,11 @@ pub trait Backend {
         })
     }
 
+    /// Whether `gather_rows` reads this matrix, uploaded quantized, as it is.
+    fn looks_up(&self, _matrix: &Self::Buffer) -> bool {
+        false
+    }
+
     /// Row `r` of `out` = row `ids[r]` of `table`, for every id in use.
     fn gather_rows(
         &self,

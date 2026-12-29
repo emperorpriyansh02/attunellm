@@ -914,8 +914,7 @@ pub trait LlamaWeightSet {
     fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError>;
     /// The output layer's own matrix, `None` when tied to the table.
     fn lm_head(&self) -> Result<Option<Matrix>, ModelError>;
-    /// The embedding table as the checkpoint has it, if that is quantized and
-    /// the output layer too: a step reads all of it there.
+    /// The embedding table as the checkpoint has it, if that is quantized.
     fn quantized_table(&self) -> Result<Option<Matrix>, ModelError> {
         Ok(None)
     }
@@ -1074,11 +1073,7 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
         load_lm_head(&self.reader, &self.config)
     }
     fn quantized_table(&self) -> Result<Option<Matrix>, ModelError> {
-        let c = &self.config;
-        if !c.tie_word_embeddings {
-            return Ok(None);
-        }
-        let shape = [c.vocab_size, c.hidden_size];
+        let shape = [self.config.vocab_size, self.config.hidden_size];
         let table = self.reader.matrix("embed_tokens", shape)?;
         Ok(Some(table).filter(|t| matches!(t, Matrix::Quantized(_))))
     }

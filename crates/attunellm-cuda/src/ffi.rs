@@ -98,6 +98,19 @@ unsafe extern "C" {
         outs: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub fn atl_gather_rows_p(
+        code: i32,
+        codes: *const c_void,
+        scales: *const c_void,
+        bias: *const c_void,
+        group: i32,
+        cols: i32,
+        outs: i32,
+        ids: *const u32,
+        rows: i32,
+        out: *mut f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
     pub fn atl_dequantize(
         code: i32,
         codes: *const c_void,
