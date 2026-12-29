@@ -56,7 +56,12 @@ jobs:
           ln -s $T/include /opt/cuda/include
           for lib in $T/lib/stubs/libcublas.so $T/lib/libcudart_static.a; do ln -s $lib /opt/cuda/lib64/; done
       - name: The engine
-        run: cargo build --release -p attunellm-cli --features cuda
+        shell: bash
+        run: |
+          cargo build --release -p attunellm-cli --features cuda > build.log 2>&1 && exit 0
+          cat build.log
+          echo "::error::$(grep -m 3 -A 25 '^error' build.log | head -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"
+          exit 1
         env:
           ATTUNELLM_CUDA_ARCH: all
           CUDA_PATH: /opt/cuda

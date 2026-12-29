@@ -39,6 +39,7 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\\n\\n")
         else: self.wfile.write(json.dumps(answer).encode())
     def log_message(self, *a): pass
+http.server.ThreadingHTTPServer.request_queue_size = 256  # as many as LLM() asks at once
 s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 print("engine:", *sys.argv[1:], file=sys.stderr); print(f"listening on http://127.0.0.1:{s.server_port}", file=sys.stderr, flush=True)
 s.serve_forever()

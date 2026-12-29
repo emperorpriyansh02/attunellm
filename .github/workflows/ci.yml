@@ -33,4 +33,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install "huggingface_hub>=0.34"
-      - run: python -m unittest discover -s python/tests
+      - run: python -m unittest discover -s python/tests 2>&1 | tee log
+        shell: bash
+      - if: failure()
+        run: echo "::error::$(tail -n 30 log | head -c 3000 | sed ':a;N;$!ba;s/\n/%0A/g')"
