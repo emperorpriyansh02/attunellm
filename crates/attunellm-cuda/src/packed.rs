@@ -31,7 +31,7 @@ const HALF: usize = 16;
 /// How the kernel turns a packed code into a weight (its `P_*` codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackedCode {
-    /// (code - zero) · scale, 4 bits; `bias` holds 1024 + zero.
+    /// (code - zero) · scale, 4 bits; `bias` holds the zeros, a byte each.
     U4 = 0,
     /// The same with 8 bits.
     U8 = 1,
@@ -106,6 +106,11 @@ impl PackedCode {
             Self::K6 | Self::F4 => Some(1),
             _ => None,
         }
+    }
+
+    /// Whether `bias` has bytes, not f16s.
+    fn zeros(self) -> bool {
+        matches!(self, Self::U4 | Self::U8)
     }
 
     fn has_bias(self) -> bool {
@@ -246,8 +251,7 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         if let Some(&min) = m.mins.get(m.block(r, g * group)) {
             return f32_to_f16(min);
         }
-        let zero = m.zeros.get(m.block(r, g * group)).copied().unwrap_or(0);
-        f32_to_f16(1024.0 + f32::from(zero))
+        u16::from(m.zeros.get(m.block(r, g * group)).copied().unwrap_or(0))
     };
     let flip = if code == PackedCode::I8 { 0x80 } else { 0 };
     let row = |r: usize, out: &mut [u8]| {
@@ -622,7 +626,8 @@ fn assemble(
     };
     let scales_at = tiles * tile_bytes;
     let bias_at = code.has_bias().then_some(scales_at + table);
-    let end = bias_at.map_or(scales_at + table, |at| at + tiles * entries * TILE * 2);
+    let size = if code.zeros() { 1 } else { 2 };
+    let end = bias_at.map_or(scales_at + table, |at| at + tiles * entries * TILE * size);
     let mut bytes = vec![0u8; end];
 
     let mut places = [[(0usize, 0usize); HALF]; TILE];
@@ -671,19 +676,20 @@ fn assemble(
             });
         }
     });
-    let mut fill = |from: usize, groups: usize, value: &dyn Fn(usize, usize) -> u16| {
-        for r in 0..rows {
-            let n = r % TILE;
-            for g in 0..groups {
-                let at = ((r / TILE * groups + g) * 8 + n % 8) * 8 + n / 8;
-                tables[from + 2 * at..from + 2 * at + 2]
-                    .copy_from_slice(&value(r, g).to_le_bytes());
+    let mut fill =
+        |from: usize, groups: usize, size: usize, value: &dyn Fn(usize, usize) -> u16| {
+            for r in 0..rows {
+                let n = r % TILE;
+                for g in 0..groups {
+                    let at = ((r / TILE * groups + g) * 8 + n % 8) * 8 + n / 8;
+                    tables[from + size * at..][..size]
+                        .copy_from_slice(&value(r, g).to_le_bytes()[..size]);
+                }
             }
-        }
-    };
-    fill(0, groups, &scale);
+        };
+    fill(0, groups, 2, &scale);
     if code.has_bias() {
-        fill(table, entries, &bias);
+        fill(table, entries, size, &bias);
     }
     let layout = PackedLayout {
         code,

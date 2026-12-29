@@ -153,7 +153,8 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                 } as f32;
                                 let v = match l.code {
                                     PackedCode::U4 | PackedCode::U8 => {
-                                        (1024.0 + q - bias.unwrap()) * scale
+                                        (q - f32::from(bytes[l.bias_at.unwrap() + table / 2 + sub]))
+                                            * scale
                                     }
                                     PackedCode::I8 => (q - 128.0) * scale,
                                     PackedCode::K6 => (q - 32.0) * scale,

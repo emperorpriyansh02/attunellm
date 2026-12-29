@@ -58,6 +58,7 @@ struct PCode {
     static constexpr int LOADS = NIBBLES ? 1 : 2;  // 16-byte loads of half a chunk, a lane
     static constexpr int HIGH_AT = 2 * LOADS * WARP;  // where a chunk has its high bits, 8 HIGH bytes a lane
     static constexpr int CHUNK = HIGH_AT + HIGH * WARP / 2;  // 16 bytes each
+    static constexpr bool ZEROS = C == P_U4 || C == P_U8;  // `bias` is a byte an output and group: its zero
     // GGUF's K formats, and NVFP4: what a run's scale and min, or its halves' two scales, are times
     // one or two f16s of 256 inputs, a byte each. `scales` has the bytes, `bias` the f16s.
     static constexpr bool K = C == P_K4 || C == P_K5 || C == P_K6 || C == P_F4;
@@ -223,6 +224,8 @@ struct PChunk {
     }
     __device__ __forceinline__ __half2 bias_of(int j) const {
         if (PCode<C>::K && !PCode<C>::TWO) return p_k_product<C>(scale, mins, j, 1);
+        // 1024 + the zero, as `p_decode` wants it.
+        if (PCode<C>::ZEROS) return as_half2((p_word(bias, j / 4) >> (8 * (j % 4)) & 0xFFu) * 0x00010001u | 0x64006400u);
         return p_both(PCode<C>::BIAS ? bias : scale, j);
     }
     __device__ __forceinline__ void fetch_scales(const PMat& m, int tile, int chunk, int lane) {
@@ -232,6 +235,9 @@ struct PChunk {
             const size_t at = (static_cast<size_t>(tile) * (m.groups / 8) + chunk / 8) * 8 * PCode<C>::K_WIDE + lane / 4;
             bias = m.bias[at];
             if (!PCode<C>::TWO) mins = m.bias[at + 8];
+        } else if (PCode<C>::ZEROS) {
+            const uint2 zeros = reinterpret_cast<const uint2*>(m.bias)[g];
+            bias = make_int4(static_cast<int>(zeros.x), static_cast<int>(zeros.y), 0, 0);
         } else if (PCode<C>::BIAS) {
             bias = m.bias[g];
         }
@@ -812,7 +818,9 @@ __global__ void __launch_bounds__(LOOKUP_WARPS * WARP)
                 bias = PCode<C>::TWO ? scale : times(1, wide + 8);
             } else {
                 scale = both(PCode<C>::HALVES && h == 1 ? m.bias : m.scales, g);
-                bias = PCode<C>::BIAS ? both(m.bias, g) : scale;
+                bias = PCode<C>::ZEROS ? as_half2(reinterpret_cast<const unsigned char*>(m.bias)[8 * g + sub] * 0x00010001u | 0x64006400u)
+                       : PCode<C>::BIAS ? both(m.bias, g)
+                                        : scale;
             }
             const unsigned int w = reinterpret_cast<const unsigned int*>(codes + (h * LOADS + load) * WARP + lane)[word];
             // And the word of high bits, where there are any.

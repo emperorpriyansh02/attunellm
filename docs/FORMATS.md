@@ -32,9 +32,9 @@ Sizes of the weights on the GPU. The rest of the memory holds the chats.
 | Model | Weights |
 | --- | --- |
 | `unsloth/Qwen3.6-27B-GGUF:IQ4_XS` | 16.1 GB |
+| `cyankiwi/Qwen3.6-27B-AWQ-INT4` | 17.0 GB |
 | `unsloth/Qwen3.6-27B-GGUF:Q4_K_M` | 17.1 GB |
-| `nvidia/Qwen3.6-27B-NVFP4` | 17.6 GB |
-| `cyankiwi/Qwen3.6-27B-AWQ-INT4`, `QuantTrio/Qwen3.6-27B-AWQ` | 17.8 GB |
+| `nvidia/Qwen3.6-27B-NVFP4`, `QuantTrio/Qwen3.6-27B-AWQ` | 17.6 GB |
 | `unsloth/Qwen3.6-27B-GGUF:UD-Q4_K_XL` | 17.9 GB |
 | `unsloth/Qwen3.6-27B-NVFP4` | 19.1 GB |
 | `unsloth/Qwen3.6-27B-GGUF:Q5_K_M` | 19.8 GB |
