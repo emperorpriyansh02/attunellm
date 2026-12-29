@@ -31,6 +31,7 @@
 #include "common.cuh"
 
 constexpr int SPLIT_KEYS = 256;   // must match attunellm_core::backend::SPLIT_KEYS
+constexpr int SPLIT_GROUP = 8;    // must match attunellm_core::backend::SPLIT_GROUP
 constexpr int WARPS = BLOCK / WARP;
 constexpr int MAX_QPW = 8;        // query vectors per warp in the tiled kernel (64 / 8 warps)
 constexpr int MAX_DPL = 4;        // head values per lane in the tiled kernel (128 / 32)
@@ -220,45 +221,52 @@ __global__ void split_kernel(const float* q, K k_cache, V v_cache,
         }
         return;  // the whole block leaves together
     }
-    float* qs = shared;                       // group × head_dim
-    float* s = shared + group * head_dim;     // group × SPLIT_KEYS
+    // Up to SPLIT_GROUP heads at a time: a whole group of 16 with heads of 512
+    // (Gemma 4 12B) is more than a block's shared memory.
+    int most = min(group, SPLIT_GROUP);
+    float* qs = shared;                      // most × head_dim
+    float* s = shared + most * head_dim;     // most × SPLIT_KEYS
     int kv_dim = n_kv_heads * head_dim;
     int kv_offset = kvh * head_dim;
     int n = end - start;
     const unsigned int* pages = page_table + static_cast<size_t>(b) * max_pages;
     const float* q_group = q + static_cast<size_t>(b) * n_heads * head_dim + kvh * group * head_dim;
 
-    for (int i = threadIdx.x; i < group * head_dim; i += blockDim.x) qs[i] = q_group[i];
-    __syncthreads();
-    group_scores(qs, k_cache, pages, s, SPLIT_KEYS, start, end, group, head_dim, kv_dim, kv_offset,
-                 page_size, r);
-    __syncthreads();
-    for (int j = 0; j < group; ++j) {
-        float* sj = s + j * SPLIT_KEYS;
-        float local_max = -INFINITY;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) local_max = fmaxf(local_max, sj[i]);
-        float max_score = block_max(local_max);
-        float local_sum = 0.0f;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            sj[i] = expf(sj[i] - max_score);
-            local_sum += sj[i];
+    for (int first = 0; first < group; first += most) {
+        int heads = min(most, group - first);
+        __syncthreads();  // every thread is done with the heads before
+        for (int i = threadIdx.x; i < heads * head_dim; i += blockDim.x) qs[i] = q_group[first * head_dim + i];
+        __syncthreads();
+        group_scores(qs, k_cache, pages, s, SPLIT_KEYS, start, end, heads, head_dim, kv_dim, kv_offset,
+                     page_size, r);
+        __syncthreads();
+        for (int j = 0; j < heads; ++j) {
+            float* sj = s + j * SPLIT_KEYS;
+            float local_max = -INFINITY;
+            for (int i = threadIdx.x; i < n; i += blockDim.x) local_max = fmaxf(local_max, sj[i]);
+            float max_score = block_max(local_max);
+            float local_sum = 0.0f;
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                sj[i] = expf(sj[i] - max_score);
+                local_sum += sj[i];
+            }
+            float sum = block_sum(local_sum);
+            if (threadIdx.x == 0) {
+                part(first + j)[0] = max_score;
+                part(first + j)[1] = sum;
+            }
         }
-        float sum = block_sum(local_sum);
-        if (threadIdx.x == 0) {
-            part(j)[0] = max_score;
-            part(j)[1] = sum;
+        __syncthreads();
+        for (int i = threadIdx.x; i < heads * head_dim; i += blockDim.x) {
+            int j = i / head_dim;
+            int d = i % head_dim;
+            const float* sj = s + j * SPLIT_KEYS;
+            float acc = 0.0f;
+            for (int k = 0; k < n; ++k) {
+                acc += sj[k] * ld(v_cache + slot_of(pages, start + k, page_size) * kv_dim + kv_offset + d);
+            }
+            part(first + j)[2 + d] = acc;
         }
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < group * head_dim; i += blockDim.x) {
-        int j = i / head_dim;
-        int d = i % head_dim;
-        const float* sj = s + j * SPLIT_KEYS;
-        float acc = 0.0f;
-        for (int k = 0; k < n; ++k) {
-            acc += sj[k] * ld(v_cache + slot_of(pages, start + k, page_size) * kv_dim + kv_offset + d);
-        }
-        part(j)[2 + d] = acc;
     }
 }
 
@@ -1179,7 +1187,7 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
     tensor_prefill_kernel(const float* q, K k_cache, V v_cache,
                           const unsigned int* page_table, const unsigned int* seq_lens,
                           const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
-                          int page_size, int max_pages, int rows, int window) {
+                          int page_size, int max_pages, int rows, int window, float scale) {
     constexpr int PARTS = TP_PARTS<HD>;
     constexpr int HP = HD / PARTS;       // values of a warp's part of the head
     constexpr int KS = HP / 8;           // 8-value steps of it
@@ -1210,7 +1218,6 @@ __global__ void __launch_bounds__(TP_WARPS * TP_PARTS<HD> * WARP)
     int gid = lane >> 2;
     int tig = lane & 3;
     const unsigned int* pages = page_table + static_cast<size_t>(first) * max_pages;
-    float scale = 1.0f / sqrtf(static_cast<float>(HD));
 
     // This lane's two rows of the tile, and the keys each attends to.
     int r0 = warp * 16 + gid;
@@ -1437,7 +1444,7 @@ static int tensor_prefill(const float* q, K k_cache, V v_cache,
                           const unsigned int* page_table, const unsigned int* seq_lens,
                           const unsigned int* tiles, float* out, int n_heads, int n_kv_heads,
                           int head_dim, int page_size, int max_pages, int rows, int n_tiles,
-                          int window) {
+                          int window, float scale) {
     if constexpr (std::is_same<K, const float*>::value) {
         return static_cast<int>(cudaErrorInvalidValue);  // f16 and int8 caches only
     } else {
@@ -1447,7 +1454,7 @@ static int tensor_prefill(const float* q, K k_cache, V v_cache,
             case 64:
                 tensor_prefill_kernel<K, V, 64><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
-                    page_size, max_pages, rows, window);
+                    page_size, max_pages, rows, window, scale);
                 break;
             case 80:
                 if constexpr (std::is_same<K, Int8Cache>::value)
@@ -1455,7 +1462,7 @@ static int tensor_prefill(const float* q, K k_cache, V v_cache,
                 else
                     tensor_prefill_kernel<K, V, 80><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
-                    page_size, max_pages, rows, window);
+                    page_size, max_pages, rows, window, scale);
                 break;
             case 96:
                 if constexpr (std::is_same<K, Int8Cache>::value)
@@ -1463,17 +1470,17 @@ static int tensor_prefill(const float* q, K k_cache, V v_cache,
                 else
                     tensor_prefill_kernel<K, V, 96><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
-                    page_size, max_pages, rows, window);
+                    page_size, max_pages, rows, window, scale);
                 break;
             case 128:
                 tensor_prefill_kernel<K, V, 128><<<grid, TP_WARPS * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
-                    page_size, max_pages, rows, window);
+                    page_size, max_pages, rows, window, scale);
                 break;
             case 256:
                 tensor_prefill_kernel<K, V, 256><<<grid, TP_WARPS * TP_PARTS<256> * WARP, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
-                    page_size, max_pages, rows, window);
+                    page_size, max_pages, rows, window, scale);
                 break;
             default:
                 return static_cast<int>(cudaErrorInvalidValue);
@@ -1495,8 +1502,8 @@ static int paged_attention(const float* q, K k_cache, V v_cache,
     int group = n_heads / n_kv_heads;
     bool own_scores = softcap > 0.0f || scale > 0.0f;
     ScoreRules r{window, softcap, scale > 0.0f ? scale : 1.0f / sqrtf(static_cast<float>(head_dim))};
-    // The tiled and tensor-prefill kernels have windows, but no caps or scales.
-    if (own_scores && (kernel == 3 || kernel == 7))
+    // The tiled kernel has windows, but no caps or scales; tensor-prefill no caps.
+    if ((own_scores && kernel == 3) || (softcap > 0.0f && kernel == 7))
         return static_cast<int>(cudaErrorInvalidValue);
     switch (kernel) {
         case 0: {
@@ -1516,7 +1523,7 @@ static int paged_attention(const float* q, K k_cache, V v_cache,
         }
         case 2: {
             dim3 grid(n_kv_heads, batch, splits);
-            size_t shared = static_cast<size_t>(group) * (head_dim + SPLIT_KEYS) * sizeof(float);
+            size_t shared = static_cast<size_t>(min(group, SPLIT_GROUP)) * (head_dim + SPLIT_KEYS) * sizeof(float);
             split_kernel<<<grid, BLOCK, shared, g_stream>>>(q, k_cache, v_cache, page_table, seq_lens,
                                                   scores, n_heads, n_kv_heads, head_dim, page_size,
                                                   max_pages, splits, r);
@@ -1550,7 +1557,7 @@ static int paged_attention(const float* q, K k_cache, V v_cache,
         case 7:
             return tensor_prefill(q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads,
                                   n_kv_heads, head_dim, page_size, max_pages, batch, n_tiles,
-                                  window);
+                                  window, r.scale);
         default:
             return static_cast<int>(cudaErrorInvalidValue);
     }

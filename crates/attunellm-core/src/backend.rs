@@ -240,9 +240,13 @@ pub const TILED_MAX_HEAD_DIM: usize = 128;
 /// The most query vectors (rows × query heads) in one tile: 8 per warp.
 pub const TILED_MAX_QUERIES: usize = 64;
 
-/// The shared memory, in values, a split-KV block may use for its group's
-/// queries and scores (48 KB).
-const SPLIT_SHARED: usize = 12 * 1024;
+/// The most query heads a split-KV block scores at a time: a larger group
+/// takes turns.
+const SPLIT_GROUP: usize = 8;
+
+/// The shared memory, in values, a split-KV block may use for its heads'
+/// queries and scores: a GPU's 48 KB less what its sums take.
+const SPLIT_SHARED: usize = 12 * 1024 - 64;
 
 /// How a model's attention scores differ from plain scaled dot products
 /// (Gemma): each row sees only its last `window` positions (0: all of them,
@@ -409,12 +413,15 @@ impl PagedAttention {
     /// keeps a head's output in registers.
     pub fn supported(&self) -> bool {
         let group_fits = self.group() * self.head_dim <= QUERY_TILE;
-        // The tiled and tensor-prefill kernels have windows, but no caps or scales.
+        // The tiled kernel has windows, but no caps or scales; tensor-prefill
+        // has no caps.
         let plain = self.rules.plain_scores();
         match self.kernel {
             AttentionKernel::Reference => true,
             AttentionKernel::Grouped => group_fits,
-            AttentionKernel::SplitKv => self.group() * (SPLIT_KEYS + self.head_dim) <= SPLIT_SHARED,
+            AttentionKernel::SplitKv => {
+                self.group().min(SPLIT_GROUP) * (SPLIT_KEYS + self.head_dim) <= SPLIT_SHARED
+            }
             AttentionKernel::Tiled => {
                 plain
                     && group_fits
@@ -432,7 +439,7 @@ impl PagedAttention {
                     && self.group() <= FLASH_MAX_GROUP
             }
             AttentionKernel::TensorPrefill => {
-                plain
+                self.rules.softcap == 0.0
                     && self.kv_dtype != Dtype::F32
                     && TENSOR_PREFILL_HEAD_DIMS.contains(&self.head_dim)
             }

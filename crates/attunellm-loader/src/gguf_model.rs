@@ -749,8 +749,11 @@ fn turn_ends(meta: &Value) -> Vec<u64> {
     (0u64..)
         .zip(tokens)
         .filter(|&(id, t)| {
-            token_type(meta, id as usize) == CONTROL
-                && t.as_str().is_some_and(|t| TURN_ENDS.contains(&t))
+            // Gemma 4 waits for a tool's answer there: its generation_config
+            // names the token, which no GGUF key does.
+            t.as_str() == Some("<|tool_response>")
+                || token_type(meta, id as usize) == CONTROL
+                    && t.as_str().is_some_and(|t| TURN_ENDS.contains(&t))
         })
         .map(|(id, _)| id)
         .collect()

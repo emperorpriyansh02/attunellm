@@ -441,6 +441,18 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         limits,
         a.device,
     )?;
+    // Slower than it should be, then: worth knowing.
+    for r in engine.tune_report().iter().flat_map(|r| &r.results) {
+        for (steps, check) in [("decoding", &r.decode), ("prompts", &r.prefill)] {
+            if !check.passed() {
+                let why = match (&check.error, check.diff) {
+                    (Some(e), _) => e.clone(),
+                    (None, d) => format!("off by {:.1e}", d.unwrap_or(f32::NAN)),
+                };
+                eprintln!("attention: {} not used for {steps}: {why}", r.kernel.name());
+            }
+        }
+    }
     if a.max_batch == Some(BatchChoice::Auto) {
         let context = (a.max_context / 2).min(128);
         let c = engine.auto_batch(a.target_ms / 1e3, context)?;

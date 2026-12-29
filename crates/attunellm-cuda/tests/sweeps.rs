@@ -423,7 +423,7 @@ fn attention_sweep_matches_the_cpu() {
 
 /// Each workload on the shapes the shipped models run (heads of 64 and 128,
 /// grouped 4:1 and 8:1) with every page size: the paths that serve traffic,
-/// in full.
+/// in full. And both kinds of Gemma 4 12B's layers, unscaled as they are.
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn attention_on_served_shapes_covers_every_workload_and_page_size() {
@@ -431,10 +431,16 @@ fn attention_on_served_shapes_covers_every_workload_and_page_size() {
     let mut sweep = Sweep::new("attention, served shapes");
     let mut skipped = 0;
     let mut rng = Rng(7);
-    for (n_heads, n_kv_heads, head_dim) in [(32, 8, 128), (16, 2, 64), (28, 4, 128)] {
+    for (n_heads, n_kv_heads, head_dim, own) in [
+        (32, 8, 128, None),
+        (16, 2, 64, None),
+        (28, 4, 128, None),
+        (16, 1, 512, Some(rules(0, 0.0, 1.0))),
+        (16, 8, 256, Some(rules(1024, 0.0, 1.0))),
+    ] {
         for page_size in [8, 16, 32] {
             for workload in WORKLOADS {
-                let own = RULES[rng.range(0, RULES.len() - 1)];
+                let own = own.unwrap_or(RULES[rng.range(0, RULES.len() - 1)]);
                 for rules in [ScoreRules::default(), own] {
                     attention_case(
                         &g,
