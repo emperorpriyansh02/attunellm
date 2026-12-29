@@ -790,6 +790,36 @@ fn activations_written_as_f16_give_what_those_rounded_on_the_way_give() {
 /// GGUF weights, for the row counts a server sees (decoding 1 to 256
 /// sequences, prompts of 512 to 2048), at an 8B model's widths. Printed for the
 /// build log.
+/// f16 weights that no cache holds have kernels of their own up to 64 rows;
+/// 24,610 outputs are not a whole tile. A sample of the outputs, the last ones
+/// among them, against sums in f64.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn large_f16_weights_give_few_rows_their_products() {
+    let g = gpu();
+    let (outs, cols) = (24_610, 1056);
+    let rounded = |n, seed| -> Vec<f32> { data(n, seed).into_iter().map(round_to_f16).collect() };
+    let (w, x) = (rounded(outs * cols, 41), rounded(70 * cols, 42));
+    let on_gpu = g.upload_matrix(&w, cols, Dtype::F16).unwrap();
+    let sampled: Vec<usize> = (0..outs).step_by(37).chain(outs - 70..outs).collect();
+    for rows in [1, 3, 4, 5, 16, 17, 32, 33, 48, 49, 64, 65, 70] {
+        let mut out = g.alloc(rows * outs).unwrap();
+        g.matmul(&on_gpu, &up(&g, &x[..rows * cols]), rows, cols, &mut out)
+            .unwrap();
+        let all = down(&g, &out, rows * outs);
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for r in 0..rows {
+            let row = &x[r * cols..][..cols];
+            for &o in &sampled {
+                let products = w[o * cols..][..cols].iter().zip(row);
+                got.push(all[r * outs + o]);
+                want.push(products.map(|(a, b)| f64::from(a * b)).sum::<f64>() as f32);
+            }
+        }
+        assert_scaled(&format!("{outs}x{cols}, {rows} rows"), &got, &want, 1e-3);
+    }
+}
+
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn quantized_and_f16_matmul_times() {

@@ -13,9 +13,10 @@
 //! Scales, and zeros or mins (`bias`), are f16, one per output and group of inputs,
 //! 16 bytes a lane: those of its 8 outputs.
 //!
-//! f16 weights take the same order, 2,048 bytes a half in four loads, and no
-//! scales: cuBLAS, which wants plain rows, reads them at 190 GB/s for 64
-//! sequences on a T4 that a kernel can read at 280.
+//! f16 weights stay plain rows, padded with rows of zeros to whole tiles:
+//! cuBLAS multiplies long prompts by the whole matrix in one call, which on an
+//! L4 takes three quarters of the time it does in pieces, and the kernels for
+//! fewer rows read a tile's rows through shared memory.
 
 use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
 
@@ -106,37 +107,14 @@ pub fn pack_f16(data: &[f32], cols: usize) -> Option<(PackedLayout, Vec<u16>)> {
         return None;
     }
     let rows = data.len() / cols;
-    let tile_len = TILE * cols;
-    let mut halves = vec![0u16; rows.div_ceil(TILE) * tile_len];
-    // Where input k of a half goes, for output n: register r of the lane's
-    // is word r % 4 of load r / 4.
-    let mut places = [[0usize; HALF]; TILE];
-    for (n, of_n) in places.iter_mut().enumerate() {
-        for (k, p) in of_n.iter_mut().enumerate() {
-            let (register, lane) = (2 * (n / 8) + k / 8, 4 * (n % 8) + (k % 8) / 2);
-            *p = 256 * (register / 4) + 8 * lane + 2 * (register % 4) + k % 2;
-        }
-    }
+    let mut halves = vec![0u16; rows.next_multiple_of(TILE) * cols];
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let share = rows.div_ceil(TILE).div_ceil(workers).max(1);
+    let share = rows.div_ceil(workers) * cols;
     std::thread::scope(|s| {
-        for (part, from) in halves
-            .chunks_mut(share * tile_len)
-            .zip(data.chunks(share * tile_len))
-        {
-            let places = &places;
+        for (part, from) in halves.chunks_mut(share).zip(data.chunks(share)) {
             s.spawn(move || {
-                for (tile, from) in part.chunks_mut(tile_len).zip(from.chunks(tile_len)) {
-                    for (row, of_n) in from.chunks_exact(cols).zip(places) {
-                        for (half, v) in tile
-                            .chunks_exact_mut(TILE * HALF)
-                            .zip(row.chunks_exact(HALF))
-                        {
-                            for (&at, &x) in of_n.iter().zip(v) {
-                                half[at] = f32_to_f16(x);
-                            }
-                        }
-                    }
+                for (h, &x) in part.iter_mut().zip(from) {
+                    *h = f32_to_f16(x);
                 }
             });
         }
