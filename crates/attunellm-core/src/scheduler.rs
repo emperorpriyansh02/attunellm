@@ -25,6 +25,7 @@
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use std::sync::Arc;
@@ -38,7 +39,7 @@ use crate::prefix::{CacheStats, PrefixCache};
 use crate::rank::{NO_MASK, RankAsk, RankPlan, Ranked, mask_words};
 use crate::sampling::loop_length;
 use crate::sampling::{Pick, Rng, Sampler, SamplingParams, TokenLogprobs, token_logprobs};
-use crate::step_time::StepTimes;
+use crate::step_time::{Costs, Step, StepTimes, Trust};
 
 /// One request for text.
 #[derive(Clone, Debug, PartialEq)]
@@ -157,12 +158,12 @@ impl Default for Drafts {
 /// What a step with any draft costs beyond its tokens, in tokens as
 /// `Drafts::step_cost` counts: kernels for chunks beside those for single
 /// tokens, and no recorded graph.
-const DRAFT_COST: f64 = 15.0;
+const DRAFT_COST: f32 = 15.0;
 
 /// What a head's reading of the last step costs, and each round of its
 /// guesses: a layer and a small output layer.
-const HEAD_COST: f64 = 8.0;
-const HEAD_ROUND_COST: f64 = 10.0;
+const HEAD_COST: f32 = 8.0;
+const HEAD_ROUND_COST: f32 = 10.0;
 
 /// After so many steps in a row without a guess for a sequence its head reads
 /// it no longer: reading costs too. It cannot take it up again.
@@ -173,6 +174,9 @@ const HEAD_IDLE: usize = 48;
 /// a sequence whose drafts failed is tried again.
 const DRAFT_MEMORY: f32 = 0.7;
 const DRAFT_FORGET: f32 = 0.98;
+
+/// The same for all sequences' together (`Trust`), a draft not worth it each.
+const TRUST_FORGET: f32 = 0.9995;
 
 /// For how many drafted tokens the length of a match counts.
 const MATCH_WEIGHT: f32 = 4.0;
@@ -237,12 +241,14 @@ pub struct DraftStats {
 }
 
 /// The seconds a step takes: for itself, for each token fed, for checking any
-/// drafts, for a head to read the last step, and for each round of its guesses.
+/// drafts and for each of their tokens, for a head to read the last step, and
+/// for each round of its guesses.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepCosts {
     pub step: f32,
     pub token: f32,
     pub drafts: f32,
+    pub drafted: f32,
     pub head: f32,
     pub round: f32,
 }
@@ -326,6 +332,8 @@ struct Sequence {
     head_luck: Luck,
     /// Whether its draft is the head's.
     by_head: bool,
+    /// How many tokens of its draft its chance says are right.
+    expected: f32,
     /// Steps since the head last guessed for it: see `HEAD_IDLE`.
     head_idle: usize,
     /// The length of the match its draft follows.
@@ -614,8 +622,9 @@ impl Rows<'_> {
 
 /// How many of a draft's `most` tokens have a chance above `ratio`, each being
 /// right with `chance` if those before it are, and how many of them will be.
-fn worth(chance: f32, ratio: f32, most: usize) -> (usize, f32) {
-    let (mut p, mut sum, mut k) = (chance, 0.0, 0);
+/// `trust` is how far such chances came true.
+fn worth(chance: f32, trust: f32, ratio: f32, most: usize) -> (usize, f32) {
+    let (mut p, mut sum, mut k) = (chance * trust, 0.0, 0);
     while k < most && p > ratio {
         sum += p;
         p *= chance;
@@ -624,22 +633,30 @@ fn worth(chance: f32, ratio: f32, most: usize) -> (usize, f32) {
     (k, sum)
 }
 
+/// What could be checked of one sequence.
+#[derive(Clone, Copy, Debug)]
+struct Offer {
+    chance: f32,
+    trust: f32,
+    most: usize,
+}
+
 /// The most tokens per time a step can bring by checking drafts: `n` tokens
-/// come in `time` without. Drafts cost `extra` time, and each token `row`; an
-/// offer is a draft's chance and length, the likeliest first.
+/// come in `time` without. Drafts cost `extra` time, and each token `row`; the
+/// offers are the likeliest first.
 fn best_rate(
     n: f32,
     time: f32,
     extra: f32,
     row: f32,
     room: usize,
-    offers: impl Iterator<Item = (f32, usize)> + Clone,
+    offers: impl Iterator<Item = Offer> + Clone,
 ) -> f32 {
     let mut rate = n / time;
     loop {
         let (mut right, mut fed) = (0.0, 0);
-        for (chance, most) in offers.clone() {
-            let (k, sum) = worth(chance, rate * row, most.min(room - fed));
+        for o in offers.clone() {
+            let (k, sum) = worth(o.chance, o.trust, rate * row, o.most.min(room - fed));
             right += sum;
             fed += k;
         }
@@ -649,6 +666,12 @@ fn best_rate(
         }
         rate = better;
     }
+}
+
+/// Seconds since the first call.
+fn seconds() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 /// Plans and runs steps for many requests.
@@ -687,6 +710,11 @@ pub struct Scheduler {
     fresh: Vec<Fresh>,
     guesses: Vec<u32>,
     times: StepTimes,
+    /// The time in seconds, from any start.
+    clock: fn() -> f64,
+    /// How far the chances given to drafts from texts, and to a head's, came
+    /// true.
+    trust: [Trust; 2],
     /// Requests left waiting this step because a running sequence computes
     /// their start (`SHARED_PREFIX_WAIT`).
     deferred: Vec<usize>,
@@ -721,13 +749,16 @@ impl Scheduler {
             drafting: Vec::with_capacity(config.max_batch),
             fresh: Vec::new(),
             guesses: Vec::new(),
-            times: StepTimes::new([
-                config.drafts.map_or(1.0, |d| d.step_cost as f64),
-                1.0,
-                DRAFT_COST,
-                HEAD_COST,
-                HEAD_ROUND_COST,
-            ]),
+            times: StepTimes::new(Costs {
+                step: config.drafts.map_or(1.0, |d| d.step_cost as f32),
+                token: 1.0,
+                read: HEAD_COST,
+                round: HEAD_ROUND_COST,
+                drafts: DRAFT_COST,
+                drafted: 1.0,
+            }),
+            clock: seconds,
+            trust: [Trust::default(); 2],
             store: Store::new(config.drafts.map_or(0, |d| d.shared)),
             deferred: Vec::with_capacity(LPM_WINDOW),
             config,
@@ -758,15 +789,21 @@ impl Scheduler {
         self.draft_stats
     }
 
+    /// Takes the time from `clock` when it measures steps: a simulation's own.
+    pub fn set_clock(&mut self, clock: fn() -> f64) {
+        self.clock = clock;
+    }
+
     /// What it goes by when it weighs drafts: see `Drafts::measure`.
     pub fn step_costs(&self) -> StepCosts {
-        let [step, token, drafts, head, round] = self.times.cost();
+        let c = self.times.costs();
         StepCosts {
-            step,
-            token,
-            drafts,
-            head,
-            round,
+            step: c.step,
+            token: c.token,
+            drafts: c.drafts,
+            drafted: c.drafted,
+            head: c.read,
+            round: c.round,
         }
     }
 
@@ -822,6 +859,7 @@ impl Scheduler {
             luck: Luck::default(),
             head_luck: Luck::default(),
             by_head: false,
+            expected: 0.0,
             head_idle: 0,
             matched: 0,
             max_new: r.max_new,
@@ -883,14 +921,18 @@ impl Scheduler {
             // Prompts are read faster than as many single tokens.
             let running = &self.running;
             let steady = (self.plan.iter()).all(|&(i, _)| running[i].remaining() == 1);
-            let start = Instant::now();
+            let start = (self.clock)();
             let (reads, rounds) = self.add_drafts(&d, model)?;
             self.run(model)?;
             if d.measure && steady {
                 let rows: usize = self.plan.iter().map(|p| p.1).sum();
-                let step = [1, rows, usize::from(rows > self.plan.len()), reads, rounds];
-                self.times
-                    .add(step.map(|x| x as f64), start.elapsed().as_secs_f64());
+                let step = Step {
+                    tokens: self.plan.len(),
+                    drafted: rows - self.plan.len(),
+                    reads: reads > 0,
+                    rounds,
+                };
+                self.times.add(step, (self.clock)() - start);
             }
         } else {
             self.run(model)?;
@@ -998,7 +1040,11 @@ impl Scheduler {
         self.drafting.clear();
         self.drafting
             .extend((self.plan.iter().map(|p| p.0)).filter(|&i| running[i].remaining() == 1));
-        for &i in self.drafting.iter().filter(|_| room > 0) {
+        // Now and then a step without, to know what drafts are up against.
+        if d.measure && self.times.wants_plain() {
+            room = 0;
+        }
+        for &i in &self.drafting {
             self.running[i].draft(d, &self.store, room.min(d.max));
         }
         let (mut reads, mut rounds) = (0, 0);
@@ -1014,28 +1060,37 @@ impl Scheduler {
         self.drafting
             .sort_by(|&a, &b| running[b].chance().total_cmp(&running[a].chance()));
         // The head's time is spent by now.
-        let [base, row, any, read, round] = self.times.cost();
-        let time = base + rows as f32 * row + reads as f32 * read + rounds as f32 * round;
+        let cost = self.times.costs();
+        let time = cost.step
+            + rows as f32 * cost.token
+            + reads as f32 * cost.read
+            + rounds as f32 * cost.round;
         let n = self.plan.len() as f32;
-        let offers = self
-            .drafting
-            .iter()
-            .map(|&i| (running[i].chance(), running[i].ahead));
-        let rate = best_rate(n, time, any, row, room, offers);
+        let trust = self.trust.map(|t| t.factor());
+        let offers = self.drafting.iter().map(|&i| Offer {
+            chance: running[i].chance(),
+            trust: trust[usize::from(running[i].by_head)],
+            most: running[i].ahead,
+        });
+        let rate = best_rate(n, time, cost.drafts, cost.drafted, room, offers);
         let feeds = rate > n / time;
         for &i in &self.drafting {
             let s = &mut self.running[i];
-            let (k, _) = worth(s.chance(), rate * row, s.ahead.min(room));
+            let (chance, by_head) = (s.chance(), usize::from(s.by_head));
+            let price = rate * cost.drafted;
+            let (k, _) = worth(chance, trust[by_head], price, s.ahead.min(room));
             let k = if feeds { k } else { 0 };
             s.cut_draft(k);
             if k > 0 && !s.reserve(1 + k, c.page_size, &mut self.cache) {
                 s.cut_draft(0);
             }
             room -= s.ahead;
+            (_, s.expected) = worth(chance, 1.0, 0.0, s.ahead);
             if s.ahead == 0 {
                 let luck = s.luck_of_draft();
                 luck.right *= DRAFT_FORGET;
                 luck.wrong *= DRAFT_FORGET;
+                self.trust[by_head].fade(TRUST_FORGET);
             }
         }
         for (i, n) in &mut self.plan {
@@ -1068,32 +1123,47 @@ impl Scheduler {
             })
         });
         // Each one's offers: its text's, and the head's by its longest.
-        let mut offers: Vec<(f32, usize, f32, usize)> = (self.drafting.iter())
+        let trust = self.trust.map(|t| t.factor());
+        let mut offers: Vec<(Offer, Offer)> = (self.drafting.iter())
             .map(|&i| {
                 let s = &running[i];
-                let text = if s.ahead > 0 { s.chance() } else { 0.0 };
-                let head = match fresh.iter().any(|f| f.id == s.id) {
-                    true => s.head_luck.chance(HEAD_CHANCE),
-                    false => 0.0,
+                let text = Offer {
+                    chance: if s.ahead > 0 { s.chance() } else { 0.0 },
+                    trust: trust[0],
+                    most: s.ahead,
                 };
-                (text, s.ahead, head, most.min(s.draft_room()))
+                let reads = fresh.iter().any(|f| f.id == s.id);
+                let head = Offer {
+                    chance: match reads {
+                        true => s.head_luck.chance(HEAD_CHANCE),
+                        false => 0.0,
+                    },
+                    trust: trust[1],
+                    most: most.min(s.draft_room()),
+                };
+                (text, head)
             })
             .collect();
-        offers.sort_by(|a, b| b.0.max(b.2).total_cmp(&a.0.max(a.2)));
-        let [base, row, any, read, round] = self.times.cost();
-        let time = base + rows as f32 * row + read;
+        let best = |(text, head): &(Offer, Offer)| text.chance.max(head.chance);
+        offers.sort_by(|a, b| best(b).total_cmp(&best(a)));
+        let cost = self.times.costs();
+        let time = cost.step + rows as f32 * cost.token + cost.read;
         let n = self.plan.len() as f32;
         let (mut rounds, mut rate) = (0, 0.0);
         for r in 0..=most {
-            let offers = offers.iter().map(|&(text, long, head, longest)| {
-                if r > 0 && head > text {
-                    (head, longest.min(r))
+            let offers = offers.iter().map(|&(text, head)| {
+                if r > 0 && head.chance > text.chance {
+                    Offer {
+                        most: head.most.min(r),
+                        ..head
+                    }
                 } else {
-                    (text, long)
+                    text
                 }
             });
             // The rounds are part of what drafts cost, as they may be saved.
-            let got = best_rate(n, time, any + r as f32 * round, row, room, offers);
+            let extra = cost.drafts + r as f32 * cost.round;
+            let got = best_rate(n, time, extra, cost.drafted, room, offers);
             if got > rate * 1.001 {
                 (rounds, rate) = (r, got);
             }
@@ -1108,7 +1178,8 @@ impl Scheduler {
             let s = &mut self.running[i];
             let chance = s.head_luck.chance(HEAD_CHANCE);
             if s.ahead == 0 || s.chance() < chance {
-                (f.guesses, _) = worth(chance, rate * row, rounds.min(s.draft_room()));
+                let price = rate * cost.drafted;
+                (f.guesses, _) = worth(chance, trust[1], price, rounds.min(s.draft_room()));
                 if f.guesses > 0 && !s.reserve(1 + f.guesses, page_size, &mut self.cache) {
                     f.guesses = 0;
                 }
@@ -1119,6 +1190,7 @@ impl Scheduler {
                 s.head_idle = 0;
             } else {
                 s.head_idle += 1;
+                self.trust[1].fade(TRUST_FORGET);
             }
         }
         let of = |id: usize| self.running.iter().find(|s| s.id == id);
@@ -1536,6 +1608,7 @@ impl Scheduler {
                 }
                 if drafted > 0 {
                     let failed = right < drafted && !s.is_finished();
+                    self.trust[usize::from(s.by_head)].add(s.expected, right);
                     let luck = s.luck_of_draft();
                     luck.right = luck.right * DRAFT_MEMORY + right as f32;
                     luck.wrong = luck.wrong * DRAFT_MEMORY + f32::from(failed);
@@ -2746,9 +2819,11 @@ mod tests {
 
     #[test]
     fn a_draft_is_fed_as_far_as_it_is_worth_its_time() {
-        assert_eq!(worth(0.5, 0.2, 9), (2, 0.75));
-        assert_eq!(worth(0.5, 0.2, 1), (1, 0.5));
-        assert_eq!(worth(0.5, 0.6, 9), (0, 0.0));
+        assert_eq!(worth(0.5, 1.0, 0.2, 9), (2, 0.75));
+        assert_eq!(worth(0.5, 1.0, 0.2, 1), (1, 0.5));
+        assert_eq!(worth(0.5, 1.0, 0.6, 9), (0, 0.0));
+        // Chances that came true half the time.
+        assert_eq!(worth(0.5, 0.5, 0.2, 9), (1, 0.25));
         let mut m = Pairs::new(400, false);
         let mut c = SchedulerConfig::for_model(&m);
         let d = Drafts {
@@ -2895,8 +2970,14 @@ mod tests {
             });
             let mut s = Scheduler::new(c);
             for _ in 0..50 {
-                s.times.add([1.0, 4.0, 0.0, 1.0, 0.0], 1.0);
-                s.times.add([1.0, 8.0, 1.0, 1.0, 1.0], guessing);
+                let step = |drafted| Step {
+                    tokens: 4,
+                    drafted,
+                    reads: true,
+                    rounds: drafted / 4,
+                };
+                s.times.add(step(0), 1.0);
+                s.times.add(step(4), guessing);
             }
             let requests: Vec<Request> = (0..4)
                 .map(|id| request(id, vec![id as u32, 1], 95))

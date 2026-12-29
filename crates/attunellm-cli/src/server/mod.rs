@@ -124,7 +124,7 @@ impl LiveIo for ChannelIo {
         let ms = |s: f32| s * 1e3;
         eprintln!(
             "drafts: {} of {} tokens right in {} drafts, a head's {} of {}; a step takes {:.1} ms, \
-             each token {:.3}, checking drafts {:.1}, the head {:.1} and {:.1} a round",
+             each token {:.3}, checking drafts {:.1} and {:.3} a token, the head {:.1} and {:.1} a round",
             stats.right,
             stats.tokens,
             stats.drafts,
@@ -133,6 +133,7 @@ impl LiveIo for ChannelIo {
             ms(costs.step),
             ms(costs.token),
             ms(costs.drafts),
+            ms(costs.drafted),
             ms(costs.head),
             ms(costs.round),
         );
