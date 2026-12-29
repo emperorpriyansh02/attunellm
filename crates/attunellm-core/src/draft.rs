@@ -79,17 +79,40 @@ impl SuffixAutomaton {
         self.found.0 as usize
     }
 
+    /// Where what followed the longest matching end begins in the text.
+    pub fn follows(&self) -> usize {
+        self.found.1 as usize + 1
+    }
+
     /// What followed the longest matching end where it stood before, `max`
     /// tokens at most: nothing for a match shorter than `min_match`. `text`
     /// is the tokens pushed so far.
     pub fn draft<'a>(&self, text: &'a [u32], min_match: usize, max: usize) -> &'a [u32] {
         debug_assert_eq!(text.len(), self.len());
-        let (len, end) = (self.found.0 as usize, self.found.1 as usize);
-        if len == 0 || len < min_match {
+        if self.match_len() == 0 || self.match_len() < min_match {
             return &[];
         }
-        let from = end + 1;
+        let from = self.follows();
         &text[from..(from + max).min(text.len())]
+    }
+
+    /// Takes `m`, the longest end of another text that stands in this one,
+    /// past that text's next token.
+    pub fn follow(&self, m: &mut Match, token: u32) {
+        loop {
+            if let Some(&to) = self.next.get(&(m.state, token)) {
+                m.state = to;
+                m.len += 1;
+                return;
+            }
+            if m.state == ROOT {
+                m.len = 0;
+                return;
+            }
+            m.state = self.state(m.state).link;
+            // The link can be a state made since, for longer runs than `m`.
+            m.len = m.len.min(self.state(m.state).len);
+        }
     }
 
     fn state(&self, s: u32) -> State {
@@ -158,6 +181,117 @@ impl SuffixAutomaton {
         self.found = (len, self.state(link).end);
         // The next time the text comes here, what followed this time.
         self.states[link as usize].end = at;
+    }
+}
+
+/// The longest end of a text that stands in another's automaton. That one may
+/// grow in the meantime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Match {
+    state: u32,
+    len: u32,
+}
+
+/// No token: what stands between two texts of a `Store`.
+const BETWEEN: u32 = u32::MAX;
+
+/// Texts that may be repeated by others: finished answers. It holds the
+/// newest, between one and two times `half` tokens of them, in two books; a
+/// full one is closed, and the one before it forgotten.
+#[derive(Clone, Debug, Default)]
+pub struct Store {
+    half: usize,
+    books: [Book; 2],
+    /// Books closed so far: the open one is `books[closed % 2]`.
+    closed: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Book {
+    text: Vec<u32>,
+    phrases: SuffixAutomaton,
+}
+
+/// How far a text was followed in a `Store`, and what it matches there.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reading {
+    /// The text's tokens followed so far.
+    pub at: usize,
+    closed: usize,
+    found: [Match; 2],
+}
+
+/// A text followed for the first time, or anew after a book was forgotten,
+/// is read from so many tokens before its end.
+const LOOK_BACK: usize = 32;
+
+impl Store {
+    pub fn new(half: usize) -> Self {
+        Self {
+            half,
+            ..Self::default()
+        }
+    }
+
+    /// Tokens held.
+    pub fn len(&self) -> usize {
+        self.books.iter().map(|b| b.text.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Adds a text, of which only the last `half` tokens are kept.
+    pub fn add(&mut self, text: &[u32]) {
+        if text.is_empty() || self.half == 0 {
+            return;
+        }
+        if self.books[self.closed % 2].text.len() >= self.half {
+            self.closed += 1;
+            self.books[self.closed % 2] = Book::default();
+        }
+        let book = &mut self.books[self.closed % 2];
+        for &t in text[text.len().saturating_sub(self.half)..]
+            .iter()
+            .chain(&[BETWEEN])
+        {
+            book.text.push(t);
+            book.phrases.push(t);
+        }
+    }
+
+    /// Follows `text` to its end.
+    pub fn read(&self, r: &mut Reading, text: &[u32]) {
+        if r.closed != self.closed || r.at == 0 {
+            *r = Reading {
+                at: text.len().saturating_sub(LOOK_BACK),
+                closed: self.closed,
+                ..Reading::default()
+            };
+        }
+        for &t in &text[r.at..] {
+            for (m, book) in r.found.iter_mut().zip(&self.books) {
+                book.phrases.follow(m, t);
+            }
+        }
+        r.at = text.len();
+    }
+
+    /// The length of the longest end of the text followed that stands here,
+    /// and what came after it, `max` tokens at most. The newer book's wins.
+    pub fn draft(&self, r: &Reading, max: usize) -> (usize, &[u32]) {
+        let newest = self.closed % 2;
+        let len = |k: usize| (r.found[k].len, k == newest);
+        let k = usize::from(len(1) > len(0));
+        let (m, book) = (r.found[k], &self.books[k]);
+        if m.len == 0 {
+            return (0, &[]);
+        }
+        let from = book.phrases.state(m.state).end as usize + 1;
+        let after = &book.text[from..(from + max).min(book.text.len())];
+        let ends = after.iter().position(|&t| t == BETWEEN);
+        (m.len as usize, &after[..ends.unwrap_or(after.len())])
     }
 }
 
@@ -237,5 +371,71 @@ mod tests {
         assert_eq!(a.match_len(), 4);
         let draft = a.draft(&text, 2, 40);
         assert!(!draft.is_empty() && draft.len() <= 4 && draft[0] == 7);
+    }
+
+    /// Against the longest end of the text that stands in any one of the
+    /// texts, by brute force, while texts are added between its tokens.
+    #[test]
+    fn a_store_finds_the_longest_end_that_stands_in_a_text() {
+        let mut state = 7u64;
+        let mut random = |n: u32| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32 % n
+        };
+        for alphabet in [2, 3, 6] {
+            for _ in 0..60 {
+                let mut store = Store::new(1000);
+                let mut texts: Vec<Vec<u32>> = Vec::new();
+                let (mut text, mut reading) = (Vec::new(), Reading::default());
+                for step in 0..40 {
+                    if step % 10 == 0 {
+                        let t: Vec<u32> = (0..5 + random(20)).map(|_| random(alphabet)).collect();
+                        store.add(&t);
+                        texts.push(t);
+                    }
+                    text.push(random(alphabet));
+                    store.read(&mut reading, &text);
+                    let (len, after) = store.draft(&reading, 4);
+                    let end = &text[text.len() - len..];
+                    // It stands there, with that after it.
+                    let whole = [end, after].concat();
+                    let stands = |t: &Vec<u32>, w: &[u32]| t.windows(w.len()).any(|x| x == w);
+                    assert!(len == 0 || texts.iter().any(|t| stands(t, &whole)));
+                    // Nothing longer does, of what was there all along: a
+                    // text added since is followed from its next token on.
+                    if texts.len() == 1 && text.len() > len {
+                        let longer = &text[text.len() - len - 1..];
+                        assert!(!stands(&texts[0], longer), "{text:?} in {texts:?}: {len}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_forgets_its_oldest_texts() {
+        let mut store = Store::new(10);
+        let draft = |store: &Store, text: &[u32]| {
+            let mut r = Reading::default();
+            store.read(&mut r, text);
+            store.draft(&r, 3).1.to_vec()
+        };
+        store.add(&[1, 2, 3, 4, 5, 6]);
+        store.add(&[11, 12, 13, 14, 15]);
+        // Never past a text's end, and the longer match wins.
+        assert_eq!(draft(&store, &[9, 4, 5]), [6]);
+        assert_eq!(draft(&store, &[6]), []);
+        store.add(&[21, 22, 23, 4, 25, 26, 27, 28, 29]);
+        assert_eq!(draft(&store, &[3, 4]), [5, 6]);
+        assert_eq!(draft(&store, &[4]), [25, 26, 27], "the newer of two");
+        store.add(&[31, 32, 33]);
+        assert_eq!(draft(&store, &[1, 2]), []);
+        assert_eq!(draft(&store, &[31]), [32, 33]);
+        assert!(store.len() <= 2 * (10 + 10 + 1));
+        let mut none = Store::new(0);
+        none.add(&[1, 2]);
+        assert!(none.is_empty());
     }
 }

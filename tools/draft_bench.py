@@ -7,7 +7,9 @@ degrees, for speculative decoding. Works with any OpenAI-compatible server.
 
 Every kind has four tasks, answered greedily. With N users, N requests are
 open at a time until each kind's have been answered (at least one round of its
-four tasks; numbered, so that no two are the same). `--compare` says how many
+four tasks). Every request is about other names, numbers and things; with
+`--same-tasks` only the four tasks' numbers differ, as before 29 December 2026,
+which rewards drafts from other requests' answers. `--compare` says how many
 answers of two files are equal: drafts must not change what a model says, but
 a GPU's rounding depends on the batch, so a few long answers may differ
 between any two runs.
@@ -16,6 +18,7 @@ between any two runs.
 import argparse
 import concurrent.futures
 import json
+import random
 import time
 import urllib.request
 
@@ -90,49 +93,89 @@ QUEUE = '''class JobQueue:
 '''
 
 
+THINGS = (
+    "bicycle camera guitar sofa laptop kayak tent piano drill violin printer telescope boat watch oven tractor lawnmower "
+    "scooter microscope sewing machine|fridge desk lamp|mirror carpet bookshelf caravan surfboard treadmill projector typewriter"
+).replace("sewing machine|", "sewing-machine ").replace("desk lamp|", "desk-lamp ").split()
+PLACES = "Severn Tamar Humber Mersey Tyne Clyde Forth Tay Medway Orwell Avon Wye Usk Dee Tees Wear".split()
+TOWNS = "Hamburg Accra Singapore Porto Oslo Lima Quebec Osaka Leeds Tunis Riga Perth Bergen Cork Turin Ghent".split()
+PEOPLE = (
+    "Maria Keller|Tom Osei|Lin Wei|Ana Duarte|Jonas Berg|Ruth Adler|Sam Okoro|Nina Petrov|Omar Haddad|Ivy Chen|"
+    "Paul Marsh|Leila Aziz|Hugo Lindt|Mei Tanaka|Carl Novak|Rosa Vidal"
+).split("|")
+GOODS = "lamps chairs notebooks monitors keyboards shelves folders headsets tables printers cables clocks".split()
+
+
 def code(text):
     return f"\n\n```python\n{text}```"
 
 
-TASKS = {
-    "edit": [
-        "Rename the parameter `a` to `items` everywhere in this code and return the whole code, nothing else." + code(SEARCH),
-        "Add type hints to every method of this class and return the whole class, nothing else." + code(QUEUE),
-        "Change the double quotes in the comments to single quotes and return the whole class, nothing else." + code(QUEUE),
-        "Correct the spelling of this text and return it in full, nothing else: "
-        + DOCUMENT.replace("which", "wich").replace("years", "yaers"),
-    ],
-    "quote": [
-        DOCUMENT + "\n\n" + ask
-        for ask in (
-            "Quote the sentences about the counting machine, then explain them in one sentence.",
-            "List every date in the text with the sentence it stands in.",
-            "Summarize the text in five bullet points.",
-            "Which facts does the text give about the ledgers? Answer with quotes.",
+def tasks(kind, i, same):
+    """Task `i` of a kind: one of four, about other names, numbers and things
+    each time, or always the same ones."""
+    r = random.Random(0 if same else i)
+    document, orders, search, queue = DOCUMENT, ORDERS, SEARCH, QUEUE
+    pick = lambda words: r.choice(words)
+    if not same:
+        year = r.randint(1890, 1970)
+        for old, new in (
+            ("Severn", pick(PLACES)), ("Gloucester", pick(TOWNS)), ("eleven", str(r.randint(5, 40))),
+            ("1966", str(year)), ("1977", str(year + r.randint(6, 15))), ("1996", str(year + r.randint(20, 40))),
+            ("1971", str(year + 5)), ("2018", str(year + r.randint(41, 55))), ("two shillings", f"{r.randint(3, 9)} shillings"),
+        ):
+            document = document.replace(old, new)
+        orders = "\n".join(
+            f"Order {r.randint(1000, 9999)}: {pick(PEOPLE)}, {r.randint(1, 20)} {pick(GOODS)} at {r.randint(200, 30000) / 100:.2f} EUR, "
+            f"ship to {pick(TOWNS)}." for _ in range(5)
         )
-    ],
-    "extract": [
-        ORDERS + "\n\n" + ask
-        for ask in (
-            "Give these orders as a JSON list with the keys order, customer, item, count, price_eur, city.",
-            "Give these orders as a Markdown table with the columns Order, Customer, Item, Count, Price, City.",
-            "Write one SQL INSERT statement per order for a table orders(id, customer, item, count, price, city).",
-            "Write a short confirmation email for each of the first three orders.",
-        )
-    ],
-    "chat": [
-        "What should I look at when I buy a used bicycle?",
-        "Explain how a refrigerator works to a ten-year-old.",
-        "Write a short story about a lighthouse keeper who finds a letter.",
-        "What are the main differences between TCP and UDP?",
-    ],
-    "math": [
-        "A club sold 48 tickets in April and half as many in May. How many did it sell altogether? Think step by step.",
-        "A train leaves at 9:40 and travels 210 km at 84 km/h. When does it arrive? Think step by step.",
-        "A shop lowers a price of 80 euros by 15%, then by a further 10%. What is the final price? Think step by step.",
-        "Babysitting pays 12 dollars an hour. What do 50 minutes pay? Think step by step.",
-    ],
-}
+        for old, new in (("find_right", f"{pick(['find', 'locate', 'seek', 'place'])}_{pick(THINGS).replace('-', '_')}"), ("mid", pick(["mid", "half", "centre", "probe", "m"]))):
+            search = search.replace(old, new)
+        for old, new in (("JobQueue", pick(THINGS).title().replace("-", "") + pick(["Queue", "Line", "Store", "Buffer"])), ("job", pick(["job", "item", "task", "parcel", "order"])), ("done", pick(["done", "served", "sent", "handled"]))):
+            queue = queue.replace(old, new)
+    a, b, c = r.randint(20, 90), r.randint(2, 9), r.randint(11, 95)
+    thing, other = (pick(THINGS), pick(THINGS)) if not same else ("bicycle", "refrigerator")
+    return {
+        "edit": [
+            "Rename the parameter `a` to `items` everywhere in this code and return the whole code, nothing else." + code(search),
+            "Add type hints to every method of this class and return the whole class, nothing else." + code(queue),
+            "Change the double quotes in the comments to single quotes and return the whole class, nothing else." + code(queue),
+            "Correct the spelling of this text and return it in full, nothing else: "
+            + document.replace("which", "wich").replace("years", "yaers"),
+        ],
+        "quote": [
+            document + "\n\n" + ask
+            for ask in (
+                "Quote the sentences about the counting machine, then explain them in one sentence.",
+                "List every date in the text with the sentence it stands in.",
+                "Summarize the text in five bullet points.",
+                "Which facts does the text give about the ledgers? Answer with quotes.",
+            )
+        ],
+        "extract": [
+            orders + "\n\n" + ask
+            for ask in (
+                "Give these orders as a JSON list with the keys order, customer, item, count, price_eur, city.",
+                "Give these orders as a Markdown table with the columns Order, Customer, Item, Count, Price, City.",
+                "Write one SQL INSERT statement per order for a table orders(id, customer, item, count, price, city).",
+                "Write a short confirmation email for each of the first three orders.",
+            )
+        ],
+        "chat": [
+            f"What should I look at when I buy a used {thing}?",
+            f"Explain to a ten-year-old how a {other} is made, and how a {thing} is." if not same else f"Explain to a ten-year-old how a {other} is made.",
+            f"Write a short story about someone in {pick(TOWNS)} who finds a {thing}.",
+            f"What are the main differences between a {thing} and a {other}?",
+        ],
+        "math": [
+            f"A club sold {2 * a} tickets in April and half as many in May. How many did it sell altogether? Think step by step.",
+            f"A train leaves at {b}:{a % 50 + 10} and travels {3 * c} km at {c} km/h. When does it arrive? Think step by step.",
+            f"A shop lowers a price of {10 * a} euros by {b}%, then by a further 10%. What is the final price? Think step by step.",
+            f"Babysitting pays {b + 6} dollars an hour. What do {c} minutes pay? Think step by step.",
+        ],
+    }[kind][i % 4]
+
+
+KINDS = ["edit", "quote", "extract", "chat", "math"]
 
 
 def ask(args, prompt):
@@ -156,10 +199,11 @@ def ask(args, prompt):
 def run(args):
     ask(args, "Say hello.")
     results = {}
+    asked = 0  # no task comes twice, nor again with more users
     for users in (int(u) for u in args.users.split(",")):
-        for kind, tasks in TASKS.items():
-            n = max(len(tasks), users)
-            prompts = [f"Task {i + 1}. {tasks[i % len(tasks)]}" for i in range(n)]
+        n = max(4, users)
+        for kind in KINDS:
+            prompts = [f"Task {i + 1}. {tasks(kind, asked + i, args.same_tasks)}" for i in range(n)]
             with concurrent.futures.ThreadPoolExecutor(users) as pool:
                 start = time.perf_counter()
                 answers = list(pool.map(lambda p: ask(args, p), prompts))
@@ -172,6 +216,7 @@ def run(args):
                 "answers": [a for a, _ in answers],
             }
             print(f"{kind:>8} {users:>3} users: {tokens / seconds:8.1f} tok/s, {tokens} tokens", flush=True)
+        asked += n
     if args.out:
         with open(args.out, "w") as f:
             json.dump(results, f)
@@ -194,6 +239,7 @@ if __name__ == "__main__":
     p.add_argument("--users", default="1,8,64")
     p.add_argument("--max-tokens", type=int, default=320)
     p.add_argument("--out")
+    p.add_argument("--same-tasks", action="store_true")
     p.add_argument("--compare", nargs=2, metavar="FILE")
     args = p.parse_args()
     if args.compare:

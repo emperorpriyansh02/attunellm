@@ -64,11 +64,12 @@ options:
                          (default 0: they are dropped)
   --no-prefix-cache      compute every prompt in full, keeping no pages for reuse
   --draft-tokens N       speculative decoding: when the last words stood in the text before,
-                         check up to N of those that followed them there in one step
-                         (default 0: off). Answers stay as they are. A step with many
-                         chats takes few or no drafts; not for models with recurrent
-                         layers
-  --draft-match N        how many last tokens must have stood before (default 2)
+                         or in an earlier answer, check up to N of those that followed
+                         them there in one step, as many as are likely to be worth it
+                         (default 0: off). Answers stay as they are; not for models with
+                         recurrent layers
+  --draft-match N        how many last tokens must have stood in the text (default 2)
+  --draft-own-text       draft from each request's own text alone, not from earlier answers
   --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
                          the default) or first come, first served
   --shared-prefix TEXT   put TEXT before every prompt (a system prompt)
@@ -231,6 +232,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         print_prompt: false,
     };
     let (mut draft_tokens, mut draft_match) = (0, Drafts::default().min_match);
+    let mut draft_shared = Drafts::default().shared;
     let mut first = true;
     while let Some(arg) = args.next() {
         let s = &mut a.sampling;
@@ -288,6 +290,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--no-prefix-cache" => a.prefix_cache = false,
             "--draft-tokens" => draft_tokens = whole(&arg, args.next())?,
             "--draft-match" => draft_match = number(&arg, args.next())?,
+            "--draft-own-text" => draft_shared = 0,
             "--policy" => {
                 a.policy = match args.next().as_deref() {
                     Some("lpm") => Policy::LongestPrefix,
@@ -342,6 +345,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     a.drafts = (draft_tokens > 0).then_some(Drafts {
         min_match: draft_match,
         max: draft_tokens,
+        shared: draft_shared,
         ..Drafts::default()
     });
     let Some(dir) = &a.dir else {
@@ -1117,6 +1121,8 @@ mod tests {
             ..Drafts::default()
         });
         assert_eq!(drafts("--draft-match 3 --draft-tokens 12"), want);
+        let own = drafts("--draft-tokens 12 --draft-own-text").unwrap();
+        assert_eq!((own.max, own.shared), (12, 0));
         assert!(args("serve --model-dir m --draft-match 0").is_err());
         assert!(args("serve --model-dir m --draft-tokens x").is_err());
     }
