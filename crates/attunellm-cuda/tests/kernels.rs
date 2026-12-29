@@ -910,6 +910,96 @@ fn quantized_and_f16_matmul_times() {
     }
 }
 
+/// A token and its draft: a row at a time on tensor-decode or a tile on
+/// tensor-prefill, with the same outputs; their times are printed, and say
+/// where `PagedAttention::short_chunk` belongs.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn short_chunks_as_rows_and_as_tiles() {
+    let g = gpu();
+    let (page_size, max_pages, chunks) = (16, 32, 64);
+    // Qwen3-4B's heads, Qwen3-1.7B's, and as many KV heads as query heads.
+    for (n_heads, n_kv_heads) in [(32, 8), (16, 8), (16, 16)] {
+        let head_dim = 128;
+        let slots = chunks * max_pages * page_size;
+        // The same values over and over: reading them costs the same.
+        let cache = |seed| {
+            let part = data(1 << 20, seed);
+            let all: Vec<f32> = (part.iter().copied().cycle())
+                .take(slots * n_kv_heads * head_dim)
+                .collect();
+            g.upload_as(&all, Dtype::F16).unwrap()
+        };
+        let (k, v) = (cache(51), cache(52));
+        for context in [150, 480] {
+            for feed in [1, 2, 3, 4, 5, 6, 8, 12, 16] {
+                let rows = chunks * feed;
+                let mut table = Vec::new();
+                let mut lens = Vec::new();
+                for c in 0..chunks {
+                    for r in 0..feed {
+                        table.extend((0..max_pages).map(|p| (c * max_pages + p) as u32));
+                        lens.push((context + r + 1) as u32);
+                    }
+                }
+                let mut tiles = Vec::new();
+                attention_tiles((0..chunks).map(|_| feed), 64, &mut tiles);
+                let on_gpu = |values: &[u32], limit: usize| {
+                    let mut i = g.alloc_indices(values.len()).unwrap();
+                    g.write_indices(values, limit as u32, &mut i).unwrap();
+                    i
+                };
+                let table = on_gpu(&table, chunks * max_pages);
+                let lens = on_gpu(&lens, max_pages * page_size + 1);
+                let tiles = on_gpu(&tiles, rows + 1);
+                let width = n_heads * head_dim;
+                let q = up(&g, &data(rows * width, 53));
+                let run = |kernel| {
+                    let p = PagedAttention {
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        page_size,
+                        max_pages,
+                        kernel,
+                        kv_dtype: Dtype::F16,
+                        rules: Default::default(),
+                    };
+                    let mut scratch = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
+                    let mut out = g.alloc(rows * width).unwrap();
+                    let mut times = |n: usize| {
+                        let start = std::time::Instant::now();
+                        for _ in 0..n {
+                            g.paged_attention(
+                                &q,
+                                &k,
+                                &v,
+                                &p,
+                                &table,
+                                &lens,
+                                &tiles,
+                                &mut scratch,
+                                &mut out,
+                            )
+                            .unwrap();
+                        }
+                        g.download(&out, &mut [0.0]).unwrap();
+                        start.elapsed().as_secs_f64() * 1e6 / n as f64
+                    };
+                    times(3);
+                    let us = times(20);
+                    (us, down(&g, &out, rows * width))
+                };
+                let (as_rows, want) = run(AttentionKernel::TensorDecode);
+                let (as_tiles, got) = run(AttentionKernel::TensorPrefill);
+                let what = format!("{n_heads}/{n_kv_heads} heads, {chunks} x {feed} at {context}");
+                assert_scaled(&what, &got, &want, 1e-3);
+                println!("attention {what}: {as_rows:.0} us as rows, {as_tiles:.0} as tiles");
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn gather_rows_reads_an_f16_table() {
