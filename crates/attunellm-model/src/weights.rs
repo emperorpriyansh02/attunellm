@@ -1102,10 +1102,22 @@ fn attention(
     let own_kv = c.kv_shared_from.get(l).is_none_or(Option::is_none);
     let name = |t: &str| format!("{p}.self_attn.{t}");
     let (wq, w_out_gate) = if c.attn_output_gate {
-        // Split by rows: a quantized q_proj is dequantized first.
-        let both = r.matrix(&name("q_proj"), [2 * q, d])?.into_dense();
-        let (wq, gate) = split_query_gate(&both, c.n_heads, hd, d);
-        (Matrix::Dense(wq), Some(Matrix::Dense(gate)))
+        // Split by rows; a quantized matrix whose blocks hold values of two
+        // is dequantized first.
+        let both = r.matrix(&name("q_proj"), [2 * q, d])?;
+        let part = |gate: usize| {
+            let Matrix::Quantized(m) = &both else {
+                return None;
+            };
+            m.select_rows((0..c.n_heads).map(|h| (2 * h + gate) * hd..(2 * h + gate + 1) * hd))
+        };
+        match (part(0), part(1)) {
+            (Some(wq), Some(gate)) => (Matrix::Quantized(wq), Some(Matrix::Quantized(gate))),
+            _ => {
+                let (wq, gate) = split_query_gate(&both.into_dense(), c.n_heads, hd, d);
+                (Matrix::Dense(wq), Some(Matrix::Dense(gate)))
+            }
+        }
     } else {
         (r.matrix(&name("q_proj"), [q, d])?, None)
     };

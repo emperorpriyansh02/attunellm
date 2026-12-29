@@ -332,6 +332,9 @@ struct RawConfig {
     /// A GGUF model's norms, stored with the 1 a zero-centred norm adds.
     #[serde(default)]
     gguf_norms_offset: bool,
+    /// A GGUF model's value heads, in llama.cpp's order: `DeltaNet::tiled`.
+    #[serde(default)]
+    gguf_tiled_value_heads: bool,
     attn_logit_softcapping: Option<f32>,
     linear_conv_kernel_dim: Option<usize>,
     linear_key_head_dim: Option<usize>,
@@ -838,6 +841,7 @@ impl LlamaConfig {
                 k_dim: need(raw.linear_key_head_dim, "linear_key_head_dim")?,
                 v_dim: need(raw.linear_value_head_dim, "linear_value_head_dim")?,
                 conv_kernel: need(raw.linear_conv_kernel_dim, "linear_conv_kernel_dim")?,
+                tiled: raw.gguf_tiled_value_heads,
             };
             if !net.valid() {
                 return Err(ModelError::Unsupported(format!(

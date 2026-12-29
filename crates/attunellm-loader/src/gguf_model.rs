@@ -8,23 +8,28 @@
 //! of `llama` models (and their kin) for its interleaved rotary embedding:
 //! that is undone here, whole rows at a time, so blocks are untouched.
 //! Gemma's norms are stored with their 1 added: `config.json` then says
-//! `gguf_norms_offset`, which the model reads as plain weights.
+//! `gguf_norms_offset`, which the model reads as plain weights. So are those
+//! of Qwen3.5, whose value heads stay in llama.cpp's order too
+//! (`gguf_tiled_value_heads`): the columns of an output matrix cannot be put
+//! back without taking its blocks apart.
 
 use std::collections::HashMap;
 
-use attunellm_core::{RawTensor, TensorInfo, WeightError, WeightSource};
+use attunellm_core::{NumberFormat, RawTensor, TensorInfo, WeightError, WeightSource};
 use serde_json::{Value, json};
 
 use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 9] = [
+const ARCHITECTURES: [(&str, &str, bool); 11] = [
     ("llama", "llama", true),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
     ("qwen2moe", "qwen2_moe", false),
     ("qwen3moe", "qwen3_moe", false),
+    ("qwen35", "qwen3_5_text", false),
+    ("qwen35moe", "qwen3_5_moe_text", false),
     ("gemma", "gemma", false),
     ("gemma2", "gemma2", false),
     ("gemma3", "gemma3_text", false),
@@ -49,6 +54,7 @@ const ROPE_FREQS: &str = "rope_freqs.weight";
 fn hf_name(arch: &str, name: &str) -> Option<String> {
     let gemma = arch.starts_with("gemma");
     let gemma4 = arch == "gemma4";
+    let qwen35 = is_qwen35(arch);
     let fixed = match name {
         "token_embd.weight" => Some("model.embed_tokens.weight"),
         "output_norm.weight" => Some("model.norm.weight"),
@@ -64,6 +70,12 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
     let rest = name.strip_prefix("blk.")?;
     let (layer, tail) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
+    if qwen35 && tail.trim_end_matches(".weight") == "ssm_a" {
+        return Some(format!("model.layers.{layer}.linear_attn.A_log"));
+    }
+    if qwen35 && tail == "ssm_dt.bias" {
+        return Some(format!("model.layers.{layer}.linear_attn.dt_bias"));
+    }
     let (part, kind) = tail.rsplit_once('.')?;
     // Gemma 4's scales have no `.weight`, and its router its own place.
     let scale = match tail {
@@ -87,6 +99,14 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
         "inp_gate" if gemma4 => "per_layer_input_gate",
         "proj" if gemma4 => "per_layer_projection",
         "post_norm" if gemma4 => "post_per_layer_input_norm",
+        "attn_qkv" if qwen35 => "linear_attn.in_proj_qkv",
+        "attn_gate" if qwen35 => "linear_attn.in_proj_z",
+        "ssm_beta" if qwen35 => "linear_attn.in_proj_b",
+        "ssm_alpha" if qwen35 => "linear_attn.in_proj_a",
+        "ssm_conv1d" if qwen35 => "linear_attn.conv1d",
+        "ssm_norm" if qwen35 => "linear_attn.norm",
+        "ssm_out" if qwen35 => "linear_attn.out_proj",
+        "post_attention_norm" if qwen35 => "post_attention_layernorm",
         "attn_norm" => "input_layernorm",
         "attn_q" => "self_attn.q_proj",
         "attn_k" => "self_attn.k_proj",
@@ -121,8 +141,44 @@ pub struct GgufWeights {
     infos: Vec<TensorInfo>,
     /// Hugging Face name → GGUF name.
     names: HashMap<String, String>,
-    /// q and k matrices with llama.cpp's row order undone.
+    /// q and k matrices with llama.cpp's row order undone, and the decay rates
+    /// of Qwen3.5 as their logarithms.
     reordered: HashMap<String, Vec<u8>>,
+    /// Matrices that share a GGUF tensor: their bytes of it.
+    parts: HashMap<String, std::ops::Range<usize>>,
+}
+
+fn is_qwen35(arch: &str) -> bool {
+    matches!(arch, "qwen35" | "qwen35moe")
+}
+
+/// Two matrices newer files keep one above the other, and the first one's
+/// rows: q, k and v over the output gate, `b` over `a`.
+fn halves(
+    meta: &Value,
+    arch: &str,
+    name: &str,
+) -> Result<Option<[(String, usize); 2]>, WeightError> {
+    let Some((at, tail)) = name.rsplit_once('.').and_then(|(n, _)| n.rsplit_once('.')) else {
+        return Ok(None);
+    };
+    let ssm = |k: &str| number(meta, &format!("{arch}.ssm.{k}"));
+    let (first, second, rows) = match tail {
+        "attn_qkv_gate" => {
+            let keys = 2 * ssm("group_count")? * ssm("state_size")?;
+            let values = ssm("inner_size")?;
+            ("attn_qkv", "attn_gate", [keys + values, values])
+        }
+        "ssm_beta_alpha" => {
+            let heads = ssm("time_step_rank")?;
+            ("ssm_beta", "ssm_alpha", [heads, heads])
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some([
+        (format!("{at}.{first}.weight"), rows[0]),
+        (format!("{at}.{second}.weight"), rows[1]),
+    ]))
 }
 
 impl GgufWeights {
@@ -141,6 +197,9 @@ impl GgufWeights {
             .find(|(a, _, _)| *a == arch)
             .is_some_and(|a| a.2);
         let (mut infos, mut names, mut reordered) = (Vec::new(), HashMap::new(), HashMap::new());
+        let mut parts = HashMap::new();
+        let qwen35 = is_qwen35(&arch);
+        let layers = layers(&meta, &arch)?;
         for info in file.tensors() {
             if info.name == ROPE_FREQS && arch == "gemma4" {
                 continue; // which pairs turn: `gemma4_config` reads it
@@ -150,6 +209,37 @@ impl GgufWeights {
                     &info.name,
                     "rope frequency factors (Llama 3.1's RoPE scaling)",
                 ));
+            }
+            let layer = (info.name.strip_prefix("blk."))
+                .and_then(|n| n.split('.').next()?.parse::<usize>().ok());
+            if qwen35 && layer.is_some_and(|l| l >= layers) {
+                continue; // the layers that draft (MTP), which are not run
+            }
+            if let Some(two) = halves(&meta, &arch, &info.name)?.filter(|_| qwen35) {
+                let rows: usize = two.iter().map(|t| t.1).sum();
+                let bytes = file.tensor_bytes(&info.name)?.len();
+                if info.shape.first() != Some(&rows) || !bytes.is_multiple_of(rows) {
+                    return Err(malformed(format!(
+                        "{}: {:?}, not {rows} rows",
+                        info.name, info.shape
+                    )));
+                }
+                let mut from = 0;
+                for (own, n) in two {
+                    let hf = hf_name(&arch, &own).ok_or_else(|| malformed(own.clone()))?;
+                    let row = bytes / rows;
+                    parts.insert(hf.clone(), from * row..(from + n) * row);
+                    names.insert(hf.clone(), info.name.clone());
+                    let mut shape = info.shape.clone();
+                    shape[0] = n;
+                    infos.push(TensorInfo {
+                        name: hf,
+                        shape,
+                        ..info.clone()
+                    });
+                    from += n;
+                }
+                continue;
             }
             let hf = hf_name(&arch, &info.name).ok_or_else(|| {
                 unsupported(
@@ -170,17 +260,34 @@ impl GgufWeights {
                 let bytes = file.tensor_bytes(&info.name)?;
                 reordered.insert(hf.clone(), unpermute(bytes, &info.shape, heads)?);
             }
+            if hf.ends_with(".A_log") {
+                // Stored as -exp(A_log).
+                if info.format != NumberFormat::F32 {
+                    return Err(unsupported(&info.name, "decay rates that are not f32"));
+                }
+                let logs = file.tensor_bytes(&info.name)?.chunks_exact(4);
+                let logs = logs.flat_map(|b| {
+                    let rate = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    (-rate).ln().to_le_bytes()
+                });
+                reordered.insert(hf.clone(), logs.collect());
+            }
             names.insert(hf.clone(), info.name.clone());
-            infos.push(TensorInfo {
+            let mut info = TensorInfo {
                 name: hf,
                 ..info.clone()
-            });
+            };
+            if info.name.ends_with(".conv1d.weight") && info.shape.len() == 2 {
+                info.shape.insert(1, 1); // the converter drops dimensions of 1
+            }
+            infos.push(info);
         }
         Ok(Self {
             file,
             infos,
             names,
             reordered,
+            parts,
         })
     }
 
@@ -229,7 +336,11 @@ impl WeightSource for GgufWeights {
             .names
             .get(name)
             .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
-        self.file.tensor_bytes(gguf)
+        let bytes = self.file.tensor_bytes(gguf)?;
+        Ok(match self.parts.get(name) {
+            Some(part) => &bytes[part.clone()],
+            None => bytes,
+        })
     }
 
     fn tensor_info(&self, name: &str) -> Result<&TensorInfo, WeightError> {
@@ -263,6 +374,13 @@ fn number(meta: &Value, key: &str) -> Result<usize, WeightError> {
         .as_u64()
         .map(|v| v as usize)
         .ok_or_else(|| malformed(format!("no {key}")))
+}
+
+/// The model's layers, without those that draft for it (MTP).
+fn layers(meta: &Value, arch: &str) -> Result<usize, WeightError> {
+    let drafting = meta[&format!("{arch}.nextn_predict_layers")].as_u64();
+    let all = number(meta, &format!("{arch}.block_count"))?;
+    Ok(all.saturating_sub(drafting.unwrap_or(0) as usize))
 }
 
 /// A number, or the first layer's when there is one a layer.
@@ -331,8 +449,9 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
         "model_type": model_type,
         "vocab_size": vocab,
         "hidden_size": number(meta, &key("embedding_length"))?,
-        "intermediate_size": first_number(meta, &key("feed_forward_length"))?,
-        "num_hidden_layers": number(meta, &key("block_count"))?,
+        "intermediate_size": first_number(meta, &key("feed_forward_length"))
+            .or_else(|e| number(meta, &key("expert_feed_forward_length")).map_err(|_| e))?,
+        "num_hidden_layers": layers(meta, &arch)?,
         "num_attention_heads": heads,
         "num_key_value_heads": kv_heads(meta, &arch)?,
         "rms_norm_eps": meta[&key("attention.layer_norm_rms_epsilon")].as_f64().unwrap_or(1e-6),
@@ -423,6 +542,9 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
     if arch == "gemma4" {
         gemma4_config(weights, &mut config)?;
     }
+    if is_qwen35(&arch) {
+        qwen35_config(meta, &arch, &mut config)?;
+    }
     let id = |k: &str| meta[format!("tokenizer.ggml.{k}")].as_u64();
     let token = |i: Option<u64>| -> Value {
         match (i, tokens) {
@@ -450,6 +572,49 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
         tokenizer_config,
         generation_config: json!({ "eos_token_id": eos, "bos_token_id": id("bos_token_id") }),
     })
+}
+
+/// What Qwen3.5 has beside the other Qwens: the layers of linear attention
+/// (Gated DeltaNet) and their shape, a rotary embedding over a part of each
+/// head, and norms stored with their 1 added.
+fn qwen35_config(meta: &Value, arch: &str, config: &mut Value) -> Result<(), WeightError> {
+    let key = |k: &str| format!("{arch}.{k}");
+    let ssm = |k: &str| number(meta, &key(&format!("ssm.{k}")));
+    let n = layers(meta, arch)?;
+    let recurrent = &meta[&key("attention.recurrent_layers")];
+    let every = meta[&key("full_attention_interval")].as_u64().unwrap_or(4);
+    let linear = |l: usize| match recurrent.get(l) {
+        Some(v) => v.as_bool().unwrap_or(v.as_u64() == Some(1)),
+        None => !(l as u64 + 1).is_multiple_of(every.max(1)),
+    };
+    config["layer_types"] = (0..n)
+        .map(|l| match linear(l) {
+            true => "linear_attention",
+            false => "full_attention",
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let (values, inner) = (ssm("time_step_rank")?, ssm("inner_size")?);
+    if values == 0 || !inner.is_multiple_of(values) {
+        return Err(malformed(format!(
+            "value heads: {inner} values in {values} heads"
+        )));
+    }
+    config["linear_conv_kernel_dim"] = ssm("conv_kernel")?.into();
+    config["linear_key_head_dim"] = ssm("state_size")?.into();
+    config["linear_num_key_heads"] = ssm("group_count")?.into();
+    config["linear_num_value_heads"] = values.into();
+    config["linear_value_head_dim"] = (inner / values).into();
+    let head = number(meta, &key("attention.key_length"))? as f64;
+    let turning = meta[&key("rope.dimension_count")].as_f64();
+    config["rope_parameters"] = json!({
+        "rope_type": "default",
+        "rope_theta": config["rope_theta"],
+        "partial_rotary_factor": turning.map_or(0.25, |t| t / head),
+    });
+    config["gguf_norms_offset"] = true.into();
+    config["gguf_tiled_value_heads"] = true.into();
+    Ok(())
 }
 
 /// What Gemma 4 has beside the other families: two kinds of layers, each
@@ -541,6 +706,10 @@ fn pre_tokenizer(pre: &str) -> Option<(&'static str, bool)> {
     Some(match pre {
         "qwen2" => (
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            true,
+        ),
+        "qwen35" => (
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             true,
         ),
         "llama-bpe" | "llama3" => (
@@ -806,6 +975,18 @@ mod tests {
             hf_name("llama", "blk.0.ffn_norm.weight").unwrap(),
             "model.layers.0.post_attention_layernorm.weight"
         );
+        for (gguf, hf) in [
+            ("ssm_a", "linear_attn.A_log"),
+            ("ssm_dt.bias", "linear_attn.dt_bias"),
+            ("attn_gate.weight", "linear_attn.in_proj_z.weight"),
+            (
+                "post_attention_norm.weight",
+                "post_attention_layernorm.weight",
+            ),
+        ] {
+            let got = hf_name("qwen35", &format!("blk.2.{gguf}")).unwrap();
+            assert_eq!(got, format!("model.layers.2.{hf}"));
+        }
         assert_eq!(
             hf_name("gemma3", "blk.0.ffn_norm.weight").unwrap(),
             "model.layers.0.pre_feedforward_layernorm.weight"

@@ -463,6 +463,7 @@ unsafe extern "C" {
         n_v_heads: i32,
         k_dim: i32,
         v_dim: i32,
+        tiled: i32,
         a_log: *const f32,
         dt_bias: *const f32,
         spans: *const u32,

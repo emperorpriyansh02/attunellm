@@ -2070,6 +2070,7 @@ impl Backend for CudaBackend {
                         nv,
                         dk,
                         dv,
+                        i32::from(net.tiled),
                         a_log.as_ptr(),
                         dt_bias.as_ptr(),
                         spans.as_ptr(),

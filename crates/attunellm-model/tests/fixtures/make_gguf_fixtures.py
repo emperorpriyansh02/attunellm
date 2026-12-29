@@ -22,6 +22,7 @@ gguf-py one by one in attunellm-quant).
 
 import json
 import os
+import sys
 
 import numpy as np
 from gguf import GGUFWriter, GGMLQuantizationType as T, quants
@@ -157,7 +158,8 @@ def metadata(writer, arch, c, n_layers):
         own = n_layers - c["num_kv_shared_layers"]
         writer.add_feed_forward_length([c["intermediate_size"] * (1 if l < own else 2) for l in range(n_layers)])
     else:
-        writer.add_feed_forward_length(c["intermediate_size"])
+        if c.get("intermediate_size"):  # Qwen3.5's mixtures have no dense layer
+            writer.add_feed_forward_length(c["intermediate_size"])
     experts = c.get("num_local_experts") or c.get("num_experts")
     if experts:
         writer.add_expert_count(experts)
@@ -296,7 +298,117 @@ def qwen3k():
     print("qwen3k", os.path.getsize(path), "bytes")
 
 
+QWEN35 = {
+    "linear_attn.in_proj_qkv.weight": "attn_qkv.weight", "linear_attn.in_proj_z.weight": "attn_gate.weight",
+    "linear_attn.in_proj_b.weight": "ssm_beta.weight", "linear_attn.in_proj_a.weight": "ssm_alpha.weight",
+    "linear_attn.conv1d.weight": "ssm_conv1d.weight", "linear_attn.A_log": "ssm_a",
+    "linear_attn.dt_bias": "ssm_dt.bias", "linear_attn.norm.weight": "ssm_norm.weight",
+    "linear_attn.out_proj.weight": "ssm_out.weight", "post_attention_layernorm.weight": "post_attention_norm.weight",
+    "mlp.experts.gate_proj": "ffn_gate_exps.weight", "mlp.experts.up_proj": "ffn_up_exps.weight",
+    "mlp.experts.down_proj": "ffn_down_exps.weight",
+}
+
+
+def qwen35(name, src, arch, types, merged):
+    """Qwen3.5 as llama.cpp's _LinearAttentionVReorderBase writes it: the value heads of its linear layers from
+    [key head 0's, key head 1's, ...] to [the first of each, the second of each, ...], -exp(A_log), norms with 1
+    added but the linear layers' own; `merged` as newer converters do, q, k and v over the gate and b over a."""
+    config = json.load(open(os.path.join(HERE, src, "config.json")))
+    tied = config.get("tie_word_embeddings", False)
+    config = {**config.get("text_config", config), "tie_word_embeddings": tied}
+    at = "model.language_model."
+    tensors = {k.replace(at, "model."): v for k, v in load_file(os.path.join(HERE, src, "model.safetensors")).items()
+               if "visual" not in k}
+    nk, nv = config["linear_num_key_heads"], config["linear_num_value_heads"]
+    dk, dv = config["linear_key_head_dim"], config["linear_value_head_dim"]
+
+    def order(n, head):
+        """The rows (or columns) in llama.cpp's order, past the first ones that are no value heads'."""
+        first = n - nv * head
+        tiled = np.arange(nv * head).reshape(nk, nv // nk, head).swapaxes(0, 1).reshape(-1)
+        return np.concatenate([np.arange(first), first + tiled])
+
+    path = os.path.join(OUT, f"{name}.gguf")
+    writer = GGUFWriter(path, arch)
+    metadata(writer, arch, config, config["num_hidden_layers"])
+    writer.add_ssm_conv_kernel(config["linear_conv_kernel_dim"])
+    writer.add_ssm_state_size(dk)
+    writer.add_ssm_group_count(nk)
+    writer.add_ssm_time_step_rank(nv)
+    writer.add_ssm_inner_size(nv * dv)
+    writer.add_full_attention_interval(4)
+    writer.add_rope_dimension_count(int(config["head_dim"] * config["rope_parameters"]["partial_rotary_factor"]))
+    ref, out = {}, {}
+    for hf, w in tensors.items():
+        w = w.astype(np.float32)
+        rest = hf.split(".", 3)[-1]
+        gguf = f"blk.{hf.split('.')[2]}.{QWEN35[rest]}" if rest in QWEN35 else None
+        if rest == "mlp.experts.gate_up_proj":  # two tensors there
+            half = w.shape[1] // 2
+            parts = [(f"blk.{hf.split('.')[2]}.ffn_{k}_exps.weight", v) for k, v in (("gate", w[:, :half]), ("up", w[:, half:]))]
+        else:
+            parts = [(gguf or gguf_name(arch, hf), w)]
+        backs = []
+        for gguf, g in parts:
+            rows = cols = None
+            if "linear_attn" in rest and not rest.endswith("norm.weight"):
+                if rest.endswith("out_proj.weight"):
+                    cols = order(g.shape[1], dv)
+                else:
+                    rows = order(g.shape[0], dv if g.shape[0] >= nv * dv else 1)
+            g = g[rows] if rows is not None else g[:, cols] if cols is not None else g
+            shifted = hf.endswith("norm.weight") and "linear_attn" not in hf
+            if rest.endswith("A_log"):
+                g = -np.exp(g)
+            elif rest.endswith("conv1d.weight"):
+                g = g.squeeze(1)
+            elif shifted:
+                g = g + 1.0
+            elif hf.endswith("shared_expert_gate.weight"):
+                g = g[0]
+            kind = next((k for k in types if k in gguf), None) if g.ndim >= 2 and "conv1d" not in gguf else None
+            if kind is None or "gate_inp" in gguf:
+                out[gguf], back = (g, None), g
+            else:
+                q = quants.quantize(g, types[kind])
+                out[gguf], back = (q, types[kind]), quants.dequantize(q, types[kind]).reshape(g.shape)
+            if rest.endswith("A_log"):
+                back = np.log(-back)
+            elif shifted:
+                back = back - 1.0
+            back = back.reshape(w.shape if len(parts) == 1 else (w.shape[0], -1, w.shape[2]))
+            if rows is not None:
+                back = back[np.argsort(rows)]
+            elif cols is not None:
+                back = back[:, np.argsort(cols)]
+            backs.append(back)
+        ref[hf] = np.ascontiguousarray(np.concatenate(backs, axis=1) if len(backs) > 1 else backs[0]).astype(np.float32)
+    if merged:
+        for gguf in [g for g in out if g.endswith(("attn_qkv.weight", "ssm_beta.weight"))]:
+            layer = gguf.rsplit(".", 2)[0]
+            second, both = ("attn_gate", "attn_qkv_gate") if "qkv" in gguf else ("ssm_alpha", "ssm_beta_alpha")
+            (a, t), (b, _) = out.pop(gguf), out.pop(f"{layer}.{second}.weight")
+            out[f"{layer}.{both}.weight"] = (np.concatenate([a, b]), t)
+    for gguf, (g, t) in out.items():
+        writer.add_tensor(gguf, g) if t is None else writer.add_tensor(gguf, g, raw_dtype=t)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    d = os.path.join(OUT, f"{name}_ref")
+    os.makedirs(d, exist_ok=True)
+    save_file(ref, os.path.join(d, "model.safetensors"))
+    json.dump(config, open(os.path.join(d, "config.json"), "w"), indent=1)
+    print(name, os.path.getsize(path), "bytes")
+
+
 def main():
+    # One type for each matrix a layer's stack is made of, and two.
+    qwen35("qwen35", "tiny_qwen35", "qwen35", {"attn_qkv": T.Q5_0, "attn_gate": T.Q8_0, "ssm_out": T.Q4_0, "attn": T.Q8_0, "ffn": T.Q5_1}, False)
+    qwen35("qwen35merged", "tiny_qwen35", "qwen35", {"attn": T.Q8_0, "ssm": T.Q8_0, "ffn": T.Q4_0}, True)
+    qwen35("qwen35moe", "tiny_qwen35_moe", "qwen35moe", {"attn": T.Q8_0, "ssm": T.Q8_0, "ffn": T.Q8_0, "output": T.Q8_0}, False)
+    if sys.argv[1:] == ["qwen35"]:
+        return
     for name, (src, arch, types) in FAMILIES.items():
         config = json.load(open(os.path.join(HERE, src, "config.json")))
         config = config.get("text_config", config)

@@ -72,6 +72,9 @@ fn every_family_reads_from_gguf_as_its_decoded_checkpoint() {
         "qwen3moe",
         "gemma4",
         "gemma4moe",
+        "qwen35",
+        "qwen35merged",
+        "qwen35moe",
     ] {
         let (mut gguf, _) = gguf_model(name);
         let dir = fixture(&format!("{name}_ref"));

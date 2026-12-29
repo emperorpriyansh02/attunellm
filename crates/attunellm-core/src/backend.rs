@@ -727,9 +727,20 @@ pub struct DeltaNet {
     pub v_dim: usize,
     /// The causal convolution's width.
     pub conv_kernel: usize,
+    /// llama.cpp's order of the value heads: the first of every key head,
+    /// then the second of each. Else a key head's stand side by side.
+    pub tiled: bool,
 }
 
 impl DeltaNet {
+    /// The query and key head that value head `v` goes with.
+    pub fn key_head(&self, v: usize) -> usize {
+        match self.tiled {
+            true => v % self.n_k_heads,
+            false => v / (self.n_v_heads / self.n_k_heads),
+        }
+    }
+
     pub fn key_dim(&self) -> usize {
         self.n_k_heads * self.k_dim
     }

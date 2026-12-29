@@ -344,9 +344,74 @@ impl QuantMatrix {
         })
     }
 
+    /// Q4_K as Q5_K, the same values exactly: both have a scale and a least
+    /// value for each 32 values, and codes of 0 to 15 are codes below 32.
+    fn q4_k_as_q5_k(&self) -> Option<QuantMatrix> {
+        if self.code != QuantCode::Blocks(NumberFormat::Q4_K) {
+            return None;
+        }
+        // d, dmin and the scales; Q5_K's high bits, none set; the low four.
+        const HEAD: usize = 16;
+        let mut codes = Vec::with_capacity(self.codes.len() / 144 * 176);
+        for block in self.codes.chunks_exact(144) {
+            codes.extend_from_slice(&block[..HEAD]);
+            codes.extend_from_slice(&[0; 32]);
+            codes.extend_from_slice(&block[HEAD..]);
+        }
+        Some(Self::block_format(
+            NumberFormat::Q5_K,
+            self.rows,
+            self.cols,
+            codes,
+        ))
+    }
+
+    /// The rows of `ranges`, one range after another, or `None` when a block
+    /// holds values of two rows.
+    pub fn select_rows(
+        &self,
+        ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+    ) -> Option<QuantMatrix> {
+        if self.block_rows != 1 || !self.cols.is_multiple_of(self.group) {
+            return None;
+        }
+        let row = self.code.code_bytes(self.cols)?;
+        let blocks = self.cols / self.group;
+        let mut out = QuantMatrix {
+            rows: 0,
+            codes: Vec::new(),
+            scales: Vec::new(),
+            zeros: Vec::new(),
+            ..*self
+        };
+        for r in ranges {
+            out.rows += r.len();
+            out.codes
+                .extend_from_slice(self.codes.get(r.start * row..r.end * row)?);
+            let part = r.start * blocks..r.end * blocks;
+            if self.code.has_scales() {
+                out.scales.extend_from_slice(self.scales.get(part.clone())?);
+            }
+            if self.code.has_zeros() {
+                out.zeros.extend_from_slice(self.zeros.get(part)?);
+            }
+        }
+        Some(out)
+    }
+
     /// The matrices one above another (the model stacks q, k and v into
-    /// one), or `None` when a block would span two of them.
+    /// one), or `None` when a block would span two of them. Q4_K beside Q5_K
+    /// becomes Q5_K (llama.cpp's Q4_K_M mixes them in Qwen3.5's layers).
     pub fn stack(parts: &[&QuantMatrix]) -> Option<QuantMatrix> {
+        let is = |m: &QuantMatrix, f| m.code == QuantCode::Blocks(f);
+        if parts.iter().any(|m| is(m, NumberFormat::Q5_K))
+            && parts.iter().any(|m| is(m, NumberFormat::Q4_K))
+        {
+            let wide: Vec<QuantMatrix> = (parts.iter())
+                .map(|m| m.q4_k_as_q5_k().unwrap_or_else(|| (*m).clone()))
+                .collect();
+            return Self::stack(&wide.iter().collect::<Vec<_>>());
+        }
         let first = parts.first()?;
         let same = |m: &&QuantMatrix| {
             m.code == first.code
@@ -490,6 +555,43 @@ mod tests {
             f.dequantize(),
             vec![1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 3.0, 3.0, 4.0]
         );
+    }
+
+    #[test]
+    fn q4_k_beside_q5_k_keeps_every_value() {
+        let blocks = |f, bytes: usize, seed: usize| {
+            let mut codes: Vec<u8> = (0..4 * bytes)
+                .map(|i| (i * 131 + i / 7 + seed * 53) as u8)
+                .collect();
+            for b in codes.chunks_exact_mut(bytes) {
+                b[..2].copy_from_slice(&f32_to_f16(0.0123).to_le_bytes());
+                b[2..4].copy_from_slice(&f32_to_f16(0.0457).to_le_bytes());
+            }
+            QuantMatrix::block_format(f, 2, 512, codes)
+        };
+        let a = blocks(NumberFormat::Q5_K, 176, 1);
+        let b = blocks(NumberFormat::Q4_K, 144, 2);
+        let both = QuantMatrix::stack(&[&a, &b, &b]).unwrap();
+        both.validate().unwrap();
+        assert_eq!((both.code, both.rows), (a.code, 6));
+        let want = [a.dequantize(), b.dequantize(), b.dequantize()].concat();
+        assert_eq!(both.dequantize(), want);
+    }
+
+    #[test]
+    fn rows_are_selected_with_their_scales() {
+        let cols = I8_GROUP;
+        let data = ramp(6 * cols);
+        let q = QuantMatrix::int8(&data, 6, cols);
+        let some = q.select_rows([4..6, 0..1]).unwrap();
+        some.validate().unwrap();
+        let all = q.dequantize();
+        assert_eq!(some.rows, 3);
+        assert_eq!(some.dequantize(), [&all[4 * cols..], &all[..cols]].concat());
+        assert_eq!(q.select_rows([0..1, 5..7]), None);
+        // Rows that share a block.
+        let narrow = QuantMatrix::int8(&data, 12, cols / 2);
+        assert_eq!(narrow.select_rows([0..1, 1..2]), None);
     }
 
     #[test]

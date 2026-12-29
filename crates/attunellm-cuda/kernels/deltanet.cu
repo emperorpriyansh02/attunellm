@@ -184,7 +184,7 @@ struct DeltaGates {
 // column j of M. Skips any other chunk.
 template <int DK>
 __global__ void delta_rule_token_kernel(const float* conv, const float* input, int in_width,
-                                        int n_k_heads, int n_v_heads, int v_dim,
+                                        int n_k_heads, int n_v_heads, int v_dim, int tiled,
                                         const float* a_log, const float* dt_bias,
                                         const unsigned int* spans, int slots, int max_rows,
                                         float* state, float* out) {
@@ -201,7 +201,7 @@ __global__ void delta_rule_token_kernel(const float* conv, const float* input, i
     const size_t row = s[0];
     const int j = threadIdx.x;
     const bool col = j < v_dim;
-    const int kh = h / (n_v_heads / n_k_heads);
+    const int kh = tiled ? h % n_k_heads : h / (n_v_heads / n_k_heads);
     const int key_dim = n_k_heads * DK;
     const int conv_dim = 2 * key_dim + n_v_heads * v_dim;
     const HeadState st(state, slot, h, n_v_heads, DK, v_dim);
@@ -331,7 +331,7 @@ __device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_ca
 
 template <int DK>
 __global__ void delta_rule_run_kernel(const float* conv, const float* input, int in_width, int n_k_heads,
-                                      int n_v_heads, int v_dim, const float* a_log, const float* dt_bias,
+                                      int n_v_heads, int v_dim, int tiled, const float* a_log, const float* dt_bias,
                                       const unsigned int* spans, int slots, int max_rows, float* state, float* out) {
     __shared__ __align__(16) float S[DK][COLS];
     __shared__ __align__(16) float X[DK][2 * RUN];           // the run's keys, then its queries, as they come
@@ -348,7 +348,7 @@ __global__ void delta_rule_run_kernel(const float* conv, const float* input, int
     const int j0 = blockIdx.z * COLS;
     const bool fresh = s[3] != 0;
     const int me = threadIdx.x;
-    const int kh = h / (n_v_heads / n_k_heads);
+    const int kh = tiled ? h % n_k_heads : h / (n_v_heads / n_k_heads);
     const int key_dim = n_k_heads * DK;
     const int conv_dim = 2 * key_dim + n_v_heads * v_dim;
     const HeadState st(state, slot, h, n_v_heads, DK, v_dim);
@@ -588,7 +588,7 @@ int atl_conv1d_silu(const float* input, int in_width, int conv_dim, int kernel,
 }
 
 int atl_gated_delta_rule(const float* conv, const float* input, int in_width, int n_k_heads,
-                         int n_v_heads, int k_dim, int v_dim, const float* a_log,
+                         int n_v_heads, int k_dim, int v_dim, int tiled, const float* a_log,
                          const float* dt_bias, const unsigned int* spans, int n_spans, int slots,
                          int max_rows, int one_token, float* state, float* out) {
     if (v_dim < 1 || v_dim > 1024 || n_k_heads == 0 || n_v_heads % n_k_heads != 0)
@@ -602,12 +602,12 @@ int atl_gated_delta_rule(const float* conv, const float* input, int in_width, in
     case D:                                                                                   \
         if (one_token || n_spans > 1)  /* skips longer chunks */                              \
             delta_rule_token_kernel<D><<<grid, threads, 0, g_stream>>>(                       \
-                conv, input, in_width, n_k_heads, n_v_heads, v_dim, a_log, dt_bias, spans,     \
-                slots, max_rows, state, out);                                                 \
+                conv, input, in_width, n_k_heads, n_v_heads, v_dim, tiled, a_log, dt_bias,     \
+                spans, slots, max_rows, state, out);                                                 \
         if (!one_token) /* skips chunks of one */                                             \
             delta_rule_run_kernel<D><<<shares, RUN_THREADS, 0, g_stream>>>(                   \
-                conv, input, in_width, n_k_heads, n_v_heads, v_dim, a_log, dt_bias, spans,     \
-                slots, max_rows, state, out);                                                 \
+                conv, input, in_width, n_k_heads, n_v_heads, v_dim, tiled, a_log, dt_bias,     \
+                spans, slots, max_rows, state, out);                                                 \
         break;
         DELTA_CASE(16)
         DELTA_CASE(32)

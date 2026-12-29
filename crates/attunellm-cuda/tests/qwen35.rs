@@ -187,7 +187,8 @@ fn delta_net_matches_the_cpu(net: DeltaNet) {
 #[ignore = "needs a CUDA GPU"]
 fn the_delta_net_kernels_match_the_cpu() {
     // The tiny fixture's shape, and Qwen3.5's: key and value heads of 128,
-    // 16 key heads shared by 32 value heads.
+    // 16 key heads shared by 32 value heads; in Hugging Face's order and in
+    // llama.cpp's.
     for net in [
         DeltaNet {
             n_k_heads: 2,
@@ -195,6 +196,7 @@ fn the_delta_net_kernels_match_the_cpu() {
             k_dim: 16,
             v_dim: 16,
             conv_kernel: 4,
+            tiled: false,
         },
         DeltaNet {
             n_k_heads: 16,
@@ -202,9 +204,11 @@ fn the_delta_net_kernels_match_the_cpu() {
             k_dim: 128,
             v_dim: 128,
             conv_kernel: 4,
+            tiled: false,
         },
     ] {
         delta_net_matches_the_cpu(net);
+        delta_net_matches_the_cpu(DeltaNet { tiled: true, ..net });
     }
 }
 

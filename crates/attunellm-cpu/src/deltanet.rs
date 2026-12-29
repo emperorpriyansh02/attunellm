@@ -89,7 +89,6 @@ pub fn gated_delta_rule(
 ) {
     let (c, w) = (net.conv_dim(), net.in_width());
     let (nv, dk, dv) = (net.n_v_heads, net.k_dim, net.v_dim);
-    let rep = nv / net.n_k_heads;
     let (key_dim, per) = (net.key_dim(), dk * dv);
     let scale = 1.0 / (dk as f32).sqrt();
     let (mut q, mut k, mut kv) = (vec![0.0; dk], vec![0.0; dk], vec![0.0; dv]);
@@ -103,7 +102,7 @@ pub fn gated_delta_rule(
             let cr = &conv[row * c..(row + 1) * c];
             let ir = &input[row * w..(row + 1) * w];
             for h in 0..nv {
-                let kh = h / rep;
+                let kh = net.key_head(h);
                 l2_normed(&cr[kh * dk..(kh + 1) * dk], &mut q);
                 q.iter_mut().for_each(|x| *x *= scale);
                 l2_normed(&cr[key_dim + kh * dk..key_dim + (kh + 1) * dk], &mut k);
@@ -178,6 +177,7 @@ mod tests {
         k_dim: 1,
         v_dim: 1,
         conv_kernel: 2,
+        tiled: false,
     };
 
     #[test]
@@ -276,6 +276,7 @@ mod tests {
             k_dim: 2,
             v_dim: 1,
             conv_kernel: 2,
+            tiled: false,
         };
         let conv = [0.6, 0.8, 1.0, 0.0, 5.0, 5.0]; // q (2), k (2), v (2)
         let input = vec![0.0; net.in_width()];
@@ -302,6 +303,7 @@ mod tests {
             k_dim: 1,
             v_dim: 2,
             conv_kernel: 2,
+            tiled: false,
         };
         let x = [3.0, 4.0, 1.0, -1.0];
         let mut input = vec![0.0; net.in_width()];

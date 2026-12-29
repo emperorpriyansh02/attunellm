@@ -71,6 +71,7 @@ mod tests {
             k_dim: 2,
             v_dim: 2,
             conv_kernel: 2,
+            tiled: false,
         };
         let mut state = vec![0.0; 2 * state_len(net)];
         state[..4].copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);

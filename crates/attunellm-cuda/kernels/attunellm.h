@@ -270,9 +270,10 @@ int atl_conv1d_silu(const float* input, int in_width, int conv_dim, int kernel,
 // The gated delta rule per value head, token by token; state: slots of
 // n_v_heads k_dim x v_dim matrices and what is pending on them
 // (src/deltanet.rs). k_dim 16 to 128 in steps of 16, v_dim <= 1024. With
-// `one_token` every chunk is one token, and any other is skipped.
+// `one_token` every chunk is one token, and any other is skipped. Value head v
+// goes with key head v % n_k_heads if `tiled`, else v / (n_v / n_k).
 int atl_gated_delta_rule(const float* conv, const float* input, int in_width, int n_k_heads,
-                         int n_v_heads, int k_dim, int v_dim, const float* a_log,
+                         int n_v_heads, int k_dim, int v_dim, int tiled, const float* a_log,
                          const float* dt_bias, const unsigned int* spans, int n_spans, int slots,
                          int max_rows, int one_token, float* state, float* out);
 // RMSNorm of each value head of x (rows x n_v_heads x v_dim) times silu(z),
