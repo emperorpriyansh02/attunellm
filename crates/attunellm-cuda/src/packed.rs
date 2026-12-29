@@ -18,7 +18,9 @@
 //! L4 takes three quarters of the time it does in pieces, and the kernels for
 //! fewer rows read a tile's rows through shared memory.
 
-use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
+use attunellm_core::{
+    IQ_RUN, IqBlock, NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16,
+};
 
 /// Outputs a tile, inputs a chunk, inputs a half (the kernel's P_OUTS, P_CHUNK).
 pub const TILE: usize = 64;
@@ -52,19 +54,39 @@ pub enum PackedCode {
     /// (code - 8) · scale, 4 bits: GGUF's Q4_0, and any uint4 whose zeros are
     /// all 8. No `bias`, a tenth of what `U4` reads.
     U4Eight = 9,
+    /// fp4 e2m1 · scale, with a scale for each half chunk as `I8Halves`
+    /// (NVFP4). They hold 2^14 times theirs, the kernel decoding a code to
+    /// its value over 2^14.
+    F4Halves = 10,
+    /// One of IQ4's 16 values · scale; no `bias`.
+    Iq4 = 11,
+    /// One of IQ3_XXS's 16 values · scale; no `bias`.
+    Iq3 = 12,
+    /// One of IQ2's 6 values, with a scale for each half chunk.
+    Iq2 = 13,
 }
 
 impl PackedCode {
     pub fn bits(self) -> usize {
         match self {
-            Self::U4 | Self::U4Min | Self::U4Halves | Self::U4Eight => 4,
+            Self::U4
+            | Self::U4Min
+            | Self::U4Halves
+            | Self::U4Eight
+            | Self::F4Halves
+            | Self::Iq4
+            | Self::Iq3
+            | Self::Iq2 => 4,
             Self::U8 | Self::I8 | Self::F8 | Self::I8Halves | Self::U8Min => 8,
             Self::F16 => 16,
         }
     }
 
     fn has_bias(self) -> bool {
-        !matches!(self, Self::I8 | Self::F8 | Self::F16 | Self::U4Eight)
+        !matches!(
+            self,
+            Self::I8 | Self::F8 | Self::F16 | Self::U4Eight | Self::Iq4 | Self::Iq3
+        )
     }
 }
 
@@ -145,6 +167,12 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
             NumberFormat::Q4_K => pack_k_mins(m, false),
             NumberFormat::Q5_K => pack_k_mins(m, true),
             NumberFormat::Q6_K => pack_q6_k(m),
+            NumberFormat::IQ4_NL | NumberFormat::IQ4_XS => pack_iq(m, f, PackedCode::Iq4),
+            NumberFormat::IQ3_XXS => pack_iq(m, f, PackedCode::Iq3),
+            NumberFormat::IQ3_S => pack_iq(m, f, PackedCode::U4Min),
+            NumberFormat::IQ2_XXS | NumberFormat::IQ2_XS | NumberFormat::IQ2_S => {
+                pack_iq(m, f, PackedCode::Iq2)
+            }
             _ => pack_blocks_of_32(m, f),
         };
     }
@@ -154,8 +182,10 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         }
         QuantCode::U4 => PackedCode::U4,
         QuantCode::U8 => PackedCode::U8,
+        QuantCode::U8Min => PackedCode::U8Min,
         QuantCode::I8 => PackedCode::I8,
         QuantCode::F8E4M3 => PackedCode::F8,
+        QuantCode::F4E2M1 => return pack_f4(m),
         QuantCode::Blocks(_) => return None,
     };
     let group = m.group.min(m.cols);
@@ -171,6 +201,9 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         f32_to_f16(if code == PackedCode::F8 { 256.0 * s } else { s })
     };
     let bias = |r: usize, g: usize| {
+        if let Some(&min) = m.mins.get(m.block(r, g * group)) {
+            return f32_to_f16(min);
+        }
         let zero = m.zeros.get(m.block(r, g * group)).copied().unwrap_or(0);
         f32_to_f16(1024.0 + f32::from(zero))
     };
@@ -188,6 +221,73 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         }
     };
     Some(assemble(code, (m.rows, m.cols), group, row, scale, bias))
+}
+
+/// fp4 with a scale for 16 values of an output, or for a multiple of 16.
+fn pack_f4(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
+    const OVER: f32 = 16384.0; // what the kernel's codes leave out
+    let whole = m.group.is_multiple_of(HALF) && m.cols.is_multiple_of(m.group.min(m.cols));
+    let largest = m.scales.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+    if !whole || m.block_rows != 1 || largest * OVER > 65504.0 {
+        return None;
+    }
+    let scale = |r: usize, c: usize| f32_to_f16(OVER * m.scales[m.block(r, c)]);
+    let row = |r: usize, out: &mut [u8]| {
+        for (c, v) in out.iter_mut().enumerate() {
+            *v = m.code_at(r * m.cols + c);
+        }
+    };
+    Some(assemble(
+        PackedCode::F4Halves,
+        (m.rows, m.cols),
+        CHUNK,
+        row,
+        |r, g| scale(r, g * CHUNK),
+        |r, g| scale(r, g * CHUNK + HALF),
+    ))
+}
+
+/// GGUF's IQ formats, a nibble a value whatever grid it came from: the
+/// kernel's table names the values, but IQ3_S's, which are the odd numbers
+/// 2 · code - 15.
+fn pack_iq(m: &QuantMatrix, f: NumberFormat, code: PackedCode) -> Option<(PackedLayout, Vec<u8>)> {
+    let info = f.info();
+    if !m.cols.is_multiple_of(info.block_values) {
+        return None;
+    }
+    // A row at a time, decoded once: its codes, and a scale for each 16.
+    let across = m.cols / info.block_values;
+    let blocks = |r: usize| {
+        let at = r * across * info.block_bytes;
+        m.codes[at..at + across * info.block_bytes]
+            .chunks_exact(info.block_bytes)
+            .map(move |b| IqBlock::read(f, b))
+    };
+    let runs = info.block_values / IQ_RUN;
+    let scales: Vec<f32> = (0..m.rows)
+        .flat_map(|r| blocks(r).flat_map(move |b| b.scales.into_iter().take(runs)))
+        .collect();
+    let scale = |r: usize, half: usize| scales[r * (m.cols / IQ_RUN) + half];
+    let row = |r: usize, out: &mut [u8]| {
+        for (values, b) in out.chunks_exact_mut(info.block_values).zip(blocks(r)) {
+            values.copy_from_slice(&b.codes[..info.block_values]);
+        }
+    };
+    let odd = f == NumberFormat::IQ3_S;
+    Some(assemble(
+        code,
+        (m.rows, m.cols),
+        CHUNK,
+        row,
+        |r, g| f32_to_f16(scale(r, 2 * g) * if odd { 2.0 } else { 1.0 }),
+        |r, g| {
+            f32_to_f16(if odd {
+                -15.0 * scale(r, 2 * g)
+            } else {
+                scale(r, 2 * g + 1)
+            })
+        },
+    ))
 }
 
 /// A GGUF block's f16 at byte `at`.

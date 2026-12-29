@@ -10,6 +10,7 @@ use attunellm_core::{
 use attunellm_quant::DequantRegistry;
 
 use crate::error::ModelError;
+use crate::stored::stored;
 use crate::weights::tensor;
 
 /// A weight matrix as loaded: values, or a quantized checkpoint's codes
@@ -39,6 +40,15 @@ impl Matrix {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Whether `next`'s rows can follow this one's in one matrix as they are.
+    pub(crate) fn joins(&self, next: &Matrix) -> bool {
+        match (self, next) {
+            (Matrix::Dense(_), Matrix::Dense(_)) => true,
+            (Matrix::Quantized(a), Matrix::Quantized(b)) => a.joins(b),
+            _ => false,
+        }
+    }
 }
 
 /// How a checkpoint stores its weight matrices, from its `config.json`'s
@@ -64,6 +74,10 @@ pub enum CheckpointQuant {
     /// FP8 E4M3 weights with a scale per `block` (rows × columns), or one
     /// per tensor.
     Fp8 { block: Option<[usize; 2]> },
+    /// A checkpoint whose matrices say themselves how each is stored, by the
+    /// tensors that follow their names (`stored.rs`): compressed-tensors
+    /// (llm-compressor), NVIDIA ModelOpt, MLX. The name is for reports.
+    Named(String),
     /// A GGUF file (llama.cpp): each matrix in its own block format, read
     /// from the file's tensor types (`file_type`: llama.cpp's mostly-type).
     Gguf { file_type: u64 },
@@ -74,7 +88,13 @@ impl CheckpointQuant {
     /// `None`). A method AttuneLLM does not read is refused here, before
     /// any weight is loaded.
     pub fn from_config(json: &serde_json::Value) -> Result<Self, ModelError> {
-        let Some(q) = json.get("quantization_config") else {
+        // MLX names it `quantization`, and has a copy under the other name.
+        let nested = |key: &str| json.get("text_config").and_then(|t| t.get(key));
+        let found = ["quantization_config", "quantization"]
+            .into_iter()
+            .find_map(|key| json.get(key).or_else(|| nested(key)))
+            .filter(|q| q.is_object());
+        let Some(q) = found else {
             return Ok(Self::None);
         };
         let usize_of = |key: &str, default: usize| {
@@ -91,7 +111,24 @@ impl CheckpointQuant {
             .get("quant_method")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        let text = |v: Option<&serde_json::Value>| -> String {
+            v.and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
         let scheme = match method {
+            "compressed-tensors" => Self::Named(compressed_tensors(q)?),
+            "modelopt" => Self::Named(format!("ModelOpt {}", text(q.get("quant_algo")))),
+            "" if q.get("bits").is_some() && q.get("group_size").is_some() => {
+                let mode = q.get("mode").and_then(serde_json::Value::as_str);
+                if mode.is_some_and(|m| m != "affine") {
+                    return Err(ModelError::Unsupported(format!(
+                        "MLX's {} quantization (affine only)",
+                        text(q.get("mode"))
+                    )));
+                }
+                Self::Named(format!("MLX {}-bit", usize_of("bits", 4)))
+            }
             "awq" => Self::Awq {
                 bits: usize_of("bits", usize_of("w_bit", 4)),
                 group: usize_of("group_size", usize_of("q_group_size", 128)),
@@ -123,8 +160,8 @@ impl CheckpointQuant {
             },
             other => {
                 return Err(ModelError::Unsupported(format!(
-                    "quantization method `{other}` (AttuneLLM reads AWQ, GPTQ and FP8 \
-                     checkpoints, and GGUF files)"
+                    "quantization method `{other}` (AttuneLLM reads AWQ, GPTQ, FP8, \
+                     compressed-tensors, ModelOpt and MLX checkpoints, and GGUF files)"
                 )));
             }
         };
@@ -136,6 +173,7 @@ impl CheckpointQuant {
     fn check(&self) -> Result<(), ModelError> {
         let refuse = |what: String| Err(ModelError::Unsupported(what));
         match *self {
+            Self::Named(_) => Ok(()),
             Self::Awq { bits, group } if bits != 4 || group == 0 => refuse(format!(
                 "AWQ with {bits} bits and groups of {group} (4-bit only)"
             )),
@@ -158,6 +196,7 @@ impl CheckpointQuant {
                 block: Some([r, c]),
             } => format!("FP8, {r}x{c} blocks"),
             Self::Fp8 { block: None } => "FP8, per tensor".to_string(),
+            Self::Named(name) => name.clone(),
             Self::Gguf { file_type } => format!("GGUF ({})", gguf_file_type(*file_type)),
         }
     }
@@ -165,6 +204,53 @@ impl CheckpointQuant {
     pub fn is_quantized(&self) -> bool {
         *self != Self::None
     }
+}
+
+/// The formats of a compressed-tensors checkpoint, or why it is not read.
+fn compressed_tensors(q: &serde_json::Value) -> Result<String, ModelError> {
+    const FORMATS: [&str; 7] = [
+        "pack-quantized",
+        "int-quantized",
+        "naive-quantized",
+        "float-quantized",
+        "nvfp4-pack-quantized",
+        "mixed-precision",
+        "dense",
+    ];
+    let refuse = |what: String| {
+        Err(ModelError::Unsupported(format!(
+            "compressed-tensors: {what}"
+        )))
+    };
+    let str_of = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    let groups = q.get("config_groups").and_then(|g| g.as_object());
+    let of_groups = groups
+        .into_iter()
+        .flat_map(|g| g.values().filter_map(|g| g.get("format").and_then(str_of)));
+    let mut formats: Vec<String> = of_groups.collect();
+    formats.extend(
+        q.get("format")
+            .and_then(str_of)
+            .filter(|_| formats.is_empty()),
+    );
+    formats.sort();
+    formats.dedup();
+    if let Some(f) = formats.iter().find(|f| !FORMATS.contains(&f.as_str())) {
+        return refuse(format!("the format `{f}`"));
+    }
+    let transforms = (q.get("transform_config"))
+        .and_then(|t| t.get("config_groups"))
+        .and_then(|g| g.as_object());
+    if transforms.is_some_and(|g| !g.is_empty()) {
+        return refuse("weights under a transform (SpinQuant, QuIP)".to_string());
+    }
+    let sparse = (q.get("sparsity_config"))
+        .and_then(|s| s.get("format"))
+        .and_then(str_of);
+    if let Some(f) = sparse.filter(|f| f != "dense") {
+        return refuse(format!("sparse weights (`{f}`)"));
+    }
+    Ok(format!("compressed-tensors {}", formats.join(" and ")))
 }
 
 /// llama.cpp's name for a GGUF file's `general.file_type`.
@@ -229,8 +315,21 @@ pub fn load_matrix(
     }
     // A quantized checkpoint keeps some matrices as values (its output
     // layer, often): those read as values.
+    let named = match quant {
+        CheckpointQuant::None
+        | CheckpointQuant::Named(_)
+        | CheckpointQuant::Fp8 { block: None } => stored(source, registry, name, shape)?,
+        _ => None,
+    };
+    if let Some(Matrix::Quantized(m)) = &named {
+        m.validate()
+            .map_err(|e| ModelError::Config(format!("`{name}`: {e}")))?;
+    }
     let m = match *quant {
-        CheckpointQuant::None | CheckpointQuant::Gguf { .. } => return dense(),
+        CheckpointQuant::Gguf { .. } => return dense(),
+        CheckpointQuant::None | CheckpointQuant::Named(_) => {
+            return named.map_or_else(dense, Ok);
+        }
         CheckpointQuant::Awq { bits, group } => match raw(source, &format!("{name}.qweight")) {
             Some(_) => awq(source, registry, name, shape, bits, group)?,
             None => return dense(),
@@ -241,8 +340,9 @@ pub fn load_matrix(
             Some(_) => gptq(source, registry, name, shape, bits, group, v2)?,
             None => return dense(),
         },
-        CheckpointQuant::Fp8 { block } => match raw(source, &format!("{name}.weight")) {
-            Some(w) => fp8(source, registry, name, shape, w, block)?,
+        CheckpointQuant::Fp8 { block: None } => return named.map_or_else(dense, Ok),
+        CheckpointQuant::Fp8 { block: Some(b) } => match raw(source, &format!("{name}.weight")) {
+            Some(w) => fp8(source, registry, name, shape, w, b)?,
             None => return dense(),
         },
     };
@@ -290,11 +390,11 @@ pub fn load_stack(
         .collect()
 }
 
-fn raw<'a>(source: &'a dyn WeightSource, name: &str) -> Option<RawTensor<'a>> {
+pub(crate) fn raw<'a>(source: &'a dyn WeightSource, name: &str) -> Option<RawTensor<'a>> {
     source.raw_tensor(name).ok()
 }
 
-fn shape_error(name: &str, expected: Vec<usize>, got: &[usize]) -> ModelError {
+pub(crate) fn shape_error(name: &str, expected: Vec<usize>, got: &[usize]) -> ModelError {
     ModelError::Shape {
         name: name.to_string(),
         expected,
@@ -364,6 +464,7 @@ fn awq(
         codes,
         scales: Vec::with_capacity(outs * groups),
         zeros: Vec::with_capacity(outs * groups),
+        mins: Vec::new(),
     };
     for o in 0..outs {
         for g in 0..groups {
@@ -436,6 +537,7 @@ fn gptq(
         codes,
         scales: Vec::with_capacity(outs * groups),
         zeros: Vec::with_capacity(outs * groups),
+        mins: Vec::new(),
     };
     for o in 0..outs {
         for g in 0..groups {
@@ -450,15 +552,15 @@ fn gptq(
 }
 
 /// FP8 (`quant_method: fp8`): `weight` stored E4M3 `[out, in]`, with
-/// `weight_scale_inv` per `block` (`[out/rows, in/cols]`, rounded up) or one
-/// `weight_scale` for the whole tensor. Weight = fp8 · scale.
+/// `weight_scale_inv` per `block` (`[out/rows, in/cols]`, rounded up).
+/// Weight = fp8 · scale. (With one scale for all of it: `stored.rs`.)
 fn fp8(
     source: &dyn WeightSource,
     registry: &DequantRegistry,
     name: &str,
     [outs, ins]: [usize; 2],
     w: RawTensor<'_>,
-    block: Option<[usize; 2]>,
+    [block_rows, group]: [usize; 2],
 ) -> Result<QuantMatrix, ModelError> {
     let weight = format!("{name}.weight");
     if w.kind != "F8_E4M3" {
@@ -470,29 +572,12 @@ fn fp8(
     if w.shape != [outs, ins] {
         return Err(shape_error(&weight, vec![outs, ins], w.shape));
     }
-    let (block_rows, group, scales) = match block {
-        Some([r, c]) => {
-            let scales = tensor(
-                source,
-                registry,
-                &format!("{name}.weight_scale_inv"),
-                &[outs.div_ceil(r), ins.div_ceil(c)],
-            )?;
-            (r, c, scales)
-        }
-        None => {
-            let scale = format!("{name}.weight_scale");
-            let info = source.tensor_info(&scale)?;
-            if info.n_values() != 1 {
-                return Err(shape_error(&scale, vec![1], &info.shape));
-            }
-            (
-                outs,
-                ins,
-                attunellm_core::load_f32(source, registry, &scale)?,
-            )
-        }
-    };
+    let scales = tensor(
+        source,
+        registry,
+        &format!("{name}.weight_scale_inv"),
+        &[outs.div_ceil(block_rows), ins.div_ceil(group)],
+    )?;
     Ok(QuantMatrix {
         code: QuantCode::F8E4M3,
         rows: outs,
@@ -502,6 +587,7 @@ fn fp8(
         codes: w.bytes.to_vec(),
         scales,
         zeros: Vec::new(),
+        mins: Vec::new(),
     })
 }
 

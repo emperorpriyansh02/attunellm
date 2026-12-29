@@ -21,9 +21,15 @@ pub enum QuantCode {
     U4,
     /// Unsigned 8-bit integers: `(q − zero) · scale` (GPTQ 8-bit).
     U8,
+    /// Unsigned 8-bit integers from a least value: `q · scale + min` (MLX's
+    /// 6 and 8 bits).
+    U8Min,
     /// 8-bit floats, E4M3 (`float8_e4m3fn`: no infinities, ±448 at most):
     /// `fp8 · scale` (FP8 checkpoints).
     F8E4M3,
+    /// 4-bit floats, E2M1 (0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives),
+    /// two a byte as `U4`: `fp4 · scale` (NVFP4 checkpoints).
+    F4E2M1,
     /// Blocks of a block format (GGUF's Q8_0, Q4_0 and the others): each
     /// `group` values one block, its scales inside, as the file stores it.
     Blocks(NumberFormat),
@@ -31,11 +37,13 @@ pub enum QuantCode {
 
 impl QuantCode {
     /// The codes with separate scales.
-    pub const SCALED: [QuantCode; 4] = [
+    pub const SCALED: [QuantCode; 6] = [
         QuantCode::I8,
         QuantCode::U4,
         QuantCode::U8,
+        QuantCode::U8Min,
         QuantCode::F8E4M3,
+        QuantCode::F4E2M1,
     ];
 
     /// Every code: the scaled ones and each block format.
@@ -51,7 +59,7 @@ impl QuantCode {
     /// when that is not whole blocks).
     pub fn code_bytes(self, values: usize) -> Option<usize> {
         match self {
-            QuantCode::U4 => Some(values.div_ceil(2)),
+            QuantCode::U4 | QuantCode::F4E2M1 => Some(values.div_ceil(2)),
             QuantCode::Blocks(f) => f.bytes_for(values),
             _ => Some(values),
         }
@@ -60,6 +68,11 @@ impl QuantCode {
     /// Whether each block has a zero point (`(q − zero) · scale`).
     pub fn has_zeros(self) -> bool {
         matches!(self, QuantCode::U4 | QuantCode::U8)
+    }
+
+    /// Whether the codes are floats, whose scales are any f32.
+    pub fn floats(self) -> bool {
+        matches!(self, QuantCode::F8E4M3 | QuantCode::F4E2M1)
     }
 
     /// Whether scales are kept apart from the codes (all but block formats).
@@ -72,7 +85,9 @@ impl QuantCode {
             QuantCode::I8 => "int8".to_string(),
             QuantCode::U4 => "uint4".to_string(),
             QuantCode::U8 => "uint8".to_string(),
+            QuantCode::U8Min => "uint8-min".to_string(),
             QuantCode::F8E4M3 => "fp8-e4m3".to_string(),
+            QuantCode::F4E2M1 => "fp4-e2m1".to_string(),
             QuantCode::Blocks(f) => format!("{f:?}").to_lowercase(),
         }
     }
@@ -83,8 +98,9 @@ impl QuantCode {
         match self {
             QuantCode::I8 => f32::from(c as i8),
             QuantCode::U4 => f32::from(c & 15),
-            QuantCode::U8 => f32::from(c),
+            QuantCode::U8 | QuantCode::U8Min => f32::from(c),
             QuantCode::F8E4M3 => f8e4m3_to_f32(c),
+            QuantCode::F4E2M1 => f4e2m1_to_f32(c),
             QuantCode::Blocks(_) => f32::NAN,
         }
     }
@@ -106,6 +122,14 @@ pub fn f8e4m3_to_f32(c: u8) -> f32 {
     sign * magnitude
 }
 
+/// The value of an FP4 E2M1 bit pattern (the low nibble): 2 exponent bits
+/// (bias 1), a mantissa bit, no infinities or NaN.
+pub fn f4e2m1_to_f32(c: u8) -> f32 {
+    const VALUES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let v = VALUES[usize::from(c & 7)];
+    if c & 8 != 0 { -v } else { v }
+}
+
 /// A weight matrix stored quantized: `rows` outputs of `cols` inputs each
 /// (PyTorch's layout, as `Backend::matmul` reads it), value (r, c) being
 /// `(code − zero) · scale`.
@@ -124,13 +148,15 @@ pub struct QuantMatrix {
     pub cols: usize,
     pub group: usize,
     pub block_rows: usize,
-    /// Row-major: a code a byte, or two (`U4`, value `i` in byte `i / 2`).
+    /// Row-major: a code a byte, or two (`U4` and `F4E2M1`, value `i` in byte `i / 2`).
     pub codes: Vec<u8>,
     /// One a block, in `block` order (none for a block format). For the
     /// integer codes each is an f16 value (backends may store it so).
     pub scales: Vec<f32>,
     /// One a block for `U4` and `U8`, else empty.
     pub zeros: Vec<u8>,
+    /// One a block for `U8Min`, else empty.
+    pub mins: Vec<f32>,
 }
 
 impl QuantMatrix {
@@ -161,6 +187,7 @@ impl QuantMatrix {
             codes,
             scales,
             zeros: Vec::new(),
+            mins: Vec::new(),
         }
     }
 
@@ -207,20 +234,21 @@ impl QuantMatrix {
             codes,
             scales: Vec::new(),
             zeros: Vec::new(),
+            mins: Vec::new(),
         }
     }
 
     /// The code of value `i` (flat; codes with separate scales only).
     pub fn code_at(&self, i: usize) -> u8 {
         match self.code {
-            QuantCode::U4 => (self.codes[i / 2] >> (4 * (i % 2))) & 15,
+            QuantCode::U4 | QuantCode::F4E2M1 => (self.codes[i / 2] >> (4 * (i % 2))) & 15,
             _ => self.codes[i],
         }
     }
 
     /// Bytes the codes, scales and zeros take as the matrix holds them.
     pub fn bytes(&self) -> usize {
-        self.codes.len() + 4 * self.scales.len() + self.zeros.len()
+        self.codes.len() + 4 * (self.scales.len() + self.mins.len()) + self.zeros.len()
     }
 
     /// Checks that the parts have the lengths the shape and layout need.
@@ -268,12 +296,18 @@ impl QuantMatrix {
         if self.zeros.len() != zeros {
             return Err(format!("{name}: {} zeros, not {zeros}", self.zeros.len()));
         }
+        let mins = if self.code == QuantCode::U8Min {
+            self.blocks()
+        } else {
+            0
+        };
+        if self.mins.len() != mins {
+            return Err(format!("{name}: {} mins, not {mins}", self.mins.len()));
+        }
         if self.code == QuantCode::U4 && self.zeros.iter().any(|&z| z > 15) {
             return Err(format!("{name}: a zero above 15"));
         }
-        if matches!(self.code, QuantCode::I8 | QuantCode::U4 | QuantCode::U8)
-            && self.scales.iter().any(|&s| round_to_f16(s) != s)
-        {
+        if !self.code.floats() && self.scales.iter().any(|&s| round_to_f16(s) != s) {
             return Err(format!("{name}: a scale that is not an f16 value"));
         }
         Ok(())
@@ -295,7 +329,8 @@ impl QuantMatrix {
                 let b = self.block(r, c);
                 let q = self.code.value(self.code_at(r * self.cols + c));
                 let zero = self.zeros.get(b).map_or(0.0, |&z| f32::from(z));
-                out.push((q - zero) * self.scales[b]);
+                let min = self.mins.get(b).copied().unwrap_or(0.0);
+                out.push((q - zero) * self.scales[b] + min);
             }
         }
         out
@@ -308,6 +343,9 @@ impl QuantMatrix {
     /// exactly (a backend's faster form; the CPU keeps the blocks). `None`
     /// for every other matrix.
     pub fn as_scaled(&self) -> Option<QuantMatrix> {
+        if self.code == QuantCode::Blocks(NumberFormat::Nvfp4) {
+            return self.nvfp4_as_scaled();
+        }
         let (code, block) = match self.code {
             QuantCode::Blocks(NumberFormat::Q8_0) => (QuantCode::I8, 34),
             QuantCode::Blocks(NumberFormat::Q4_0) => (QuantCode::U4, 18),
@@ -341,6 +379,32 @@ impl QuantMatrix {
             codes,
             scales,
             zeros,
+            mins: Vec::new(),
+        })
+    }
+
+    /// GGUF's NVFP4 (four e4m3 scales, then four runs of 16 codes, values j
+    /// and j + 8 of a run in a byte) as fp4 in groups of 16.
+    fn nvfp4_as_scaled(&self) -> Option<QuantMatrix> {
+        let mut codes = Vec::with_capacity(self.codes.len() / 36 * 32);
+        let mut scales = Vec::with_capacity(self.codes.len() / 36 * 4);
+        for b in self.codes.chunks_exact(36) {
+            scales.extend(b[..4].iter().map(|&d| f8e4m3_to_f32(d)));
+            for q in b[4..].chunks_exact(8) {
+                let value = |k: usize| (q[k % 8] >> (4 * (k / 8))) & 15;
+                codes.extend((0..8).map(|i| value(2 * i) | (value(2 * i + 1) << 4)));
+            }
+        }
+        Some(QuantMatrix {
+            code: QuantCode::F4E2M1,
+            rows: self.rows,
+            cols: self.cols,
+            group: 16,
+            block_rows: 1,
+            codes,
+            scales,
+            zeros: Vec::new(),
+            mins: Vec::new(),
         })
     }
 
@@ -372,31 +436,55 @@ impl QuantMatrix {
         &self,
         ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
     ) -> Option<QuantMatrix> {
-        if self.block_rows != 1 || !self.cols.is_multiple_of(self.group) {
+        let tall = self.block_rows;
+        if tall == 1 && !self.cols.is_multiple_of(self.group) {
             return None;
         }
         let row = self.code.code_bytes(self.cols)?;
-        let blocks = self.cols / self.group;
+        let blocks = self.block_cols();
         let mut out = QuantMatrix {
             rows: 0,
             codes: Vec::new(),
             scales: Vec::new(),
             zeros: Vec::new(),
+            mins: Vec::new(),
             ..*self
         };
         for r in ranges {
+            // Whole blocks: those before the range and in it.
+            if !r.start.is_multiple_of(tall) || !r.len().is_multiple_of(tall) {
+                return None;
+            }
             out.rows += r.len();
             out.codes
                 .extend_from_slice(self.codes.get(r.start * row..r.end * row)?);
-            let part = r.start * blocks..r.end * blocks;
+            let part = r.start / tall * blocks..r.end / tall * blocks;
             if self.code.has_scales() {
                 out.scales.extend_from_slice(self.scales.get(part.clone())?);
             }
             if self.code.has_zeros() {
-                out.zeros.extend_from_slice(self.zeros.get(part)?);
+                out.zeros.extend_from_slice(self.zeros.get(part.clone())?);
+            }
+            if self.code == QuantCode::U8Min {
+                out.mins.extend_from_slice(self.mins.get(part)?);
             }
         }
         Some(out)
+    }
+
+    /// Whether `next`'s rows can follow this matrix's in one: the same form,
+    /// and no block (nor byte of 4-bit codes) with values of both.
+    pub fn joins(&self, next: &QuantMatrix) -> bool {
+        let whole = if self.block_rows == 1 {
+            self.len().is_multiple_of(self.group) && self.len().is_multiple_of(2)
+        } else {
+            self.rows.is_multiple_of(self.block_rows)
+        };
+        whole
+            && self.code == next.code
+            && self.cols == next.cols
+            && self.group == next.group
+            && self.block_rows == next.block_rows
     }
 
     /// The matrices one above another (the model stacks q, k and v into
@@ -413,24 +501,7 @@ impl QuantMatrix {
             return Self::stack(&wide.iter().collect::<Vec<_>>());
         }
         let first = parts.first()?;
-        let same = |m: &&QuantMatrix| {
-            m.code == first.code
-                && m.cols == first.cols
-                && m.group == first.group
-                && m.block_rows == first.block_rows
-        };
-        if !parts.iter().all(same) {
-            return None;
-        }
-        // Every part but the last must end on a block (and a byte, for U4).
-        let whole = |m: &QuantMatrix| {
-            if m.block_rows == 1 {
-                m.len().is_multiple_of(m.group) && m.len().is_multiple_of(2)
-            } else {
-                m.rows.is_multiple_of(m.block_rows)
-            }
-        };
-        if !parts[..parts.len() - 1].iter().all(|m| whole(m)) {
+        if !parts.windows(2).all(|two| two[0].joins(two[1])) {
             return None;
         }
         let mut out = QuantMatrix {
@@ -438,12 +509,14 @@ impl QuantMatrix {
             codes: Vec::new(),
             scales: Vec::new(),
             zeros: Vec::new(),
+            mins: Vec::new(),
             ..(*first).clone()
         };
         for m in parts {
             out.codes.extend(&m.codes);
             out.scales.extend(&m.scales);
             out.zeros.extend(&m.zeros);
+            out.mins.extend(&m.mins);
         }
         Some(out)
     }
@@ -505,6 +578,48 @@ mod tests {
     }
 
     #[test]
+    fn gguf_nvfp4_as_scaled_codes_keeps_every_value() {
+        let codes: Vec<u8> = (0..3 * 36u32)
+            .map(|i| (i * 73 % 251) as u8 & if i % 36 < 4 { 0x7D } else { 0xFF })
+            .collect();
+        let m = QuantMatrix::block_format(NumberFormat::Nvfp4, 3, 64, codes);
+        let s = m.as_scaled().unwrap();
+        s.validate().unwrap();
+        assert_eq!((s.code, s.group), (QuantCode::F4E2M1, 16));
+        assert_eq!(s.dequantize(), m.dequantize());
+    }
+
+    #[test]
+    fn fp4_e2m1_has_its_sixteen_values_two_a_byte() {
+        let m = QuantMatrix {
+            code: QuantCode::F4E2M1,
+            rows: 1,
+            cols: 32,
+            group: 16,
+            block_rows: 1,
+            // Values 2k and 2k + 1 in byte k, the even one in the low nibble.
+            codes: (0..32u8)
+                .step_by(2)
+                .map(|c| (c % 16) | ((c % 16 + 1) << 4))
+                .collect(),
+            scales: vec![1.0, 0.25],
+            zeros: Vec::new(),
+            mins: Vec::new(),
+        };
+        m.validate().unwrap();
+        let magnitudes = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let fp4: Vec<f32> = (magnitudes.iter().copied())
+            .chain(magnitudes.iter().map(|v| -v))
+            .collect();
+        let got = m.dequantize();
+        assert_eq!(got[..16], fp4[..]);
+        assert_eq!(
+            got[16..],
+            fp4.iter().map(|v| v * 0.25).collect::<Vec<_>>()[..]
+        );
+    }
+
+    #[test]
     fn fp8_e4m3_decodes_its_known_values() {
         for (c, v) in [
             (0x00u8, 0.0f32),
@@ -533,6 +648,7 @@ mod tests {
             codes: vec![0x10, 0x32, 0x54, 0xf6],
             scales: vec![1.0, 0.5, 2.0, 0.25],
             zeros: vec![0, 2, 8, 15],
+            mins: Vec::new(),
         };
         m.validate().unwrap();
         assert_eq!(
@@ -549,6 +665,7 @@ mod tests {
             codes: vec![0x38; 9],
             scales: vec![1.0, 2.0, 3.0, 4.0],
             zeros: vec![],
+            mins: Vec::new(),
         };
         f.validate().unwrap();
         assert_eq!(

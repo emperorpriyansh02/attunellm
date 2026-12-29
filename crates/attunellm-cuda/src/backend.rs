@@ -11,16 +11,16 @@ use attunellm_core::backend::{
     check_argmax, check_bias_add, check_bounds, check_channel_norm, check_conv1d, check_copy,
     check_copy_within, check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d,
     check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
-    check_indices, check_layer_norm, check_lstm_cell, check_matmul, check_paged_attention,
-    check_rank, check_rel_pos_attention, check_rope, check_rope_write_kv, check_rows,
-    check_scatter, check_sigmoid_mul, check_swiglu, check_write_kv, int4_is_a_cache,
+    check_indices, check_layer_norm, check_lstm_cell, check_matmul, check_matmul_part,
+    check_paged_attention, check_rank, check_rel_pos_attention, check_rope, check_rope_write_kv,
+    check_rows, check_scatter, check_sigmoid_mul, check_swiglu, check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, check_upload_experts};
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, ExpertPicks, LISTED, MAX_MIX, MoeRoute, NumberFormat, PagedAttention,
-    QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention, RowMix, SPAN,
-    TILE_FIELDS, check_mix_rows, f32_to_f16, mask_words,
+    DeviceIndices, Dtype, ExpertPicks, IQ_FORMATS, LISTED, MAX_MIX, MoeRoute, NumberFormat,
+    PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention,
+    RowMix, SPAN, TILE_FIELDS, check_mix_rows, f32_to_f16, mask_words,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
@@ -127,15 +127,16 @@ impl CudaBackend {
         check(unsafe { ffi::atl_profile(0) })
     }
 
-    /// `matmul` with weights packed for the tensor cores.
+    /// `matmul` with weights packed for the tensor cores, its outputs being
+    /// values `at..` of rows of `stride`.
     fn matmul_packed(
         &self,
         w: &CudaBuffer,
         p: &PackedLayout,
         (x, x_half): (&CudaBuffer, i32),
-        rows: usize,
-        cols: usize,
+        (rows, cols): (usize, usize),
         (out, out_half): (&mut CudaBuffer, i32),
+        (at, stride): (usize, usize),
     ) -> Result<(), BackendError> {
         let op = "matmul";
         let outs = p.rows;
@@ -158,14 +159,21 @@ impl CudaBackend {
             PackedCode::I8 => "matmul int8",
             PackedCode::F8 => "matmul fp8",
             PackedCode::F16 => "matmul f16",
-            PackedCode::U4Min | PackedCode::I8Halves | PackedCode::U8Min | PackedCode::U4Halves => {
-                "matmul gguf"
-            }
+            PackedCode::F4Halves => "matmul nvfp4",
+            PackedCode::U4Min
+            | PackedCode::I8Halves
+            | PackedCode::U8Min
+            | PackedCode::U4Halves
+            | PackedCode::Iq4
+            | PackedCode::Iq3
+            | PackedCode::Iq2 => "matmul gguf",
         };
         let bias = p.bias_at.map_or(std::ptr::null(), |at| w.raw_at(at));
         let bytes = w.bytes() + rows * (cols * x.dtype().bytes() + outs * out.dtype().bytes());
+        let stride = int(op, stride)?;
         // SAFETY: `w` holds what `p` describes, `x` rows × cols values and
-        // `out` rows × outs, each of the type said (`matmul` checked them).
+        // `out` rows × stride, of which outs from `at`, each of the type
+        // said (`matmul` and `matmul_part` checked them).
         self.timed(label, [rows, outs, cols], bytes, || {
             check(unsafe {
                 ffi::atl_matmul_p(
@@ -176,11 +184,12 @@ impl CudaBackend {
                     group,
                     x.raw(),
                     x_half,
-                    out.raw_mut(),
+                    out.raw_at(at * out.dtype().bytes()).cast_mut(),
                     out_half,
                     r,
                     c,
                     o,
+                    stride,
                 )
             })
         })
@@ -232,6 +241,8 @@ fn code_of(code: QuantCode) -> Option<i32> {
         QuantCode::U4 => 1,
         QuantCode::U8 => 2,
         QuantCode::F8E4M3 => 3,
+        QuantCode::F4E2M1 => 4,
+        QuantCode::U8Min => return None,
         QuantCode::Blocks(f) => 100 + ggml_type(f)?,
     })
 }
@@ -331,6 +342,12 @@ fn cache_heads_are(
 }
 
 /// The ggml type of a GGUF block format the kernels read.
+/// The block formats only the packed kernels read: a matrix of a shape that
+/// does not pack becomes f16.
+fn packs_only(f: NumberFormat) -> bool {
+    IQ_FORMATS.contains(&f) || f == NumberFormat::Nvfp4
+}
+
 fn ggml_type(f: NumberFormat) -> Option<i32> {
     Some(match f {
         NumberFormat::Q4_0 => 2,
@@ -381,18 +398,21 @@ impl Backend for CudaBackend {
     }
 
     fn quant_codes(&self) -> Vec<QuantCode> {
-        // int8, AWQ and GPTQ 4-bit (U4), GPTQ 8-bit (U8), FP8 (dequantized to f16
-        // or f32 as read: the T4 has no fp8 math), and GGUF's blocks.
+        // int8, AWQ and GPTQ 4-bit (U4), GPTQ 8-bit (U8), FP8 and NVFP4
+        // (dequantized to f16 or f32 as read: the T4 has no fp8 math), and
+        // GGUF's blocks.
         let mut codes = vec![
             QuantCode::I8,
             QuantCode::U4,
             QuantCode::U8,
+            QuantCode::U8Min,
             QuantCode::F8E4M3,
+            QuantCode::F4E2M1,
         ];
         codes.extend(
             NumberFormat::ALL
                 .into_iter()
-                .filter(|&f| ggml_type(f).is_some())
+                .filter(|&f| ggml_type(f).is_some() || packs_only(f))
                 .map(QuantCode::Blocks),
         );
         codes
@@ -403,11 +423,12 @@ impl Backend for CudaBackend {
             op: "upload_quant",
             detail,
         })?;
-        if self.quant_codes().contains(&m.code) {
-            CudaBuffer::upload_quant(m)
-        } else {
-            self.upload_as(&m.dequantize(), fallback)
+        if self.quant_codes().contains(&m.code)
+            && let Some(b) = CudaBuffer::upload_quant(m, |code| code_of(code).is_some())?
+        {
+            return Ok(b);
         }
+        self.upload_as(&m.dequantize(), fallback)
     }
 
     fn alloc_as(&self, len: usize, dtype: Dtype) -> Result<CudaBuffer, BackendError> {
@@ -502,6 +523,13 @@ impl Backend for CudaBackend {
         // SAFETY: `buf` holds data.len() halves, the bytes of `halves`.
         check(unsafe { ffi::atl_upload_bytes(buf.raw_mut(), halves.as_ptr().cast(), bytes) })?;
         Ok(buf)
+    }
+
+    fn upload_host_table(&self, data: &[f32], dtype: Dtype) -> Result<CudaBuffer, BackendError> {
+        match dtype {
+            Dtype::F16 => CudaBuffer::upload_host_f16(data),
+            _ => self.upload_as(data, dtype),
+        }
     }
 
     /// f16 packed for the tensor cores when the shape allows.
@@ -831,7 +859,8 @@ impl Backend for CudaBackend {
             });
         }
         if let Some(Quant::Packed(p)) = w.quant() {
-            return self.matmul_packed(w, &p, (x, x_half), rows, cols, (out, out_half));
+            let whole = (0, outs);
+            return self.matmul_packed(w, &p, (x, x_half), (rows, cols), (out, out_half), whole);
         }
         let (r, c, o) = (int(op, rows)?, int(op, cols)?, int(op, outs)?);
         // Weights once, activations in and out: what the profile divides by.
@@ -878,8 +907,9 @@ impl Backend for CudaBackend {
                 let label = match q.code {
                     QuantCode::I8 => "matmul int8",
                     QuantCode::U4 => "matmul uint4",
-                    QuantCode::U8 => "matmul uint8",
+                    QuantCode::U8 | QuantCode::U8Min => "matmul uint8",
                     QuantCode::F8E4M3 => "matmul fp8",
+                    QuantCode::F4E2M1 => "matmul nvfp4",
                     QuantCode::Blocks(_) => "matmul gguf",
                 };
                 let code = code_of(q.code).ok_or_else(|| BackendError::Shape {
@@ -908,6 +938,38 @@ impl Backend for CudaBackend {
                 })
             }
         }
+    }
+
+    fn matmul_part(
+        &self,
+        w: &CudaBuffer,
+        x: &CudaBuffer,
+        rows: usize,
+        cols: usize,
+        out: &mut CudaBuffer,
+        at: usize,
+        stride: usize,
+    ) -> Result<(), BackendError> {
+        let op = "matmul_part";
+        let place = (at, stride);
+        check_matmul_part((w.len(), x.len(), out.len()), (rows, cols), place)?;
+        let x_half = half_or_float(op, x)?;
+        f32s(op, &[out])?;
+        match w.quant() {
+            Some(Quant::Packed(p))
+                if w.experts().is_none() && (x_half == 0 || self.matmul_takes_halves(w, rows)) =>
+            {
+                self.matmul_packed(w, &p, (x, x_half), (rows, cols), (out, 0), place)
+            }
+            _ => Err(BackendError::Shape {
+                op,
+                detail: format!("{rows} rows by {} weights", w.dtype().name()),
+            }),
+        }
+    }
+
+    fn matmul_parts(&self, w: &CudaBuffer) -> bool {
+        matches!(w.quant(), Some(Quant::Packed(_))) && w.experts().is_none()
     }
 
     /// The kernels of a few rows read floats; the tensor cores read halves.

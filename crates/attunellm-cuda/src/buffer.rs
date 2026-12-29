@@ -188,6 +188,29 @@ impl CudaBuffer {
         })
     }
 
+    /// `data` as f16 in the host's memory, for kernels to read over the bus.
+    pub(crate) fn upload_host_f16(data: &[f32]) -> Result<Self, BackendError> {
+        let bytes = 2 * data.len();
+        let host = HostMemory::alloc(bytes)?;
+        // SAFETY: the memory is `bytes` long, aligned to a page, and this
+        // buffer's alone.
+        let halves = unsafe {
+            std::slice::from_raw_parts_mut(host.0.cast::<std::mem::MaybeUninit<u16>>(), data.len())
+        };
+        for (h, &v) in halves.iter_mut().zip(data) {
+            h.write(attunellm_core::f32_to_f16(v));
+        }
+        Ok(Self {
+            ptr: host.0,
+            len: data.len(),
+            dtype: Dtype::F16,
+            bytes,
+            quant: None,
+            experts: None,
+            host: Some(host),
+        })
+    }
+
     pub(crate) fn on_host(&self) -> bool {
         self.host.is_some()
     }
@@ -310,16 +333,20 @@ impl CudaBuffer {
     }
 
     /// `m` on the GPU: packed for the tensor cores if its shape and format
-    /// allow, else as it is.
-    pub(crate) fn upload_quant(m: &QuantMatrix) -> Result<Self, BackendError> {
+    /// allow, else as it is if `flat` says there are kernels for its code.
+    pub(crate) fn upload_quant(
+        m: &QuantMatrix,
+        flat: impl Fn(QuantCode) -> bool,
+    ) -> Result<Option<Self>, BackendError> {
         if let Some(same) = m.as_scaled() {
-            return Self::upload_quant(&same);
+            return Self::upload_quant(&same, flat);
         }
         match pack(m) {
             Some((layout, bytes)) => {
-                Self::upload_laid_out(m.len(), Dtype::I8, Quant::Packed(layout), &bytes)
+                Self::upload_laid_out(m.len(), Dtype::I8, Quant::Packed(layout), &bytes).map(Some)
             }
-            None => Self::upload_flat(m),
+            None if flat(m.code) => Self::upload_flat(m).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -367,7 +394,7 @@ impl CudaBuffer {
         }
         pad(&mut bytes);
         let scales_at = bytes.len();
-        if m.code == QuantCode::F8E4M3 {
+        if m.code.floats() {
             bytes.extend(m.scales.iter().flat_map(|s| s.to_le_bytes()));
         } else {
             bytes.extend(

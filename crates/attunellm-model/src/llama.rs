@@ -45,6 +45,7 @@ use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
 use head::{DeviceHead, HeadRoom};
 
+use crate::stacked::Stacked;
 use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
@@ -71,6 +72,13 @@ struct DeviceLayer<T> {
 
 /// A feed-forward's gate and up in one matrix, and its down.
 struct DeviceMlp<T> {
+    gate_up: Stacked<T>,
+    down: T,
+}
+
+/// The same with gate and up in one buffer: every expert's of a mixture, as
+/// `upload_experts` keeps them, and a drafting head's.
+struct FusedMlp<T> {
     gate_up: T,
     down: T,
 }
@@ -80,8 +88,8 @@ struct DeviceMoe<T> {
     router: T,
     shared_gate: Option<T>,
     norms: Option<MoeNorms<T>>,
-    /// Every expert's matrices, as `upload_experts` keeps them: loaded last.
-    experts: Option<DeviceMlp<T>>,
+    /// Loaded last.
+    experts: Option<FusedMlp<T>>,
 }
 
 struct DeviceAltUp<T> {
@@ -134,7 +142,7 @@ enum DeviceMixer<T> {
         /// Its heads; without key and value heads when it reads another
         /// layer's keys and values.
         layout: QkvLayout,
-        wqkv: T,
+        wqkv: Stacked<T>,
         wo: T,
         /// Qwen2's q, k and v biases, stacked like `wqkv`'s rows.
         bqkv: Option<T>,
@@ -149,7 +157,7 @@ enum DeviceMixer<T> {
     Linear {
         /// Its state buffers among the linear layers'.
         state: usize,
-        w_in: T,
+        w_in: Stacked<T>,
         conv: T,
         a_log: T,
         dt_bias: T,
@@ -158,16 +166,17 @@ enum DeviceMixer<T> {
     },
 }
 
-impl<T> DeviceMixer<T> {
+impl<T: DeviceBuffer> DeviceMixer<T> {
     /// Whether every matmul of its input takes f16 activations.
     fn takes_halves<B: Backend<Buffer = T>>(&self, b: &B, rows: usize) -> bool {
         match self {
             DeviceMixer::Attention {
                 wqkv, w_out_gate, ..
-            } => std::iter::once(wqkv)
-                .chain(w_out_gate)
-                .all(|w| b.matmul_takes_halves(w, rows)),
-            DeviceMixer::Linear { w_in, .. } => b.matmul_takes_halves(w_in, rows),
+            } => {
+                let gate = w_out_gate.as_ref();
+                wqkv.takes_halves(b, rows) && gate.is_none_or(|w| b.matmul_takes_halves(w, rows))
+            }
+            DeviceMixer::Linear { w_in, .. } => w_in.takes_halves(b, rows),
         }
     }
 }
@@ -234,7 +243,7 @@ fn upload_mlp<B: Backend>(
     hidden: usize,
 ) -> Result<DeviceMlp<B::Buffer>, ModelError> {
     Ok(DeviceMlp {
-        gate_up: upload_matrix(b, &[&m.gate, &m.up], wd, hidden)?,
+        gate_up: Stacked::upload(b, &[&m.gate, &m.up], wd, hidden)?,
         down: upload_matrix(b, &[&m.down], wd, m.down.len() / hidden)?,
     })
 }
@@ -271,7 +280,7 @@ fn upload_moe_experts<B: Backend>(
     (wd, hidden): (Dtype, usize),
     slots: Option<usize>,
     layers: usize,
-) -> Result<(DeviceMlp<B::Buffer>, usize), ModelError> {
+) -> Result<(FusedMlp<B::Buffer>, usize), ModelError> {
     let free = b.free_memory();
     let gate_up = experts
         .iter()
@@ -286,7 +295,7 @@ fn upload_moe_experts<B: Backend>(
     let gate_up = b.upload_experts(gate_up, slots)?;
     let down = experts.iter().map(down).collect::<Result<Vec<_>, _>>()?;
     let down = b.upload_experts(down, slots)?;
-    Ok((DeviceMlp { gate_up, down }, slots))
+    Ok((FusedMlp { gate_up, down }, slots))
 }
 
 /// Matrices in PyTorch's `[out, in]` layout, stacked along `out`: one matmul
@@ -636,9 +645,9 @@ impl<B: Backend> Llama<B> {
                         // A layer that reads another's keys and values
                         // projects queries alone.
                         wqkv: if own.is_some() {
-                            upload_matrix(b, &[&a.wq], wd, hidden)?
+                            Stacked::upload(b, &[&a.wq], wd, hidden)?
                         } else {
-                            upload_matrix(b, &[&a.wq, &a.wk, &a.wv], wd, hidden)?
+                            Stacked::upload(b, &[&a.wq, &a.wk, &a.wv], wd, hidden)?
                         },
                         wo: upload_matrix(b, &[&a.wo], wd, a.wo.len() / hidden)?,
                         bqkv: match (&a.bq, &a.bk, &a.bv) {
@@ -658,7 +667,7 @@ impl<B: Backend> Llama<B> {
                     n_linear += 1;
                     DeviceMixer::Linear {
                         state: n_linear - 1,
-                        w_in: upload_matrix(b, &[&w.w_qkv, &w.w_z, &w.w_b, &w.w_a], wd, hidden)?,
+                        w_in: Stacked::upload(b, &[&w.w_qkv, &w.w_z, &w.w_b, &w.w_a], wd, hidden)?,
                         conv: b.upload(&w.conv)?,
                         a_log: b.upload(&w.a_log)?,
                         dt_bias: b.upload(&w.dt_bias)?,
@@ -829,8 +838,11 @@ impl<B: Backend> Llama<B> {
                     _ => None,
                 };
                 let table: &[f32] = scaled.as_deref().unwrap_or(&table);
+                let bytes = table.len() * table_dtype(wd).bytes();
                 if shared {
                     b.upload_matrix(table, hidden, table_dtype(wd))?
+                } else if table_on_host(bytes, b.free_memory()) {
+                    b.upload_host_table(table, table_dtype(wd))?
                 } else {
                     b.upload_as(table, table_dtype(wd))?
                 }
@@ -1643,7 +1655,7 @@ impl<B: Backend> Llama<B> {
                     let (rotary_dim, rope_pairs) = c.rotary_of(l);
                     // Q, K and V in one matmul; then rotary on Q and K and the
                     // cache write in one kernel.
-                    b.matmul(wqkv, &self.xb, n, d, &mut self.qkv)?;
+                    wqkv.matmul(b, &self.xb, n, d, &mut self.qkv)?;
                     if let (Some(w), Some(gate)) = (w_out_gate, &mut self.gate) {
                         b.matmul(w, &self.xb, n, d, gate)?;
                     }
@@ -1766,7 +1778,7 @@ impl<B: Backend> Llama<B> {
                             "a linear layer without its scratch".to_string(),
                         ));
                     };
-                    b.matmul(w_in, &self.xb, n, d, &mut s.input)?;
+                    w_in.matmul(b, &self.xb, n, d, &mut s.input)?;
                     b.store_as(&mut self.xb, Dtype::F32)?;
                     b.conv1d_silu(
                         &s.input,
@@ -1812,7 +1824,7 @@ impl<B: Backend> Llama<B> {
             } else {
                 // x += attention; xb = norm(x), in one kernel.
                 let only_mlp = layer.mlp.as_ref().filter(|_| layer.moe.is_none());
-                let takes = only_mlp.is_some_and(|m| b.matmul_takes_halves(&m.gate_up, n));
+                let takes = only_mlp.is_some_and(|m| m.gate_up.takes_halves(b, n));
                 b.store_as(&mut self.xb, halves(takes))?;
                 b.add_rms_norm(&mut self.x, out, &layer.mlp_norm, eps, n, &mut self.xb)?;
             }
@@ -1826,10 +1838,10 @@ impl<B: Backend> Llama<B> {
                 let ff = c.intermediate_of(l);
                 // Gemma's values can be too large for f16.
                 let plain = c.mlp_activation == MlpActivation::Silu && layer.sparsity.is_none();
-                let gives = plain && b.matmul_gives_halves(&mlp.gate_up, n);
+                let gives = plain && mlp.gate_up.gives_halves(b, n);
                 b.store_as(&mut self.gate_up, halves(gives))?;
                 b.store_as(&mut self.ffn, halves(b.matmul_takes_halves(&mlp.down, n)))?;
-                b.matmul(&mlp.gate_up, &self.xb, n, d, &mut self.gate_up)?;
+                mlp.gate_up.matmul(b, &self.xb, n, d, &mut self.gate_up)?;
                 if layer.moe.is_none() {
                     b.store_as(&mut self.xb, Dtype::F32)?;
                 }
@@ -2547,6 +2559,23 @@ fn normal_quantile(p: f64) -> f64 {
     }
 }
 
+/// Whether an embedding table of `bytes` that only looks tokens up goes to
+/// the host's memory: when it would take more than a quarter of what the
+/// other weights leave `free` on the device (Qwen3.6 27B's 2.5 GB beside
+/// 19 GB of NVFP4 on a 24 GB card), which is the KV cache's. A step reads a
+/// row a token, 10 KB of 27B's.
+fn table_on_host(bytes: usize, free: Option<usize>) -> bool {
+    match std::env::var(TABLE_ON_HOST).as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => free.is_some_and(|free| 4 * bytes > free),
+    }
+}
+
+/// Set to 1 or 0 to keep an embedding table that only looks tokens up in the
+/// host's memory or on the device, whatever is free.
+pub const TABLE_ON_HOST: &str = "ATTUNELLM_TABLE_ON_HOST";
+
 /// What Gemma 4's per-layer token tables leave free on the device for the
 /// KV cache and scratch when they go there.
 const PLE_MARGIN: usize = 3 << 30;
@@ -2898,6 +2927,14 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_leaves_a_device_it_would_crowd() {
+        let gb = 1_000_000_000;
+        assert!(table_on_host(5 * gb / 2, Some(5 * gb)));
+        assert!(!table_on_host(gb, Some(18 * gb)));
+        assert!(!table_on_host(5 * gb / 2, None)); // the CPU's memory is the host's
+    }
 
     #[test]
     fn normal_quantiles() {

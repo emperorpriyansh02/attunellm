@@ -96,6 +96,7 @@ unsafe extern "C" {
         rows: i32,
         cols: i32,
         outs: i32,
+        stride: i32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
     pub fn atl_gather_rows_p(

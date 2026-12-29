@@ -449,6 +449,7 @@ fn random_quant(
         codes: Vec::new(),
         scales: Vec::new(),
         zeros: Vec::new(),
+        mins: Vec::new(),
     };
     let n_codes = code.code_bytes(rows * cols).unwrap();
     // fp8: no NaN codes (0x7f, 0xff).

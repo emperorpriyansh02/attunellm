@@ -23,6 +23,14 @@ fn every_block_format_decodes_as_llama_cpp_does() {
         ("Q4_K", NumberFormat::Q4_K),
         ("Q5_K", NumberFormat::Q5_K),
         ("Q6_K", NumberFormat::Q6_K),
+        ("NVFP4", NumberFormat::Nvfp4),
+        ("IQ4_NL", NumberFormat::IQ4_NL),
+        ("IQ4_XS", NumberFormat::IQ4_XS),
+        ("IQ3_XXS", NumberFormat::IQ3_XXS),
+        ("IQ3_S", NumberFormat::IQ3_S),
+        ("IQ2_XXS", NumberFormat::IQ2_XXS),
+        ("IQ2_XS", NumberFormat::IQ2_XS),
+        ("IQ2_S", NumberFormat::IQ2_S),
     ];
     for (name, format) in formats {
         let entry = &json["formats"][name];

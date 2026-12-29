@@ -539,6 +539,34 @@ fn split_query_gate(
     (q, gate)
 }
 
+/// Whether the checkpoint was converted by MLX, whose convolutions have their
+/// channels last and whose RMSNorms have no 1 of their own.
+fn from_mlx(source: &dyn WeightSource, prefix: &str, c: &LlamaConfig) -> bool {
+    let first = c.layer_kinds.iter().position(|k| *k == LayerKind::Linear);
+    first.is_some_and(|i| {
+        let name = format!("{prefix}layers.{i}.linear_attn.conv1d.weight");
+        source
+            .tensor_info(&name)
+            .is_ok_and(|t| matches!(t.shape[..], [_, taps, 1] if taps > 1))
+    })
+}
+
+/// Reads `c`'s decoder from `source`.
+fn reader<'a>(
+    source: &'a dyn WeightSource,
+    registry: &'a DequantRegistry,
+    c: &LlamaConfig,
+) -> Reader<'a> {
+    let prefix = decoder_prefix(source, c);
+    Reader {
+        source,
+        registry,
+        prefix,
+        zero_centered: c.zero_centered_norms && !from_mlx(source, prefix, c),
+        quant: c.quant.clone(),
+    }
+}
+
 /// The prefix a decoder's tensors sit under in `source`.
 fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
     // A model saved whole has `model.`; one inside a model with another
@@ -557,9 +585,8 @@ fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
     ]
     .into_iter()
     .find(|p| {
-        source
-            .tensor_info(&format!("{p}embed_tokens.weight"))
-            .is_ok()
+        let table = format!("{p}embed_tokens.weight");
+        source.tensor_info(&table).is_ok() || source.raw_tensor(&table).is_ok()
     })
     .unwrap_or(if c.architecture == Architecture::Qwen35 {
         "model.language_model."
@@ -853,13 +880,7 @@ impl LlamaWeights {
         registry: &DequantRegistry,
         c: &LlamaConfig,
     ) -> Result<Self, ModelError> {
-        let r = Reader {
-            source,
-            registry,
-            prefix: decoder_prefix(source, c),
-            zero_centered: c.zero_centered_norms,
-            quant: c.quant.clone(),
-        };
+        let r = reader(source, registry, c);
         let d = c.hidden_size;
         let layers = (0..c.layer_kinds.len())
             .map(|i| {
@@ -872,7 +893,7 @@ impl LlamaWeights {
             .collect::<Result<Vec<_>, ModelError>>()?;
         let (altup_in, altup_out) = load_altup(&r, c)?;
         Ok(Self {
-            embed: r.get("embed_tokens.weight", &[c.vocab_size, d])?,
+            embed: r.matrix("embed_tokens", [c.vocab_size, d])?.into_dense(),
             layers,
             final_norm: r.norm("norm.weight", d)?,
             lm_head: load_lm_head(&r, c)?.map(Matrix::into_dense),
@@ -1035,13 +1056,7 @@ impl<'a> LazyLlamaWeights<'a> {
         c: &LlamaConfig,
     ) -> Self {
         Self {
-            reader: Reader {
-                source,
-                registry,
-                prefix: decoder_prefix(source, c),
-                zero_centered: c.zero_centered_norms,
-                quant: c.quant.clone(),
-            },
+            reader: reader(source, registry, c),
             config: c.clone(),
         }
     }
@@ -1058,11 +1073,9 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
         load_experts(&self.reader, &self.config, i)
     }
     fn embed(&self) -> Result<Held<'_, [f32]>, ModelError> {
-        let c = &self.config;
-        Ok(Held::Read(self.reader.get(
-            "embed_tokens.weight",
-            &[c.vocab_size, c.hidden_size],
-        )?))
+        let shape = [self.config.vocab_size, self.config.hidden_size];
+        let table = self.reader.matrix("embed_tokens", shape)?;
+        Ok(Held::Read(table.into_dense()))
     }
     fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError> {
         Ok(Held::Read(
@@ -1177,7 +1190,11 @@ fn linear(
         w_z: r.matrix(&name("in_proj_z"), [value, d])?,
         w_b: r.matrix(&name("in_proj_b"), [nv, d])?,
         w_a: r.matrix(&name("in_proj_a"), [nv, d])?,
-        conv: r.get(&name("conv1d.weight"), &[conv, 1, net.conv_kernel])?,
+        conv: {
+            let (name, taps) = (name("conv1d.weight"), net.conv_kernel);
+            r.get(&name, &[conv, 1, taps])
+                .or_else(|_| r.get(&name, &[conv, taps, 1]))? // MLX's
+        },
         a_log: r.get(&name("A_log"), &[nv])?,
         dt_bias: r.get(&name("dt_bias"), &[nv])?,
         norm: r.get(&name("norm.weight"), &[net.v_dim])?,

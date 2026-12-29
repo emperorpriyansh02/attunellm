@@ -79,8 +79,8 @@ int atl_matmul(const float* w, const float* x, float* out, int rows, int cols, i
 // from 128 by f16 weights).
 int atl_matmul_w16(const void* w, const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs);
 // The same with quantized weights (QuantMatrix in attunellm-core): `code` 0 is
-// int8, 1 uint4 (two a byte), 2 uint8, 3 fp8 e4m3; value (o, c) is
-// (code - zero) * scale with one scale (f16, or f32 for fp8) and zero (a byte,
+// int8, 1 uint4 (two a byte), 2 uint8, 3 fp8 e4m3, 4 fp4 e2m1 (two a byte); value (o, c) is
+// (code - zero) * scale with one scale (f16, or f32 for fp8 and fp4) and zero (a byte,
 // for uint4 and uint8; `zeros` null otherwise) per block of block_rows rows ×
 // `group` columns, numbered along the flat array when block_rows is 1. Codes
 // 100 + a ggml type (Q4_0 102 ... Q6_K 114) are GGUF's blocks as the file
@@ -91,9 +91,11 @@ int atl_matmul_q(int code, const void* codes, const void* scales, const void* ze
 // The same with weights packed for the tensor cores (src/packed.rs): `code`
 // is a PackedCode, `group` the inputs a scale covers, `bias` null for int8
 // and fp8. Activations are rounded to f16. f16 weights have no scales, and
-// up to 4 rows by them keep f32 activations.
+// up to 4 rows by them keep f32 activations. Row r goes to out + r * stride:
+// a matrix may be a part of a row's outputs.
 int atl_matmul_p(int code, const void* codes, const void* scales, const void* bias, int group,
-                 const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs);
+                 const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs,
+                 int stride);
 // Row ids[r] of such weights, but f16 ones, as `cols` floats at out + r * cols.
 int atl_gather_rows_p(int code, const void* codes, const void* scales, const void* bias, int group, int cols,
                       int outs, const unsigned int* ids, int rows, float* out);

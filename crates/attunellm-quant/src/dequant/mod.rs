@@ -1,6 +1,8 @@
 //! Dequantizers: one Strategy per number format, all behind one trait.
 
 mod ggml;
+mod iq;
+mod iq_grids;
 mod mxfp4;
 mod nvfp4;
 mod plain;
@@ -8,6 +10,7 @@ mod q4_0;
 mod q8_0;
 
 pub use ggml::{GgmlDequant, dequantize_block, scale_min_k4};
+pub use iq::{IQ_FORMATS, IQ_RUN, IqBlock, IqDequant, iq_value};
 pub use mxfp4::Mxfp4Dequant;
 pub use nvfp4::Nvfp4Dequant;
 pub use plain::{Bf16Dequant, F16Dequant, F32Dequant};

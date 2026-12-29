@@ -196,6 +196,7 @@ fn quant(
             .collect(),
         scales: Vec::new(),
         zeros: Vec::new(),
+        mins: Vec::new(),
     };
     if let QuantCode::Blocks(f) = code {
         // Finite, small f16 scales where each format has them.

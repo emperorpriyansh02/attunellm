@@ -5,7 +5,7 @@
 #[allow(dead_code)] // the crate uses the rest
 mod packed;
 
-use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16};
+use attunellm_core::{NumberFormat, QuantCode, QuantMatrix, f16_to_f32, f32_to_f16, iq_value};
 use packed::{CHUNK, PackedCode, PackedLayout, TILE, pack, pack_f16};
 
 struct Noise(u64);
@@ -45,6 +45,7 @@ fn random(
             .collect(),
         scales: Vec::new(),
         zeros: Vec::new(),
+        mins: Vec::new(),
     };
     m.scales = (0..m.blocks())
         .map(|_| f16_to_f32(f32_to_f16((n.next() % 1000 + 1) as f32 * 1e-5)))
@@ -52,6 +53,9 @@ fn random(
     if code.has_zeros() {
         let top = if code == QuantCode::U4 { 16 } else { 256 };
         m.zeros = (0..m.blocks()).map(|_| (n.next() % top) as u8).collect();
+    }
+    if code == QuantCode::U8Min {
+        m.mins = m.scales.iter().map(|s| -100.0 * s).collect();
     }
     m.validate().unwrap();
     m
@@ -79,7 +83,14 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                         let bias = l.bias_at.map(|at| half(bytes, at + table + 2 * sub));
                         // Q6_K and Q3_K: the second half's scale in the bias table.
                         let scale = match l.code {
-                            PackedCode::I8Halves | PackedCode::U4Halves if h == 1 => bias.unwrap(),
+                            PackedCode::I8Halves
+                            | PackedCode::U4Halves
+                            | PackedCode::F4Halves
+                            | PackedCode::Iq2
+                                if h == 1 =>
+                            {
+                                bias.unwrap()
+                            }
                             _ => scale,
                         };
                         for register in 0..2 {
@@ -108,6 +119,19 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                     }
                                     PackedCode::U4Halves => (q - 4.0) * scale,
                                     PackedCode::U4Eight => (q - 8.0) * scale,
+                                    PackedCode::F4Halves => {
+                                        let b = q as u16;
+                                        f16_to_f32((b & 8) << 12 | (b & 7) << 9) * scale
+                                    }
+                                    PackedCode::Iq4 => {
+                                        iq_value(NumberFormat::IQ4_XS, q as u8) * scale
+                                    }
+                                    PackedCode::Iq3 => {
+                                        iq_value(NumberFormat::IQ3_XXS, q as u8) * scale
+                                    }
+                                    PackedCode::Iq2 => {
+                                        iq_value(NumberFormat::IQ2_S, q as u8) * scale
+                                    }
                                     PackedCode::F16 => unreachable!(),
                                 };
                                 // The operand: output lane / 4, inputs 2(lane % 4), +1, +8, +9.
@@ -149,11 +173,12 @@ fn every_code_reads_back_as_its_values() {
     for code in [
         QuantCode::U4,
         QuantCode::U8,
+        QuantCode::U8Min,
         QuantCode::I8,
         QuantCode::F8E4M3,
     ] {
         // f16 holds these scales exactly; fp8's, of any f32, to 2^-11.
-        let off = if code == QuantCode::F8E4M3 {
+        let off = if matches!(code, QuantCode::F8E4M3 | QuantCode::U8Min) {
             5e-4
         } else {
             1e-6
@@ -178,6 +203,19 @@ fn every_code_reads_back_as_its_values() {
             }
         }
     }
+}
+
+#[test]
+fn nvfp4_reads_back_as_its_values() {
+    for (rows, cols, group) in [(64, 128, 16), (130, 96, 16), (1, 32, 32), (70, 256, 256)] {
+        let m = random(QuantCode::F4E2M1, rows, cols, group, 1);
+        assert_eq!(pack(&m).unwrap().0.code, PackedCode::F4Halves);
+        check(&format!("nvfp4 {rows}x{cols} by {group}"), &m, 5e-4);
+    }
+    // A scale the kernel's f16 cannot hold 2^14 times over.
+    let mut m = random(QuantCode::F4E2M1, 1, 32, 16, 1);
+    m.scales[0] = 4.0;
+    assert!(pack(&m).is_none());
 }
 
 #[test]
@@ -212,7 +250,7 @@ fn f16_weights_read_back_as_they_are() {
 #[test]
 fn gguf_blocks_read_back_as_their_values() {
     // A block's values, bytes, and where its f16 scales and mins are.
-    let formats: [(NumberFormat, usize, usize, &[usize]); 9] = [
+    let formats: [(NumberFormat, usize, usize, &[usize]); 17] = [
         (NumberFormat::Q4_0, 32, 18, &[0]),
         (NumberFormat::Q4_1, 32, 20, &[0, 2]),
         (NumberFormat::Q5_0, 32, 22, &[0]),
@@ -222,6 +260,14 @@ fn gguf_blocks_read_back_as_their_values() {
         (NumberFormat::Q4_K, 256, 144, &[0, 2]),
         (NumberFormat::Q5_K, 256, 176, &[0, 2]),
         (NumberFormat::Q6_K, 256, 210, &[208]),
+        (NumberFormat::Nvfp4, 64, 36, &[]),
+        (NumberFormat::IQ4_NL, 32, 18, &[0]),
+        (NumberFormat::IQ4_XS, 256, 136, &[0]),
+        (NumberFormat::IQ3_XXS, 256, 98, &[0]),
+        (NumberFormat::IQ3_S, 256, 110, &[0]),
+        (NumberFormat::IQ2_XXS, 256, 66, &[0]),
+        (NumberFormat::IQ2_XS, 256, 74, &[0]),
+        (NumberFormat::IQ2_S, 256, 82, &[0]),
     ];
     let (rows, cols) = (70, 512);
     for (format, values, size, halves) in formats {
@@ -230,6 +276,10 @@ fn gguf_blocks_read_back_as_their_values() {
             .map(|_| n.next() as u8)
             .collect();
         for block in codes.chunks_exact_mut(size) {
+            if format == NumberFormat::Nvfp4 {
+                // Scales of less than 4 and above 0.
+                block[..4].iter_mut().for_each(|d| *d %= 0x48);
+            }
             for &at in halves {
                 let d = f32_to_f16((n.next() % 1000) as f32 * 1e-6);
                 block[at..at + 2].copy_from_slice(&d.to_le_bytes());

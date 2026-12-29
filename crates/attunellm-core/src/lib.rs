@@ -29,7 +29,7 @@ pub mod tokenizer;
 pub mod tune;
 pub mod weights;
 
-pub use attunellm_quant::NumberFormat;
+pub use attunellm_quant::{IQ_FORMATS, IQ_RUN, IqBlock, NumberFormat, iq_value};
 pub use backend::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
     DeviceIndices, HostIndices, MAX_MIX, PagedAttention, QkvLayout, QkvPrep, RelPosAttention,
@@ -52,7 +52,7 @@ pub use live::{Command, LiveIo, serve_live};
 pub use moe::{EXPERT_TILE, ExpertPicks, MAX_TOP_K, MoeRoute, TILE_FIELDS};
 pub use precision::{MIN_AGREEMENT, PrecisionCheck, compare_logits, logits_along};
 pub use prefix::{CacheStats, PageMove, PrefixCache, StateHit};
-pub use quant::{I8_GROUP, QuantCode, QuantMatrix, f8e4m3_to_f32, round_to_i8};
+pub use quant::{I8_GROUP, QuantCode, QuantMatrix, f4e2m1_to_f32, f8e4m3_to_f32, round_to_i8};
 pub use rank::{
     Candidate, LISTED, LogitEdit, NO_MASK, RankAsk, RankHead, RankPlan, Ranked, mask_words,
     rank_row,

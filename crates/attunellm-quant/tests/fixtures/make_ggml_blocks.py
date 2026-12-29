@@ -16,6 +16,7 @@ from gguf import GGMLQuantizationType as T
 HALVES = {
     T.Q4_0: [0], T.Q4_1: [0, 2], T.Q5_0: [0], T.Q5_1: [0, 2], T.Q8_0: [0],
     T.Q2_K: [80, 82], T.Q3_K: [108], T.Q4_K: [0, 2], T.Q5_K: [0, 2], T.Q6_K: [208],
+    T.NVFP4: [], T.IQ4_NL: [0], T.IQ4_XS: [0], T.IQ3_XXS: [0], T.IQ3_S: [0], T.IQ2_XXS: [0], T.IQ2_XS: [0], T.IQ2_S: [0],
 }
 
 
@@ -30,6 +31,8 @@ def main():
         for at in halves:
             h = rng.uniform(-2.0, 2.0, size=n).astype(np.float16)
             raw[:, at:at + 2] = h.view(np.uint8).reshape(n, 2)
+        if t == T.NVFP4:  # its scales are E4M3 above 0, and not NaN
+            raw[:, :4] %= 0x7F
         v = quants.dequantize(raw.reshape(-1), t).astype(np.float32)
         out["formats"][t.name] = {"blocks": raw.reshape(-1).tobytes().hex(),
                                   "values": [float(x) for x in v]}

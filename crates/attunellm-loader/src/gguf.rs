@@ -41,6 +41,13 @@ fn format_of(ggml_type: u32) -> Option<NumberFormat> {
         12 => Some(NumberFormat::Q4_K),
         13 => Some(NumberFormat::Q5_K),
         14 => Some(NumberFormat::Q6_K),
+        16 => Some(NumberFormat::IQ2_XXS),
+        17 => Some(NumberFormat::IQ2_XS),
+        18 => Some(NumberFormat::IQ3_XXS),
+        20 => Some(NumberFormat::IQ4_NL),
+        21 => Some(NumberFormat::IQ3_S),
+        22 => Some(NumberFormat::IQ2_S),
+        23 => Some(NumberFormat::IQ4_XS),
         30 => Some(NumberFormat::Bf16),
         39 => Some(NumberFormat::Mxfp4),
         40 => Some(NumberFormat::Nvfp4),
@@ -430,10 +437,10 @@ mod tests {
         let mut bytes = file(0, &[], 32);
         // The tensor's type field sits 12 bytes before the end of its description.
         let type_at = 4 + 4 + 8 + 8 + (8 + 1) + 4 + 16;
-        bytes[type_at..type_at + 4].copy_from_slice(&16u32.to_le_bytes()); // IQ2_XXS
+        bytes[type_at..type_at + 4].copy_from_slice(&19u32.to_le_bytes()); // IQ1_S
         assert!(matches!(
             parse(&bytes),
-            Err(WeightError::Unsupported { kind, .. }) if kind == "ggml type 16"
+            Err(WeightError::Unsupported { kind, .. }) if kind == "ggml type 19"
         ));
     }
 

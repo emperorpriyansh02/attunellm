@@ -21,6 +21,13 @@ pub enum NumberFormat {
     Q4_K,
     Q5_K,
     Q6_K,
+    IQ4_NL,
+    IQ4_XS,
+    IQ3_XXS,
+    IQ3_S,
+    IQ2_XXS,
+    IQ2_XS,
+    IQ2_S,
 }
 
 /// The fixed shape of one block of a format.
@@ -34,7 +41,7 @@ pub struct FormatInfo {
 
 impl NumberFormat {
     /// Every variant, so tests and the registry can loop over all of them.
-    pub const ALL: [NumberFormat; 15] = [
+    pub const ALL: [NumberFormat; 22] = [
         NumberFormat::F32,
         NumberFormat::F16,
         NumberFormat::Bf16,
@@ -50,6 +57,13 @@ impl NumberFormat {
         NumberFormat::Q4_K,
         NumberFormat::Q5_K,
         NumberFormat::Q6_K,
+        NumberFormat::IQ4_NL,
+        NumberFormat::IQ4_XS,
+        NumberFormat::IQ3_XXS,
+        NumberFormat::IQ3_S,
+        NumberFormat::IQ2_XXS,
+        NumberFormat::IQ2_XS,
+        NumberFormat::IQ2_S,
     ];
 
     pub const fn info(self) -> FormatInfo {
@@ -69,6 +83,13 @@ impl NumberFormat {
             NumberFormat::Q4_K => (256, 144),
             NumberFormat::Q5_K => (256, 176),
             NumberFormat::Q6_K => (256, 210),
+            NumberFormat::IQ4_NL => (32, 18),
+            NumberFormat::IQ4_XS => (256, 136),
+            NumberFormat::IQ3_XXS => (256, 98),
+            NumberFormat::IQ3_S => (256, 110),
+            NumberFormat::IQ2_XXS => (256, 66),
+            NumberFormat::IQ2_XS => (256, 74),
+            NumberFormat::IQ2_S => (256, 82),
         };
         FormatInfo {
             block_values,

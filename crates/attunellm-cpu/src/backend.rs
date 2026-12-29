@@ -9,9 +9,9 @@ use attunellm_core::backend::{
     check_copy_within, check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d,
     check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
     check_indices, check_int8_cache, check_layer_norm, check_lstm_cell, check_matmul,
-    check_paged_attention, check_rank, check_rel_pos_attention, check_rope, check_rope_write_kv,
-    check_rows, check_scatter, check_sigmoid_mul, check_spans, check_swiglu, check_write_kv,
-    int4_is_a_cache,
+    check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention, check_rope,
+    check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_spans, check_swiglu,
+    check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::moe::{
     check_combine, check_matmul_experts, check_route, check_upload_experts, group_experts,
@@ -182,6 +182,29 @@ impl Backend for CpuBackend {
         check_matmul(w.len(), x.len(), out.len(), rows, cols)?;
         batch::matmul(w, x, rows, cols, out);
         Ok(())
+    }
+
+    fn matmul_part(
+        &self,
+        w: &Vec<f32>,
+        x: &Vec<f32>,
+        rows: usize,
+        cols: usize,
+        out: &mut Vec<f32>,
+        at: usize,
+        stride: usize,
+    ) -> Result<(), BackendError> {
+        let lens = (w.len(), x.len(), out.len());
+        let outs = check_matmul_part(lens, (rows, cols), (at, stride))?;
+        for r in 0..rows {
+            let to = r * stride + at;
+            batch::matmul(w, &x[r * cols..], 1, cols, &mut out[to..to + outs]);
+        }
+        Ok(())
+    }
+
+    fn matmul_parts(&self, _w: &Vec<f32>) -> bool {
+        true
     }
 
     fn upload_experts(

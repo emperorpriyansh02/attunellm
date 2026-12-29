@@ -13,7 +13,7 @@ pub mod error;
 pub mod format;
 pub mod registry;
 
-pub use dequant::Dequantize;
+pub use dequant::{Dequantize, IQ_FORMATS, IQ_RUN, IqBlock, iq_value};
 pub use error::QuantError;
 pub use format::{FormatInfo, NumberFormat};
 pub use registry::DequantRegistry;

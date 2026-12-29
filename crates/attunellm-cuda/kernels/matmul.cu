@@ -311,7 +311,11 @@ int atl_matmul_w16(const void* w, const void* x, int x_half, void* out, int out_
 
 #include <mma.h>
 
-enum { Q_I8 = 0, Q_U4 = 1, Q_U8 = 2, Q_F8 = 3 };
+enum { Q_I8 = 0, Q_U4 = 1, Q_U8 = 2, Q_F8 = 3, Q_F4 = 4 };
+
+// Two codes a byte.
+template <int C>
+constexpr bool Q_NIBBLES = C == Q_U4 || C == Q_F4;
 
 constexpr int Q_ROWS = 4;
 constexpr int Q_MMA_ROWS = 256;
@@ -320,7 +324,7 @@ constexpr size_t Q_CHUNK = 16u << 20;
 
 struct QMat {
     const unsigned char* codes;
-    const void* scales;  // __half, or float for fp8
+    const void* scales;  // __half, or float for fp8 and fp4
     const unsigned char* zeros;  // uint4 and uint8 only
     int group;
     int block_rows;
@@ -330,7 +334,7 @@ struct QMat {
 // Codes in one 16-byte load.
 template <int C>
 struct QVals {
-    static constexpr int N = C == Q_U4 ? 32 : 16;
+    static constexpr int N = Q_NIBBLES<C> ? 32 : 16;
 };
 
 __device__ __forceinline__ size_t q_block(const QMat& m, size_t o, size_t c, size_t cols) {
@@ -342,6 +346,7 @@ __device__ __forceinline__ size_t q_block(const QMat& m, size_t o, size_t c, siz
 template <int C>
 __device__ __forceinline__ float q_scale(const QMat& m, size_t b) {
     if (C == Q_F8) return static_cast<const float*>(m.scales)[b] * 256.0f;
+    if (C == Q_F4) return static_cast<const float*>(m.scales)[b];
     return __half2float(static_cast<const __half*>(m.scales)[b]);
 }
 
@@ -361,6 +366,11 @@ __device__ __forceinline__ float q_offset(const QMat& m, size_t b) {
 template <int C>
 __device__ __forceinline__ float q_raw(unsigned int w, int j) {
     if (C == Q_U4) return __uint_as_float(0x4B000000u | ((w >> (4 * j)) & 15u)) - 8388608.0f;
+    if (C == Q_F4) {
+        // Sign, exponent and mantissa in an f16's places: the value over 2^14.
+        const unsigned int b = (w >> (4 * j)) & 15u;
+        return __half2float(__ushort_as_half(static_cast<unsigned short>((b & 8u) << 12 | (b & 7u) << 9))) * 16384.0f;
+    }
     unsigned int b = (w >> (8 * j)) & 255u;
     if (C == Q_F8) {
         unsigned short h = static_cast<unsigned short>(((b & 0x80u) << 8) | ((b & 0x7Fu) << 7));
@@ -374,9 +384,9 @@ __device__ __forceinline__ float q_raw(unsigned int w, int j) {
 template <int C>
 __device__ __forceinline__ float q_value(const QMat& m, size_t o, size_t c, size_t cols) {
     size_t i = o * cols + c;
-    unsigned int w = C == Q_U4 ? m.codes[i / 2] : m.codes[i];
+    unsigned int w = Q_NIBBLES<C> ? m.codes[i / 2] : m.codes[i];
     size_t b = q_block(m, o, c, cols);
-    return (q_raw<C>(w, C == Q_U4 ? static_cast<int>(i % 2) : 0) - q_offset<C>(m, b)) *
+    return (q_raw<C>(w, Q_NIBBLES<C> ? static_cast<int>(i % 2) : 0) - q_offset<C>(m, b)) *
            q_scale<C>(m, b);
 }
 
@@ -411,7 +421,7 @@ __global__ void matmul_q_kernel(QMat m, const float* x, float* out, int rows, in
         __syncthreads();
         if (active && fast) {
             const int4* w4 =
-                reinterpret_cast<const int4*>(m.codes + (row0 + c0) * (C == Q_U4 ? 4 : 8) / 8);
+                reinterpret_cast<const int4*>(m.codes + (row0 + c0) * (Q_NIBBLES<C> ? 4 : 8) / 8);
             for (int v = lane; v < n / V; v += WARP) {
                 int4 raw = w4[v];
                 size_t b = q_block(m, o, c0 + static_cast<size_t>(v) * V, cols);
@@ -485,7 +495,7 @@ __global__ void __launch_bounds__(BLOCK)
     int o = blockIdx.x * OUTS_PER_BLOCK + threadIdx.x / WARP;
     if (o >= outs) return;  // the whole warp leaves together
     const int4* w4 =
-        reinterpret_cast<const int4*>(m.codes + static_cast<size_t>(o) * cols * (C == Q_U4 ? 4 : 8) / 8);
+        reinterpret_cast<const int4*>(m.codes + static_cast<size_t>(o) * cols * (Q_NIBBLES<C> ? 4 : 8) / 8);
     // Block (o, c) is first + c / group, unless a row's groups run on into
     // the next row (block_rows 1, cols not a multiple of group).
     bool whole = m.block_rows > 1 || cols % m.group == 0;
@@ -600,7 +610,7 @@ struct ScaledTileState {
             int c = k0 + (i % T::PER_OUT) * T::V;
             size_t o = static_cast<size_t>(o0) + n;
             if (o < static_cast<size_t>(p.outs)) {
-                raw[j] = *reinterpret_cast<const int4*>(p.m.codes + (o * p.cols + c) * (C == Q_U4 ? 4 : 8) / 8);
+                raw[j] = *reinterpret_cast<const int4*>(p.m.codes + (o * p.cols + c) * (Q_NIBBLES<C> ? 4 : 8) / 8);
                 size_t b = q_block(p.m, o, c, p.cols);
                 scale[j] = q_scale<C>(p.m, b);
                 off[j] = q_offset<C>(p.m, b);
@@ -803,7 +813,7 @@ static int matmul_q(const QMat& m, const Inputs& in, float* out, int rows, int c
     bool fast = cols % V == 0 && m.group % V == 0;
     // Not uint4: a lane's 16 bytes are 32 values, so a warp's reads of x spread
     // over 32 cache lines, and one row took 1.8 times int8's time on a T4.
-    if (C != Q_U4 && fast && on16(x) && on16(m.codes)) {
+    if (!Q_NIBBLES<C> && fast && on16(x) && on16(m.codes)) {
         if (rows == 1) return launch_vq<C, 1>(m, x, out, rows, cols, outs);
         if (rows == 2) return launch_vq<C, 2>(m, x, out, rows, cols, outs);
         if (rows <= Q_ROWS) return launch_vq<C, Q_ROWS>(m, x, out, rows, cols, outs);
@@ -1330,6 +1340,7 @@ int atl_dequantize(int code, const void* codes, const void* scales, const void* 
         case Q_U4: return dequant_q<Q_U4>(m, cols, outs, to);
         case Q_U8: return dequant_q<Q_U8>(m, cols, outs, to);
         case Q_F8: return dequant_q<Q_F8>(m, cols, outs, to);
+        case Q_F4: return dequant_q<Q_F4>(m, cols, outs, to);
         case 102: return dequant_g<2>(m, cols, outs, to);
         case 103: return dequant_g<3>(m, cols, outs, to);
         case 106: return dequant_g<6>(m, cols, outs, to);
@@ -1360,6 +1371,8 @@ int atl_matmul_q(int code, const void* codes, const void* scales, const void* ze
             return matmul_q<Q_U8>(m, in, out, rows, cols, outs);
         case Q_F8:
             return matmul_q<Q_F8>(m, in, out, rows, cols, outs);
+        case Q_F4:
+            return matmul_q<Q_F4>(m, in, out, rows, cols, outs);
         // GGUF blocks: 100 + the ggml type.
         case 102: return matmul_g<2>(m.codes, in, out, rows, cols, outs);
         case 103: return matmul_g<3>(m.codes, in, out, rows, cols, outs);

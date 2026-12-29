@@ -861,6 +861,13 @@ pub trait Backend {
         }
     }
 
+    /// `upload_as` for a table only `gather_rows` reads, kept in the host's
+    /// memory where the device reads that itself: a step's few rows cross the
+    /// bus, and the device has room for a model that would not fit.
+    fn upload_host_table(&self, data: &[f32], dtype: Dtype) -> Result<Self::Buffer, BackendError> {
+        self.upload_as(data, dtype)
+    }
+
     /// `upload_as` for a weight matrix, rows of `cols` values, that only
     /// `matmul` and `gather_rows` read: a backend may store it in whatever
     /// order those are fastest in.
@@ -1019,6 +1026,28 @@ pub trait Backend {
         cols: usize,
         out: &mut Self::Buffer,
     ) -> Result<(), BackendError>;
+
+    /// `matmul` by a matrix that is a part of a row's outputs:
+    /// `out[r · stride + at ..] = w · x[r]`. For matrices `matmul_parts` says
+    /// it takes, so parts stored in different forms need not become one.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_part(
+        &self,
+        _w: &Self::Buffer,
+        _x: &Self::Buffer,
+        _rows: usize,
+        _cols: usize,
+        _out: &mut Self::Buffer,
+        _at: usize,
+        _stride: usize,
+    ) -> Result<(), BackendError> {
+        Err(shape("matmul_part", "not on this backend".to_string()))
+    }
+
+    /// Whether `matmul_part` takes `w`.
+    fn matmul_parts(&self, _w: &Self::Buffer) -> bool {
+        false
+    }
 
     /// Whether `matmul` by `w` reads the activations of `rows` rows as f16,
     /// however they come: then `add_rms_norm`, `swiglu` and `geglu` can write
@@ -1813,6 +1842,23 @@ pub fn check_matmul(
     check_rows("matmul", rows, cols, &[x])?;
     check_rows("matmul", rows, outs, &[out])?;
     Ok(outs)
+}
+
+/// As `check_matmul`, the outputs being values `at..` of rows of `stride`.
+pub fn check_matmul_part(
+    (w, x, out): (usize, usize, usize),
+    (rows, cols): (usize, usize),
+    (at, stride): (usize, usize),
+) -> Result<usize, BackendError> {
+    let outs = w.checked_div(cols).unwrap_or(0);
+    if at + outs > stride {
+        return Err(shape(
+            "matmul_part",
+            format!("outputs {at} to {} of rows of {stride}", at + outs),
+        ));
+    }
+    check_rows("matmul_part", rows, stride, &[out])?;
+    check_matmul(w, x, out, rows, cols)
 }
 
 /// The ids select rows of `table`; `out` holds one row per id.

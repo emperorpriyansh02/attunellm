@@ -14,7 +14,7 @@ use attunellm_core::{
     attention_tiles, int8_cache_fits,
 };
 
-use super::{DeviceMlp, LAYER_FALLBACKS, Llama, ScratchRoom, scratch_of, table_width, tiles_for};
+use super::{FusedMlp, LAYER_FALLBACKS, Llama, ScratchRoom, scratch_of, table_width, tiles_for};
 use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{table_dtype, upload_values};
@@ -31,7 +31,7 @@ pub(super) struct DeviceHead<B: Backend> {
     qkv_token: B::Buffer,
     qkv_state: B::Buffer,
     wo: B::Buffer,
-    mlp: DeviceMlp<B::Buffer>,
+    mlp: FusedMlp<B::Buffer>,
     token_norm: B::Buffer,
     state_norm: B::Buffer,
     mlp_norm: B::Buffer,
@@ -99,7 +99,7 @@ impl<B: Backend> DeviceHead<B> {
             qkv_token: matrix(&w.qkv_token, d)?,
             qkv_state: matrix(&w.qkv_state, d)?,
             wo: matrix(&w.wo, c.n_heads * c.head_dim)?,
-            mlp: DeviceMlp {
+            mlp: FusedMlp {
                 gate_up: matrix(&[&w.gate[..], &w.up].concat(), d)?,
                 down: matrix(&w.down, c.intermediate_size)?,
             },
