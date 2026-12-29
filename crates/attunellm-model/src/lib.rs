@@ -10,6 +10,7 @@
 pub mod audio_encoder;
 pub mod cache;
 pub mod config;
+pub mod eagle;
 pub mod encoder;
 pub mod error;
 pub mod fastconformer;
@@ -25,11 +26,12 @@ pub mod whisper;
 
 pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
 pub use config::{Architecture, LayerKind, LlamaConfig, MlpActivation, MoeConfig};
+pub use eagle::{HeadConfig, HeadWeights};
 pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeights};
 pub use error::ModelError;
 pub use fastconformer::{FastConformer, FastConformerConfig, FastConformerWeights, ctc_greedy};
 pub use hima::{HIMA_LANGUAGES, HimaConfig, HimaWeights};
-pub use llama::{Injection, Llama, PLE_ON_HOST, SCRATCH_ROWS};
+pub use llama::{HeadAsk, Injection, Llama, PLE_ON_HOST, SCRATCH_ROWS};
 pub use matrix::{CheckpointQuant, Matrix, load_matrix, load_stack, table_dtype, upload_matrix};
 pub use qwen3_asr::{
     AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,
@@ -39,7 +41,7 @@ pub use voxtral::{Voxtral, VoxtralConfig, VoxtralWeights};
 pub use wav2vec2::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, normalize_samples};
 pub use weights::{
     AttentionWeights, Held, LayerWeights, LazyLlamaWeights, LinearWeights, LlamaWeightSet,
-    LlamaWeights, LoadedLayer, Mixer, Mlp, MoeNorms, MoeWeights, TensorKind,
+    LlamaWeights, LoadedLayer, Mixer, Mlp, MoeNorms, MoeWeights, TensorKind, WithHead,
 };
 pub use whisper::{
     EncoderShape, Task, Whisper, WhisperConfig, WhisperEncoderWeights, WhisperGeneration,

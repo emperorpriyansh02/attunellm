@@ -1,0 +1,23 @@
+{
+ "architectures": [
+  "LlamaForCausalLMEagle3"
+ ],
+ "model_type": "llama",
+ "hidden_size": 32,
+ "intermediate_size": 48,
+ "num_attention_heads": 4,
+ "num_key_value_heads": 2,
+ "head_dim": 8,
+ "num_hidden_layers": 1,
+ "rms_norm_eps": 1e-06,
+ "rope_theta": 10000.0,
+ "vocab_size": 96,
+ "draft_vocab_size": 40,
+ "eagle_config": {
+  "eagle_aux_hidden_state_layer_ids": [
+   0,
+   1,
+   2
+  ]
+ }
+}
