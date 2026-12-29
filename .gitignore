@@ -1,6 +1,11 @@
 # Rust build output
 /target/
 
+# Python caches and built packages
+__pycache__/
+/dist/
+/python/dist/
+
 # Model weights and downloads: never commit these
 /models/
 *.safetensors
