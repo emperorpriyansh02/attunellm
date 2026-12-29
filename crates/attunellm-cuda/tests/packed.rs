@@ -107,6 +107,7 @@ fn as_the_lanes_read_it(l: &PackedLayout, bytes: &[u8]) -> Vec<f32> {
                                         q * scale + bias.unwrap()
                                     }
                                     PackedCode::U4Halves => (q - 4.0) * scale,
+                                    PackedCode::U4Eight => (q - 8.0) * scale,
                                     PackedCode::F16 => unreachable!(),
                                 };
                                 // The operand: output lane / 4, inputs 2(lane % 4), +1, +8, +9.
@@ -166,12 +167,15 @@ fn every_code_reads_back_as_its_values() {
             (65, 96, 1 << 20, 4096),
             (65, 64, 128, 1), // a group is whole outputs
         ] {
-            let m = random(code, rows, cols, group, block_rows);
-            check(
-                &format!("{} {rows}x{cols} by {group}", code.name()),
-                &m,
-                off,
-            );
+            let mut m = random(code, rows, cols, group, block_rows);
+            let what = format!("{} {rows}x{cols} by {group}", code.name());
+            check(&what, &m, off);
+            if code == QuantCode::U4 {
+                assert_eq!(pack(&m).unwrap().0.code, PackedCode::U4);
+                m.zeros.fill(8);
+                assert_eq!(pack(&m).unwrap().0.code, PackedCode::U4Eight);
+                check(&format!("{what}, zeros of 8"), &m, off);
+            }
         }
     }
 }

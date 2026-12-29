@@ -49,19 +49,22 @@ pub enum PackedCode {
     U4Halves = 7,
     /// The weight itself, as f16.
     F16 = 8,
+    /// (code - 8) · scale, 4 bits: GGUF's Q4_0, and any uint4 whose zeros are
+    /// all 8. No `bias`, a tenth of what `U4` reads.
+    U4Eight = 9,
 }
 
 impl PackedCode {
     pub fn bits(self) -> usize {
         match self {
-            Self::U4 | Self::U4Min | Self::U4Halves => 4,
+            Self::U4 | Self::U4Min | Self::U4Halves | Self::U4Eight => 4,
             Self::U8 | Self::I8 | Self::F8 | Self::I8Halves | Self::U8Min => 8,
             Self::F16 => 16,
         }
     }
 
     fn has_bias(self) -> bool {
-        !matches!(self, Self::I8 | Self::F8 | Self::F16)
+        !matches!(self, Self::I8 | Self::F8 | Self::F16 | Self::U4Eight)
     }
 }
 
@@ -146,6 +149,9 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
         };
     }
     let code = match m.code {
+        QuantCode::U4 if !m.zeros.is_empty() && m.zeros.iter().all(|&z| z == 8) => {
+            PackedCode::U4Eight
+        }
         QuantCode::U4 => PackedCode::U4,
         QuantCode::U8 => PackedCode::U8,
         QuantCode::I8 => PackedCode::I8,
@@ -171,7 +177,7 @@ pub fn pack(m: &QuantMatrix) -> Option<(PackedLayout, Vec<u8>)> {
     let flip = if code == PackedCode::I8 { 0x80 } else { 0 };
     let row = |r: usize, out: &mut [u8]| {
         let at = r * m.cols;
-        if code == PackedCode::U4 {
+        if code.bits() == 4 {
             for (c, v) in out.iter_mut().enumerate() {
                 *v = (m.codes[(at + c) / 2] >> (4 * ((at + c) % 2))) & 15;
             }

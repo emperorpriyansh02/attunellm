@@ -31,7 +31,7 @@
 
 namespace {
 
-enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4, P_I8HALVES = 5, P_U8MIN = 6, P_U4HALVES = 7, P_F16 = 8 };
+enum { P_U4 = 0, P_U8 = 1, P_I8 = 2, P_F8 = 3, P_U4MIN = 4, P_I8HALVES = 5, P_U8MIN = 6, P_U4HALVES = 7, P_F16 = 8, P_U4EIGHT = 9 };
 
 constexpr int P_OUTS = 64;   // outputs a tile
 constexpr int P_CHUNK = 32;  // inputs a chunk: two halves of 16
@@ -40,7 +40,7 @@ constexpr int P_LD = 40;     // halves between rows in shared memory: banks spre
 struct PMat {
     const int4* codes;
     const int4* scales;  // null for f16
-    const int4* bias;    // null for int8 and fp8; the scales of second halves (Q6_K, Q3_K)
+    const int4* bias;    // null for int8, fp8 and codes less 8; the scales of second halves (Q6_K, Q3_K)
     int group;         // inputs a scale covers
     int groups;        // of them a row
     int tiles;
@@ -48,11 +48,11 @@ struct PMat {
 
 template <int C>
 struct PCode {
-    static constexpr bool NIBBLES = C == P_U4 || C == P_U4MIN || C == P_U4HALVES;
+    static constexpr bool NIBBLES = C == P_U4 || C == P_U4MIN || C == P_U4HALVES || C == P_U4EIGHT;
     static constexpr bool HALVES = C == P_I8HALVES || C == P_U4HALVES;  // `bias` is a scale
     static constexpr bool FLOATS = C == P_F8;  // no zeros
     static constexpr int LOADS = NIBBLES ? 1 : 2;  // 16-byte loads of half a chunk, a lane
-    static constexpr bool BIAS = !FLOATS && C != P_I8;
+    static constexpr bool BIAS = !FLOATS && C != P_I8 && C != P_U4EIGHT;
 };
 
 __device__ __forceinline__ void p_mma(const unsigned int (&a)[4], __half2 b0, __half2 b1, float (&c)[4]) {
@@ -110,6 +110,7 @@ __device__ __forceinline__ __half2 p_weights(const int4* raw, int sub, int r, __
         const __half2 n = as_half2((w & 0x000F000Fu) | 0x64006400u);
         if (C == P_U4) return __hmul2(__hsub2(n, bias), scale);
         if (C == P_U4HALVES) return __hmul2(__hsub2(n, as_half2(0x64046404u)), scale);  // 1024 + 4
+        if (C == P_U4EIGHT) return __hmul2(__hsub2(n, as_half2(0x64086408u)), scale);  // 1024 + 8
         return __hfma2(__hsub2(n, as_half2(0x64006400u)), scale, bias);
     }
     const unsigned int w = p_word(raw[sub / 4], sub % 4) >> (8 * r);
@@ -284,7 +285,7 @@ struct PCount {
     static constexpr bool MIN = C == P_U4MIN || C == P_U8MIN;  // `bias` is added
     // What a code of weight 0 counts, less `bias` (1024 + zero) where it has one.
     static constexpr float ZERO = C == P_U4 ? 64.0f - 1024.0f : C == P_U8 ? 0.0f
-                                : C == P_U4MIN ? 64.0f : C == P_U8MIN ? 1024.0f : 1024.0f + 128.0f;
+                                : C == P_U4EIGHT ? 64.0f + 8.0f : C == P_U4MIN ? 64.0f : C == P_U8MIN ? 1024.0f : 1024.0f + 128.0f;
 };
 template <int C>
 __device__ __forceinline__ unsigned int p_counts(const int4* raw, int sub, int r, unsigned int base) {
@@ -864,6 +865,7 @@ int atl_matmul_p_experts(int code, const void* table, int experts, size_t scales
         case P_I8HALVES: return matmul_p_experts<P_I8HALVES>(m, e, n_tiles, x, out, cols, outs);
         case P_U8MIN: return matmul_p_experts<P_U8MIN>(m, e, n_tiles, x, out, cols, outs);
         case P_U4HALVES: return matmul_p_experts<P_U4HALVES>(m, e, n_tiles, x, out, cols, outs);
+        case P_U4EIGHT: return matmul_p_experts<P_U4EIGHT>(m, e, n_tiles, x, out, cols, outs);
         default: return cudaErrorNotSupported;
     }
 }
@@ -885,6 +887,7 @@ int atl_matmul_p(int code, const void* codes, const void* scales, const void* bi
         case P_I8HALVES: return matmul_p<P_I8HALVES>(m, in, to, rows, cols, outs);
         case P_U8MIN: return matmul_p<P_U8MIN>(m, in, to, rows, cols, outs);
         case P_U4HALVES: return matmul_p<P_U4HALVES>(m, in, to, rows, cols, outs);
+        case P_U4EIGHT: return matmul_p<P_U4EIGHT>(m, in, to, rows, cols, outs);
         case P_F16: return matmul_f16(reinterpret_cast<const __half*>(m.codes), in, to, rows, cols, outs);
         default: return cudaErrorNotSupported;
     }

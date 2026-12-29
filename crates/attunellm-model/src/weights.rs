@@ -914,6 +914,11 @@ pub trait LlamaWeightSet {
     fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError>;
     /// The output layer's own matrix, `None` when tied to the table.
     fn lm_head(&self) -> Result<Option<Matrix>, ModelError>;
+    /// The embedding table as the checkpoint has it, if that is quantized and
+    /// the output layer too: a step reads all of it there.
+    fn quantized_table(&self) -> Result<Option<Matrix>, ModelError> {
+        Ok(None)
+    }
     /// Every weight value, all tensors together: the model's size in values.
     fn values(&self) -> usize;
     /// Gemma 3n's and 4's per-layer inputs.
@@ -955,6 +960,9 @@ impl LlamaWeightSet for WithHead<'_> {
     }
     fn lm_head(&self) -> Result<Option<Matrix>, ModelError> {
         self.model.lm_head()
+    }
+    fn quantized_table(&self) -> Result<Option<Matrix>, ModelError> {
+        self.model.quantized_table()
     }
     fn values(&self) -> usize {
         self.model.values()
@@ -1064,6 +1072,15 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
     }
     fn lm_head(&self) -> Result<Option<Matrix>, ModelError> {
         load_lm_head(&self.reader, &self.config)
+    }
+    fn quantized_table(&self) -> Result<Option<Matrix>, ModelError> {
+        let c = &self.config;
+        if !c.tie_word_embeddings {
+            return Ok(None);
+        }
+        let shape = [c.vocab_size, c.hidden_size];
+        let table = self.reader.matrix("embed_tokens", shape)?;
+        Ok(Some(table).filter(|t| matches!(t, Matrix::Quantized(_))))
     }
     fn values(&self) -> usize {
         // The decoder's tensors and its own output layer (a vision tower or

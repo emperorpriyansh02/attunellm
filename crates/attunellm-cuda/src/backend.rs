@@ -153,7 +153,7 @@ impl CudaBackend {
             int(op, p.group)?,
         );
         let label = match p.code {
-            PackedCode::U4 => "matmul uint4",
+            PackedCode::U4 | PackedCode::U4Eight => "matmul uint4",
             PackedCode::U8 => "matmul uint8",
             PackedCode::I8 => "matmul int8",
             PackedCode::F8 => "matmul fp8",

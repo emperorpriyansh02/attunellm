@@ -787,12 +787,25 @@ impl<B: Backend> Llama<B> {
         // f16 weights one table serves both. Gemma scales the table when it
         // looks tokens up, not when the output layer reads it: a step then
         // scales the rows it looks up (in f32, as a scaled copy would: the
-        // same values).
+        // same values). A table quantized in the checkpoint is the output
+        // layer as it is, where the backend stores it smaller than f16: Gemma
+        // 4 12B's took a sixth of a decode step as 2 GB of f16.
         let lm_head = weights.lm_head()?;
         let tied_scaled = c.embed_scale.is_some() && lm_head.is_none();
         let shared = lm_head.is_none() && table_dtype(wd) == wd;
+        let quantized = match (&lm_head, wd) {
+            (Some(_), _) | (None, Dtype::F32) => None,
+            _ => match weights.quantized_table()? {
+                Some(table) => {
+                    let m = upload_matrix(b, &[&table], wd, hidden)?;
+                    Some(m).filter(|m| m.bytes() < c.vocab_size * hidden * 3 / 2)
+                }
+                None => None,
+            },
+        };
         let output = match lm_head {
             Some(head) => Some(upload_matrix(b, &[&head], wd, hidden)?),
+            None if quantized.is_some() => quantized,
             None if shared => None,
             None => Some(upload_values(b, &weights.embed()?, wd, hidden)?),
         };
