@@ -101,6 +101,7 @@ fn chunk<'a>(
         slot,
         media,
         prompt_len: 0,
+        outs: 1,
     }
 }
 

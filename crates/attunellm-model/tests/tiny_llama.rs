@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Dtype, Event, Precision, Request, SamplingParams, Scheduler,
-    SchedulerConfig, SeqChunk, generate, generate_batch, load_f32,
+    AttentionKernel, AttentionPlan, Drafts, Dtype, Event, Precision, Request, SamplingParams,
+    Scheduler, SchedulerConfig, SeqChunk, generate, generate_batch, load_f32,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
@@ -195,6 +195,7 @@ fn a_batch_gives_each_sequence_its_own_logits() {
                 slot: s,
                 media: None,
                 prompt_len: 0,
+                outs: 1,
             })
             .collect();
         let logits = model.step_logits(&batch).unwrap();
@@ -222,6 +223,7 @@ fn a_greedy_step_returns_each_sequences_best_token() {
                 slot,
                 media: None,
                 prompt_len: 0,
+                outs: 1,
             })
             .collect();
         next = model.step(&batch).unwrap().to_vec();
@@ -267,6 +269,7 @@ fn a_prompt_read_in_chunks_gives_the_logits_of_one_token_at_a_time() {
             slot: 0,
             media: None,
             prompt_len: 0,
+            outs: 1,
         }])
         .unwrap();
     assert!(max_difference(whole, expected(7)) < TOLERANCE);
@@ -281,6 +284,7 @@ fn a_prompt_read_in_chunks_gives_the_logits_of_one_token_at_a_time() {
                 slot: 0,
                 media: None,
                 prompt_len: 0,
+                outs: 1,
             }])
             .unwrap();
         let diff = max_difference(logits, expected(end - 1));
@@ -305,6 +309,7 @@ fn prompt_chunks_and_generating_sequences_share_a_step() {
         slot,
         media: None,
         prompt_len: 0,
+        outs: 1,
     };
     let mut plans = vec![AttentionPlan::default()];
     for prefill in [AttentionKernel::Tiled, AttentionKernel::TensorPrefill] {
@@ -340,6 +345,97 @@ fn prompt_chunks_and_generating_sequences_share_a_step() {
     }
 }
 
+/// Chunks with a draft at their end: the logits after each drafted token are
+/// those of feeding them one at a time, also when the tokens before were a
+/// draft that failed, written over in the cache.
+#[test]
+fn a_draft_gets_logits_after_each_of_its_tokens() {
+    let text: Vec<u32> = (0..14).map(|i| (i * 13 + 5) % 96).collect();
+    let expected = solo_logits(&text);
+    let mut model = tiny_with(KvLayout {
+        max_tokens: 24,
+        ..KvLayout::for_batch(8, 32, 4)
+    });
+    let chunk = |tokens, pos, slot: usize, outs| SeqChunk {
+        tokens,
+        pos,
+        pages: [&[3, 1, 6, 2], &[0, 4, 5, 7]][slot],
+        slot,
+        media: None,
+        prompt_len: 0,
+        outs,
+    };
+    model.step(&[chunk(&text[..5], 0, 0, 1)]).unwrap();
+    let wrong = [text[5], 90, 91, 92, 93];
+    model.step(&[chunk(&wrong, 5, 0, 5)]).unwrap();
+    // One draft of 4 beside a prompt that wants its last row alone.
+    let chunks = [chunk(&text[6..11], 6, 0, 5), chunk(&text[..9], 0, 1, 1)];
+    let got = model.step_logits(&chunks).unwrap().to_vec();
+    let rows: Vec<&[f32]> = got.chunks_exact(96).collect();
+    assert_eq!(rows.len(), 6);
+    for (row, at) in rows.iter().zip([6, 7, 8, 9, 10, 8]) {
+        let diff = max_difference(row, &expected[at]);
+        assert!(diff < TOLERANCE, "after token {at}: {diff}");
+    }
+    for outs in [0, 6] {
+        let refused = model.step(&[chunk(&text[6..11], 6, 0, outs)]);
+        assert!(matches!(refused, Err(ModelError::Batch(_))), "{outs}");
+    }
+    let nine = [chunk(&text[..8], 0, 0, 8), chunk(&text[..8], 0, 1, 1)];
+    assert!(matches!(model.step(&nine), Err(ModelError::Batch(_))));
+}
+
+#[test]
+fn drafts_leave_the_models_answers_as_they_are() {
+    let requests = || {
+        (0..4u32).map(|i| Request {
+            id: i as usize,
+            prompt: (0..6 + i).map(|j| (i * 31 + j * 7) % 96).collect(),
+            max_new: 48,
+            stop: vec![],
+            sampling: SamplingParams {
+                temperature: [0.0, 0.0, 0.1, 0.0][i as usize],
+                frequency_penalty: [0.0, 0.0, 0.0, 0.02][i as usize],
+                // Few words to choose from, so that texts repeat themselves.
+                logit_bias: (0..4).map(|k| (k * 9 + i, 30.0)).collect(),
+                seed: 3,
+                ..SamplingParams::default()
+            },
+            media: None,
+        })
+    };
+    let run = |drafts| {
+        let mut model = tiny_with(KvLayout {
+            max_tokens: 32,
+            ..KvLayout::for_batch(16, 64, 4)
+        });
+        let config = SchedulerConfig {
+            drafts,
+            ..SchedulerConfig::for_model(&model)
+        };
+        let mut s = Scheduler::new(config);
+        requests().for_each(|r| s.submit(r).unwrap());
+        let (mut out, mut steps) = (vec![Vec::new(); 4], 0);
+        while !s.is_idle() {
+            steps += 1;
+            for e in s.step(&mut model).unwrap() {
+                if let Event::Finished { id, tokens, .. } = e {
+                    out[*id] = tokens.clone();
+                }
+            }
+        }
+        (out, steps, s.draft_stats())
+    };
+    let (plain, slow, _) = run(None);
+    let (min_match, max) = (2, 8);
+    let (got, fast, stats) = run(Some(Drafts { min_match, max }));
+    assert_eq!(got, plain);
+    assert!(
+        stats.right > 0 && fast < slow,
+        "{fast} of {slow}, {stats:?}"
+    );
+}
+
 #[test]
 fn a_step_checks_its_chunks() {
     let mut model = tiny_with(KvLayout {
@@ -357,6 +453,7 @@ fn a_step_checks_its_chunks() {
         slot: 0,
         media: None,
         prompt_len: 0,
+        outs: 1,
     };
     assert!(matches!(model.step(&[]), Err(ModelError::Batch(_))));
     let three = [chunk(&[1], 0, &[0]); 3];
@@ -523,6 +620,7 @@ fn a_step_too_big_for_the_planned_kernels_scratch_falls_back() {
             slot,
             media: None,
             prompt_len: 0,
+            outs: 1,
         })
         .collect();
     let mut planned = tiny_with(layout);

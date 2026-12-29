@@ -270,6 +270,7 @@ fn fill(
             slot,
             media: None,
             prompt_len: 0,
+            outs: 1,
         }])?;
     }
     Ok(())
@@ -307,6 +308,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             slot: 0,
             media: None,
             prompt_len: 0,
+            outs: 1,
         },
         SeqChunk {
             tokens: &a_tokens,
@@ -315,6 +317,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             slot: 1,
             media: None,
             prompt_len: 0,
+            outs: 1,
         },
         SeqChunk {
             tokens: &c_token,
@@ -323,6 +326,7 @@ fn probe(model: &mut dyn BatchLanguageModel) -> Result<Vec<f32>, GenerateError> 
             slot: 2,
             media: None,
             prompt_len: 0,
+            outs: 1,
         },
     ];
     let n = chunks.len().min(model.max_batch());
@@ -494,6 +498,7 @@ impl LayerProbe {
                     slot,
                     media: None,
                     prompt_len: 0,
+                    outs: 1,
                 })
                 .collect();
             from += n;
@@ -743,6 +748,7 @@ pub fn tune_attention(
                         slot,
                         media: None,
                         prompt_len: 0,
+                        outs: 1,
                     })
                     .collect();
                 m.step(&batch).map(|_| ())
@@ -775,6 +781,7 @@ pub fn tune_attention(
                 slot: 0,
                 media: None,
                 prompt_len: 0,
+                outs: 1,
             }])
             .map(|_| ())
         },

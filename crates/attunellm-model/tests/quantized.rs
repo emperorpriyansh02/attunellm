@@ -188,6 +188,7 @@ fn whisper_transcribes_with_int8_weights_close_to_f32() {
             slot: 0,
             media: (pos == 0).then_some(&audio),
             prompt_len: 0,
+            outs: 1,
         };
         let want = full.step_logits(&[chunk(pos)]).unwrap();
         worst = worst.max(relative(int8.step_logits(&[chunk(pos)]).unwrap(), want));

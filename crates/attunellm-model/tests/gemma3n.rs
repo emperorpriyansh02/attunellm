@@ -86,6 +86,7 @@ fn every_position_s_logits_match_transformers() {
                     slot: 0,
                     media: None,
                     prompt_len: 0,
+                    outs: 1,
                 }])
                 .unwrap()
                 .to_vec();

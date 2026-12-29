@@ -130,6 +130,7 @@ pub fn measure_steps(
                     slot,
                     media: None,
                     prompt_len: 0,
+                    outs: 1,
                 })
                 .collect();
             let start = Instant::now();

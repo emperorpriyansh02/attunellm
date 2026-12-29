@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use crate::batch::{BatchLanguageModel, Media, SeqChunk};
 use crate::constraint::{drop_tokens, keep_allowed};
+use crate::draft::SuffixAutomaton;
 use crate::generate::{GenerateError, argmax};
 use crate::kv::{PageSource, SeqPages};
 use crate::prefix::{CacheStats, PrefixCache};
@@ -108,6 +109,41 @@ pub struct SchedulerConfig {
     pub states: Option<StatePlaces>,
     /// Evicted pages the model keeps in the host's memory.
     pub host_pages: usize,
+    /// Speculative decoding with drafts from the text itself, for a model
+    /// that checks them. Off unless set.
+    pub drafts: Option<Drafts>,
+}
+
+/// When a generating sequence feeds a draft of its next tokens too, for the
+/// model to check in the same step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Drafts {
+    /// The shortest end of the text that must have stood before.
+    pub min_match: usize,
+    /// The most tokens of a draft.
+    pub max: usize,
+}
+
+impl Default for Drafts {
+    fn default() -> Self {
+        Self {
+            min_match: 5,
+            max: 16,
+        }
+    }
+}
+
+/// The length of a sequence's first draft. A draft that is right to its end
+/// doubles the next one's, another cuts it to a token more than was right.
+const FIRST_DRAFT: usize = 4;
+
+/// What speculative decoding has done so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DraftStats {
+    /// Drafts checked, their tokens, and those that were right.
+    pub drafts: usize,
+    pub tokens: usize,
+    pub right: usize,
 }
 
 /// Where a recurrent model keeps snapshots, and when one is worth taking.
@@ -147,6 +183,7 @@ impl SchedulerConfig {
             } else {
                 model.host_pages()
             },
+            drafts: None,
         }
     }
 }
@@ -174,8 +211,15 @@ pub enum Event {
 #[derive(Debug)]
 struct Sequence {
     id: usize,
-    /// The prompt, then every token generated so far.
+    /// The prompt, then every token generated so far; during a step, a draft
+    /// after them.
     tokens: Vec<u32>,
+    /// How many of `tokens`, the last ones, are drafted (see `text`).
+    ahead: usize,
+    /// What stood where in the text, for drafts; made for the first one.
+    phrases: Option<SuffixAutomaton>,
+    /// The longest draft to try next.
+    reach: usize,
     prompt_len: usize,
     max_new: usize,
     stop: Vec<u32>,
@@ -211,7 +255,12 @@ impl Sequence {
     /// Tokens still to feed to the model: 1 while generating, more while the
     /// prompt (or, after a preemption, the whole sequence) is read in.
     fn remaining(&self) -> usize {
-        self.tokens.len() - self.computed
+        self.text().len() - self.computed
+    }
+
+    /// Its tokens without what is drafted.
+    fn text(&self) -> &[u32] {
+        &self.tokens[..self.tokens.len() - self.ahead]
     }
 
     /// How many of `n` tokens to feed now: none past the next snapshot.
@@ -223,7 +272,7 @@ impl Sequence {
     }
 
     fn generated(&self) -> &[u32] {
-        &self.tokens[self.prompt_len..]
+        &self.text()[self.prompt_len..]
     }
 
     /// Whether its next token may not end it yet.
@@ -306,13 +355,38 @@ impl Sequence {
             sampler.sample(
                 from,
                 &self.sampling,
-                &self.tokens,
+                &self.tokens[..self.tokens.len() - self.ahead],
                 self.prompt_len,
                 &mut self.rng,
             )
         };
         let top = self.sampling.logprobs;
         (token, top.map(|top| token_logprobs(row, token, top)))
+    }
+
+    /// The next tokens the text itself suggests, `max` at most, as far as its
+    /// form allows them.
+    fn draft(&mut self, d: &Drafts, max: usize) -> Vec<u32> {
+        let phrases = self.phrases.get_or_insert_default();
+        for &t in &self.tokens[phrases.len()..] {
+            phrases.push(t);
+        }
+        // Its last token needs no draft: nothing follows it.
+        let left = self.max_new - (self.tokens.len() - self.prompt_len);
+        let max = max.min(self.reach).min(left.saturating_sub(1));
+        let mut draft = phrases.draft(&self.tokens, d.min_match, max).to_vec();
+        if let Some(c) = &self.sampling.constraint {
+            let mut form = self.form;
+            let fits = draft.iter().take_while(|&&t| {
+                let allowed = c.0.allowed(form);
+                let word = allowed.get(t as usize / 64).copied().unwrap_or(0);
+                form = c.0.next(form, t);
+                word >> (t % 64) & 1 == 1
+            });
+            let fits = fits.count();
+            draft.truncate(fits);
+        }
+        draft
     }
 
     /// Moves its form on past `token`.
@@ -356,6 +430,22 @@ impl Sequence {
     }
 }
 
+/// A step's rows of logits: all on the host, or fetched from the model one by
+/// one where a list of the best did not settle the token.
+enum Rows<'a> {
+    All(&'a [f32], usize),
+    OnDemand(&'a mut dyn BatchLanguageModel),
+}
+
+impl Rows<'_> {
+    fn row(&mut self, row: usize) -> Result<&[f32], GenerateError> {
+        match self {
+            Rows::All(logits, vocab) => Ok(&logits[row * *vocab..][..*vocab]),
+            Rows::OnDemand(model) => model.row_logits(row),
+        }
+    }
+}
+
 /// Plans and runs steps for many requests.
 pub struct Scheduler {
     config: SchedulerConfig,
@@ -383,6 +473,7 @@ pub struct Scheduler {
     masked: Vec<(Arc<[u64]>, u32)>,
     ranked: Ranked,
     events: Vec<Event>,
+    draft_stats: DraftStats,
     /// Requests left waiting this step because a running sequence computes
     /// their start (`SHARED_PREFIX_WAIT`).
     deferred: Vec<usize>,
@@ -413,6 +504,7 @@ impl Scheduler {
             masked: Vec::new(),
             ranked: Ranked::default(),
             events: Vec::new(),
+            draft_stats: DraftStats::default(),
             deferred: Vec::with_capacity(LPM_WINDOW),
             config,
         }
@@ -435,6 +527,11 @@ impl Scheduler {
     /// What the prefix cache has done so far.
     pub fn cache_stats(&self) -> CacheStats {
         self.cache.stats()
+    }
+
+    /// What drafts have done so far.
+    pub fn draft_stats(&self) -> DraftStats {
+        self.draft_stats
     }
 
     /// Pages a new sequence could take now: free ones, and cached ones no
@@ -483,6 +580,9 @@ impl Scheduler {
             id: r.id,
             prompt_len: r.prompt.len(),
             tokens: r.prompt,
+            ahead: 0,
+            phrases: None,
+            reach: FIRST_DRAFT,
             max_new: r.max_new,
             stop: r.stop,
             rng: Rng::new(r.sampling.seed),
@@ -537,6 +637,9 @@ impl Scheduler {
             return Err(GenerateError::Model(
                 "no request fits in the KV cache".to_string(),
             ));
+        }
+        if let Some(d) = self.config.drafts.filter(|_| model.checks_drafts()) {
+            self.add_drafts(&d);
         }
         self.run(model)?;
         self.apply();
@@ -619,6 +722,36 @@ impl Scheduler {
             self.plan.push((self.running.len(), n));
             self.running.push(s);
         }
+    }
+
+    /// Drafts for the planned sequences that are generating, in the tokens,
+    /// results and pages the plan leaves free: nobody waits for a draft.
+    fn add_drafts(&mut self, d: &Drafts) {
+        let c = self.config;
+        let mut tokens = c.max_tokens - self.plan.iter().map(|p| p.1).sum::<usize>();
+        let mut outs = c.max_batch - self.plan.len();
+        for (i, n) in &mut self.plan {
+            let room = tokens.min(outs).min(d.max);
+            if room == 0 {
+                break;
+            }
+            let s = &mut self.running[*i];
+            if s.remaining() != 1 {
+                continue;
+            }
+            let draft = s.draft(d, room);
+            let k = draft.len();
+            if k == 0 || !s.reserve(1 + k, c.page_size, &mut self.cache) {
+                continue;
+            }
+            s.tokens.extend(draft);
+            s.ahead = k;
+            *n += k;
+            tokens -= k;
+            outs -= k;
+        }
+        // Single tokens first: a model may have a faster way for them.
+        self.plan.sort_by_key(|p| p.1 > 1);
     }
 
     /// The index of the waiting request to admit next, if any, past those
@@ -815,7 +948,14 @@ impl Scheduler {
         }
     }
 
-    /// Runs the planned chunks and leaves one token per chunk in `next`.
+    /// Runs the planned chunks and leaves one token per chunk in `next`, or
+    /// one for each token of a draft and the one before it.
+    ///
+    /// Each is picked as if there were no draft: from what the model gives
+    /// after the text up to there, by the request's own rules and random
+    /// numbers. A drafted token counts if it is the one picked, and the first
+    /// that is not ends the draft. So the text, and the odds of a sampled
+    /// one, are those of a run without drafts.
     /// The logits come back only if a request that finishes its chunk
     /// samples.
     fn run(&mut self, model: &mut dyn BatchLanguageModel) -> Result<(), GenerateError> {
@@ -849,6 +989,38 @@ impl Scheduler {
         if !states.is_empty() {
             model.copy_states(&states)?;
         }
+        let mut logits = false;
+        let mut ranks = false;
+        self.rank.clear();
+        self.masked.clear();
+        let vocab = model.vocab_size();
+        for &(i, n) in &self.plan {
+            let s = &mut self.running[i];
+            let (drafted, form) = (s.ahead, s.form);
+            let picks = n == s.remaining() + drafted;
+            logits |= picks && (s.sampling.needs_logits() || s.must_go_on());
+            // A row after each drafted token, as if the text went so far.
+            for ahead in (0..=drafted).rev() {
+                s.ahead = ahead;
+                let mut mask = NO_MASK;
+                if picks && s.sampling.ranks() {
+                    ranks = true;
+                    mask = s.mask(mask_words(vocab), &mut self.rank.masks, &mut self.masked);
+                    if !s.sampling.keeps_logits() {
+                        let (row, to) = (self.rank.asks.len(), &mut self.rank.edits);
+                        self.sampler
+                            .edits(&s.sampling, s.text(), s.prompt_len, vocab, row, to);
+                    }
+                }
+                self.rank
+                    .asks
+                    .push(RankAsk::new(s.sampling.temperature, mask));
+                if ahead > 0 {
+                    s.follow(s.tokens[s.tokens.len() - ahead]);
+                }
+            }
+            (s.ahead, s.form) = (drafted, form);
+        }
         let running = &self.running;
         let chunks: Vec<SeqChunk<'_>> = self
             .plan
@@ -866,32 +1038,10 @@ impl Scheduler {
                         None
                     },
                     prompt_len: s.prompt_len,
+                    outs: 1 + s.ahead,
                 }
             })
             .collect();
-        let mut logits = false;
-        let mut ranks = false;
-        self.rank.clear();
-        self.masked.clear();
-        let vocab = model.vocab_size();
-        for (k, &(i, n)) in self.plan.iter().enumerate() {
-            let s = &running[i];
-            let picks = n == s.remaining();
-            logits |= picks && (s.sampling.needs_logits() || s.must_go_on());
-            let mut mask = NO_MASK;
-            if picks && s.sampling.ranks() {
-                ranks = true;
-                mask = s.mask(mask_words(vocab), &mut self.rank.masks, &mut self.masked);
-                if !s.sampling.keeps_logits() {
-                    let (sampling, to) = (&s.sampling, &mut self.rank.edits);
-                    self.sampler
-                        .edits(sampling, &s.tokens, s.prompt_len, vocab, k, to);
-                }
-            }
-            self.rank
-                .asks
-                .push(RankAsk::new(s.sampling.temperature, mask));
-        }
         self.next.clear();
         self.next_logprobs.clear();
         if !logits {
@@ -901,53 +1051,55 @@ impl Scheduler {
         // Most tokens are settled by a short list of each row's best; the
         // rest take their whole row.
         let ranked = ranks && model.step_ranked(&chunks, &self.rank, &mut self.ranked)?;
-        if ranked {
-            for (k, &(i, n)) in self.plan.iter().enumerate() {
-                let s = &mut self.running[i];
-                if n < s.remaining() {
-                    self.next.push(0);
-                    self.next_logprobs.push(None);
-                    continue;
-                }
-                let head = &self.ranked.heads[k];
-                let (token, logprobs) = if s.sampling.ranks() {
-                    let list = self.ranked.list(k);
+        let mut rows = if ranked {
+            Rows::OnDemand(model)
+        } else {
+            Rows::All(model.step_logits(&chunks)?, vocab)
+        };
+        let mut from = 0;
+        for &(i, n) in &self.plan {
+            let s = &mut self.running[i];
+            let drafted = s.ahead;
+            let end = from + drafted;
+            if n < s.remaining() {
+                // The chunk stops inside the prompt: no token is wanted.
+                self.next.push(0);
+                self.next_logprobs.push(None);
+                from = end + 1;
+                continue;
+            }
+            for row in from..=end {
+                s.ahead = end - row;
+                let (token, logprobs) = if ranked && s.sampling.ranks() {
+                    let (head, list) = (&self.ranked.heads[row], self.ranked.list(row));
                     let token = match self.sampler.pick(head, list, &s.sampling, &mut s.rng) {
                         Pick::Token(token) => token,
                         Pick::Whole => {
-                            let row = s.may_take(model.row_logits(k)?, &mut self.kept);
+                            let row = s.may_take(rows.row(row)?, &mut self.kept);
                             self.sampler.draw(row, &s.sampling, &mut s.rng)
                         }
                         Pick::Unlisted(point) => {
-                            let row = s.may_take(model.row_logits(k)?, &mut self.kept);
+                            let row = s.may_take(rows.row(row)?, &mut self.kept);
                             let t = s.sampling.temperature;
                             self.sampler.sample_unlisted(row, head, t, point)
                         }
                     };
                     (token, None)
                 } else {
-                    s.pick_from(model.row_logits(k)?, &mut self.sampler, &mut self.kept)
+                    s.pick_from(rows.row(row)?, &mut self.sampler, &mut self.kept)
                 };
                 s.follow(token);
                 self.next.push(token);
                 self.next_logprobs.push(logprobs);
+                let agreed = s.ahead > 0 && s.tokens[s.text().len()] == token;
+                if !agreed || s.stop.contains(&token) {
+                    break; // the rows after it follow another text
+                }
             }
-            return Ok(());
-        }
-        let logits = model.step_logits(&chunks)?;
-        let vocab = logits.len() / self.plan.len();
-        for (row, &(i, n)) in logits.chunks_exact(vocab).zip(&self.plan) {
-            let s = &mut self.running[i];
-            if n < s.remaining() {
-                // The chunk stops inside the prompt: no token is wanted.
-                self.next.push(0);
-                self.next_logprobs.push(None);
-                continue;
-            }
-            let (token, logprobs) = s.pick_from(row, &mut self.sampler, &mut self.kept);
-            s.follow(token);
-            self.next.push(token);
-            self.next_logprobs.push(logprobs);
+            self.next.resize(end + 1, 0);
+            self.next_logprobs.resize_with(end + 1, || None);
+            s.ahead = drafted;
+            from = end + 1;
         }
         Ok(())
     }
@@ -955,18 +1107,42 @@ impl Scheduler {
     /// Advances every planned sequence, appends the new tokens, and retires
     /// the finished ones, giving their pages back.
     fn apply(&mut self) {
+        let mut from = 0;
         for k in 0..self.plan.len() {
-            let ((i, n), token) = (self.plan[k], self.next[k]);
+            let (i, n) = self.plan[k];
             let s = &mut self.running[i];
-            s.computed += n;
-            if s.computed == s.tokens.len() {
-                s.tokens.push(token);
-                self.events.push(Event::Token {
-                    id: s.id,
-                    token,
-                    logprobs: self.next_logprobs.get_mut(k).and_then(Option::take),
-                });
+            let drafted = std::mem::take(&mut s.ahead);
+            s.computed += n - drafted;
+            if s.computed == s.tokens.len() - drafted {
+                let draft = s.tokens.split_off(s.computed);
+                let mut right = 0;
+                loop {
+                    let row = from + right;
+                    let token = self.next[row];
+                    s.tokens.push(token);
+                    self.events.push(Event::Token {
+                        id: s.id,
+                        token,
+                        logprobs: self.next_logprobs.get_mut(row).and_then(Option::take),
+                    });
+                    if draft.get(right) != Some(&token) || s.is_finished() {
+                        break;
+                    }
+                    // It was fed already, where it now stands.
+                    s.computed += 1;
+                    right += 1;
+                }
+                if drafted > 0 {
+                    s.reach = match right == drafted {
+                        true => (2 * s.reach).min(self.config.drafts.map_or(1, |d| d.max)),
+                        false => right + 1,
+                    };
+                    self.draft_stats.drafts += 1;
+                    self.draft_stats.tokens += drafted;
+                    self.draft_stats.right += right;
+                }
             }
+            from += 1 + drafted;
             self.cache_full_pages(i);
             self.save_state(i);
         }
@@ -1816,5 +1992,277 @@ mod tests {
                 "{policy:?}"
             );
         }
+    }
+
+    /// A model whose next token depends on the two before it, as its KV cache
+    /// has them: what a draft that failed left behind would show.
+    struct Pairs {
+        kv: Vec<u32>,
+        ranks: bool,
+        out: Vec<u32>,
+        logits: Vec<f32>,
+        steps: usize,
+        most_outs: usize,
+    }
+
+    const PAIRS_VOCAB: usize = 40;
+
+    impl Pairs {
+        fn new(pages: usize, ranks: bool) -> Self {
+            Self {
+                kv: vec![u32::MAX; pages * 4],
+                ranks,
+                out: Vec::new(),
+                logits: Vec::new(),
+                steps: 0,
+                most_outs: 0,
+            }
+        }
+    }
+
+    impl BatchLanguageModel for Pairs {
+        fn vocab_size(&self) -> usize {
+            PAIRS_VOCAB
+        }
+        fn page_size(&self) -> usize {
+            4
+        }
+        fn total_pages(&self) -> usize {
+            self.kv.len() / 4
+        }
+        fn max_batch(&self) -> usize {
+            8
+        }
+        fn max_tokens(&self) -> usize {
+            32
+        }
+        fn max_context(&self) -> usize {
+            100
+        }
+        fn checks_drafts(&self) -> bool {
+            true
+        }
+        fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
+            self.step_logits(chunks)?;
+            self.out = self.logits.chunks(PAIRS_VOCAB).map(argmax).collect();
+            Ok(&self.out)
+        }
+        fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError> {
+            self.steps += 1;
+            self.logits.clear();
+            let outs = chunks.iter().map(|c| c.outs).sum::<usize>();
+            self.most_outs = self.most_outs.max(outs);
+            assert!(outs <= 8 && chunks.iter().map(|c| c.tokens.len()).sum::<usize>() <= 32);
+            for c in chunks {
+                let slot = |p: usize| c.pages[p / 4] as usize * 4 + p % 4;
+                for (k, &t) in c.tokens.iter().enumerate() {
+                    self.kv[slot(c.pos + k)] = t;
+                }
+                let end = c.pos + c.tokens.len();
+                for p in end - c.outs..end {
+                    let before = if p > 0 { self.kv[slot(p - 1)] } else { 0 };
+                    let mut x = u64::from(before) << 32 | u64::from(self.kv[slot(p)]);
+                    self.logits.extend((0..PAIRS_VOCAB).map(|_| {
+                        x = x
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        (x >> 40) as f32 / (1u64 << 24) as f32 * 8.0
+                    }));
+                }
+            }
+            Ok(&self.logits)
+        }
+        fn step_ranked(
+            &mut self,
+            chunks: &[SeqChunk<'_>],
+            plan: &RankPlan,
+            out: &mut Ranked,
+        ) -> Result<bool, GenerateError> {
+            use crate::rank::{LISTED, rank_row};
+            if !self.ranks {
+                return Ok(false);
+            }
+            self.step_logits(chunks)?;
+            let rows = self.logits.len() / PAIRS_VOCAB;
+            assert_eq!(plan.asks.len(), rows);
+            out.resize(rows);
+            for e in &plan.edits {
+                let x = &mut self.logits[e.at as usize];
+                *x = e.apply(*x);
+            }
+            for (r, a) in plan.asks.iter().enumerate() {
+                let row = &self.logits[r * PAIRS_VOCAB..][..PAIRS_VOCAB];
+                let list = &mut out.lists[r * LISTED..][..LISTED];
+                out.heads[r] = rank_row(row, a.sharpness, plan.mask(r, PAIRS_VOCAB), list);
+            }
+            Ok(true)
+        }
+        fn row_logits(&mut self, row: usize) -> Result<&[f32], GenerateError> {
+            Ok(&self.logits[row * PAIRS_VOCAB..][..PAIRS_VOCAB])
+        }
+    }
+
+    /// Never the token whose remainder by 5 is the state's.
+    struct Remainders;
+
+    impl crate::constraint::Constraint for Remainders {
+        fn start(&self) -> u32 {
+            0
+        }
+        fn next(&self, state: u32, token: u32) -> u32 {
+            (state + token) % 5
+        }
+        fn allowed(&self, state: u32) -> Arc<[u64]> {
+            let bits = (0..PAIRS_VOCAB as u32).filter(|t| t % 5 != state);
+            Arc::new([bits.fold(0, |b, t| b | 1 << t)])
+        }
+    }
+
+    /// Requests of every kind: greedy, sampled, penalized, held to a form,
+    /// with log-probabilities, stops and a least length.
+    fn kinds() -> Vec<Request> {
+        let sampled = SamplingParams {
+            temperature: 0.4,
+            seed: 5,
+            ..SamplingParams::default()
+        };
+        let form = Some(crate::constraint::SharedConstraint(Arc::new(Remainders)));
+        let sampling = vec![
+            SamplingParams::default(),
+            sampled.clone(),
+            SamplingParams {
+                top_p: 0.8,
+                top_k: 6,
+                ..sampled.clone()
+            },
+            SamplingParams {
+                repetition_penalty: 1.05,
+                presence_penalty: 0.2,
+                frequency_penalty: 0.02,
+                ..sampled.clone()
+            },
+            SamplingParams {
+                frequency_penalty: 0.02,
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                constraint: form.clone(),
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                constraint: form,
+                ..sampled.clone()
+            },
+            SamplingParams {
+                logprobs: Some(2),
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                min_new: 30,
+                ..sampled
+            },
+            SamplingParams::default(),
+        ];
+        (sampling.into_iter().enumerate())
+            .map(|(id, sampling)| Request {
+                stop: if id < 8 { vec![] } else { vec![3, 7, 11, 20] },
+                sampling,
+                ..request(id, (0..6 + id as u32).map(|k| k * 7 % 40).collect(), 60)
+            })
+            .collect()
+    }
+
+    /// Every request's tokens with their log-probabilities, as they came, and
+    /// as the end gave them.
+    #[allow(clippy::type_complexity)]
+    fn all_of(
+        s: &mut Scheduler,
+        m: &mut Pairs,
+        requests: Vec<Request>,
+    ) -> Vec<(Vec<(u32, Option<TokenLogprobs>)>, Vec<u32>)> {
+        let mut got = vec![(Vec::new(), Vec::new()); requests.len()];
+        for r in requests {
+            s.submit(r).unwrap();
+        }
+        while !s.is_idle() {
+            for e in s.step(m).unwrap() {
+                match e {
+                    Event::Token {
+                        id,
+                        token,
+                        logprobs,
+                    } => got[*id].0.push((*token, logprobs.clone())),
+                    Event::Finished { id, tokens, .. } => got[*id].1 = tokens.clone(),
+                }
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn drafts_change_no_answer_of_any_kind() {
+        let (mut right, mut wrong) = (0, 0);
+        for ranks in [false, true] {
+            // Room for all, and so little that some are preempted.
+            for pages in [400, 45] {
+                let run = |drafts| {
+                    let mut m = Pairs::new(pages, ranks);
+                    let mut c = SchedulerConfig::for_model(&m);
+                    assert_eq!(c.drafts, None, "off unless asked for");
+                    c.drafts = drafts;
+                    let mut s = Scheduler::new(c);
+                    let got = all_of(&mut s, &mut m, kinds());
+                    (got, m.steps, s.draft_stats())
+                };
+                let (plain, _, none) = run(None);
+                assert_eq!(none, DraftStats::default());
+                for (min_match, max) in [(1, 1), (1, 7), (2, 4), (3, 16)] {
+                    let (got, _, stats) = run(Some(Drafts { min_match, max }));
+                    let what = format!("ranks {ranks}, {pages} pages, {min_match}, {max}");
+                    for (id, (g, p)) in got.iter().zip(&plain).enumerate() {
+                        assert_eq!(g, p, "request {id}, {what}");
+                    }
+                    right += stats.right;
+                    wrong += stats.tokens - stats.right;
+                }
+            }
+        }
+        // Both ways of a draft were taken, often.
+        assert!(right > 100 && wrong > 100, "{right} right, {wrong} wrong");
+    }
+
+    #[test]
+    fn a_text_that_repeats_itself_takes_fewer_steps() {
+        let run = |drafts| {
+            let mut m = Pairs::new(400, false);
+            let mut c = SchedulerConfig::for_model(&m);
+            c.drafts = drafts;
+            let mut s = Scheduler::new(c);
+            let got = all_of(&mut s, &mut m, vec![request(0, vec![1, 2], 90)]);
+            (got, m.steps, m.most_outs, s.draft_stats())
+        };
+        let (plain, slow, _, _) = run(None);
+        let (got, fast, outs, stats) = run(Some(Drafts::default()));
+        assert_eq!(got, plain);
+        // Greedy text of so small a model comes round to a loop.
+        assert!(stats.right > 30, "{stats:?}");
+        assert_eq!(fast + stats.right, slow, "a step less for each");
+        assert!(outs <= 8, "no more results than the model gives");
+    }
+
+    #[test]
+    fn a_draft_waits_for_room() {
+        // Eight sequences fill the step's results: none is left for a draft.
+        let mut m = Pairs::new(400, false);
+        let mut c = SchedulerConfig::for_model(&m);
+        c.drafts = Some(Drafts {
+            min_match: 1,
+            max: 8,
+        });
+        let mut s = Scheduler::new(c);
+        let requests = (0..8).map(|id| request(id, vec![id as u32, 1], 60));
+        all_of(&mut s, &mut m, requests.collect());
+        assert_eq!(s.draft_stats(), DraftStats::default());
+        assert_eq!(m.most_outs, 8);
     }
 }

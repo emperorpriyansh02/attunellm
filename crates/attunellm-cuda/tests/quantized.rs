@@ -112,6 +112,7 @@ fn every_decoder_with_quantized_weights_matches_the_cpu() {
                 slot: 1,
                 media: None,
                 prompt_len: prompt.len(),
+                outs: 1,
             }];
             let want = c.step_logits(&chunk).unwrap().to_vec();
             let got = relative(g.step_logits(&chunk).unwrap(), &want);
@@ -211,6 +212,7 @@ fn whisper_with_quantized_weights_matches_the_cpu() {
                 slot: 0,
                 media: (pos == 0).then_some(&audio),
                 prompt_len: 0,
+                outs: 1,
             };
             let want = c.step_logits(&[chunk(pos)]).unwrap().to_vec();
             worst = worst.max(relative(g.step_logits(&[chunk(pos)]).unwrap(), &want));
@@ -281,6 +283,7 @@ fn every_family_runs_every_checkpoint_format_as_on_the_cpu() {
             slot: 1,
             media: None,
             prompt_len: prompt.len(),
+            outs: 1,
         }];
         let want = c.step_logits(&chunk).unwrap().to_vec();
         (worst, relative(g.step_logits(&chunk).unwrap(), &want))
@@ -357,6 +360,7 @@ fn every_family_runs_from_gguf_as_on_the_cpu() {
             slot: 1,
             media: None,
             prompt_len: prompt.len(),
+            outs: 1,
         }];
         let want = c.step_logits(&chunk).unwrap().to_vec();
         let long = relative(g.step_logits(&chunk).unwrap(), &want);

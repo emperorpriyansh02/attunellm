@@ -301,6 +301,7 @@ fn every_decoder_compares_its_layers() {
                     slot: 0,
                     media: None,
                     prompt_len: 0,
+                    outs: 1,
                 },
                 SeqChunk {
                     tokens: &prompt[..1],
@@ -309,6 +310,7 @@ fn every_decoder_compares_its_layers() {
                     slot: 1,
                     media: None,
                     prompt_len: 0,
+                    outs: 1,
                 },
             ];
             let plan = m.attention_plan();

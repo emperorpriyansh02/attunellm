@@ -67,6 +67,7 @@ fn logits_match(folder: &str, name: &str) {
                     slot: 0,
                     media: None,
                     prompt_len: 0,
+                    outs: 1,
                 }])
                 .unwrap()
                 .to_vec();

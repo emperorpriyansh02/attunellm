@@ -175,6 +175,7 @@ fn tiny_whisper_on_the_gpu_matches_transformers() {
                     slot: 0,
                     media: first.then_some(&a),
                     prompt_len: 0,
+                    outs: 1,
                 },
                 SeqChunk {
                     tokens: std::slice::from_ref(t),
@@ -183,6 +184,7 @@ fn tiny_whisper_on_the_gpu_matches_transformers() {
                     slot: 1,
                     media: first.then_some(&b),
                     prompt_len: 0,
+                    outs: 1,
                 },
             ];
             let got = m.step_logits(&chunks).unwrap();

@@ -134,6 +134,7 @@ fn logits_match_transformers() {
                     slot: i,
                     media: None,
                     prompt_len: 0,
+                    outs: 1,
                 })
                 .collect();
             let got = m.step_logits(&chunks).unwrap();
@@ -178,6 +179,7 @@ fn experts_run_in_every_precision() {
             slot: 0,
             media: None,
             prompt_len: 0,
+            outs: 1,
         }];
         let mut full = model(name, Precision::all(Dtype::F32));
         let want = full.step_logits(&chunk).unwrap().to_vec();

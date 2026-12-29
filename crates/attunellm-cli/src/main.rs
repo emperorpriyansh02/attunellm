@@ -21,7 +21,7 @@ use attunellm_cli::{
     AttentionChoice, BatchCompletion, Device, Engine, EngineError, GenOptions, Limits, LoadSpec,
     PrecisionChoice,
 };
-use attunellm_core::{Dtype, KernelCheck, Percentiles, Policy, SamplingParams};
+use attunellm_core::{Drafts, Dtype, KernelCheck, Percentiles, Policy, SamplingParams};
 use attunellm_model::{Task, WhisperLayout};
 
 const USAGE: &str = "\
@@ -63,6 +63,11 @@ options:
                          memory, and bring them back when a prompt starts with them
                          (default 0: they are dropped)
   --no-prefix-cache      compute every prompt in full, keeping no pages for reuse
+  --draft-tokens N       speculative decoding: when the last words stood in the text before,
+                         check up to N of those that followed them there in one step
+                         (default 0: off). Answers stay as they are; not for models with
+                         recurrent layers
+  --draft-match N        how many last tokens must have stood before (default 5)
   --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
                          the default) or first come, first served
   --shared-prefix TEXT   put TEXT before every prompt (a system prompt)
@@ -129,6 +134,7 @@ struct Args {
     page_size: usize,
     kv_pages: Option<usize>,
     prefix_cache: bool,
+    drafts: Option<Drafts>,
     policy: Policy,
     shared_prefix: String,
     attention: AttentionChoice,
@@ -168,6 +174,12 @@ fn number(flag: &str, value: Option<String>) -> Result<usize, String> {
         .ok_or_else(|| format!("{flag} needs a positive number"))
 }
 
+fn whole(flag: &str, value: Option<String>) -> Result<usize, String> {
+    value
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| format!("{flag} needs a whole number"))
+}
+
 fn real(flag: &str, value: Option<String>) -> Result<f64, String> {
     value
         .and_then(|v| v.parse().ok())
@@ -190,6 +202,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         page_size: 16,
         kv_pages: None,
         prefix_cache: true,
+        drafts: None,
         policy: Policy::LongestPrefix,
         shared_prefix: String::new(),
         attention: AttentionChoice::Auto,
@@ -216,6 +229,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         max_media: 4,
         print_prompt: false,
     };
+    let (mut draft_tokens, mut draft_match) = (0, Drafts::default().min_match);
     let mut first = true;
     while let Some(arg) = args.next() {
         let s = &mut a.sampling;
@@ -271,6 +285,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--page-size" => a.page_size = number(&arg, args.next())?,
             "--kv-pages" => a.kv_pages = Some(number(&arg, args.next())?),
             "--no-prefix-cache" => a.prefix_cache = false,
+            "--draft-tokens" => draft_tokens = whole(&arg, args.next())?,
+            "--draft-match" => draft_match = number(&arg, args.next())?,
             "--policy" => {
                 a.policy = match args.next().as_deref() {
                     Some("lpm") => Policy::LongestPrefix,
@@ -322,6 +338,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         }
         first = false;
     }
+    a.drafts = (draft_tokens > 0).then_some(Drafts {
+        min_match: draft_match,
+        max: draft_tokens,
+    });
     let Some(dir) = &a.dir else {
         return Err("--model-dir is required".to_string());
     };
@@ -380,6 +400,7 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         page_size: a.page_size,
         kv_pages: a.kv_pages,
         prefix_cache: a.prefix_cache,
+        drafts: a.drafts,
         policy: a.policy,
         attention: a.attention,
         precision: a.precision,
@@ -1072,6 +1093,19 @@ mod tests {
         let d = args("--model-dir m --prompt b").unwrap();
         assert!(d.prefix_cache && d.policy == Policy::LongestPrefix);
         assert!(args("--model-dir m --prompt b --policy random").is_err());
+    }
+
+    #[test]
+    fn reads_the_draft_options() {
+        let drafts = |s: &str| args(&format!("serve --model-dir m {s}")).unwrap().drafts;
+        assert_eq!(drafts(""), None);
+        assert_eq!(drafts("--draft-tokens 0 --draft-match 3"), None);
+        let (max, min_match) = (12, Drafts::default().min_match);
+        assert_eq!(drafts("--draft-tokens 12"), Some(Drafts { min_match, max }));
+        let want = Some(Drafts { min_match: 3, max });
+        assert_eq!(drafts("--draft-match 3 --draft-tokens 12"), want);
+        assert!(args("serve --model-dir m --draft-match 0").is_err());
+        assert!(args("serve --model-dir m --draft-tokens x").is_err());
     }
 
     #[test]

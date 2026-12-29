@@ -20,11 +20,12 @@ use std::path::Path;
 use std::time::Instant;
 
 use attunellm_core::{
-    Arrival, AttentionKernel, AttentionPlan, Backend, BackendError, BatchLanguageModel, Dtype,
-    GenerateError, LanguageModel, LineFit, LiveIo, LoadReport, Policy, Precision, PrecisionCheck,
-    Request, RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock, TextTokenizer,
-    TokenizerError, TuneReport, TuneSpec, WeightError, argmax, compare_logits, fit_line, generate,
-    logits_along, measure_steps, poisson_arrivals, serve, serve_live, tune_attention,
+    Arrival, AttentionKernel, AttentionPlan, Backend, BackendError, BatchLanguageModel, Drafts,
+    Dtype, GenerateError, LanguageModel, LineFit, LiveIo, LoadReport, Policy, Precision,
+    PrecisionCheck, Request, RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock,
+    TextTokenizer, TokenizerError, TuneReport, TuneSpec, WeightError, argmax, compare_logits,
+    fit_line, generate, logits_along, measure_steps, poisson_arrivals, serve, serve_live,
+    tune_attention,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
@@ -92,6 +93,8 @@ pub struct Limits {
     pub page_size: usize,
     pub kv_pages: Option<usize>,
     pub prefix_cache: bool,
+    /// Speculative decoding with drafts from the text itself.
+    pub drafts: Option<Drafts>,
     pub policy: Policy,
     pub attention: AttentionChoice,
     pub precision: PrecisionChoice,
@@ -210,6 +213,7 @@ impl Default for Limits {
             page_size: 16,
             kv_pages: None,
             prefix_cache: true,
+            drafts: None,
             policy: Policy::LongestPrefix,
             attention: AttentionChoice::Auto,
             precision: PrecisionChoice::Auto,
@@ -885,6 +889,7 @@ impl Engine {
             max_batch: self.batch,
             prefix_cache: self.limits.prefix_cache && model.prefix_cache,
             policy: self.limits.policy,
+            drafts: self.limits.drafts,
             ..model
         }
     }

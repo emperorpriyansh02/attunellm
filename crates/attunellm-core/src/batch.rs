@@ -44,6 +44,9 @@ pub struct SeqChunk<'a> {
     /// position `prompt_len - 1` gives the first generated token (Whisper
     /// suppresses some tokens there). 0 when not known.
     pub prompt_len: usize,
+    /// How many of its last tokens a result is wanted after: 1, or more for a
+    /// chunk that ends with a draft (a model that `checks_drafts`).
+    pub outs: usize,
 }
 
 /// A model that runs many sequences per step over a paged KV cache.
@@ -66,15 +69,17 @@ pub trait BatchLanguageModel {
     fn max_context(&self) -> usize;
 
     /// Feeds every chunk and returns, for each, the greedy token after its
-    /// last token, in the same order.
+    /// last token, in the same order: after each of its last `outs` tokens,
+    /// for a chunk that wants more. No step wants more than `max_batch` in
+    /// all.
     fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError>;
 
     /// Like `step`, but returns each chunk's logits for the position after
-    /// its last token: one row of `vocab_size` per chunk.
+    /// its last token: one row of `vocab_size` per chunk (or `outs` rows).
     fn step_logits(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], GenerateError>;
 
     /// Like `step_logits`, but only the most likely tokens of each row come
-    /// back, as `plan` (an ask a chunk) has it: see
+    /// back, as `plan` (an ask a row) has it: see
     /// `Backend::rank_rows`. False, having done nothing, for a model that
     /// cannot.
     fn step_ranked(
@@ -91,6 +96,14 @@ pub trait BatchLanguageModel {
         Err(GenerateError::Model(
             "this model ranks no logits".to_string(),
         ))
+    }
+
+    /// Whether a chunk may want more than one result (`SeqChunk::outs`), and
+    /// its last tokens be fed again at the same positions with others in
+    /// their place: speculative decoding needs both. State that cannot go
+    /// back (a recurrent layer's) rules it out.
+    fn checks_drafts(&self) -> bool {
+        false
     }
 
     /// The most chunks carrying media in one step (each runs the model's

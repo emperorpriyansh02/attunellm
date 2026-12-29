@@ -180,6 +180,7 @@ fn prefill(
             slot,
             media: None,
             prompt_len: context,
+            outs: 1,
         })
         .collect();
     let mut wall = 0.0;
@@ -239,6 +240,7 @@ fn decode(
                 slot,
                 media: None,
                 prompt_len: 0,
+                outs: 1,
             }])?;
         }
     }
@@ -261,6 +263,7 @@ fn decode(
                 slot,
                 media: None,
                 prompt_len: 0,
+                outs: 1,
             })
             .collect();
         let start = Instant::now();

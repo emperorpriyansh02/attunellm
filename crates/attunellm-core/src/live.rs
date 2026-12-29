@@ -75,10 +75,10 @@ pub fn serve_live(
         match scheduler.step(model) {
             Ok(events) => {
                 for event in events {
-                    if !io.emit(event) {
-                        gone.push(match event {
-                            Event::Token { id, .. } | Event::Finished { id, .. } => *id,
-                        });
+                    let (Event::Token { id, .. } | Event::Finished { id, .. }) = event;
+                    // A step can have several events of one request.
+                    if !gone.contains(id) && !io.emit(event) {
+                        gone.push(*id);
                     }
                 }
             }
@@ -277,5 +277,25 @@ mod tests {
         io.batches.push_back(vec![submit(2, vec![30], 1)]);
         serve_live(&mut m, config, &mut io);
         assert_eq!(tokens_of(&io.events, 2), vec![31]);
+    }
+
+    #[test]
+    fn a_reader_that_left_gets_no_more_of_the_same_step() {
+        // The last token and the end come in one step.
+        let mut io = Script {
+            batches: VecDeque::from([vec![submit(0, vec![1], 1), submit(1, vec![5], 1)]]),
+            deaf: vec![0],
+            ..Script::default()
+        };
+        let mut m = Counter::new(2, 16);
+        let config = SchedulerConfig::for_model(&m);
+        serve_live(&mut m, config, &mut io);
+        let of = |want| {
+            let ids = io.events.iter().map(|e| match e {
+                Event::Token { id, .. } | Event::Finished { id, .. } => *id,
+            });
+            ids.filter(|&id| id == want).count()
+        };
+        assert_eq!((of(0), of(1)), (1, 2));
     }
 }

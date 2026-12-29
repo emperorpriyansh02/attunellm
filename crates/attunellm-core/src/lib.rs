@@ -39,6 +39,7 @@ pub use batch::{BatchLanguageModel, Media, SeqChunk, generate_batch};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use clip::{ClipModel, serve_clip_live, transcribe_all};
 pub use constraint::{Constraint, SharedConstraint, keep_allowed};
+pub use draft::SuffixAutomaton;
 pub use embed::{EmbedSpec, EmbeddingModel, Pooling, cosine, embed_all, normalize, pool};
 pub use generate::{GenerateError, LanguageModel, argmax, generate};
 pub use half::{Dtype, Precision, f16_to_f32, f32_to_f16, round_to_f16};
@@ -58,7 +59,9 @@ pub use rank::{
 pub use sampling::{
     Rng, Sampler, SamplingParams, TokenLogprobs, cut_loop, loop_length, token_logprobs,
 };
-pub use scheduler::{Event, LPM_WINDOW, Policy, Request, Scheduler, SchedulerConfig, StatePlaces};
+pub use scheduler::{
+    DraftStats, Drafts, Event, LPM_WINDOW, Policy, Request, Scheduler, SchedulerConfig, StatePlaces,
+};
 pub use serve::{
     Arrival, Clock, LoadReport, Percentiles, RequestStats, SystemClock, percentile,
     poisson_arrivals, serve,

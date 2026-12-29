@@ -1095,6 +1095,13 @@ impl<B: Backend> Llama<B> {
                 self.max_tokens
             )));
         }
+        let outs: usize = chunks.iter().map(|c| c.outs).sum();
+        if outs > self.max_batch {
+            return Err(ModelError::Batch(format!(
+                "{outs} results of a step, at most {} allowed",
+                self.max_batch
+            )));
+        }
         let decode = !prefill && rows == chunks.len(); // every chunk is one token
         let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
         let leading = chunks.iter().take_while(|c| c.tokens.len() == 1).count();
@@ -1165,7 +1172,15 @@ impl<B: Backend> Llama<B> {
                     .resize(h.table.len() + self.max_pages - c.pages.len(), 0);
                 h.lens.push(pos as u32 + 1);
             }
-            h.last_rows.push(h.ids.len() as u32 - 1);
+            if c.outs == 0 || c.outs > c.tokens.len() {
+                return Err(ModelError::Batch(format!(
+                    "{} results of a chunk of {} tokens",
+                    c.outs,
+                    c.tokens.len()
+                )));
+            }
+            let end = h.ids.len() as u32;
+            h.last_rows.extend(end - c.outs as u32..end);
         }
         let b = &self.backend;
         b.write_indices(&h.ids, vocab as u32, &mut self.ids)?;
@@ -1220,16 +1235,16 @@ impl<B: Backend> Llama<B> {
         Ok((rows, attn))
     }
 
-    /// Runs one step for `chunks`, leaving each chunk's logits on the
-    /// backend. Returns the number of chunks.
+    /// Runs one step for `chunks`, leaving the logits after each chunk's last
+    /// token (its last `outs` tokens) on the backend. Returns their number.
     fn run(
         &mut self,
         chunks: &[SeqChunk<'_>],
         inject: Option<Injection<'_, B>>,
     ) -> Result<usize, ModelError> {
         let (rows, attn) = self.prepare(chunks, false)?;
-        let outs = chunks.len();
-        let decode = rows == outs; // every chunk is one token
+        let outs = self.host.last_rows.len();
+        let decode = rows == chunks.len(); // every chunk is one token
         if decode
             && inject.is_none()
             && self.use_graphs
@@ -1293,7 +1308,7 @@ impl<B: Backend> Llama<B> {
         self.layers(n, attn, inject)?;
         let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
         let b = &self.backend;
-        // Only each chunk's last token goes on to the logits.
+        // Only the rows a result is wanted of go on to the logits.
         b.gather_rows(&self.x, d, &self.last_rows, &mut self.last)?;
         b.rms_norm(
             &self.last,
@@ -2018,6 +2033,7 @@ impl<B: Backend> Llama<B> {
                 slot: 0,
                 media: None,
                 prompt_len: 0,
+                outs: 1,
             }],
             None,
         );
@@ -2369,6 +2385,7 @@ impl<B: Backend> EmbeddingModel for Llama<B> {
                 slot,
                 media: None,
                 prompt_len: 0,
+                outs: 1,
             })
             .collect();
         self.hidden_rows(&chunks)?;
@@ -2439,6 +2456,10 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
 
     fn recurrent(&self) -> bool {
         self.config.recurrent()
+    }
+
+    fn checks_drafts(&self) -> bool {
+        !self.config.recurrent()
     }
 
     fn copies_pages(&self) -> bool {
