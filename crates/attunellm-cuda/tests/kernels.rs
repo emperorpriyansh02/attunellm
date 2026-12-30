@@ -1134,6 +1134,42 @@ fn gemma_4_s_attention(
     (time(3), down(g, &out, rows * width))
 }
 
+/// Buffers of different parts share memory, those of one part do not, and all
+/// of it is given back.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn buffers_used_in_turns_lie_over_each_other() {
+    const N: usize = 16 << 20;
+    const BYTES: usize = N * 4;
+    let g = gpu();
+    let (a, b) = (up(&g, &data(1000, 81)), up(&g, &data(1000, 82)));
+    let before = g.free_memory().unwrap();
+    let mut parts = g
+        .alloc_in_turns(&[vec![N + 1, N, 0], vec![2 * N], vec![10]])
+        .unwrap();
+    let taken = before - g.free_memory().unwrap();
+    assert!((2 * BYTES..3 * BYTES).contains(&taken), "{taken} bytes");
+    let lens: Vec<Vec<usize>> = (parts.iter())
+        .map(|p| p.iter().map(|b| b.len()).collect())
+        .collect();
+    assert_eq!(lens, [vec![N + 1, N, 0], vec![2 * N], vec![10]]);
+    // The first ends where the second starts.
+    g.copy(&a, 0, &mut parts[0][0], N + 1 - 1000, 1000).unwrap();
+    g.copy(&b, 0, &mut parts[0][1], 0, 1000).unwrap();
+    let first = down(&g, &parts[0][0], N + 1);
+    assert_eq!(first[N + 1 - 1000..], down(&g, &a, 1000));
+    assert_eq!(down(&g, &parts[0][1], 1000), down(&g, &b, 1000));
+    // Another part's turn.
+    g.copy(&b, 0, &mut parts[1][0], 0, 1000).unwrap();
+    assert_eq!(down(&g, &parts[0][0], 1000), down(&g, &b, 1000));
+    // The memory stays until the last buffer goes.
+    let last = parts.remove(0).pop();
+    drop(parts);
+    assert!(before - g.free_memory().unwrap() >= 2 * BYTES);
+    drop(last);
+    assert!(before - g.free_memory().unwrap() < BYTES);
+}
+
 /// A step of 256 prompt tokens after a long text, in both kinds of Gemma 4
 /// 12B's layers: tensor-prefill's time, and split-KV's, which the heads of
 /// 512 ran on before.
