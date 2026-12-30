@@ -9,7 +9,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: ["phase23/package"]
   schedule:
     - cron: "17 1 * * *"
   workflow_dispatch:

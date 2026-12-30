@@ -2,8 +2,6 @@
 
 An LLM inference engine that tunes itself to your model and your GPU. The control plane is Rust, the kernels are C++/CUDA, and it speaks the OpenAI, Anthropic and Ollama APIs.
 
-> **Not on PyPI yet.** Until the first release, [build it yourself](docs/GPUS.md).
-
 ```bash
 pip install attunellm
 ```
@@ -45,7 +43,7 @@ You need Linux on x86-64, Python 3.10 or newer, and an NVIDIA GPU from Turing (T
 - **As long a chat as your GPU can hold:** `--max-context auto` finds it.
 - **Thinking levels:** off, low, medium, high or a number of tokens, for any model that thinks.
 - **Tools and structured output:** tool calls, JSON schemas, regular expressions and grammars.
-- **Formats:** safetensors in f32, f16 and bf16; quantized checkpoints in NVFP4, FP8, AWQ, GPTQ, compressed-tensors, ModelOpt and MLX; GGUF files from 2 to 8 bits. [The full list](docs/FORMATS.md).
+- **Formats:** safetensors in f32, f16 and bf16; quantized checkpoints in NVFP4, FP8, AWQ, GPTQ, compressed-tensors, ModelOpt and MLX; GGUF files from 2 to 8 bits. [The full list](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/FORMATS.md).
 - **More than chat:** embeddings, and speech to text.
 
 ## Speed
@@ -62,6 +60,13 @@ Tokens per second on one NVIDIA L4 (24 GB) with Qwen3-4B-Instruct-2507 in f16, 2
 
 With Qwen3.5-0.8B and 64 long prompts, vLLM is ahead: 1,374 against 1,206.
 
+One chat of about 129,000 tokens on the same L4, 30 December 2026, against Ollama with the same GGUF files:
+
+| Model | Reading, tokens/s | Writing, tokens/s | GPU memory |
+| --- | --- | --- | --- |
+| Gemma 4 12B, room for 4 such chats | 643 (Ollama 844) | 20.6 (Ollama 18.7) | 13.8 GB (Ollama 13.8) |
+| A 27B on Qwen3.5 | 422 (Ollama 327) | 9.6 (Ollama 8.3) | 21.6 GB (Ollama 20.6) |
+
 ## Models
 
 | Family | Models |
@@ -75,9 +80,9 @@ With Qwen3.5-0.8B and 64 long prompts, vLLM is ahead: 1,374 against 1,206.
 
 ## More
 
-- [User guide](docs/GUIDE.md): commands, options, choosing settings, common errors.
-- [GPUs](docs/GPUS.md): building it yourself, and checking a new GPU.
+- [User guide](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/GUIDE.md): commands, options, choosing settings, common errors.
+- [GPUs](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/GPUS.md): building it yourself, and checking a new GPU.
 
 ## Licence
 
-[Apache 2.0](LICENSE). The pip package also holds libraries under their own licences, listed in its `THIRD_PARTY_LICENSES.txt`. Models have licences of their own: check yours.
+[Apache 2.0](https://github.com/priyanshbhatnagar02/attunellm/blob/main/LICENSE). The pip package also holds libraries under their own licences, listed in its `THIRD_PARTY_LICENSES.txt`. Models have licences of their own: check yours.
