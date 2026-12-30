@@ -19,8 +19,10 @@ use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
-/// f16 on the GPU against f16 on the CPU: see qwen.rs.
-const F16_TOLERANCE: f32 = 1e-3;
+/// f16 on the GPU against f16 on the CPU. The GPU's recurrent matrices are f16
+/// then, and the CPU's f32: rounded on the CPU at the same tokens, they move
+/// position 6 by 1.2e-3. The f16 weights move it by 9e-2.
+const F16_TOLERANCE: f32 = 3e-3;
 const VOCAB: usize = 96;
 
 fn data(n: usize, seed: u64) -> Vec<f32> {

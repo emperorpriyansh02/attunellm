@@ -433,7 +433,15 @@ fn tiny_mixtures_match_transformers() {
         };
         let off = off_the_cpu(name, halves, &prompts[0]);
         println!("{name} f16: logits within {off:.1e} of the CPU's");
-        if off >= 2e-3 {
+        // The GPU keeps a Gated DeltaNet's matrices in f16 then, and the CPU
+        // in f32: rounded on the CPU at the same tokens, they move this
+        // prompt's logits, of up to 7.3, by 6.7e-3.
+        let limit = if name.contains("qwen35") {
+            1.5e-2
+        } else {
+            2e-3
+        };
+        if off >= limit {
             wrong.push(format!("{name} f16: {off}"));
         }
         let mut m = model(gpu(), name, Precision::all(Dtype::F32));
