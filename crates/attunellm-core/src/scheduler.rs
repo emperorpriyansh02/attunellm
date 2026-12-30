@@ -1659,10 +1659,9 @@ impl Scheduler {
                 let end = from + s.ahead;
                 if s.sampling.thought.is_some() && n >= s.remaining() {
                     let drafted = s.text().len();
-                    for row in from..=end {
-                        let token = self.next[row];
+                    for (ahead, &token) in self.next[from..=end].iter().enumerate() {
                         s.follow(token);
-                        if s.tokens.get(drafted + row - from) != Some(&token) {
+                        if s.tokens.get(drafted + ahead) != Some(&token) {
                             break; // the rows after it follow another text
                         }
                     }
