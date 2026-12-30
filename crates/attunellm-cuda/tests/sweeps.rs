@@ -621,7 +621,15 @@ fn a_cache_of_codes_matches_the_cpu(cache_dtype: Dtype) {
                 );
                 match &first {
                     // The reference kernel comes first.
-                    Some(r) => sweep.check(|| format!("{} vs reference", what()), &got, r, TOL),
+                    Some(r) => {
+                        // Its weights are halves beside codes: off by 2^-11 of
+                        // values up to 2.
+                        let tolerance = match kernel {
+                            AttentionKernel::TensorPrefill => 1e-3,
+                            _ => TOL,
+                        };
+                        sweep.check(|| format!("{} vs reference", what()), &got, r, tolerance);
+                    }
                     None => first = Some(got),
                 }
             }

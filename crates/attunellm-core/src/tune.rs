@@ -26,11 +26,16 @@ use crate::kv::{PagePool, SeqPages};
 pub const SMALL_DECODE: usize = 4;
 
 /// Decode steps with a text of more tokens than this take the plan's
-/// `decode_long` where the kernel for their number of sequences does not cut
-/// a text over many blocks. The tuner times shorter ones, where that hardly
-/// counts: tensor-prefill, a block a query head, was the fastest for one
-/// sequence of Gemma 4 12B then, and gave 2.1 tokens/s after 260,000 tokens.
+/// `decode_long`: all of at most `SMALL_DECODE` sequences, and those of more
+/// whose kernel does not cut a text over many blocks. What is fastest for a
+/// short text need not be for a long one: tensor-prefill, a block a query
+/// head, was for one sequence of Gemma 4 12B, and gave 2.1 tokens/s after
+/// 260,000 tokens.
 pub const LONG_DECODE: usize = 4096;
+
+/// Tokens of the text that the kernels for long ones are timed with, where the
+/// cache holds so many.
+const LONG_TIMED: usize = 32_768;
 
 /// The kernels that cut a text's keys over many blocks and read each once
 /// for several query heads, in the order of preference for few sequences.
@@ -119,8 +124,9 @@ impl AttentionPlan {
             (false, _) => return self.prefill,
         };
         // The reference is a choice of its own: the others are held to it.
-        let splits = SPLITTING.contains(&kernel) || kernel == AttentionKernel::Reference;
-        match longest > LONG_DECODE && !splits {
+        let splits = SPLITTING.contains(&kernel) && rows > SMALL_DECODE;
+        let stays = splits || kernel == AttentionKernel::Reference;
+        match longest > LONG_DECODE && !stays {
             true => self.decode_long,
             false => kernel,
         }
@@ -232,6 +238,8 @@ pub struct KernelResult {
     /// prefill step, if timed.
     pub decode_ms: Option<f64>,
     pub decode_one_ms: Option<f64>,
+    /// The same for one sequence with a long text (`LONG_TIMED`).
+    pub decode_long_ms: Option<f64>,
     pub prefill_ms: Option<f64>,
 }
 
@@ -749,6 +757,7 @@ pub fn tune_attention(
             prefill: KernelCheck::within(0.0, LAYER_LIMIT),
             decode_ms: None,
             decode_one_ms: None,
+            decode_long_ms: None,
             prefill_ms: None,
         });
         model.set_attention_plan(report.plan);
@@ -771,6 +780,7 @@ pub fn tune_attention(
             prefill,
             decode_ms: None,
             decode_one_ms: None,
+            decode_long_ms: None,
             prefill_ms: None,
         });
     }
@@ -821,11 +831,56 @@ pub fn tune_attention(
         );
     }
 
-    // 3. Prefill timing: one chunk of `prefill_tokens` from position 0.
     for s in seqs {
         let mut s = s;
         s.release(&mut pool);
     }
+
+    // One sequence with a long text, for the kernels that split it. Its
+    // tokens are never fed: a step takes as long whatever the cache holds.
+    let long = LONG_TIMED
+        .min(model.max_context())
+        .min(model.total_pages() * ps);
+    if long > LONG_DECODE {
+        let pages = pages_for(long, ps, &mut pool)?;
+        let mut splitting: Vec<KernelResult> = (report.results.iter())
+            .filter(|r| SPLITTING.contains(&r.kernel))
+            .cloned()
+            .collect();
+        time_in_turns(
+            model,
+            &mut splitting,
+            steps,
+            |r| &mut r.decode,
+            |m, _| {
+                m.step(&[SeqChunk {
+                    tokens: &one,
+                    pos: long - 1,
+                    pages: pages.pages(),
+                    near: None,
+                    slot: 0,
+                    media: None,
+                    prompt_len: 0,
+                    outs: 1,
+                }])
+                .map(|_| ())
+            },
+            |r| &mut r.decode_long_ms,
+        );
+        for timed in splitting {
+            for r in report
+                .results
+                .iter_mut()
+                .filter(|r| r.kernel == timed.kernel)
+            {
+                *r = timed.clone();
+            }
+        }
+        let mut pages = pages;
+        pages.release(&mut pool);
+    }
+
+    // 3. Prefill timing: one chunk of `prefill_tokens` from position 0.
     let prompt: Vec<u32> = (0..prefill_tokens).map(|i| token(99, i, vocab)).collect();
     let pages = pages_for(prefill_tokens, ps, &mut pool)?;
     time_in_turns(
@@ -871,7 +926,13 @@ pub fn tune_attention(
             r.decode_ms.filter(|_| r.decode.passed())
         }),
         decode_one,
-        decode_long: SPLITTING.into_iter().find(right).unwrap_or(decode_one),
+        // Not timed if the model's texts are never so long.
+        decode_long: match SPLITTING.into_iter().find(right) {
+            _ if SPLITTING.contains(&decode_one) && long <= LONG_DECODE => decode_one,
+            Some(first) if long <= LONG_DECODE => first,
+            Some(first) => pick(first, |r| r.decode_long_ms.filter(|_| r.decode.passed())),
+            None => decode_one,
+        },
         prefill: pick(default.prefill, |r| {
             r.prefill_ms.filter(|_| r.prefill.passed())
         }),
@@ -899,6 +960,8 @@ mod tests {
         /// warming up and lowering its clock.
         slowing: f64,
         runs: usize,
+        /// The most tokens of a text.
+        context: usize,
     }
 
     impl Fake {
@@ -911,6 +974,7 @@ mod tests {
                 prefill_runs: 0,
                 slowing: 0.0,
                 runs: 0,
+                context: 512,
             }
         }
 
@@ -922,7 +986,10 @@ mod tests {
             if !decode {
                 self.prefill_runs += 1;
             }
+            let long = chunks.iter().any(|c| c.pos > LONG_DECODE);
             let ms = match (kernel, decode) {
+                (AttentionKernel::TensorDecode, _) if long => 1,
+                (AttentionKernel::FlashDecode, _) if long => 4,
                 (AttentionKernel::Reference, _) => 8,
                 (AttentionKernel::Grouped, _) => 1, // fastest, but wrong
                 (AttentionKernel::SplitKv, true) => 2,
@@ -952,7 +1019,7 @@ mod tests {
             16
         }
         fn total_pages(&self) -> usize {
-            256
+            256.max(self.context / 16)
         }
         fn max_batch(&self) -> usize {
             8
@@ -961,7 +1028,7 @@ mod tests {
             64
         }
         fn max_context(&self) -> usize {
-            512
+            self.context
         }
         fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
             self.run(chunks);
@@ -1400,6 +1467,7 @@ mod tests {
             prefill: KernelCheck::within(0.0, LAYER_LIMIT),
             decode_ms: None,
             decode_one_ms: None,
+            decode_long_ms: None,
             prefill_ms: None,
         });
         // The reference is five times slower than the best, the other kernel
@@ -1439,6 +1507,7 @@ mod tests {
             prefill: KernelCheck::within(0.0, LAYER_LIMIT),
             decode_ms: None,
             decode_one_ms: None,
+            decode_long_ms: None,
             prefill_ms: None,
         });
         // The reference takes half as long again as the best: out after one
@@ -1474,6 +1543,7 @@ mod tests {
             prefill: KernelCheck::default(),
             decode_ms: None,
             decode_one_ms: None,
+            decode_long_ms: None,
             prefill_ms: None,
         }];
         time_in_turns(
@@ -1571,6 +1641,25 @@ mod tests {
         let reference = AttentionPlan::only(AttentionKernel::Reference);
         let kernel = reference.kernel_for(1, true, 9000);
         assert_eq!(kernel, AttentionKernel::Reference);
+    }
+
+    #[test]
+    fn a_long_text_has_the_kernel_that_is_fastest_for_one() {
+        let mut m = Fake::new(AttentionKernel::ALL.to_vec());
+        m.context = 2 * LONG_TIMED;
+        let report = tune_attention(&mut m, &quick()).unwrap();
+        assert_eq!(report.plan.decode_one, AttentionKernel::FlashDecode);
+        assert_eq!(report.plan.decode_long, AttentionKernel::TensorDecode);
+        let timed = |k| {
+            let mut results = report.results.iter();
+            results.find(|r| r.kernel == k).unwrap().decode_long_ms
+        };
+        assert!(timed(AttentionKernel::TensorDecode) < timed(AttentionKernel::FlashDecode));
+        assert_eq!(timed(AttentionKernel::Tiled), None);
+        let plan = report.plan;
+        let kernel = |rows, tokens| plan.kernel_for(rows, true, tokens);
+        assert_eq!(kernel(1, 1000), AttentionKernel::FlashDecode);
+        assert_eq!(kernel(1, 100_000), AttentionKernel::TensorDecode);
     }
 
     #[test]

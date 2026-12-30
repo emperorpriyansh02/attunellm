@@ -84,7 +84,8 @@ int main() {
                     if (!(share <= worst)) worst = share;
                 }
                 ++cases;
-                if (status == 0 && worst < 1e-5) continue;
+                // Tensor-prefill's weights are halves beside codes.
+                if (status == 0 && worst < (kernel == 7 ? 5e-4 : 1e-5)) continue;
                 ++wrong;
                 printf("kernel %d, %d/%d heads of %d, %d rows after %d: status %d, off by %g\n", kernel, s.heads,
                        s.kv_heads, s.dim, rows, before, status, worst);

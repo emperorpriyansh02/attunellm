@@ -1066,7 +1066,7 @@ fn gemma_4_s_attention(
     g: &CudaBackend,
     (n_kv_heads, head_dim, window): (usize, usize, usize),
     (rows, tokens): (usize, usize),
-    kernel: AttentionKernel,
+    (kernel, kv_dtype): (AttentionKernel, Dtype),
 ) -> (f64, Vec<f32>) {
     let page_size = 16;
     let max_pages = tokens / page_size;
@@ -1074,7 +1074,12 @@ fn gemma_4_s_attention(
     let all: Vec<f32> = (part.iter().copied().cycle())
         .take(tokens * n_kv_heads * head_dim)
         .collect();
-    let cache = g.upload_as(&all, Dtype::F16).unwrap();
+    // Of codes only the time counts: an empty cache.
+    let cache = match kv_dtype {
+        Dtype::I8 => g.alloc_cache(tokens, n_kv_heads, head_dim, Dtype::I8),
+        _ => g.upload_as(&all, Dtype::F16),
+    };
+    let cache = cache.unwrap();
     let on_gpu = |values: &[u32], limit: usize| {
         let mut i = g.alloc_indices(values.len()).unwrap();
         g.write_indices(values, limit as u32, &mut i).unwrap();
@@ -1096,7 +1101,7 @@ fn gemma_4_s_attention(
         page_size,
         max_pages,
         kernel,
-        kv_dtype: Dtype::F16,
+        kv_dtype,
         rules: ScoreRules {
             window,
             softcap: 0.0,
@@ -1138,13 +1143,27 @@ fn long_prompts_through_gemma_4_s_heads() {
     let g = gpu();
     for heads in [(1, 512, 0), (8, 256, 1024)] {
         for tokens in [1024usize, 16_384] {
-            let run = |kernel| gemma_4_s_attention(&g, heads, (256, tokens), kernel);
+            let run = |k| gemma_4_s_attention(&g, heads, (256, tokens), (k, Dtype::F16));
             let (tiles_ms, got) = run(AttentionKernel::TensorPrefill);
             let (rows_ms, want) = run(AttentionKernel::SplitKv);
             let what = format!("16/{} heads of {}, 256 rows at {tokens}", heads.0, heads.1);
             assert_scaled(&what, &got, &want, 1e-3);
             println!("long prompt, {what}: {tiles_ms:.2} ms as tiles, {rows_ms:.2} split-KV");
         }
+    }
+}
+
+/// A full step of a prompt after 65,536 tokens with an int8 cache, as Gemma 4
+/// 12B and a 27B read a long text: the times alone.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn a_prompt_step_after_a_long_text_is_timed() {
+    let g = gpu();
+    for (heads, rows) in [((1, 512, 0), 2048), ((4, 256, 0), 1024)] {
+        let how = (AttentionKernel::TensorPrefill, Dtype::I8);
+        let (ms, _) = gemma_4_s_attention(&g, heads, (rows, 65_536), how);
+        let (kv, dim) = (heads.0, heads.1);
+        println!("long prompt, int8, 16/{kv} heads of {dim}, {rows} rows at 65536: {ms:.1} ms");
     }
 }
 
@@ -1156,7 +1175,7 @@ fn long_prompts_through_gemma_4_s_heads() {
 fn a_token_after_a_long_text_through_gemma_4_s_heads() {
     let g = gpu();
     for tokens in [512usize, 4096, 65_536] {
-        let run = |kernel| gemma_4_s_attention(&g, (1, 512, 0), (1, tokens), kernel);
+        let run = |k| gemma_4_s_attention(&g, (1, 512, 0), (1, tokens), (k, Dtype::F16));
         let (_, want) = run(AttentionKernel::SplitKv);
         let mut times = Vec::new();
         for kernel in [

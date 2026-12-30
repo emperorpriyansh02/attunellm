@@ -789,10 +789,13 @@ impl<B: Backend> Llama<B> {
         let scales_rows = c.embed_scale.is_some() && (tied || looks_up);
         let shared = tied && table_dtype(wd) == wd;
         let mut embed = None;
+        let mut crowded = false;
         let output = match (lm_head, quantized) {
             (Some(head), table) => {
-                embed = table;
-                Some(upload_matrix(b, &[&head], wd, hidden)?)
+                let output = upload_matrix(b, &[&head], wd, hidden)?;
+                crowded = (table.as_ref()).is_some_and(|t| crowds(t.bytes(), b.free_memory()));
+                embed = table.filter(|_| !crowded);
+                Some(output)
             }
             (None, Some(table)) if looks_up => {
                 embed = Some(table);
@@ -816,7 +819,7 @@ impl<B: Backend> Llama<B> {
                 let bytes = table.len() * table_dtype(wd).bytes();
                 if shared {
                     b.upload_matrix(table, hidden, table_dtype(wd))?
-                } else if table_on_host(bytes, b.free_memory()) {
+                } else if crowded || table_on_host(bytes, b.free_memory()) {
                     b.upload_host_table(table, table_dtype(wd))?
                 } else {
                     b.upload_as(table, table_dtype(wd))?
@@ -2515,9 +2518,10 @@ fn pages_that_fit(
 /// then nothing is won, and any start stays cached; or if there is less than
 /// `least` for the second kind, what one sequence needs.
 ///
-/// The first kind has what was asked for, or what is left once the second
-/// has enough for a whole batch (`need`) and half as much again for the
-/// starts of finished sequences; the second the rest.
+/// The second kind has enough for a whole batch (`need`) and half as much
+/// again for the starts of finished sequences; the first what was asked for,
+/// or what is left. Memory that neither needs stays free: Gemma 4 12B with
+/// four chats of 128K took 9.4 GB of it for windows that need 1.1.
 fn split_pages(
     asked: usize,
     [whole, near]: [usize; 2],
@@ -2535,7 +2539,7 @@ fn split_pages(
     if kept < least || pages <= together {
         return None;
     }
-    Some([pages, ((room - pages * whole) / near).min(asked)])
+    Some([pages, kept.min(asked)])
 }
 
 /// Sequences whose recurrent state (`slot_bytes` each) to keep: as many as
@@ -2796,6 +2800,18 @@ fn table_on_host(bytes: usize, free: Option<usize>) -> bool {
         Ok("1") => true,
         Ok("0") => false,
         _ => free.is_some_and(|free| 4 * bytes > free),
+    }
+}
+
+/// Whether a quantized table of `bytes` on the device, which only looks tokens
+/// up, leaves too little `free` for the KV cache: more than a sixteenth of
+/// that. Then the table goes to the host's memory as f16, as llama.cpp keeps
+/// it there (0.7 GB of a 27B's Q4_K_M).
+fn crowds(bytes: usize, free: Option<usize>) -> bool {
+    match std::env::var(TABLE_ON_HOST).as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => free.is_some_and(|free| 16 * bytes > free),
     }
 }
 
@@ -3161,6 +3177,10 @@ mod tests {
         assert!(table_on_host(5 * gb / 2, Some(5 * gb)));
         assert!(!table_on_host(gb, Some(18 * gb)));
         assert!(!table_on_host(5 * gb / 2, None)); // the CPU's memory is the host's
+        // A 27B's Q4_K table, 0.7 GB: beside 6 GB for the cache, or 30.
+        assert!(crowds(7 * gb / 10, Some(6 * gb)));
+        assert!(!crowds(7 * gb / 10, Some(30 * gb)));
+        assert!(!crowds(7 * gb / 10, None));
     }
 
     #[test]

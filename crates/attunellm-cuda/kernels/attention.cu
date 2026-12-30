@@ -816,11 +816,16 @@ __device__ inline void split_half2(float x0, float x1, unsigned int& hi, unsigne
 
 // Eight halves for the tensor cores, from a multiple of 8 values: of an
 // int8 cache the codes, which the caller multiplies by unit_of.
-__device__ inline uint4 ld16(const __half* p) { return *reinterpret_cast<const uint4*>(p); }
-__device__ inline uint4 ld16(const Int8Cache& p) {
+// raw16 loads them as they are stored, so that nothing waits for the load
+// until to_halves needs it.
+__device__ inline uint4 raw16(const __half* p) { return *reinterpret_cast<const uint4*>(p); }
+__device__ inline uint4 to_halves(const uint4& raw) { return raw; }
+__device__ inline uint2 raw16(const Int8Cache& p) {
+    return *reinterpret_cast<const uint2*>(p.codes + p.at);
+}
+__device__ inline uint4 to_halves(const uint2& c) {
     // A code c plus 128 in a half's low bits, under the exponent of 1024, is
     // 1152 + c.
-    const uint2 c = *reinterpret_cast<const uint2*>(p.codes + p.at);
     const __half2 base = __float2half2_rn(1152.0f);
     auto pair = [&](unsigned int two) {
         const unsigned int bits = 0x64006400u | (two & 0xffu) | ((two & 0xff00u) << 8);
@@ -831,18 +836,31 @@ __device__ inline uint4 ld16(const Int8Cache& p) {
     return make_uint4(pair(lo), pair(lo >> 16), pair(hi), pair(hi >> 16));
 }
 
-__device__ inline uint4 ld16(const Int4Cache& p) {
+// Eight 4-bit codes and their group's multiplier.
+struct RawInt4 {
+    unsigned int codes;
+    int mult;
+};
+__device__ inline RawInt4 raw16(const Int4Cache& p) {
+    return {*reinterpret_cast<const unsigned int*>(p.codes + (p.at >> 1)), p.mult()};
+}
+__device__ inline uint4 to_halves(const RawInt4& raw) {
     // The same with codes plus 8, then times their group's multiplier: whole
     // numbers up to 8 * 127, which a half holds exactly.
-    const unsigned int c = *reinterpret_cast<const unsigned int*>(p.codes + (p.at >> 1));
+    const unsigned int c = raw.codes;
     const __half2 base = __float2half2_rn(1032.0f);
-    const __half2 mult = __float2half2_rn(static_cast<float>(p.mult()));
+    const __half2 mult = __float2half2_rn(static_cast<float>(raw.mult));
     auto pair = [&](unsigned int two) {
         const unsigned int bits = 0x64006400u | (two & 0xfu) | ((two & 0xf0u) << 12);
         const __half2 h = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&bits), base), mult);
         return *reinterpret_cast<const unsigned int*>(&h);
     };
     return make_uint4(pair(c), pair(c >> 8), pair(c >> 16), pair(c >> 24));
+}
+
+template <typename P>
+__device__ inline uint4 ld16(const P& p) {
+    return to_halves(raw16(p));
 }
 
 // The tensor cores take a weight times its value's unit as halves, which lose
@@ -1198,9 +1216,9 @@ __device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row
 // (not a multiple of 32) takes its last 16 values with a two-tile load. Lane l (group
 // g = l / 4, thread t = l % 4) holds the scores of rows g and g + 8 for keys
 // 2t and 2t + 1 of every 8, which is also the A layout of the weights for the
-// output, so the softmax needs only shuffles within groups of 4 lanes. Query
-// and weights go in as hi + lo halves, so the result is as close to f32 as
-// the tiled kernel's. Rows attend to keys 0..seq_lens[row]: a chunk of a
+// output, so the softmax needs only shuffles within groups of 4 lanes. With an
+// f16 cache query and weights go in as hi + lo halves, so the result is as
+// close to f32 as the tiled kernel's. Rows attend to keys 0..seq_lens[row]: a chunk of a
 // prompt (each row one more) or an encoder window (every row all of it).
 //
 // A head of 256 is more than a warp's registers hold: TP_PARTS warps share 16
@@ -1228,6 +1246,15 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     __shared__ __align__(16) __half vs[KEYS * STRIDE];
     // An int8 cache's scales: the tile holds its codes.
     constexpr bool UNITS = std::is_same<K, Int8Cache>::value;
+    // Query and weights go in as hi + lo halves. Beside values rounded to 8
+    // bits the 11 of the weights' hi alone will do, at half the products: an
+    // output is off by 2^-11 of itself at most. A query's rounding would grow
+    // with the scores, so it keeps both.
+    constexpr bool FINE = !UNITS;
+    // A block of 256 threads has an SM to itself: while it waits for a tile
+    // of keys nothing runs. So it loads the next tile while it computes one.
+    constexpr bool AHEAD = PARTS > 1;
+    constexpr int CHUNKS = KEYS * (HD / 8) / TP_THREADS<HD>;  // of 8 values, a thread's of a tile
     __shared__ float k_unit[UNITS ? KEYS : 1];
     __shared__ float v_unit[UNITS ? KEYS : 1];
     __shared__ int lens_of[WARPS];
@@ -1291,32 +1318,59 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     float l0 = 0.0f, l1 = 0.0f;  // this lane's part of each row's total
     const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
 
-    for (int t0 = tile_window_start(seq_lens, first, count, window); t0 < max_len; t0 += KEYS) {
-        __syncthreads();  // every warp is done with the previous tile
-        for (int c = threadIdx.x; c < KEYS * (HD / 8); c += TP_THREADS<HD>) {
-            int key = c / (HD / 8);
-            int part = c % (HD / 8);
-            int t = t0 + key;
-            uint4 kv = zero;
-            uint4 vv = zero;
-            // Past the last key the units are 0 too: what another kernel left
-            // there may be no number, and 0 times that is none either.
-            float k_scale = 0.0f, v_scale = 0.0f;
-            if (t < max_len) {
-                size_t at = slot_of(pages, t, page_size) * kv_dim + kvh * HD + part * 8;
-                kv = ld16(k_cache + at);
-                vv = ld16(v_cache + at);
-                if (UNITS && part == 0) {
-                    k_scale = unit_of(k_cache + at);
-                    v_scale = unit_of(v_cache + at) * UNIT_LIFT<V>;
-                }
-            }
+    // Chunk c of the tile at t0: head values 8 (c % (HD / 8)) .. of key c / (HD / 8).
+    using RawK = decltype(raw16(k_cache));
+    using RawV = decltype(raw16(v_cache));
+    struct Loaded {
+        RawK k;
+        RawV v;
+        // Past the last key the units are 0 too: what another kernel left
+        // there may be no number, and 0 times that is none either.
+        float k_scale, v_scale;
+        bool there;
+    };
+    auto load = [&](int t0, int c) {
+        const int t = t0 + c / (HD / 8), part = c % (HD / 8);
+        Loaded x{};
+        x.there = t < max_len;
+        if (x.there) {
+            const size_t at = slot_of(pages, t, page_size) * kv_dim + kvh * HD + part * 8;
+            x.k = raw16(k_cache + at);
+            x.v = raw16(v_cache + at);
             if (UNITS && part == 0) {
-                k_unit[key] = k_scale;
-                v_unit[key] = v_scale;
+                x.k_scale = unit_of(k_cache + at);
+                x.v_scale = unit_of(v_cache + at);
             }
-            *reinterpret_cast<uint4*>(ks + key * STRIDE + part * 8) = kv;
-            *reinterpret_cast<uint4*>(vs + key * STRIDE + part * 8) = vv;
+        }
+        return x;
+    };
+    auto share = [&](const Loaded& x, int c) {
+        const int key = c / (HD / 8), part = c % (HD / 8);
+        if (UNITS && part == 0) {
+            k_unit[key] = x.k_scale;
+            v_unit[key] = x.v_scale * UNIT_LIFT<V>;
+        }
+        *reinterpret_cast<uint4*>(ks + key * STRIDE + part * 8) = x.there ? to_halves(x.k) : zero;
+        *reinterpret_cast<uint4*>(vs + key * STRIDE + part * 8) = x.there ? to_halves(x.v) : zero;
+    };
+    const int start = tile_window_start(seq_lens, first, count, window);
+    Loaded next[AHEAD ? CHUNKS : 1];
+    if constexpr (AHEAD) {
+#pragma unroll
+        for (int i = 0; i < CHUNKS; ++i) next[i] = load(start, threadIdx.x + i * TP_THREADS<HD>);
+    }
+
+    for (int t0 = start; t0 < max_len; t0 += KEYS) {
+        __syncthreads();  // every warp is done with the previous tile
+        if constexpr (AHEAD) {
+#pragma unroll
+            for (int i = 0; i < CHUNKS; ++i) share(next[i], threadIdx.x + i * TP_THREADS<HD>);
+#pragma unroll
+            for (int i = 0; i < CHUNKS; ++i)
+                next[i] = load(t0 + KEYS, threadIdx.x + i * TP_THREADS<HD>);
+        } else {
+            for (int c = threadIdx.x; c < KEYS * (HD / 8); c += TP_THREADS<HD>)
+                share(load(t0, c), c);
         }
         __syncthreads();
         if (t0 >= warp_len) {  // past every row of this warp (the same for the warp)
@@ -1456,11 +1510,16 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
         // Values: A is the weights (the score layout), keys 8 j .. 8 j + 7.
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
-            unsigned int phi0, plo0, phi1, plo1;
+            unsigned int phi0, plo0 = 0u, phi1, plo1 = 0u;
             const float u0 = UNITS ? v_unit[8 * j + 2 * tig] : 1.0f;
             const float u1 = UNITS ? v_unit[8 * j + 2 * tig + 1] : 1.0f;
-            split_half2(sc[j][0] * u0, sc[j][1] * u1, phi0, plo0);
-            split_half2(sc[j][2] * u0, sc[j][3] * u1, phi1, plo1);
+            if constexpr (FINE) {
+                split_half2(sc[j][0] * u0, sc[j][1] * u1, phi0, plo0);
+                split_half2(sc[j][2] * u0, sc[j][3] * u1, phi1, plo1);
+            } else {
+                phi0 = pack_half2(sc[j][0] * u0, sc[j][1] * u1);
+                phi1 = pack_half2(sc[j][2] * u0, sc[j][3] * u1);
+            }
 #pragma unroll
             for (int d4 = 0; d4 < KS; d4 += 4) {
                 unsigned int vb[4];  // head values 8 (d4 + i) of keys t0 + 8 j ..
@@ -1473,7 +1532,7 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
                 for (int i = 0; i < 4; ++i) {
                     if (d4 + i >= KS) break;
                     mma_16x8x8_rows(o[d4 + i], phi0, phi1, vb[i]);
-                    mma_16x8x8_rows(o[d4 + i], plo0, plo1, vb[i]);
+                    if constexpr (FINE) mma_16x8x8_rows(o[d4 + i], plo0, plo1, vb[i]);
                 }
             }
         }
