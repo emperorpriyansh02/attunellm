@@ -351,6 +351,13 @@ impl PrefixCache {
                 .count()
     }
 
+    /// Whether `pages` or more are available.
+    pub fn has_available(&self, pages: usize) -> bool {
+        let short = pages.saturating_sub(self.pool.free_pages());
+        let mut unheld = self.live_nodes().filter(|&n| self.nodes[n].refs == 0);
+        short == 0 || unheld.nth(short - 1).is_some()
+    }
+
     /// Pages of the device held by the cache, used or not.
     pub fn cached_pages(&self) -> usize {
         self.live_nodes().count()

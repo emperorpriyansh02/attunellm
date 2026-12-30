@@ -10,14 +10,17 @@ in turn, given the same requests, timed, and stopped.
     python tools/compare.py --table nvfp4.json q4.json
 
 --running measures a server that is up already and names its model, as with
-Ollama; the script does not stop it. Three loads: one chat of a short prompt;
+Ollama; the script does not stop it. Such a server is asked over Ollama's API
+with `raw`: over its OpenAI API Ollama puts the prompt in the model's chat
+template, so it would answer something else than the others were asked. Three loads: one chat of a short prompt;
 --chats of them at once; and as many with prompts of about 1,300 tokens. Every
 request is about other names and numbers, so no prefix cache helps, and asks
 for the same number of tokens whatever the model would say (Ollama may stop
 earlier: its own tokens are counted). The answers to four plain questions are
 kept, to read side by side: a fast wrong answer is no answer. --gsm8k DIR adds
 a score on that many school maths --questions (tools/score.py says what DIR
-holds).
+holds), each asked as a chat with thinking off: a model tuned for chats, such
+as Gemma 4, answers plain text with nonsense in every engine.
 """
 
 import argparse
@@ -55,34 +58,70 @@ def prompt(i, words):
     return text + "\nIn short, the survey found that"
 
 
-def ask(url, model, text, tokens):
+def post(url, body, timeout=1800):
+    return urllib.request.urlopen(urllib.request.Request(
+        url, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=timeout)
+
+
+def ask(url, model, text, tokens, ollama=False):
     """(seconds to the first token, seconds in all, tokens, the text)."""
-    body = {"model": model, "prompt": text, "max_tokens": tokens, "temperature": 0.0, "ignore_eos": True,
-            "stream": True, "stream_options": {"include_usage": True}}
-    request = urllib.request.Request(url + "/v1/completions", json.dumps(body).encode(),
-                                     {"Content-Type": "application/json"})
-    start, first, count, usage, out = time.time(), None, 0, None, []
-    with urllib.request.urlopen(request, timeout=1800) as reply:
+    if ollama:
+        path, body = "/api/generate", {"model": model, "prompt": text, "raw": True, "stream": True,
+                                       "options": {"temperature": 0, "num_predict": tokens}}
+    else:
+        path, body = "/v1/completions", {"model": model, "prompt": text, "max_tokens": tokens, "temperature": 0.0,
+                                         "ignore_eos": True, "stream": True, "stream_options": {"include_usage": True}}
+    start, first, count, total, out = time.time(), None, 0, None, []
+    with post(url + path, body) as reply:
         for line in reply:
-            line = line.decode().strip()
-            if not line.startswith("data:") or line == "data: [DONE]":
+            line = line.decode().strip().removeprefix("data:").strip()
+            if not line or line == "[DONE]":
                 continue
-            event = json.loads(line[5:])
-            usage = event.get("usage") or usage
-            for choice in event.get("choices") or []:
-                if choice.get("text"):
-                    first = first or time.time()
-                    count += 1
-                    out.append(choice["text"])
+            event = json.loads(line)
+            if ollama:
+                pieces, total = [event.get("response") or event.get("thinking")], event.get("eval_count", total)
+            else:
+                pieces = [choice.get("text") for choice in event.get("choices") or []]
+                total = (event.get("usage") or {}).get("completion_tokens", total)
+            for piece in filter(None, pieces):
+                first = first or time.time()
+                count += 1
+                out.append(piece)
     end = time.time()
-    return (first or end) - start, end - start, (usage or {}).get("completion_tokens", count), "".join(out)
+    return (first or end) - start, end - start, total or count, "".join(out)
 
 
-def load(url, model, prompts, tokens):
+def maths(url, model, folder, n, together, ollama=False):
+    """How many of `n` school maths questions a chat answers right."""
+    def reply(question):
+        chat = [{"role": "user", "content": question + "\nThink step by step, briefly. Put the answer, as a number "
+                                                        "alone, on the last line."}]
+        if ollama:
+            body = {"model": model, "messages": chat, "stream": False, "think": False,
+                    "options": {"temperature": 0, "num_predict": 512}}
+            with post(url + "/api/chat", body) as r:
+                got = json.load(r)
+            return got["message"]["content"], got.get("eval_count", 0)
+        body = {"model": model, "messages": chat, "max_tokens": 512, "temperature": 0.0,
+                "chat_template_kwargs": {"enable_thinking": False}}
+        with post(url + "/v1/chat/completions", body) as r:
+            got = json.load(r)
+        return got["choices"][0]["message"].get("content") or "", got["usage"]["completion_tokens"]
+
+    asked = [(p.rsplit("Question: ", 1)[1].removesuffix("\nAnswer:"), want) for p, want in score.gsm8k(folder, n)]
+    start = time.time()
+    with concurrent.futures.ThreadPoolExecutor(together) as pool:
+        got = list(pool.map(reply, [q for q, _ in asked]))
+    answers = [score.last_number(text) for text, _ in got]
+    return {"questions": len(asked), "right": sum(a == want for a, (_, want) in zip(answers, asked)),
+            "tokens_per_second": round(sum(t for _, t in got) / (time.time() - start), 1), "answers": answers}
+
+
+def load(url, model, prompts, tokens, ollama=False):
     """All the prompts at once."""
     start = time.time()
     with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
-        got = list(pool.map(lambda p: ask(url, model, p, tokens), prompts))
+        got = list(pool.map(lambda p: ask(url, model, p, tokens, ollama), prompts))
     seconds = time.time() - start
     firsts = sorted(g[0] for g in got)
     # What a chat sees once it answers.
@@ -107,19 +146,17 @@ def model_of(url):
         return json.load(r)["data"][0]["id"]
 
 
-def measure(url, model, args):
-    ask(url, model, prompt(0, 40), 16)  # whatever a first request sets up
-    out = {"one": load(url, model, [prompt(1, 40)], args.tokens)}
+def measure(url, model, args, ollama=False):
+    ask(url, model, prompt(0, 40), 16, ollama)  # whatever a first request sets up
+    out = {"one": load(url, model, [prompt(1, 40)], args.tokens, ollama)}
     for name, words in (("short", 40), ("long", 900)):
         prompts = [prompt(100 + i, words) for i in range(args.chats)]
-        load(url, model, [prompt(500 + i, words) for i in range(args.chats)], 8)
-        out[name] = load(url, model, prompts, args.tokens)
+        load(url, model, [prompt(500 + i, words) for i in range(args.chats)], 8, ollama)
+        out[name] = load(url, model, prompts, args.tokens, ollama)
     out["gpu_mb"] = gpu_memory()
     if args.gsm8k:
-        questions = score.gsm8k(args.gsm8k, args.questions)
-        got = score.score(url, model, questions, args.chats, 256, ["Question:", "\n\n\n"], score.last_number)
-        out["gsm8k"] = {k: got[k] for k in ("questions", "right", "tokens_per_second")}
-    out["answers"] = [ask(url, model, q, 40)[3] for q in QUESTIONS]
+        out["gsm8k"] = maths(url, model, args.gsm8k, args.questions, args.chats, ollama)
+    out["answers"] = [ask(url, model, q, 40, ollama)[3] for q in QUESTIONS]
     return out
 
 
@@ -196,7 +233,7 @@ def main():
                 result = {"start_s": seconds, **measure(url, model, args)}
             else:
                 url, model = how.split()
-                result = measure(url, model, args)
+                result = measure(url, model, args, ollama=True)
         except Exception as e:  # noqa: BLE001 - one engine's failure is a result, not the end
             result = {"error": f"{type(e).__name__}: {e}"}
         finally:

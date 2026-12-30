@@ -2,13 +2,14 @@
 //! their tokens.
 //!
 //! Requests wait in a queue until there is room: a free place in the batch,
-//! tokens left in the step's budget and KV pages for their first chunk.
+//! tokens left in the step's budget and KV pages (`Scheduler::has_room_for`).
 //! Every step, each sequence that is generating gets its one token first;
 //! prompts being read in share what is left of the budget (chunked prefill).
 //! When a sequence needs a new KV page and none is free, the sequence that
 //! joined last is preempted: its pages go back to the pool and it waits at the
 //! front of the queue, to be computed again from its tokens when there is
-//! room (recompute, as vLLM does).
+//! room (recompute, as vLLM does). So that this stays rare, a request joins
+//! only when all of it fits beside what the running ones may soon add.
 //!
 //! Pages come from the prefix cache. A request that joins first takes the
 //! longest run of cached pages its tokens start with and computes only the
@@ -40,6 +41,10 @@ use crate::rank::{NO_MASK, RankAsk, RankPlan, Ranked, mask_words};
 use crate::sampling::loop_length;
 use crate::sampling::{Pick, Rng, Sampler, SamplingParams, TokenLogprobs, token_logprobs};
 use crate::step_time::{Costs, Step, StepTimes, Trust};
+
+/// `SchedulerConfig::room_to_grow` for a model: it may stop long before the
+/// most it may say, so not all of it is kept free.
+const ROOM_TO_GROW: usize = 128;
 
 /// One request for text.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +119,10 @@ pub struct SchedulerConfig {
     pub host_pages: usize,
     /// Pages the model keeps apart for layers with a sliding window.
     pub near: Option<NearLayout>,
+    /// How many new tokens of its own and of each running one a joining
+    /// sequence must find pages for, beside those for all of their text: with
+    /// too few it is soon preempted, and what it computed is lost.
+    pub room_to_grow: usize,
     /// Speculative decoding with drafts from the text itself, for a model
     /// that checks them. Off unless set.
     pub drafts: Option<Drafts>,
@@ -293,6 +302,7 @@ impl SchedulerConfig {
                 model.host_pages()
             },
             near: model.near_pages(),
+            room_to_grow: ROOM_TO_GROW,
             drafts: None,
         }
     }
@@ -1033,7 +1043,7 @@ impl Scheduler {
             // The model puts the media's rows in place of prompt tokens, so a
             // sequence with media starts with its whole prompt or waits.
             let whole = s.media.is_none() || n >= s.prompt_len.min(s.remaining());
-            if !whole || !s.reserve(n, c.page_size, &mut self.cache) {
+            if !whole || !self.has_room_for(&s) || !s.reserve(n, c.page_size, &mut self.cache) {
                 s.release(&mut self.cache, &mut self.free_slots);
                 self.waiting.insert(k, s);
                 break;
@@ -1047,6 +1057,24 @@ impl Scheduler {
             self.plan.push((self.running.len(), n));
             self.running.push(s);
         }
+    }
+
+    /// Whether the pages left hold all of `s`, not only its first chunk, and
+    /// what it and the running sequences may soon add: a sequence that joins
+    /// for less is preempted before it has said much, and what it computed is
+    /// lost. Alone it may always join.
+    fn has_room_for(&self, s: &Sequence) -> bool {
+        if self.running.is_empty() {
+            return true;
+        }
+        let ps = self.config.page_size;
+        let pages = |r: &Sequence| {
+            let left = r.max_new - r.generated().len();
+            let all = r.text().len() + left.min(self.config.room_to_grow);
+            all.div_ceil(ps).saturating_sub(r.pages.pages().len())
+        };
+        let need = self.running.iter().map(pages).sum::<usize>() + pages(s);
+        self.cache.has_available(need)
     }
 
     /// Drafts for the planned sequences that are generating, in the tokens,
@@ -1964,6 +1992,52 @@ mod tests {
         }
     }
 
+    /// 16 chats of 325 tokens and a cache that holds all of them, but not
+    /// their answers of 32 tokens too (Qwen3.6 27B on an L4, a quarter as
+    /// long). A recurrent model's prompts are read in parts, so one that was
+    /// preempted joined again as soon as its first part fitted, only to be
+    /// preempted again: 3.5 times the tokens were computed.
+    #[test]
+    fn a_full_cache_does_not_have_prompts_read_twice() {
+        for (places, chunk) in [(8, 512), (8, 128), (0, 512), (0, 128)] {
+            let mut m = Counter::new(16, 1333);
+            if places > 0 {
+                m = m.with_places(places);
+            }
+            m.max_tokens = chunk;
+            let mut c = SchedulerConfig::for_model(&m);
+            c.max_context = 512;
+            if let Some(states) = &mut c.states {
+                states.min_tokens = 16;
+            }
+            let mut s = Scheduler::new(c);
+            for id in 0..16 {
+                let prompt = (0..325).map(|i| ((i * (id + 3) * 7 + id) % 90) as u32);
+                s.submit(request(id, prompt.collect(), 32)).unwrap();
+            }
+            let out = run_all(&mut s, &mut m, 16);
+            assert!(out.iter().all(|(tokens, _)| tokens.len() == 32));
+            assert_eq!(m.fed, 16 * (325 + 31), "{places} places, {chunk} a step");
+        }
+    }
+
+    /// Room is kept for what may come soon, not for all a request may say:
+    /// 4 of them may say 2,000 tokens each, in a cache of 1,200.
+    #[test]
+    fn long_limits_do_not_keep_requests_waiting() {
+        let mut m = Counter::new(4, 300);
+        m.max_tokens = 64;
+        let mut s = Scheduler::new(SchedulerConfig {
+            max_context: 1100,
+            ..SchedulerConfig::for_model(&m)
+        });
+        for id in 0..4 {
+            s.submit(request(id, vec![id as u32; 10], 1000)).unwrap();
+        }
+        s.step(&mut m).unwrap();
+        assert_eq!(s.running.len(), 4);
+    }
+
     /// Runs until idle; returns each request's tokens and preemption count, by id.
     fn run_all(s: &mut Scheduler, m: &mut Counter, n: usize) -> Vec<(Vec<u32>, usize)> {
         run_all_cached(s, m, n)
@@ -1999,6 +2073,8 @@ mod tests {
         SchedulerConfig {
             prefix_cache,
             policy,
+            // Sequences join with no room to grow, and are preempted.
+            room_to_grow: 0,
             ..SchedulerConfig::for_model(m)
         }
     }
@@ -2174,7 +2250,7 @@ mod tests {
         // Both start on 1 page each; when both cross into a second page only
         // one fits, so the newer is preempted, then runs again from the start.
         let mut m = Counter::new(4, 3);
-        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        let mut s = Scheduler::new(config(&m, true, Policy::LongestPrefix));
         s.submit(request(0, vec![10], 6)).unwrap();
         s.submit(request(1, vec![50], 6)).unwrap();
         let out = run_all(&mut s, &mut m, 2);

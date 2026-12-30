@@ -334,6 +334,8 @@ fn config(m: &PageModel, prefix_cache: bool, policy: Policy) -> SchedulerConfig 
     SchedulerConfig {
         prefix_cache,
         policy,
+        // Sequences join with no room to grow, and are preempted.
+        room_to_grow: 0,
         ..c
     }
 }
@@ -641,7 +643,10 @@ fn random_traffic_gives_every_request_its_own_answer() {
         };
         // A recurrent model starts after cached pages only from a snapshot.
         let cache = rng.chance(70) && (!m.recurrent || m.places > 0);
-        let mut s = Scheduler::new(config(&m, cache, policy));
+        let mut s = Scheduler::new(SchedulerConfig {
+            room_to_grow: [0, 4, 128][case % 3],
+            ..config(&m, cache, policy)
+        });
         // A few starts many prompts share.
         let starts: Vec<Vec<u32>> = (0..3)
             .map(|_| {
