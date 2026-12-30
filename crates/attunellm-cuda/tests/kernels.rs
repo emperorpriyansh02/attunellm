@@ -695,6 +695,60 @@ fn packed_weights_give_a_prompt_what_they_give_its_rows() {
     }
 }
 
+/// An experiment: a prompt step's matmuls of Gemma 4 12B (Q4_0) and of a 27B
+/// (Q4_K), by the weights unpacked at once, and by the packed kernels.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn prompt_matmuls_are_timed() {
+    use NumberFormat::{Q4_0, Q4_K};
+    let g = gpu();
+    let set = |name: &str, value: Option<&str>| match value {
+        // SAFETY: the GPU tests run one at a time.
+        Some(v) => unsafe { std::env::set_var(name, v) },
+        None => unsafe { std::env::remove_var(name) },
+    };
+    for (format, outs, cols, rows) in [
+        (Q4_0, 30_720, 3840, 2048),
+        (Q4_0, 3840, 15_360, 2048),
+        (Q4_0, 8192, 3840, 2048),
+        (Q4_0, 3840, 4096, 2048),
+        (Q4_K, 34_816, 5120, 1024),
+        (Q4_K, 5120, 17_408, 1024),
+        (Q4_K, 5120, 17_408, 2048),
+        (Q4_K, 5120, 8192, 1024),
+    ] {
+        let m = random_blocks(format, outs, cols, 91);
+        let packed = g.upload_quant(&m, Dtype::F16).unwrap();
+        drop(m);
+        let x = up(&g, &data(rows * cols, 92));
+        let mut out = g.alloc(rows * outs).unwrap();
+        let mut time = |w: &CudaBuffer| {
+            let mut run = |n: usize| {
+                let start = std::time::Instant::now();
+                for _ in 0..n {
+                    g.matmul(w, &x, rows, cols, &mut out).unwrap();
+                }
+                g.download(&out, &mut [0.0]).unwrap();
+                start.elapsed().as_secs_f64() * 1e3 / n as f64
+            };
+            run(1);
+            run(8)
+        };
+        let mut line = format!("matmul, {format:?} {outs}x{cols}, {rows} rows:");
+        for chunk in ["16", "32", "64", "128"] {
+            set("ATL_CHUNK_M", Some(chunk));
+            line += &format!(" {:.2} ms by {chunk}M,", time(&packed));
+        }
+        set("ATL_CHUNK_M", None);
+        set("ATL_NO_BLAS", Some("1"));
+        line += &format!(" {:.2} packed,", time(&packed));
+        set("ATL_NO_BLAS", None);
+        let plain = g.upload_matrix(&data(outs * cols, 93), cols, Dtype::F16);
+        line += &format!(" {:.2} as f16", time(&plain.unwrap()));
+        println!("{line}");
+    }
+}
+
 /// Matrices that are a part of a row's outputs, one after another: each writes
 /// its own place, at every number of rows, and the row is that of the matrices
 /// stacked.
@@ -1195,7 +1249,11 @@ fn long_prompts_through_gemma_4_s_heads() {
 #[ignore = "needs a CUDA GPU"]
 fn a_prompt_step_after_a_long_text_is_timed() {
     let g = gpu();
-    for (heads, rows) in [((1, 512, 0), 2048), ((4, 256, 0), 1024)] {
+    for (heads, rows) in [
+        ((1, 512, 0), 2048),
+        ((4, 256, 0), 1024),
+        ((8, 256, 1024), 2048),
+    ] {
         let how = (AttentionKernel::TensorPrefill, Dtype::I8);
         let (ms, _) = gemma_4_s_attention(&g, heads, (rows, 65_536), how);
         let (kv, dim) = (heads.0, heads.1);

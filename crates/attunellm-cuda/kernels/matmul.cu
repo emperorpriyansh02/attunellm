@@ -4,6 +4,7 @@
 // reading the weights once: our own kernel, one warp per output. More rows
 // reuse every weight they read, and cuBLAS's SGEMM does that best.
 
+#include <cstdlib>
 #include <cublas_v2.h>
 
 #include "common.cuh"
@@ -773,7 +774,9 @@ static size_t q_scratch_len = 0;
 // Whole output rows of `cols` weights as plain halves, at most Q_CHUNK of
 // them (at least one row): how many, and the scratch they go to.
 int plain_weights(int cols, int outs, size_t* chunk_outs, __half** out) {
-    *chunk_outs = min(max(Q_CHUNK / cols, static_cast<size_t>(1)), static_cast<size_t>(outs));
+    const char* most = std::getenv("ATL_CHUNK_M");  // an experiment
+    const size_t q_chunk = most != nullptr ? static_cast<size_t>(std::atoi(most)) << 20 : Q_CHUNK;
+    *chunk_outs = min(max(q_chunk / cols, static_cast<size_t>(1)), static_cast<size_t>(outs));
     // Whole tiles of the packed weights, which are 64 outputs.
     if (*chunk_outs < static_cast<size_t>(outs) && *chunk_outs >= 64) *chunk_outs -= *chunk_outs % 64;
     const size_t chunk = *chunk_outs * cols;

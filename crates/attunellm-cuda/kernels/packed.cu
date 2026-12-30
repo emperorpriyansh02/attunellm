@@ -26,6 +26,7 @@
 // to 1.6 times the time of 512 or more in a run, or of tiles that lie together
 // (T4, 24576 outputs by 4096 inputs: 1021 to 1681 us against 734 to 1029).
 
+#include <cstdlib>
 #include "common.cuh"
 #include "experts.cuh"
 
@@ -963,7 +964,7 @@ int matmul_f16(const __half* w, const Inputs& x, const Outputs& to, int rows, in
 template <int C>
 int matmul_p(const PMat& m, const Inputs& x, const Outputs& to, int rows, int cols, int outs, int stride) {
     // Rows so wide that not one tile of them fits stay with the kernels here.
-    const bool by_blas = rows >= P_BLAS_ROWS && cols <= P_BLAS_COLS;
+    const bool by_blas = rows >= P_BLAS_ROWS && cols <= P_BLAS_COLS && std::getenv("ATL_NO_BLAS") == nullptr;
     if (to.half && !by_blas) return cudaErrorInvalidValue;
     float* out = to.floats();
     const __half* xh = nullptr;
