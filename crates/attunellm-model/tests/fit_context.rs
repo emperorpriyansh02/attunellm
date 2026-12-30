@@ -363,7 +363,7 @@ fn a_context_is_the_models_own_where_it_fits_and_the_longest_that_does_where_not
     for name in ["tiny_llama", "tiny_qwen35", "tiny_gemma4"] {
         let mut seen = Vec::new();
         let mut before = (0, Dtype::F32, 0);
-        for memory in (0..100).map(|i| 552 * MB + i * MB) {
+        for memory in (0..100).map(|i| 360 * MB + i * MB) {
             let (device, m) = fitted(name, memory, 1, Some(FREE_TO_CHANGE));
             let now = found(&m);
             assert!(device.used.load(Relaxed) <= memory);
@@ -389,7 +389,7 @@ fn a_context_is_the_models_own_where_it_fits_and_the_longest_that_does_where_not
 /// Two chats have half as much each, and what the caller has settled stays.
 #[test]
 fn every_chat_has_room_at_once_and_only_what_may_change_does() {
-    let memory = 900 * MB;
+    let memory = 700 * MB;
     let (_, one) = fitted("tiny_llama", memory, 1, Some(FREE_TO_CHANGE));
     let (_, eight) = fitted("tiny_llama", memory, 64, Some(FREE_TO_CHANGE));
     let pages = eight.total_pages() / 64 * PAGE;
@@ -416,7 +416,7 @@ fn every_chat_has_room_at_once_and_only_what_may_change_does() {
 /// laid out so from the start, and holds no more memory.
 #[test]
 fn a_fitted_model_is_the_model_laid_out_so() {
-    let (device, mut m) = fitted("tiny_llama", 900 * MB, 64, Some(FREE_TO_CHANGE));
+    let (device, mut m) = fitted("tiny_llama", 700 * MB, 64, Some(FREE_TO_CHANGE));
     let (context, cache, step) = found(&m);
     assert_eq!(cache, Dtype::I8);
     let precision = m.precision();

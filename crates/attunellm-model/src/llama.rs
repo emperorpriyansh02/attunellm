@@ -1104,13 +1104,17 @@ impl<B: Backend> Llama<B> {
         };
         let halves = wd != Dtype::F32;
         b.reserve_scratch(if halves { inputs } else { 0 }, cached)?;
+        let kept = match layout.fit {
+            Some(_) => reserve_to_fit,
+            None => reserve,
+        };
         // Recurrent state for as many sequences as fit in half of what is
         // left; the KV cache takes the rest.
         let (slots, places, conv_states, rec_states) = match net {
             Some(net) => {
                 let recurrent = b.recurrent_state_len(net);
                 let slot_bytes = n_linear * (net.conv_state() + recurrent) * 4;
-                let slots = slots_that_fit(n, slot_bytes, b.free_memory());
+                let slots = slots_that_fit(n, slot_bytes, b.free_memory(), kept);
                 if slots == 0 {
                     return Err(ModelError::Batch(format!(
                         "no room on the device for one sequence's state of {slot_bytes} bytes"
@@ -1122,7 +1126,7 @@ impl<B: Backend> Llama<B> {
                 // A chat that is to be as long as can be has its last turns'
                 // snapshots, and leaves the rest to the KV cache.
                 let most = layout.fit.map_or(usize::MAX, |_| 2 + 2 * n);
-                let places = places_that_fit(n, slot_bytes, left).min(most);
+                let places = places_that_fit(n, slot_bytes, left, kept).min(most);
                 let mut conv_states = Vec::with_capacity(n_linear);
                 let mut rec_states = Vec::with_capacity(n_linear);
                 for _ in 0..n_linear {
@@ -1164,7 +1168,7 @@ impl<B: Backend> Llama<B> {
                     let shape = NearLayout { pages: 0, window };
                     let need = shape.for_batch(n, rows, layout.page_size);
                     let least = shape.for_batch(1, rows, layout.page_size);
-                    let room = free.map(|free| free.saturating_sub(reserve(free)));
+                    let room = free.map(|free| free.saturating_sub(kept(free)));
                     let [pages, near] = match layout.near_pages {
                         Some(near) => [layout.pages, near.max(least)],
                         None => split_pages(
@@ -1185,7 +1189,7 @@ impl<B: Backend> Llama<B> {
         };
         let pages = match split {
             Some((pages, _)) => pages,
-            None => pages_that_fit(layout.pages, page_bytes + entries, free),
+            None => pages_that_fit(layout.pages, page_bytes + entries, free, kept),
         };
         if pages == 0 {
             return Err(ModelError::Batch(format!(
@@ -2484,12 +2488,24 @@ pub(crate) fn reserve(free: usize) -> usize {
     (free / 10).max(512 << 20)
 }
 
+/// The same for a context that is to be as long as can be, whose page tables
+/// are counted apart: a sixteenth, and at least 320 MiB. An L4 had 860 MiB
+/// left of its memory after a chat that filled the 27B's 127,056 tokens.
+fn reserve_to_fit(free: usize) -> usize {
+    (free / 16).max(320 << 20)
+}
+
 /// KV pages to allocate: as many as asked, or as many as fit in the device's
-/// free memory after the reserve, if the backend knows it.
-fn pages_that_fit(asked: usize, page_bytes: usize, free: Option<usize>) -> usize {
+/// free memory after what is to be `kept` of it, if the backend knows it.
+fn pages_that_fit(
+    asked: usize,
+    page_bytes: usize,
+    free: Option<usize>,
+    kept: fn(usize) -> usize,
+) -> usize {
     match free {
         None => asked,
-        Some(free) => asked.min(free.saturating_sub(reserve(free)) / page_bytes.max(1)),
+        Some(free) => asked.min(free.saturating_sub(kept(free)) / page_bytes.max(1)),
     }
 }
 
@@ -2525,21 +2541,31 @@ fn split_pages(
 /// Sequences whose recurrent state (`slot_bytes` each) to keep: as many as
 /// asked, or as many as fit in half of what is free after the reserve (the
 /// KV cache takes the other half), if the backend knows.
-fn slots_that_fit(asked: usize, slot_bytes: usize, free: Option<usize>) -> usize {
+fn slots_that_fit(
+    asked: usize,
+    slot_bytes: usize,
+    free: Option<usize>,
+    kept: fn(usize) -> usize,
+) -> usize {
     match free {
         None => asked,
-        Some(free) => asked.min(free.saturating_sub(reserve(free)) / 2 / slot_bytes.max(1)),
+        Some(free) => asked.min(free.saturating_sub(kept(free)) / 2 / slot_bytes.max(1)),
     }
 }
 
 /// Places for snapshots of a sequence's recurrent state: a quarter of the
 /// sequences asked for, 8 to 64, in at most an eighth of what is `free` after
 /// the running sequences' own.
-fn places_that_fit(asked: usize, slot_bytes: usize, free: Option<usize>) -> usize {
+fn places_that_fit(
+    asked: usize,
+    slot_bytes: usize,
+    free: Option<usize>,
+    kept: fn(usize) -> usize,
+) -> usize {
     let want = (asked / 4).clamp(8, 64);
     match free {
         None => want,
-        Some(free) => want.min(free.saturating_sub(reserve(free)) / 8 / slot_bytes.max(1)),
+        Some(free) => want.min(free.saturating_sub(kept(free)) / 8 / slot_bytes.max(1)),
     }
 }
 
@@ -3186,16 +3212,16 @@ mod tests {
     #[test]
     fn the_cache_takes_what_is_asked_or_what_fits() {
         let gib = 1usize << 30;
-        assert_eq!(pages_that_fit(100, 1 << 20, None), 100);
+        assert_eq!(pages_that_fit(100, 1 << 20, None, reserve), 100);
         // 8 GiB free: 0.8 GiB kept, 7.2 GiB for pages of 1 MiB.
         assert_eq!(
-            pages_that_fit(100_000, 1 << 20, Some(8 * gib)),
+            pages_that_fit(100_000, 1 << 20, Some(8 * gib), reserve),
             (8 * gib - 8 * gib / 10) >> 20
         );
-        assert_eq!(pages_that_fit(100, 1 << 20, Some(8 * gib)), 100);
+        assert_eq!(pages_that_fit(100, 1 << 20, Some(8 * gib), reserve), 100);
         // 600 MiB free: 512 MiB kept.
-        assert_eq!(pages_that_fit(1000, 1 << 20, Some(600 << 20)), 88);
-        assert_eq!(pages_that_fit(1000, 1 << 20, Some(100 << 20)), 0);
+        assert_eq!(pages_that_fit(1000, 1 << 20, Some(600 << 20), reserve), 88);
+        assert_eq!(pages_that_fit(1000, 1 << 20, Some(100 << 20), reserve), 0);
     }
 
     #[test]
@@ -3269,10 +3295,10 @@ mod tests {
     #[test]
     fn recurrent_state_takes_at_most_half_of_what_is_left() {
         let gib = 1usize << 30;
-        assert_eq!(slots_that_fit(256, 48 << 20, None), 256);
+        assert_eq!(slots_that_fit(256, 48 << 20, None, reserve), 256);
         // 10 GiB free: 1 GiB kept, 4.5 GiB for states of 48 MiB.
-        assert_eq!(slots_that_fit(256, 48 << 20, Some(10 * gib)), 96);
-        assert_eq!(slots_that_fit(8, 48 << 20, Some(10 * gib)), 8);
-        assert_eq!(slots_that_fit(8, 1 << 30, Some(gib)), 0);
+        assert_eq!(slots_that_fit(256, 48 << 20, Some(10 * gib), reserve), 96);
+        assert_eq!(slots_that_fit(8, 48 << 20, Some(10 * gib), reserve), 8);
+        assert_eq!(slots_that_fit(8, 1 << 30, Some(gib), reserve), 0);
     }
 }
