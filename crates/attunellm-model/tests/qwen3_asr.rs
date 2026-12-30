@@ -82,6 +82,7 @@ fn model() -> Qwen3Asr<CpuBackend> {
         max_context: 256,
         host_bytes: 0,
         near_pages: None,
+        fit: None,
     };
     Qwen3Asr::new(
         CpuBackend,

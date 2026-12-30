@@ -38,9 +38,10 @@ use attunellm_core::{
 };
 use attunellm_quant::DequantRegistry;
 
-use crate::cache::{KvLayout, PagedKvCache};
+use crate::cache::{Fit, KvLayout, PagedKvCache};
 use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
+use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
 use head::{DeviceHead, HeadRoom};
@@ -472,6 +473,25 @@ pub struct Llama<B: Backend> {
     graphs: HashMap<GraphKey, Recording<B::Graph>>,
 }
 
+/// What a model keeps when its KV cache and buffers are laid out anew.
+struct Loaded<B: Backend> {
+    backend: B,
+    config: LlamaConfig,
+    weights: DeviceWeights<B::Buffer>,
+}
+
+/// What of the weights the rest of a model goes by.
+struct Shape {
+    /// Each KV cache layer's heads and values a head, without the head's.
+    kv_heads: Vec<(usize, usize)>,
+    /// The longest window each is read through, if every reader's slides.
+    windows: Vec<Option<usize>>,
+    n_linear: usize,
+    /// What a mixture's experts will take.
+    expert_bytes: usize,
+    head: Option<(HeadConfig, HeadWeights)>,
+}
+
 /// `slots`, `table` and `alone_table` for the layers whose pages are apart.
 struct NearIndices<B: Backend> {
     layout: NearLayout,
@@ -590,22 +610,8 @@ impl<B: Backend> Llama<B> {
                 "{layout:?}: a step must hold at least one token per sequence"
             )));
         }
-        let max_context = layout
-            .max_context
-            .min(config.context_limit())
-            .min(layout.pages * layout.page_size);
-        let max_pages = max_context.div_ceil(layout.page_size);
-        let mut layout = layout;
-        let limited = row_limited(&config, layout.page_size, max_pages, precision.kv_cache);
-        if limited {
-            // Some layer's heads (Gemma 4's 512) have only kernels whose
-            // scratch grows with the rows: steps of at most SCRATCH_ROWS.
-            layout.max_batch = layout.max_batch.min(SCRATCH_ROWS);
-            layout.max_tokens = layout.max_tokens.min(SCRATCH_ROWS);
-        }
         let c = &config;
         let b = &backend;
-        let (n, rows) = (layout.max_batch, layout.max_tokens);
         let wd = precision.weights;
         let mut layers = Vec::with_capacity(weights.layer_count());
         let mut n_linear = 0;
@@ -759,37 +765,6 @@ impl<B: Backend> Llama<B> {
                     .map(|p| normal_quantile(f64::from(p)) as f32),
             });
         }
-        // An EAGLE-3 head's keys and values are one more layer.
-        let head = weights.head()?;
-        if head.is_some()
-            && (c.recurrent() || c.altup.is_some() || c.embed_scale.is_some() || c.yarn.is_some())
-        {
-            return Err(ModelError::Unsupported(
-                "an EAGLE-3 head for this family of models".to_string(),
-            ));
-        }
-        let head_room = head.as_ref().map(|(c, _)| HeadRoom::of(c));
-        if let Some(room) = &head_room {
-            kv_heads.push(room.kv_heads);
-            windows.push(None);
-        }
-        let head = match head {
-            Some((h, w)) => {
-                let stored = (wd, precision.kv_cache);
-                Some(DeviceHead::new(b, h, &w, kv_heads.len() - 1, rows, stored)?)
-            }
-            None => None,
-        };
-        let n_attention = kv_heads.len();
-        let net = match (c.delta_net, n_linear) {
-            (_, 0) => None,
-            (Some(net), _) => Some(stored_as(net, wd)),
-            (None, _) => {
-                return Err(ModelError::Config(
-                    "linear layers without a Gated DeltaNet shape".to_string(),
-                ));
-            }
-        };
         // A tied output layer reads the whole table every step, so with int8
         // weights it gets a copy stored so. The table, read a row per token,
         // is stored f16 then (an 8B model's is 2.5 GB in f32). With f32 or
@@ -869,7 +844,8 @@ impl<B: Backend> Llama<B> {
             }
             _ => 0,
         };
-        let weights = DeviceWeights {
+        let head = weights.head()?;
+        let on_device = DeviceWeights {
             embed,
             embed_scale: c.embed_scale.filter(|_| scales_rows),
             altup_in: altup_in
@@ -884,6 +860,129 @@ impl<B: Backend> Llama<B> {
             final_norm: b.upload(&weights.final_norm()?)?,
             output,
             ple,
+        };
+        let shape = Shape {
+            kv_heads,
+            windows,
+            n_linear,
+            expert_bytes,
+            head,
+        };
+        let fit = layout.fit;
+        let layouts = fit.map(|fit| layouts_to_fit(b, c, &shape, layout, precision, fit));
+        let mut loaded = Some(Loaded {
+            backend,
+            config,
+            weights: on_device,
+        });
+        let Some(layouts) = layouts else {
+            return Self::assemble(&mut loaded, &shape, layout, precision);
+        };
+        // The weights stay where they are; the rest is laid out anew until
+        // it holds the longest text the model reads, or hardly more than the
+        // layout before.
+        let mut best: Option<(usize, (KvLayout, Precision))> = None;
+        let mut last = Err(ModelError::Batch("no layout to try".to_string()));
+        for (layout, precision) in layouts {
+            if let Ok(model) = last {
+                loaded = Some(Self::unload(model));
+            }
+            last = Self::assemble(&mut loaded, &shape, layout, precision);
+            let context = last.as_ref().map_or(0, |m| m.max_context);
+            let before = best.map_or(0, |(context, _)| context);
+            if context * 10 >= before * FIT_GAIN && context > before {
+                best = Some((context, (layout, precision)));
+            } else if before > 0 {
+                break;
+            }
+            if context >= layout.max_context {
+                break;
+            }
+        }
+        match (best, last) {
+            (Some((context, _)), Ok(model)) if model.max_context == context => Ok(model),
+            (Some((_, (layout, precision))), last) => {
+                if let Ok(model) = last {
+                    loaded = Some(Self::unload(model));
+                }
+                Self::assemble(&mut loaded, &shape, layout, precision)
+            }
+            (None, last) => last,
+        }
+    }
+
+    /// The model's weights; the memory of all the rest is given back.
+    fn unload(self) -> Loaded<B> {
+        Loaded {
+            backend: self.backend,
+            config: self.config,
+            weights: self.weights,
+        }
+    }
+
+    /// The model of `loaded`'s weights with a KV cache, recurrent state and
+    /// every buffer for steps as `layout` has them. If there is no room for
+    /// those, `loaded` keeps the weights.
+    fn assemble(
+        loaded: &mut Option<Loaded<B>>,
+        shape: &Shape,
+        mut layout: KvLayout,
+        precision: Precision,
+    ) -> Result<Self, ModelError> {
+        let gone = || ModelError::Batch("the weights are gone".to_string());
+        let Loaded {
+            backend: b,
+            config: c,
+            ..
+        } = loaded.as_ref().ok_or_else(gone)?;
+        let config = c;
+        let (n_linear, expert_bytes) = (shape.n_linear, shape.expert_bytes);
+        let (mut kv_heads, mut windows) = (shape.kv_heads.clone(), shape.windows.clone());
+        let wd = precision.weights;
+        let max_context = layout
+            .max_context
+            .min(config.context_limit())
+            .min(layout.pages * layout.page_size);
+        let max_pages = max_context.div_ceil(layout.page_size);
+        let limited = row_limited(config, layout.page_size, max_pages, precision.kv_cache);
+        if limited {
+            // Some layer's heads (Gemma 4's 512) have only kernels whose
+            // scratch grows with the rows: steps of at most SCRATCH_ROWS.
+            layout.max_batch = layout.max_batch.min(SCRATCH_ROWS);
+            layout.max_tokens = layout.max_tokens.min(SCRATCH_ROWS);
+        }
+        let (n, rows) = (layout.max_batch, layout.max_tokens);
+        // An EAGLE-3 head's keys and values are one more layer.
+        let head = shape.head.as_ref();
+        if head.is_some()
+            && (c.recurrent() || c.altup.is_some() || c.embed_scale.is_some() || c.yarn.is_some())
+        {
+            return Err(ModelError::Unsupported(
+                "an EAGLE-3 head for this family of models".to_string(),
+            ));
+        }
+        let head_room = head.map(|(c, _)| HeadRoom::of(c));
+        if let Some(room) = &head_room {
+            kv_heads.push(room.kv_heads);
+            windows.push(None);
+        }
+        let head = match head {
+            Some((h, w)) => {
+                let stored = (wd, precision.kv_cache);
+                let layer = kv_heads.len() - 1;
+                Some(DeviceHead::new(b, h.clone(), w, layer, rows, stored)?)
+            }
+            None => None,
+        };
+        let n_attention = kv_heads.len();
+        let net = match (c.delta_net, n_linear) {
+            (_, 0) => None,
+            (Some(net), _) => Some(stored_as(net, wd)),
+            (None, _) => {
+                return Err(ModelError::Config(
+                    "linear layers without a Gated DeltaNet shape".to_string(),
+                ));
+            }
         };
         let x = b.alloc(rows * c.hidden_size)?;
         let xb = b.alloc(rows * c.hidden_size)?;
@@ -902,7 +1001,7 @@ impl<B: Backend> Llama<B> {
             limited,
             kv_dtype: precision.kv_cache,
         };
-        let scores = attention_scratch(&config, room);
+        let scores = attention_scratch(config, room);
         let scores = scores.max(
             head.as_ref()
                 .map_or(0, |h| HeadRoom::scratch(&h.config, room)),
@@ -1038,6 +1137,12 @@ impl<B: Backend> Llama<B> {
             0 => free,
             bytes => kv_room(free, bytes, max_pages * page_bytes),
         });
+        // A step's page tables, two entries a row for each page of a
+        // sequence, come after it: with long texts they are not small.
+        let entries = match layout.fit {
+            Some(_) => (2 * rows * size_of::<u32>()).div_ceil(slots),
+            None => 0,
+        };
         let near: Vec<bool> = windows.iter().map(Option::is_some).collect();
         let split = {
             let of = |apart: bool| {
@@ -1059,9 +1164,12 @@ impl<B: Backend> Llama<B> {
                     let room = free.map(|free| free.saturating_sub(reserve(free)));
                     let [pages, near] = match layout.near_pages {
                         Some(near) => [layout.pages, near.max(least)],
-                        None => {
-                            split_pages(layout.pages, [of(false), of(true)], [least, need], room?)?
-                        }
+                        None => split_pages(
+                            layout.pages,
+                            [of(false) + entries, of(true)],
+                            [least, need],
+                            room?,
+                        )?,
                     };
                     Some((
                         pages,
@@ -1074,7 +1182,7 @@ impl<B: Backend> Llama<B> {
         };
         let pages = match split {
             Some((pages, _)) => pages,
-            None => pages_that_fit(layout.pages, page_bytes, free),
+            None => pages_that_fit(layout.pages, page_bytes + entries, free),
         };
         if pages == 0 {
             return Err(ModelError::Batch(format!(
@@ -1096,8 +1204,45 @@ impl<B: Backend> Llama<B> {
         .with_host_pages(b, &kv_heads, layout.host_bytes / page_bytes.max(1))?;
         debug_assert!(n_attention == kv_heads.len());
         // A smaller cache may hold fewer tokens than one sequence wanted.
-        let max_context = max_context.min(pages * layout.page_size);
+        let max_context = match layout.fit {
+            // Each sequence at once.
+            Some(_) => max_context.min(pages / slots.max(1) * layout.page_size),
+            None => max_context.min(pages * layout.page_size),
+        };
         let max_pages = max_context.div_ceil(layout.page_size);
+        let ids = b.alloc_indices(rows)?;
+        let positions = b.alloc_indices(rows)?;
+        let table = b.alloc_indices(rows * max_pages)?;
+        let lens = b.alloc_indices(rows)?;
+        let last_rows = b.alloc_indices(n)?;
+        let tiles = b.alloc_indices(2 * rows)?;
+        let alone_table = b.alloc_indices(n * max_pages)?;
+        let alone_lens = b.alloc_indices(n)?;
+        let spans = b.alloc_indices(SPAN * n)?;
+        let next = b.alloc_indices(n)?;
+        let ple_ids = if c.ple_vocab.is_some() {
+            Some(b.alloc_indices(rows)?)
+        } else {
+            None
+        };
+        let near_indices = match apart {
+            Some(layout) => Some(NearIndices {
+                layout,
+                slots: b.alloc_indices(rows)?,
+                table: b.alloc_indices(rows * max_pages)?,
+                alone_table: b.alloc_indices(n * max_pages)?,
+            }),
+            None => None,
+        };
+        let slots_of_rows = b.alloc_indices(rows)?;
+        let ple_values = rows * c.per_layer_input.unwrap_or(0);
+        let logit_values = n * c.vocab_size;
+        // Nothing after this fails: the weights move into the model.
+        let Loaded {
+            backend,
+            config,
+            weights,
+        } = loaded.take().ok_or_else(gone)?;
         let mut model = Self {
             weights,
             cache,
@@ -1117,11 +1262,7 @@ impl<B: Backend> Llama<B> {
             ple_in,
             ple_tmp,
             ple_gate,
-            ple_ids: if c.ple_vocab.is_some() {
-                Some(b.alloc_indices(rows)?)
-            } else {
-                None
-            },
+            ple_ids,
             altup,
             moe,
             conv_states,
@@ -1130,35 +1271,27 @@ impl<B: Backend> Llama<B> {
             last_normed,
             one_row: None,
             logits,
-            ids: b.alloc_indices(rows)?,
-            positions: b.alloc_indices(rows)?,
-            slots: b.alloc_indices(rows)?,
-            table: b.alloc_indices(rows * max_pages)?,
-            lens: b.alloc_indices(rows)?,
-            last_rows: b.alloc_indices(n)?,
-            tiles: b.alloc_indices(2 * rows)?,
+            ids,
+            positions,
+            slots: slots_of_rows,
+            table,
+            lens,
+            last_rows,
+            tiles,
             alone: None,
             short_chunk: 1,
-            alone_table: b.alloc_indices(n * max_pages)?,
-            alone_lens: b.alloc_indices(n)?,
-            near: match apart {
-                Some(layout) => Some(NearIndices {
-                    layout,
-                    slots: b.alloc_indices(rows)?,
-                    table: b.alloc_indices(rows * max_pages)?,
-                    alone_table: b.alloc_indices(n * max_pages)?,
-                }),
-                None => None,
-            },
-            spans: b.alloc_indices(SPAN * n)?,
+            alone_table,
+            alone_lens,
+            near: near_indices,
+            spans,
             plan: AttentionPlan::default(),
             comparing: None,
-            next: b.alloc_indices(n)?,
+            next,
             host: HostSteps {
-                logits: vec![0.0; n * c.vocab_size],
+                logits: vec![0.0; logit_values],
                 next: vec![0; n],
                 slot_used: vec![false; slots],
-                ple: vec![0.0; rows * c.per_layer_input.unwrap_or(0)],
+                ple: vec![0.0; ple_values],
                 ..HostSteps::default()
             },
             solo: Solo {
@@ -2282,6 +2415,62 @@ impl<B: Backend> Llama<B> {
         self.backend.download(&self.last_normed, &mut out)?;
         Ok(out)
     }
+}
+
+/// A layout that costs speed or exactness is taken if it holds this many
+/// tenths of what the one before it holds.
+const FIT_GAIN: usize = 11;
+
+/// The fewest tokens a step is cut to, to make room for a longer context.
+const FIT_STEP: usize = 512;
+
+/// `layout` in the ways `fit` allows it to change, the best first: as it is,
+/// with an int8 KV cache in place of an f16 one, and then with smaller steps,
+/// whose buffers are smaller.
+fn layouts_to_fit<B: Backend>(
+    b: &B,
+    c: &LlamaConfig,
+    shape: &Shape,
+    layout: KvLayout,
+    precision: Precision,
+    fit: Fit,
+) -> Vec<(KvLayout, Precision)> {
+    let context = c.context_limit();
+    let layout = KvLayout {
+        max_context: context,
+        pages: layout.max_batch * context.div_ceil(layout.page_size),
+        ..layout
+    };
+    let mut all = vec![(layout, precision)];
+    let head = shape.head.iter().map(|(h, _)| HeadRoom::of(h).kv_heads);
+    let codes = fit.cache
+        && precision.kv_cache == Dtype::F16
+        && b.dtypes().contains(&Dtype::I8)
+        && (shape.kv_heads.iter().copied().chain(head)).all(|(_, dim)| int8_cache_fits(dim));
+    let precision = match codes {
+        true => Precision {
+            kv_cache: Dtype::I8,
+            ..precision
+        },
+        false => precision,
+    };
+    all.extend(codes.then_some((layout, precision)));
+    let steps = std::iter::successors(Some(layout.max_tokens / 2), |n| Some(n / 2));
+    let least = FIT_STEP.max(layout.max_batch);
+    all.extend(
+        steps
+            .take_while(|&n| fit.steps && n >= least)
+            .map(|max_tokens| {
+                (
+                    KvLayout {
+                        max_tokens,
+                        ..layout
+                    },
+                    precision,
+                )
+            }),
+    );
+    all
 }
 
 /// The device memory kept free beside the KV cache, for cuBLAS, recorded

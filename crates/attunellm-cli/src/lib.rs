@@ -30,7 +30,7 @@ use attunellm_core::{
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
 use attunellm_model::{
-    HeadConfig, HeadWeights, KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeightSet,
+    Fit, HeadConfig, HeadWeights, KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeightSet,
     ModelError, WithHead,
 };
 use attunellm_quant::DequantRegistry;
@@ -106,6 +106,10 @@ pub struct Limits {
     /// Bytes of the host's memory for KV pages the cache has no room for.
     pub kv_host_bytes: usize,
     pub graphs: bool,
+    /// For each of `max_batch` sequences the longest context the model reads,
+    /// or that fits on the GPU, in place of `max_context` and `kv_pages`, and
+    /// what may change to make room for it.
+    pub fit: Option<Fit>,
 }
 
 /// How the model is stored.
@@ -223,6 +227,7 @@ impl Default for Limits {
             kv_cache: None,
             kv_host_bytes: 0,
             graphs: true,
+            fit: None,
         }
     }
 }
@@ -239,6 +244,7 @@ impl Limits {
             } else {
                 0
             },
+            fit: self.fit,
             ..full
         }
     }
@@ -352,7 +358,12 @@ fn build_on<B: Backend + Clone + 'static>(
     probes: &[Vec<u32>],
 ) -> Result<Built, EngineError> {
     let name = backend.name();
-    let build = |precision| {
+    if layout.fit.is_some() && backend.free_memory().is_none() {
+        return Err(EngineError::Model(ModelError::Unsupported(format!(
+            "a context by the memory that is free: the {name} backend does not say how much is"
+        ))));
+    }
+    let build_as = |layout, precision| {
         let model =
             Llama::with_precision(backend.clone(), config.clone(), weights, layout, precision)?;
         if let Some((kept, all)) = model.expert_slots().filter(|(kept, all)| kept < all) {
@@ -362,6 +373,7 @@ fn build_on<B: Backend + Clone + 'static>(
         }
         Ok::<_, ModelError>(model)
     };
+    let build = |precision| build_as(layout, precision);
     // The cache as asked for, whatever the weights; only the model to check
     // against is all f32.
     let with_cache = |p: Precision| Precision {
@@ -420,7 +432,11 @@ fn build_on<B: Backend + Clone + 'static>(
         );
         return Ok((Box::new(build(half)?), name, None, Some(note)));
     }
-    let mut model = build(full)?;
+    let to_check = KvLayout {
+        fit: None,
+        ..layout
+    };
+    let mut model = build_as(to_check, full)?;
     let vocab = config.vocab_size;
     let max = LanguageModel::max_context(&model);
     let mut sequences = Vec::with_capacity(probes.len());
@@ -735,7 +751,8 @@ impl Engine {
         TuneSpec {
             decode_batch: l.max_batch.min(32),
             context: (l.max_context / 2).min(512),
-            prefill_tokens: l.max_tokens.min(1024),
+            // The model's own: `Limits::fit` may have made its steps shorter.
+            prefill_tokens: self.step_tokens().min(1024),
             tolerance: tune_tolerance(self.precision()),
             ..TuneSpec::default()
         }
@@ -938,6 +955,16 @@ impl Engine {
             drafts: self.limits.drafts,
             ..model
         }
+    }
+
+    /// The most tokens of a request, prompt and answer together.
+    pub fn max_context(&self) -> usize {
+        BatchLanguageModel::max_context(self.model.as_ref())
+    }
+
+    /// The most tokens in one step.
+    pub fn step_tokens(&self) -> usize {
+        self.model.max_tokens()
     }
 
     /// The end-of-sequence ids from the model's config.

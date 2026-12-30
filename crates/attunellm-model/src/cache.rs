@@ -24,6 +24,19 @@ pub struct KvLayout {
     /// `None`: the model keeps them apart where not every page fits, and
     /// gives them what the others leave.
     pub near_pages: Option<usize>,
+    /// Hold the longest text the model reads for each of `max_batch`
+    /// sequences, or as much of it as the device's memory has room for, in
+    /// place of `max_context` and `pages`.
+    pub fit: Option<Fit>,
+}
+
+/// What a layout may change to hold longer texts (`KvLayout::fit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fit {
+    /// Store an f16 KV cache as int8.
+    pub cache: bool,
+    /// Take steps of fewer tokens.
+    pub steps: bool,
 }
 
 /// The step budget `for_batch` gives when the batch is smaller: room for a
@@ -42,6 +55,7 @@ impl KvLayout {
             max_context,
             host_bytes: 0,
             near_pages: None,
+            fit: None,
         }
     }
 }

@@ -69,6 +69,7 @@ fn model() -> Voxtral<CpuBackend> {
         max_context: 1024,
         host_bytes: 0,
         near_pages: None,
+        fit: None,
     };
     Voxtral::new(CpuBackend, c, &w, layout, Precision::all(Dtype::F32), 2, 2).unwrap()
 }

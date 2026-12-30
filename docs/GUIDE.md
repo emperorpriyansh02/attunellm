@@ -68,6 +68,7 @@ The `model` a client sends is the name you served; `--served-model-name` changes
 | You want | Use |
 | --- | --- |
 | Longer chats | `--max-context 8192`: the most tokens of a prompt and its answer (default 2048) |
+| The longest chat your GPU can hold | `--max-context auto`: one chat at a time, or `--max-batch 4` for four such |
 | Fewer users, longer chats | `--max-batch 8`: the most requests in one step (default 256) |
 | Twice the chats in the same memory | `--kv-cache int8` |
 | Faster code edits and quotes | `--draft-tokens 16` |
@@ -83,7 +84,7 @@ The `model` a client sends is the name you served; `--served-model-name` changes
 | `asks you to accept its licence` | accept it on the model's page, then `hf auth login` |
 | `libcublas.so.12: cannot open shared object file` | run `attunellm` from the pip package, which finds the library, or set `LD_LIBRARY_PATH` |
 | out of memory at start-up | lower `--max-batch` and `--max-context`, or take a 4-bit version of the model |
-| a prompt is too long | raise `--max-context` |
+| a prompt is too long | raise `--max-context`, or `--max-context auto` |
 
 ## Python
 

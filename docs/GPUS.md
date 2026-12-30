@@ -48,3 +48,4 @@ Keep `--test-threads=1`: the kernels share one stream and one scratch buffer, as
 Then the speed: compare with vLLM and SGLang on the same GPU, not with T4 numbers.
 The KV cache is capped by the GPU's free memory; on a 48 GB L40 or a 96 GB RTX PRO 6000
 raise `--max-batch` and `--max-context` (or `--kv-pages`) to use the room.
+`--max-context auto` finds the longest context that fits.

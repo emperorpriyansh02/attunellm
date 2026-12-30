@@ -26,7 +26,7 @@ pub mod wav2vec2;
 pub mod weights;
 pub mod whisper;
 
-pub use cache::{DEFAULT_STEP_TOKENS, KvLayout, PagedKvCache};
+pub use cache::{DEFAULT_STEP_TOKENS, Fit, KvLayout, PagedKvCache};
 pub use config::{Architecture, LayerKind, LlamaConfig, MlpActivation, MoeConfig};
 pub use eagle::{HeadConfig, HeadWeights};
 pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeights};

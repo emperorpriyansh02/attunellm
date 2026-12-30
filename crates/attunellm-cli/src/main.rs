@@ -24,7 +24,7 @@ use attunellm_cli::{
 use std::path::Path;
 
 use attunellm_core::{Drafts, Dtype, KernelCheck, Percentiles, Policy, SamplingParams};
-use attunellm_model::{Task, WhisperLayout};
+use attunellm_model::{Fit, Task, WhisperLayout};
 
 const USAGE: &str = "\
 usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
@@ -60,7 +60,11 @@ options:
                          whose step stays within --target-ms, from calibration
   --target-ms T          the step time auto aims for (default 10)
   --max-tokens N         most tokens in one step, prompt chunks included (default 2048)
-  --max-context N        most tokens per sequence (default 2048)
+  --max-context N|auto   most tokens per sequence, prompt and answer (default 2048). auto: the
+                         most the model reads, or that fits on the GPU for --max-batch
+                         sequences at once (serve: 1 unless given); it stores the KV cache as
+                         int8 and takes shorter steps where that makes the room, unless
+                         --kv-cache, --precision or --max-tokens say how
   --page-size N          tokens per KV cache page (default 16)
   --kv-pages N           KV cache pages (default: max-batch full sequences)
   --kv-ram-gb N          keep KV pages the GPU has no room for in N GB of the computer's
@@ -139,6 +143,8 @@ struct Args {
     target_ms: f64,
     max_tokens: usize,
     max_context: usize,
+    /// `--max-context auto`, and what it may change.
+    fit: Option<Fit>,
     page_size: usize,
     kv_pages: Option<usize>,
     prefix_cache: bool,
@@ -212,6 +218,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         target_ms: 10.0,
         max_tokens: 2048,
         max_context: 2048,
+        fit: None,
         page_size: 16,
         kv_pages: None,
         prefix_cache: true,
@@ -247,6 +254,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     };
     let (mut draft_tokens, mut draft_match) = (None, Drafts::default().min_match);
     let mut draft_shared = Drafts::default().shared;
+    let (mut auto_context, mut step_given) = (false, false);
     let mut first = true;
     while let Some(arg) = args.next() {
         let s = &mut a.sampling;
@@ -297,8 +305,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 });
             }
             "--target-ms" => a.target_ms = real(&arg, args.next())?,
-            "--max-tokens" => a.max_tokens = number(&arg, args.next())?,
-            "--max-context" => a.max_context = number(&arg, args.next())?,
+            "--max-tokens" => {
+                a.max_tokens = number(&arg, args.next())?;
+                step_given = true;
+            }
+            "--max-context" => match args.next() {
+                Some(v) if v == "auto" => auto_context = true,
+                value => {
+                    a.max_context = number(&arg, value)?;
+                    auto_context = false;
+                }
+            },
             "--page-size" => a.page_size = number(&arg, args.next())?,
             "--kv-pages" => a.kv_pages = Some(number(&arg, args.next())?),
             "--no-prefix-cache" => a.prefix_cache = false,
@@ -369,6 +386,18 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         shared: draft_shared,
         ..Drafts::default()
     });
+    if auto_context {
+        if a.device == Device::Cpu {
+            return Err("--max-context auto goes by the GPU's memory: use --device cuda".into());
+        }
+        if a.kv_pages.is_some() || a.max_batch == Some(BatchChoice::Auto) {
+            return Err("--max-context auto needs --max-batch N, and no --kv-pages".into());
+        }
+        a.fit = Some(Fit {
+            cache: a.kv_cache.is_none() && a.precision == PrecisionChoice::Auto,
+            steps: !step_given,
+        });
+    }
     let Some(dir) = &a.dir else {
         return Err("--model-dir is required".to_string());
     };
@@ -418,6 +447,8 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
     let max_batch = match a.max_batch {
         Some(BatchChoice::Fixed(n)) => n,
         Some(BatchChoice::Auto) => 64,
+        // One chat as long as can be, unless more are asked for.
+        None if a.fit.is_some() && a.command == Command::Serve => 1,
         None => batch,
     };
     let limits = Limits {
@@ -434,6 +465,7 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         kv_cache: a.kv_cache,
         kv_host_bytes: (a.kv_ram_gb * 1e9) as usize,
         graphs: a.graphs,
+        fit: a.fit,
     };
     let mut engine = Engine::open_with_head(
         a.dir.as_deref().unwrap_or_default(),
@@ -441,6 +473,23 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         limits,
         a.device,
     )?;
+    if a.fit.is_some() {
+        eprintln!(
+            "context: up to {} tokens for each of {} at once, KV cache as {}, steps of up to {} tokens",
+            engine.max_context(),
+            engine.batch(),
+            engine.precision().kv_cache.name(),
+            engine.step_tokens()
+        );
+    }
+    if a.fit.is_none() && engine.max_context() < a.max_context && a.command == Command::Serve {
+        eprintln!(
+            "context: {} of the {} tokens asked for: the model reads no more, or no more fits \
+             (--max-context auto makes the most of the GPU's memory)",
+            engine.max_context(),
+            a.max_context
+        );
+    }
     // Slower than it should be, then: worth knowing.
     for r in engine.tune_report().iter().flat_map(|r| &r.results) {
         for (steps, check) in [("decoding", &r.decode), ("prompts", &r.prefill)] {
@@ -1142,6 +1191,31 @@ mod tests {
         assert_eq!(a.max_tokens, 64);
         let s = a.sampling;
         assert_eq!((s.temperature, s.top_k, s.top_p, s.seed), (0.7, 40, 0.9, 3));
+    }
+
+    #[test]
+    fn an_automatic_context_changes_only_what_is_not_given() {
+        let fit = |more: &str| {
+            let line = format!("serve --model-dir m --device cuda --max-context auto {more}");
+            args(&line).unwrap().fit
+        };
+        let (free, fixed) = (true, false);
+        let of = |cache, steps| Some(Fit { cache, steps });
+        assert_eq!(fit(""), of(free, free));
+        assert_eq!(fit("--max-batch 4 --kv-cache int4"), of(fixed, free));
+        assert_eq!(fit("--precision f16"), of(fixed, free));
+        assert_eq!(fit("--max-tokens 2048"), of(free, fixed));
+        assert_eq!(fit("--max-context 4096"), None);
+        let none = args("serve --model-dir m --max-context 4096").unwrap();
+        assert_eq!((none.fit, none.max_context), (None, 4096));
+        for wrong in [
+            "--device cpu",
+            "--device cuda --kv-pages 9",
+            "--device cuda --max-batch auto",
+        ] {
+            let line = format!("serve --model-dir m --max-context auto {wrong}");
+            assert!(args(&line).is_err(), "{wrong}");
+        }
     }
 
     #[test]

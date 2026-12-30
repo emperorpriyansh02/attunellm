@@ -184,6 +184,7 @@ fn a_batch_gives_each_sequence_its_own_logits() {
         max_context: 64,
         host_bytes: 0,
         near_pages: None,
+        fit: None,
     });
     for pos in 0..10 {
         let live: Vec<usize> = (0..3).filter(|&s| pos < prompts[s].len()).collect();
@@ -520,6 +521,7 @@ fn a_step_checks_its_chunks() {
         max_context: 16,
         host_bytes: 0,
         near_pages: None,
+        fit: None,
     });
     let chunk = |tokens: &'static [u32], pos, pages: &'static [u32]| SeqChunk {
         tokens,

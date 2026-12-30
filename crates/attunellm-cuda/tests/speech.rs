@@ -333,6 +333,7 @@ fn tiny_qwen3_asr_on_the_gpu_matches_transformers() {
             max_context: 256,
             host_bytes: 0,
             near_pages: None,
+            fit: None,
         };
         Qwen3Asr::new(
             gpu(),
