@@ -8,7 +8,9 @@
 //! `skip_special_tokens`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use attunellm_core::thought::ThoughtLimit;
 use attunellm_grammar::{Form, Tag};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -126,9 +128,13 @@ pub struct ChatBody {
     pub chat_template_kwargs: Option<Map<String, Value>>,
     /// SGLang's: the model's thinking apart from its answer.
     pub separate_reasoning: Option<bool>,
-    /// `none` turns a thinking model's thoughts off; what others mean is
-    /// for the model's template to say.
+    /// `none` turns a thinking model's thoughts off; the others limit them,
+    /// unless the model's template says itself what they mean.
     pub reasoning_effort: Option<String>,
+    /// The most tokens the model may think (Qwen's name; vLLM calls it
+    /// `thinking_token_budget`); 0: none.
+    #[serde(alias = "thinking_token_budget")]
+    pub thinking_budget: Option<usize>,
     /// `auto`: a chat longer than the context loses its oldest messages.
     pub truncation: Option<String>,
     #[serde(flatten)]
@@ -215,6 +221,8 @@ pub struct Generation {
     /// `max_tokens` is a limit, not a wish: less is fine where the context
     /// leaves less.
     pub up_to: bool,
+    /// How long the model may think.
+    pub thought: Option<Arc<ThoughtLimit>>,
 }
 
 /// How much of a prompt that is too long is kept: its end.
@@ -638,6 +646,7 @@ impl Common {
             include_stop: self.include_stop_str_in_output == Some(true),
             keep_last,
             up_to: false,
+            thought: None,
         })
     }
 }

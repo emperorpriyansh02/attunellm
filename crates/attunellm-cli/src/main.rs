@@ -23,6 +23,7 @@ use attunellm_cli::{
 };
 use std::path::Path;
 
+use attunellm_cli::server::tools::Effort;
 use attunellm_core::{Drafts, Dtype, KernelCheck, Percentiles, Policy, SamplingParams};
 use attunellm_model::{Fit, Task, WhisperLayout};
 
@@ -107,6 +108,9 @@ options:
   --served-model-name M  serve: the name clients use as `model` (default: the folder's name)
   --separate-reasoning   serve: a chat model's thinking in `reasoning_content`, apart from
                          its answer (a request's `separate_reasoning` wins)
+  --thinking LEVEL       serve: how much a model may think where a request does not say:
+                         off, low (1,024 tokens), medium (4,096), high (no limit, the
+                         default) or a number of tokens; at the limit it must answer
   --audio FILE           transcribe: an audio file (repeatable)
   --language L           speech: the language spoken, as a code such as en or hi (default en)
   --task T               speech: transcribe (the default) or translate (into English)
@@ -175,6 +179,7 @@ struct Args {
     port: u16,
     served_name: Option<String>,
     separate_reasoning: bool,
+    thinking: Effort,
     audio: Vec<String>,
     language: Option<String>,
     task: Task,
@@ -246,6 +251,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         port: 8000,
         served_name: None,
         separate_reasoning: false,
+        thinking: Effort::Free,
         audio: Vec::new(),
         language: None,
         task: Task::Transcribe,
@@ -288,6 +294,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.served_name = Some(args.next().ok_or("--served-model-name needs a name")?);
             }
             "--separate-reasoning" => a.separate_reasoning = true,
+            "--thinking" => {
+                let level = args.next().and_then(|v| Effort::from_name(&v));
+                a.thinking =
+                    level.ok_or("--thinking needs off, low, medium, high or a number of tokens")?;
+            }
             "--model-dir" => a.dir = Some(args.next().ok_or("--model-dir needs a folder")?),
             "--prompt" => a.prompts.push(args.next().ok_or("--prompt needs text")?),
             "--device" => {
@@ -1112,6 +1123,7 @@ fn serve(a: &Args) -> Result<(), EngineError> {
         chat,
         stop,
         separate_reasoning: a.separate_reasoning,
+        thinking: a.thinking,
         defaults: server::openai::Defaults::of_dir(&dir).map_err(fail)?,
     };
     let router = server::router(served, &engine);

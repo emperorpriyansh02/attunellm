@@ -45,7 +45,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::future::try_join_all;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -54,7 +54,7 @@ use openai::{
     BadRequest, ChatBody, CompletionBody, Defaults, Generation, KeepLast, Kind, Prompt, ToolChoice,
 };
 use text::{TextStream, token_text};
-use tools::{AnswerParser, Part, Reading, Thinking, ToolFormat};
+use tools::{AnswerParser, Effort, Part, Reading, Thinking, ToolFormat};
 
 /// What the engine thread runs: a model and its scheduler, serving commands.
 pub trait LiveEngine {
@@ -277,6 +277,8 @@ pub struct Served {
     /// Chat answers give the model's thinking in `reasoning_content`, unless
     /// a request says otherwise.
     pub separate_reasoning: bool,
+    /// How much the model may think where a request does not say.
+    pub thinking: Effort,
     /// What requests get where they say nothing.
     pub defaults: Defaults,
 }
@@ -562,6 +564,7 @@ fn start(
                 stop_loops: false,
                 constraint: constraint.clone(),
                 min_new: spec.min_tokens,
+                thought: spec.thought.clone(),
             };
             let (tx, rx) = unbounded_channel();
             let request = Request {
@@ -843,6 +846,28 @@ async fn completions(
     respond(st, jobs, Kind::Completion).await
 }
 
+/// How much the model may think in answer to `b`: what it says itself, or
+/// what the server was told. `kwargs` come to say so too.
+fn effort(served: &Served, b: &ChatBody, kwargs: &mut Map<String, Value>) -> Effort {
+    let switch = kwargs.get("enable_thinking").and_then(Value::as_bool);
+    let level = kwargs.get("reasoning_effort").and_then(Value::as_str);
+    let effort = match (b.thinking_budget, switch, level) {
+        (Some(n), ..) => Effort::of_tokens(n),
+        (_, Some(false), _) => Effort::Off,
+        // A template that knows levels tells the model.
+        (_, _, Some(_)) if served.chat.source().contains("reasoning_effort") => Effort::Free,
+        (_, _, Some(level)) => Effort::from_name(level).unwrap_or(Effort::Free),
+        (_, Some(true), _) => Effort::Free,
+        (None, None, None) => served.thinking,
+    };
+    // `Free` is what the template does by itself.
+    if effort != Effort::Free {
+        let thinks = Value::Bool(effort != Effort::Off);
+        kwargs.entry("enable_thinking").or_insert(thinks);
+    }
+    effort
+}
+
 /// A chat's prompt, how to read its answers, and what may stand before
 /// their form. A form in `spec` becomes one that also lets the model call
 /// its tools, or, where a call is asked for, one of calls alone.
@@ -898,12 +923,19 @@ fn chat_prompt(
         messages = tools::plain_messages(&messages, &offered);
         &[]
     };
-    let kwargs = b.template_kwargs()?;
+    let mut kwargs = b.template_kwargs()?;
+    let thinking = Thinking::of_template(source);
+    let effort = effort(served, b, &mut kwargs);
     let render = |messages: &[Message]| {
         let messages =
             serde_json::to_value(messages).map_err(|e| ApiError::internal(e.to_string()))?;
         let prompt = served.chat.render_with(&messages, in_template, &kwargs);
-        prompt.map_err(ApiError::bad)
+        let prompt = prompt.map_err(ApiError::bad)?;
+        // Some templates open a thought whatever `enable_thinking` says.
+        Ok(match thinking {
+            Some(t) if effort == Effort::Off => t.closed(prompt),
+            _ => prompt,
+        })
     };
     let prompt = if b.trims()? {
         let room = st.max_context - reserve(st, spec);
@@ -918,7 +950,8 @@ fn chat_prompt(
     let separate = b
         .separate_reasoning
         .unwrap_or(served.separate_reasoning || spec.form.is_some());
-    let thinking = Thinking::of_template(source);
+    let limit = thinking.and_then(|t| t.limit(effort, &prompt, served.tokenizer.as_ref()));
+    spec.thought = limit.map(Arc::new);
     let before = thinking.map_or(Before::Nothing, |t| t.before(&prompt, separate));
     let reading = (format.is_some() || (separate && thinking.is_some())).then(|| Reading {
         format,

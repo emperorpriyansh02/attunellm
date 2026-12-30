@@ -128,6 +128,7 @@ fn check_server(device: Device) {
         chat: server::chat::ChatTemplate::from_dir(&dir).unwrap(),
         stop,
         separate_reasoning: false,
+        thinking: server::tools::Effort::Free,
         defaults: Default::default(),
     };
     let router = server::router(served, &engine);

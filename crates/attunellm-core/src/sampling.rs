@@ -4,9 +4,12 @@
 //! Each request has its own seeded random numbers, so a run can be repeated
 //! exactly, whatever else is in the batch.
 
+use std::sync::Arc;
+
 use crate::constraint::SharedConstraint;
 use crate::generate::argmax;
 use crate::rank::{Candidate, LISTED, LogitEdit, NO_MASK, RankAsk, RankHead, rank_row};
+use crate::thought::ThoughtLimit;
 
 /// How one request picks its tokens. The default is greedy decoding.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +43,8 @@ pub struct SamplingParams {
     pub stop_loops: bool,
     /// The form the new tokens must follow; None leaves them free.
     pub constraint: Option<SharedConstraint>,
+    /// How long the model may think.
+    pub thought: Option<Arc<ThoughtLimit>>,
     /// The request's stop tokens may come only after this many new ones,
     /// where its form leaves another way.
     pub min_new: usize,
@@ -60,6 +65,7 @@ impl Default for SamplingParams {
             seed: 0,
             stop_loops: false,
             constraint: None,
+            thought: None,
             min_new: 0,
         }
     }

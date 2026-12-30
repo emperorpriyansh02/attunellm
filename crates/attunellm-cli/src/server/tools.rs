@@ -11,6 +11,8 @@
 
 use std::sync::Arc;
 
+use attunellm_core::TextTokenizer;
+use attunellm_core::thought::ThoughtLimit;
 use attunellm_grammar::{Before, CallStyle};
 use serde_json::{Map, Value};
 
@@ -88,6 +90,42 @@ impl ToolFormat {
     }
 }
 
+/// What a thought that reaches its limit ends with: the sentence Qwen's
+/// guide to thinking budgets gives, which its models know what to do after.
+const BREAKING_OFF: &str = "\n\nConsidering the limited time by the user, I have to give the \
+                            solution based on the thinking directly now.";
+
+/// How much a model may think before it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Off,
+    /// At most so many tokens.
+    Tokens(usize),
+    /// As much as it likes.
+    Free,
+}
+
+impl Effort {
+    /// A level by its name (OpenAI's and Ollama's), or a number of tokens.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" | "off" => Self::Off,
+            "minimal" => Self::Tokens(256),
+            "low" => Self::Tokens(1024),
+            "medium" => Self::Tokens(4096),
+            "high" | "xhigh" | "max" => Self::Free,
+            n => Self::of_tokens(n.parse().ok()?),
+        })
+    }
+
+    pub fn of_tokens(n: usize) -> Self {
+        match n {
+            0 => Self::Off,
+            n => Self::Tokens(n),
+        }
+    }
+}
+
 /// The markers around a model's thinking.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Thinking {
@@ -135,6 +173,45 @@ impl Thinking {
             close: self.close,
             special: self.special,
         }
+    }
+
+    /// `prompt` with the thought its template opened closed again, as Qwen's
+    /// own templates write it for `enable_thinking: false`.
+    pub fn closed(&self, prompt: String) -> String {
+        match self.is_open(&prompt) {
+            true if self.special => prompt + self.close,
+            true => format!("{prompt}\n{}\n\n", self.close),
+            false => prompt,
+        }
+    }
+
+    /// `effort` as a limit for the scheduler, after `prompt`. None where
+    /// there is no limit, or the markers are not a token each: then a thought
+    /// cannot be told from the answer in time.
+    pub fn limit(
+        &self,
+        effort: Effort,
+        prompt: &str,
+        tokenizer: &dyn TextTokenizer,
+    ) -> Option<ThoughtLimit> {
+        let most = match effort {
+            Effort::Free => return None,
+            Effort::Off => 0,
+            Effort::Tokens(n) => n,
+        };
+        let ids = |text: &str| tokenizer.encode_rendered(text).ok();
+        let one = |text| ids(text).and_then(|ids| <[u32; 1]>::try_from(ids).ok());
+        let ([open], [close]) = (one(self.open)?, one(self.close)?);
+        let after = if self.special { "" } else { "\n\n" };
+        let sentence = if most > 0 { BREAKING_OFF } else { "" };
+        let end = ids(&format!("{sentence}\n{}{after}", self.close))?;
+        end.contains(&close).then_some(ThoughtLimit {
+            most,
+            open,
+            close,
+            inside: self.is_open(prompt),
+            end,
+        })
     }
 
     /// Whether `prompt` ends inside a thought: the template opened it.

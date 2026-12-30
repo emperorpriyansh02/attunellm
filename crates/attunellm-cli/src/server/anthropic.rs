@@ -144,7 +144,12 @@ fn chat_of(b: &Value) -> Result<Value, BadRequest> {
                     set("parallel_tool_calls", false.into());
                 }
             }
-            "thinking" => thinks = v["type"] != "disabled",
+            "thinking" => {
+                thinks = v["type"] != "disabled";
+                if let (true, Some(most)) = (thinks, v["budget_tokens"].as_u64()) {
+                    set("thinking_budget", most.into());
+                }
+            }
             "output_config" | "output_format" => {
                 let format = if name == "output_config" {
                     &v["format"]

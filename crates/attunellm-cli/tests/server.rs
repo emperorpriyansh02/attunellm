@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use attunellm_cli::server::chat::{ChatTemplate, Message};
+use attunellm_cli::server::tools::Effort;
 use attunellm_cli::server::{self, EngineFacts, EngineThread, LiveEngine, Served};
 use attunellm_core::{
     BatchLanguageModel, Command, Event, GenerateError, LiveIo, SchedulerConfig, TextTokenizer,
@@ -48,6 +49,31 @@ impl TextTokenizer for Ascii {
         let texts = (0..96).map(|t| TokenText::Bytes(self.decode(&[t]).unwrap().into()));
         let end = TokenText::Special("<end>".into());
         Ok(texts.chain([end]).map(Some).collect())
+    }
+}
+
+/// `Ascii` with a token for each thinking marker, as Qwen's has.
+struct Marked;
+
+impl TextTokenizer for Marked {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        let marked = text
+            .replace("</think>", "\u{2}")
+            .replace("<think>", "\u{1}");
+        let ids = marked.split_inclusive(['\u{1}', '\u{2}']).map(|part| {
+            let text = part.trim_end_matches(['\u{1}', '\u{2}']);
+            let marker = part[text.len()..].bytes().map(|b| 96 + u32::from(b));
+            Ok(Ascii.encode(text)?.into_iter().chain(marker).collect())
+        });
+        Ok(ids.collect::<Result<Vec<Vec<u32>>, _>>()?.concat())
+    }
+    fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        let texts = ids.iter().map(|&id| match id {
+            97 => Ok("<think>".to_string()),
+            98 => Ok("</think>".to_string()),
+            id => Ascii.decode(&[id]),
+        });
+        texts.collect()
     }
 }
 
@@ -108,7 +134,7 @@ impl LiveEngine for Scripted {
     fn facts(&self) -> EngineFacts {
         EngineFacts {
             max_context: 10_000,
-            vocab_size: 97, // with the end token
+            vocab_size: 99, // with the end token and the markers
             stop: Vec::new(),
             description: "scripted".into(),
         }
@@ -123,8 +149,21 @@ impl LiveEngine for Scripted {
                     Command::Abort(_) => continue,
                     Command::Stop => return,
                 };
-                *self.prompt.lock().unwrap() = Ascii.decode(&request.prompt).unwrap();
-                let mut tokens = Ascii.encode(&self.answer).unwrap();
+                *self.prompt.lock().unwrap() = Marked.decode(&request.prompt).unwrap();
+                let mut tokens = match &request.sampling.thought {
+                    // As the scheduler goes by it.
+                    Some(limit) => {
+                        let own = Marked.encode(&self.answer).unwrap();
+                        let (mut at, mut own) = (limit.start(), own.into_iter());
+                        let next = || {
+                            let token = limit.forced(at).or_else(|| own.next())?;
+                            at = limit.next(at, token);
+                            Some(token)
+                        };
+                        std::iter::from_fn(next).collect()
+                    }
+                    None => Ascii.encode(&self.answer).unwrap(),
+                };
                 tokens.push(96);
                 if let Some(form) = &request.sampling.constraint {
                     let mut state = form.0.start();
@@ -190,13 +229,26 @@ impl LiveEngine for Broken {
 
 /// A server whose model writes `answer`, and where its prompts land.
 fn scripted(template: &str, answer: &str) -> (Running, Arc<std::sync::Mutex<String>>) {
+    thinking(template, answer, Arc::new(Ascii), Effort::Free)
+}
+
+/// The same with its tokenizer, and how much it thinks where not told.
+fn thinking(
+    template: &str,
+    answer: &str,
+    tokenizer: Arc<dyn TextTokenizer + Send + Sync>,
+    effort: Effort,
+) -> (Running, Arc<std::sync::Mutex<String>>) {
     let prompt = Arc::new(std::sync::Mutex::new(String::new()));
     let engine = Scripted {
         answer: answer.into(),
         prompt: prompt.clone(),
     };
     let engine = EngineThread::start(move || Ok(Box::new(engine) as Box<dyn LiveEngine>)).unwrap();
-    (run(engine, template, vec![96]), prompt)
+    (
+        run_as(engine, template, vec![96], tokenizer, effort),
+        prompt,
+    )
 }
 
 /// A running server; stops when dropped.
@@ -221,12 +273,23 @@ fn start(stop_ids: Vec<u32>, max_batch: usize) -> Running {
 }
 
 fn run(engine: EngineThread, template: &str, stop_ids: Vec<u32>) -> Running {
+    run_as(engine, template, stop_ids, Arc::new(Ascii), Effort::Free)
+}
+
+fn run_as(
+    engine: EngineThread,
+    template: &str,
+    stop_ids: Vec<u32>,
+    tokenizer: Arc<dyn TextTokenizer + Send + Sync>,
+    thinking: Effort,
+) -> Running {
     let served = Served {
         name: "tiny".into(),
-        tokenizer: Arc::new(Ascii),
+        tokenizer,
         chat: ChatTemplate::new(template, "", "", true).unwrap(),
         stop: stop_ids,
         separate_reasoning: false,
+        thinking,
         defaults: Default::default(),
     };
     let router = server::router(served, &engine);
@@ -986,6 +1049,118 @@ fn thinking_comes_apart_when_asked() {
     let message = &apart["choices"][0]["message"];
     assert_eq!(message["content"], "It is noon.");
     assert_eq!(message["reasoning_content"], "Let me see.");
+}
+
+/// A template that knows no `enable_thinking`: that of Qwen3.5 27B distilled
+/// from Claude, for one.
+const ALWAYS: &str = "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}\
+    assistant:<think>\n{# </think> #}";
+
+/// The model's thinking and answer for `more` in a request to `path`.
+fn thinks(s: &Running, path: &str, more: Value) -> (String, String) {
+    let mut body = json!({"model": "tiny", "max_tokens": 5000, "stream": false,
+        "messages": [{"role": "user", "content": "Time?"}]});
+    let fields = body.as_object_mut().unwrap();
+    fields.extend(more.as_object().unwrap().clone());
+    let (status, r) = post(s.port, path, body);
+    assert_eq!(status, 200, "{r}");
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    if path == "/v1/messages" {
+        let of = |kind: &str, field: &str| {
+            let parts = r["content"].as_array().unwrap().iter();
+            let mut parts = parts.filter(|p| p["type"] == kind);
+            parts.next().map_or(String::new(), |p| text(&p[field]))
+        };
+        return (of("thinking", "thinking"), of("text", "text"));
+    }
+    let (m, thought) = match path {
+        "/api/chat" => (&r["message"], "thinking"),
+        _ => (&r["choices"][0]["message"], "reasoning_content"),
+    };
+    (text(&m[thought]), text(&m["content"]))
+}
+
+/// Off, low, medium, high and a number, in OpenAI's, Anthropic's and
+/// Ollama's words, for a template with a switch and for one without.
+#[test]
+fn a_thought_is_as_long_as_the_request_allows() {
+    let long = "a thought. ".repeat(200);
+    let answer = format!("{long}\n</think>\n\nIt is noon.");
+    let openai = "/v1/chat/completions";
+    for template in [ALWAYS, TOOLS] {
+        let start = |effort| thinking(template, &answer, Arc::new(Marked), effort);
+        let (s, prompt) = start(Effort::Free);
+        let told = |path: &str, more: Value| {
+            let mut asked = json!({"separate_reasoning": true});
+            if path != openai {
+                asked = json!({});
+            }
+            let fields = asked.as_object_mut().unwrap();
+            fields.extend(more.as_object().unwrap().clone());
+            thinks(&s, path, asked)
+        };
+        let on = json!({"enable_thinking": true});
+        let whole = told(openai, json!({"chat_template_kwargs": on}));
+        assert_eq!(whole, (long.trim_end().into(), "It is noon.".into()));
+        assert_eq!(told(openai, json!({"reasoning_effort": "high"})), whole);
+        assert_eq!(told("/api/chat", json!({"think": true})), whole);
+
+        // Cut after so many tokens, here characters, with a sentence that
+        // says so; then the answer, which goes on where this model was.
+        let cut = |(thought, _): (String, String), most: usize| {
+            let (own, end) = thought.split_once("\n\nConsidering").unwrap();
+            assert!(
+                end.ends_with("based on the thinking directly now."),
+                "{end}"
+            );
+            assert!((own.len()..own.len() + 2).contains(&most), "{own}");
+        };
+        cut(told(openai, json!({"reasoning_effort": "low"})), 1024);
+        cut(told(openai, json!({"reasoning_effort": "minimal"})), 256);
+        cut(
+            told(
+                openai,
+                json!({"thinking_budget": 33, "chat_template_kwargs": on}),
+            ),
+            33,
+        );
+        cut(
+            told(
+                openai,
+                json!({"thinking_token_budget": 34, "reasoning_effort": "high"}),
+            ),
+            34,
+        );
+        cut(told("/api/chat", json!({"think": "low"})), 1024);
+        let claude = json!({"thinking": {"type": "enabled", "budget_tokens": 50}});
+        cut(told("/v1/messages", claude), 50);
+
+        // Off: the prompt itself closes the thought, whatever the template.
+        for (path, off) in [
+            (openai, json!({"reasoning_effort": "none"})),
+            (openai, json!({"thinking_budget": 0})),
+            (
+                openai,
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            ),
+            ("/api/chat", json!({"think": false})),
+            ("/v1/messages", json!({})),
+        ] {
+            let (thought, _) = told(path, off.clone());
+            assert_eq!(thought, "", "{off}");
+            let prompt = prompt.lock().unwrap();
+            let open = prompt.contains("<think>") && !prompt.ends_with("<think>\n\n</think>\n\n");
+            assert!(!open, "{off}: {prompt}");
+        }
+        drop(s);
+
+        // What the server was told holds where a request does not say.
+        let (s, _) = start(Effort::Tokens(40));
+        let asked = json!({"separate_reasoning": true});
+        cut(thinks(&s, openai, asked), 40);
+        let asked = json!({"separate_reasoning": true, "reasoning_effort": "high"});
+        assert_eq!(thinks(&s, openai, asked), whole);
+    }
 }
 
 fn ask_weather(more: Value) -> Value {

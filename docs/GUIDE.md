@@ -69,12 +69,25 @@ The `model` a client sends is the name you served; `--served-model-name` changes
 | --- | --- |
 | Longer chats | `--max-context 8192`: the most tokens of a prompt and its answer (default 2048) |
 | The longest chat your GPU can hold | `--max-context auto`: one chat at a time, or `--max-batch 4` for four such |
+| Shorter thinking before an answer | `--thinking low` (or `off`, `medium`, `high`, or a number of tokens); [per request](#how-much-a-model-thinks) |
 | Fewer users, longer chats | `--max-batch 8`: the most requests in one step (default 256) |
 | Twice the chats in the same memory | `--kv-cache int8` |
 | Faster code edits and quotes | `--draft-tokens 16` |
 | Faster answers of every kind, for few users | `--draft-model` with an EAGLE-3 model trained for yours |
 | A model too large for the GPU | [a quantized version of it](FORMATS.md) |
 | Steps no longer than 20 ms | `--max-batch auto --target-ms 20` |
+
+## How much a model thinks
+
+| | OpenAI | Anthropic | Ollama |
+| --- | --- | --- | --- |
+| Off | `"reasoning_effort": "none"` | leave `thinking` out | `"think": false` |
+| At most 1,024 tokens | `"reasoning_effort": "low"` | `"thinking": {"type": "enabled", "budget_tokens": 1024}` | `"think": "low"` |
+| At most 4,096 tokens | `"reasoning_effort": "medium"` | `"budget_tokens": 4096` | `"think": "medium"` |
+| As long as it likes | `"reasoning_effort": "high"` | `"thinking": {"type": "adaptive"}` | `"think": "high"` |
+| Another limit | `"thinking_budget": 500` | `"budget_tokens": 500` | |
+
+At the limit the model writes that its time is up, closes its thought and answers. This works for every model that marks its thoughts with one token at each end (Qwen, Gemma 4, Mistral), whether or not its chat template knows such a setting. Where the template knows levels itself, it gets the level and no limit is set.
 
 ## Common errors
 

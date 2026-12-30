@@ -25,6 +25,7 @@ pub mod sampling;
 pub mod scheduler;
 pub mod serve;
 mod step_time;
+pub mod thought;
 pub mod tokenizer;
 pub mod tune;
 pub mod weights;

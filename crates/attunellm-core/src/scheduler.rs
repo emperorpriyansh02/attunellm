@@ -41,6 +41,7 @@ use crate::rank::{NO_MASK, RankAsk, RankPlan, Ranked, mask_words};
 use crate::sampling::loop_length;
 use crate::sampling::{Pick, Rng, Sampler, SamplingParams, TokenLogprobs, token_logprobs};
 use crate::step_time::{Costs, Step, StepTimes, Trust};
+use crate::thought::Thought;
 
 /// `SchedulerConfig::room_to_grow` for a model: it may stop long before the
 /// most it may say, so not all of it is kept free.
@@ -358,6 +359,8 @@ struct Sequence {
     rng: Rng,
     /// Where the new tokens are in their form (`SamplingParams::constraint`).
     form: u32,
+    /// And in their thought (`SamplingParams::thought`).
+    thought: Thought,
     /// How many of `tokens` have their keys and values in the cache.
     computed: usize,
     pages: SeqPages,
@@ -415,10 +418,23 @@ impl Sequence {
         self.generated().len() < self.sampling.min_new
     }
 
+    /// The one token it may take next, where its thought is at the limit.
+    fn forced(&self) -> Option<u32> {
+        self.sampling.thought.as_ref()?.forced(self.thought)
+    }
+
     /// The tokens it may take next, as one of `masks` (of `words` each);
     /// `NO_MASK` for any. `masked` holds the forms' own among them, so that
     /// requests at the same place of the same form share one.
     fn mask(&self, words: usize, masks: &mut Vec<u64>, masked: &mut Vec<(Arc<[u64]>, u32)>) -> u32 {
+        if let Some(token) = self.forced() {
+            let from = masks.len();
+            masks.resize(from + words, 0);
+            if let Some(bits) = masks[from..].get_mut(token as usize / 64) {
+                *bits = 1 << (token % 64);
+            }
+            return (from / words) as u32;
+        }
         let form = self.sampling.constraint.as_ref();
         let allowed = form.map(|c| c.0.allowed(self.form));
         let go_on = self.must_go_on();
@@ -459,6 +475,14 @@ impl Sequence {
 
     /// `row` with minus infinity for the tokens it may not take next.
     fn may_take<'a>(&self, row: &'a [f32], kept: &'a mut Vec<f32>) -> &'a [f32] {
+        if let Some(token) = self.forced() {
+            kept.clear();
+            kept.resize(row.len(), f32::NEG_INFINITY);
+            if let Some(l) = kept.get_mut(token as usize) {
+                *l = 0.0;
+            }
+            return kept;
+        }
         let go_on = self.must_go_on();
         match &self.sampling.constraint {
             Some(c) => keep_allowed(row, &c.0.allowed(self.form), kept),
@@ -570,6 +594,16 @@ impl Sequence {
             let fits = fits.count();
             self.tokens.truncate(end + fits);
         }
+        if let Some(limit) = &self.sampling.thought {
+            let mut at = self.thought;
+            let fits = self.tokens[end..].iter().take_while(|&&t| {
+                let fits = limit.forced(at).is_none_or(|only| only == t);
+                at = limit.next(at, t);
+                fits
+            });
+            let fits = fits.count();
+            self.tokens.truncate(end + fits);
+        }
         self.ahead = self.tokens.len() - end;
     }
 
@@ -580,10 +614,13 @@ impl Sequence {
         self.ahead -= drop;
     }
 
-    /// Moves its form on past `token`.
+    /// Moves its form and its thought on past `token`.
     fn follow(&mut self, token: u32) {
         if let Some(form) = &self.sampling.constraint {
             self.form = form.0.next(self.form, token);
+        }
+        if let Some(limit) = &self.sampling.thought {
+            self.thought = limit.next(self.thought, token);
         }
     }
 
@@ -904,6 +941,7 @@ impl Scheduler {
             stop: r.stop,
             rng: Rng::new(r.sampling.seed),
             form: r.sampling.constraint.as_ref().map_or(0, |c| c.0.start()),
+            thought: (r.sampling.thought.as_ref()).map_or_else(Thought::default, |t| t.start()),
             sampling: r.sampling,
             media: r.media,
             computed: 0,
@@ -1562,12 +1600,13 @@ impl Scheduler {
         let vocab = model.vocab_size();
         for &(i, n) in &self.plan {
             let s = &mut self.running[i];
-            let (drafted, form) = (s.ahead, s.form);
+            let (drafted, form, thought) = (s.ahead, s.form, s.thought);
             let picks = n == s.remaining() + drafted;
             logits |= picks && (s.sampling.needs_logits() || s.must_go_on());
             // A row after each drafted token, as if the text went so far.
             for ahead in (0..=drafted).rev() {
                 s.ahead = ahead;
+                logits |= picks && s.forced().is_some();
                 let mut mask = NO_MASK;
                 if picks && s.sampling.ranks() {
                     ranks = true;
@@ -1585,7 +1624,7 @@ impl Scheduler {
                     s.follow(s.tokens[s.tokens.len() - ahead]);
                 }
             }
-            (s.ahead, s.form) = (drafted, form);
+            (s.ahead, s.form, s.thought) = (drafted, form, thought);
         }
         let running = &self.running;
         let apart = self.config.near.is_some();
@@ -1614,6 +1653,22 @@ impl Scheduler {
         self.next_logprobs.clear();
         if !logits {
             self.next.extend_from_slice(model.step(&chunks)?);
+            let mut from = 0;
+            for &(i, n) in &self.plan {
+                let s = &mut self.running[i];
+                let end = from + s.ahead;
+                if s.sampling.thought.is_some() && n >= s.remaining() {
+                    let drafted = s.text().len();
+                    for row in from..=end {
+                        let token = self.next[row];
+                        s.follow(token);
+                        if s.tokens.get(drafted + row - from) != Some(&token) {
+                            break; // the rows after it follow another text
+                        }
+                    }
+                }
+                from = end + 1;
+            }
             return Ok(());
         }
         // Most tokens are settled by a short list of each row's best; the
@@ -1948,6 +2003,53 @@ mod tests {
             let (events, whole) = run(true, &[&greedy(), sampling]);
             assert_eq!(events, run(false, &[&greedy(), sampling]).0);
             assert_eq!(whole > 0, *needs_rows, "{sampling:?}");
+        }
+    }
+
+    /// The counting model would never close its thought: the limit does, and
+    /// the count goes on from there. Its neighbours, and a request that
+    /// closes it in time, are left alone, preempted or not.
+    #[test]
+    fn a_thought_at_its_limit_is_closed_for_every_way_a_token_is_picked() {
+        let limited = |id: usize, ranks: bool, pages: usize, change: &dyn Fn(&mut Request)| {
+            let mut m = Counter::new(4, pages);
+            m.ranks = ranks;
+            let mut s = Scheduler::new(config(&m, false, Policy::Fcfs));
+            for other in 0..3 {
+                let r = request(other, vec![other as u32; 3], 9);
+                s.submit(r).unwrap();
+            }
+            let mut r = request(id, vec![40, 41], 9);
+            r.sampling.thought = Some(Arc::new(crate::thought::ThoughtLimit {
+                most: 3,
+                open: 98,
+                close: 60,
+                inside: true,
+                end: vec![70, 60, 20],
+            }));
+            change(&mut r);
+            s.submit(r).unwrap();
+            let out = run_all(&mut s, &mut m, 4);
+            for (other, (tokens, _)) in out[..3].iter().enumerate() {
+                let first = other as u32 + 1;
+                assert_eq!(*tokens, (first..first + 9).collect::<Vec<_>>());
+            }
+            out[id].clone()
+        };
+        let closed = vec![42, 43, 44, 70, 60, 20, 21, 22, 23];
+        for ranks in [false, true] {
+            for pages in [64, 9] {
+                let get = |change: &dyn Fn(&mut Request)| limited(3, ranks, pages, change);
+                let (tokens, preempted) = get(&|_| ());
+                assert_eq!(tokens, closed, "ranks {ranks}, {pages} pages");
+                assert_eq!(preempted > 0, pages < 64);
+                assert_eq!(get(&|r| r.sampling.temperature = 0.7).0, closed);
+                assert_eq!(get(&|r| r.sampling.logprobs = Some(2)).0, closed);
+                assert_eq!(get(&|r| r.sampling.frequency_penalty = 0.5).0, closed);
+                // It closes the thought itself, two tokens in.
+                let own = |r: &mut Request| r.prompt = vec![57];
+                assert_eq!(get(&own).0, (58..67).collect::<Vec<_>>());
+            }
         }
     }
 
@@ -2871,6 +2973,13 @@ mod tests {
             ..SamplingParams::default()
         };
         let form = Some(crate::constraint::SharedConstraint(Arc::new(Remainders)));
+        let thought = Some(Arc::new(crate::thought::ThoughtLimit {
+            most: 25,
+            open: 38,
+            close: 39,
+            inside: true,
+            end: vec![5, 6, 39, 5, 6],
+        }));
         let sampling = vec![
             SamplingParams::default(),
             sampled.clone(),
@@ -2903,9 +3012,14 @@ mod tests {
             },
             SamplingParams {
                 min_new: 30,
-                ..sampled
+                ..sampled.clone()
             },
             SamplingParams::default(),
+            SamplingParams {
+                thought: thought.clone(),
+                ..SamplingParams::default()
+            },
+            SamplingParams { thought, ..sampled },
         ];
         (sampling.into_iter().enumerate())
             .map(|(id, sampling)| Request {
