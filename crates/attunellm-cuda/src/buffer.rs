@@ -3,6 +3,7 @@
 //! indices, each freed when dropped.
 
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use attunellm_core::backend::{cache_code_bytes, cache_scale_bytes, check_int8_cache};
 use attunellm_core::{
@@ -118,6 +119,19 @@ impl Drop for HostMemory {
     }
 }
 
+/// Device memory that several buffers lie in (`CudaBuffer::in_turns`).
+struct DeviceBlock(*mut c_void);
+
+impl Drop for DeviceBlock {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from atl_alloc_bytes and is freed once,
+        // after the last buffer in it.
+        unsafe {
+            atl_free(self.0.cast());
+        }
+    }
+}
+
 /// Owns `len` values of device memory, stored as `dtype` (`I8`: a quantized
 /// matrix, as `quant` lays it out; so is `F16` when it is packed). It is not `Send`: the engine uses the
 /// GPU from one thread.
@@ -130,9 +144,46 @@ pub struct CudaBuffer {
     experts: Option<ExpertStack>,
     /// Where `ptr` points if the buffer is in the host's memory.
     host: Option<HostMemory>,
+    /// The memory `ptr` points into if it is not the buffer's own.
+    block: Option<Rc<DeviceBlock>>,
 }
 
 impl CudaBuffer {
+    /// Zeros in f32 for each list of `parts`, the lists laid over each other
+    /// in one allocation (`Backend::alloc_in_turns`).
+    pub(crate) fn in_turns(parts: &[Vec<usize>]) -> Result<Vec<Vec<Self>>, BackendError> {
+        const ALIGN: usize = 256; // as cudaMalloc gives it
+        let bytes = |len: usize| len * Dtype::F32.bytes();
+        let room = |lens: &Vec<usize>| -> usize {
+            lens.iter().map(|&n| bytes(n).next_multiple_of(ALIGN)).sum()
+        };
+        let whole = parts.iter().map(room).max().unwrap_or(0);
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: atl_alloc_bytes writes one device pointer through `&mut ptr`.
+        check(unsafe { atl_alloc_bytes(&mut ptr, whole) })?;
+        let block = Rc::new(DeviceBlock(ptr));
+        let of = |lens: &Vec<usize>| {
+            let mut at = 0;
+            let place = |&len: &usize| {
+                let from = at;
+                at += bytes(len).next_multiple_of(ALIGN);
+                Self {
+                    // SAFETY: `from` and the buffer after it are within `whole`.
+                    ptr: unsafe { ptr.cast::<u8>().add(from).cast() },
+                    len,
+                    dtype: Dtype::F32,
+                    bytes: bytes(len),
+                    quant: None,
+                    experts: None,
+                    host: None,
+                    block: Some(block.clone()),
+                }
+            };
+            lens.iter().map(place).collect()
+        };
+        Ok(parts.iter().map(of).collect())
+    }
+
     /// `len` zeros on the GPU, stored as `dtype` (`f32` or `f16`: a
     /// quantized buffer is made from its matrix, by `upload_quant`).
     pub(crate) fn alloc(len: usize, dtype: Dtype) -> Result<Self, BackendError> {
@@ -185,6 +236,7 @@ impl CudaBuffer {
             quant,
             experts: None,
             host: Some(host),
+            block: None,
         })
     }
 
@@ -208,6 +260,7 @@ impl CudaBuffer {
             quant: None,
             experts: None,
             host: Some(host),
+            block: None,
         })
     }
 
@@ -240,6 +293,7 @@ impl CudaBuffer {
             quant,
             experts: None,
             host: None,
+            block: None,
         })
     }
 
@@ -443,7 +497,8 @@ impl CudaBuffer {
     }
 
     /// Needs `&mut self`, so Rust's borrow rules guarantee that a kernel's
-    /// output never aliases one of its inputs.
+    /// output never aliases one of its inputs (of `in_turns`' buffers, one of
+    /// the same part).
     pub(crate) fn as_mut_ptr(&mut self) -> *mut f32 {
         debug_assert_eq!(self.dtype, Dtype::F32);
         self.ptr.cast()
@@ -497,8 +552,8 @@ impl DeviceBuffer for CudaBuffer {
 
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
-        if self.on_host() {
-            return; // `host` frees it
+        if self.on_host() || self.block.is_some() {
+            return; // `host` or the block frees it
         }
         // SAFETY: `ptr` came from atl_alloc_bytes and is freed exactly once, here.
         // A failure cannot be reported from drop, and leaves nothing to undo.

@@ -37,6 +37,9 @@ pub struct Fit {
     pub cache: bool,
     /// Take steps of fewer tokens.
     pub steps: bool,
+    /// Texts of up to this many tokens are asked for, each of which may take
+    /// the whole cache: nothing changes if one fits as it is.
+    pub most: Option<usize>,
 }
 
 /// The step budget `for_batch` gives when the batch is smaller: room for a

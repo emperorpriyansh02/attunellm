@@ -825,6 +825,16 @@ pub trait Backend {
     /// A buffer of `len` zeros.
     fn alloc(&self, len: usize) -> Result<Self::Buffer, BackendError>;
 
+    /// Buffers of zeros for work that is done in turns, a list of lengths for
+    /// each part of it: buffers of different parts are never in use at once,
+    /// and a part writes what it reads. So a backend may lay the parts over
+    /// each other, and what one left is gone when the next has written.
+    fn alloc_in_turns(&self, parts: &[Vec<usize>]) -> Result<Vec<Vec<Self::Buffer>>, BackendError> {
+        (parts.iter())
+            .map(|lens| lens.iter().map(|&len| self.alloc(len)).collect())
+            .collect()
+    }
+
     /// Room for `capacity` index values, none in use.
     fn alloc_indices(&self, capacity: usize) -> Result<Self::Indices, BackendError>;
 

@@ -881,6 +881,21 @@ impl<B: Backend> Llama<B> {
         let Some(layouts) = layouts else {
             return Self::assemble(&mut loaded, &shape, layout, precision);
         };
+        let asked = fit.and_then(|f| f.most);
+        if let Some(asked) = asked {
+            let layout = KvLayout {
+                max_context: asked,
+                fit: None,
+                ..layout
+            };
+            match Self::assemble(&mut loaded, &shape, layout, precision) {
+                Ok(model) if model.max_context >= asked.min(model.config.context_limit()) => {
+                    return Ok(model);
+                }
+                Ok(model) => loaded = Some(Self::unload(model)),
+                Err(_) => {}
+            }
+        }
         // The weights stay where they are; the rest is laid out anew until
         // it holds the longest text the model reads, or hardly more than the
         // layout before.
@@ -893,12 +908,14 @@ impl<B: Backend> Llama<B> {
             last = Self::assemble(&mut loaded, &shape, layout, precision);
             let context = last.as_ref().map_or(0, |m| m.max_context);
             let before = best.map_or(0, |(context, _)| context);
-            if context * 10 >= before * FIT_GAIN && context > before {
+            let whole = context >= layout.max_context;
+            let gains = context * 10 >= before * FIT_GAIN || (whole && asked.is_some());
+            if gains && context > before {
                 best = Some((context, (layout, precision)));
-            } else if before > 0 {
+            } else if before > 0 && asked.is_none() {
                 break;
             }
-            if context >= layout.max_context {
+            if whole {
                 break;
             }
         }
@@ -993,9 +1010,43 @@ impl<B: Backend> Llama<B> {
             |own: usize, of: fn(&HeadRoom) -> usize| own.max(head_room.as_ref().map_or(0, of));
         let q_dim = with_head(c.max_q_dim(), |h| h.q);
         let widest_ff = with_head(c.max_intermediate(), |h| h.ff);
-        let qkv = b.alloc(rows * with_head(c.max_q_dim() + 2 * c.max_kv_dim(), |h| h.qkv))?;
-        let q = b.alloc(rows * q_dim)?;
-        let att = b.alloc(rows * q_dim)?;
+        // A layer's attention or linear mixer and its feed-forward block take
+        // turns, each with buffers that hold nothing for another. (Not in an
+        // EAGLE-3 head, whose attention has a sum in the other's.)
+        let mixes = [
+            with_head(c.max_q_dim() + 2 * c.max_kv_dim(), |h| h.qkv),
+            q_dim,
+            q_dim,
+            if c.attn_output_gate { c.q_dim() } else { 0 },
+        ];
+        let linear = net.map_or([0; 4], |net| {
+            let value = net.value_dim();
+            [net.in_width(), net.conv_dim(), value, value]
+        });
+        let feeds = [2 * widest_ff, widest_ff];
+        let parts = [&mixes[..], &linear, &feeds];
+        let parts: Vec<Vec<usize>> = match head {
+            Some(_) => vec![parts.concat()],
+            None => parts.map(<[usize]>::to_vec).into(),
+        };
+        let of_rows = |part: Vec<usize>| part.into_iter().map(|v| rows * v).collect();
+        let parts: Vec<_> = parts.into_iter().map(of_rows).collect();
+        let mut parts = b.alloc_in_turns(&parts)?.into_iter().flatten();
+        let mut part = || {
+            parts
+                .next()
+                .ok_or_else(|| ModelError::Batch("a buffer is missing".to_string()))
+        };
+        let (qkv, q, att, gate) = (part()?, part()?, part()?, part()?);
+        let linear = LinearScratch {
+            input: part()?,
+            conv: part()?,
+            core: part()?,
+            normed: part()?,
+        };
+        let (gate_up, ffn) = (part()?, part()?);
+        let linear = net.map(|_| linear);
+        let gate = c.attn_output_gate.then_some(gate);
         let room = ScratchRoom {
             page_size: layout.page_size,
             max_pages,
@@ -1010,8 +1061,6 @@ impl<B: Backend> Llama<B> {
                 .map_or(0, |h| HeadRoom::scratch(&h.config, room)),
         );
         let scores = b.alloc(scores)?;
-        let gate_up = b.alloc(rows * 2 * widest_ff)?;
-        let ffn = b.alloc(rows * widest_ff)?;
         let (ple_in, ple_tmp, ple_gate) = match c.per_layer_input {
             Some(dim) => (
                 (0..c.n_layers)
@@ -1069,22 +1118,8 @@ impl<B: Backend> Llama<B> {
         let last = b.alloc(n * c.hidden_size)?;
         let last_normed = b.alloc(n * c.hidden_size)?;
         let logits = b.alloc(n * c.vocab_size)?;
-        let gate = if c.attn_output_gate {
-            Some(b.alloc(rows * c.q_dim())?)
-        } else {
-            None
-        };
         let inv_freq = match &c.yarn {
             Some(y) => Some(b.upload(&y.inv_freq(c.rope_theta, c.rotary_dim))?),
-            None => None,
-        };
-        let linear = match net {
-            Some(net) => Some(LinearScratch {
-                input: b.alloc(rows * net.in_width())?,
-                conv: b.alloc(rows * net.conv_dim())?,
-                core: b.alloc(rows * net.value_dim())?,
-                normed: b.alloc(rows * net.value_dim())?,
-            }),
             None => None,
         };
         // What the kernels would otherwise allocate at the first full step,
@@ -1147,10 +1182,15 @@ impl<B: Backend> Llama<B> {
             0 => free,
             bytes => kv_room(free, bytes, max_pages * page_bytes),
         });
+        // The sequences that are to have the longest text at the same time.
+        let at_once = match layout.fit {
+            Some(Fit { most: None, .. }) => slots.max(1),
+            _ => 1,
+        };
         // A step's page tables, two entries a row for each page of a
         // sequence, come after it: with long texts they are not small.
         let entries = match layout.fit {
-            Some(_) => (2 * rows * size_of::<u32>()).div_ceil(slots),
+            Some(_) => (2 * rows * size_of::<u32>()).div_ceil(at_once),
             None => 0,
         };
         let near: Vec<bool> = windows.iter().map(Option::is_some).collect();
@@ -1214,11 +1254,7 @@ impl<B: Backend> Llama<B> {
         .with_host_pages(b, &kv_heads, layout.host_bytes / page_bytes.max(1))?;
         debug_assert!(n_attention == kv_heads.len());
         // A smaller cache may hold fewer tokens than one sequence wanted.
-        let max_context = match layout.fit {
-            // Each sequence at once.
-            Some(_) => max_context.min(pages / slots.max(1) * layout.page_size),
-            None => max_context.min(pages * layout.page_size),
-        };
+        let max_context = max_context.min(pages / at_once * layout.page_size);
         let max_pages = max_context.div_ceil(layout.page_size);
         let ids = b.alloc_indices(rows)?;
         let positions = b.alloc_indices(rows)?;
@@ -2446,7 +2482,7 @@ fn layouts_to_fit<B: Backend>(
     precision: Precision,
     fit: Fit,
 ) -> Vec<(KvLayout, Precision)> {
-    let context = c.context_limit();
+    let context = c.context_limit().min(fit.most.unwrap_or(usize::MAX));
     let layout = KvLayout {
         max_context: context,
         pages: layout.max_batch * context.div_ceil(layout.page_size),

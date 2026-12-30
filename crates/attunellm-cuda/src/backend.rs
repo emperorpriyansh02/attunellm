@@ -384,6 +384,10 @@ impl Backend for CudaBackend {
         CudaBuffer::alloc(len, Dtype::F32)
     }
 
+    fn alloc_in_turns(&self, parts: &[Vec<usize>]) -> Result<Vec<Vec<CudaBuffer>>, BackendError> {
+        CudaBuffer::in_turns(parts)
+    }
+
     fn reserve_scratch(&self, inputs: usize, cached: usize) -> Result<(), BackendError> {
         // SAFETY: allocates and keeps what it allocates.
         check(unsafe { ffi::atl_reserve_scratch(inputs, cached) })

@@ -407,6 +407,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         a.fit = Some(Fit {
             cache: a.kv_cache.is_none() && a.precision == PrecisionChoice::Auto,
             steps: !step_given,
+            most: None,
+        });
+    } else if a.device == Device::Cuda
+        && a.command == Command::Serve
+        && a.kv_pages.is_none()
+        && a.max_batch != Some(BatchChoice::Auto)
+    {
+        a.fit = Some(Fit {
+            cache: a.kv_cache.is_none() && a.precision == PrecisionChoice::Auto,
+            steps: !step_given,
+            most: Some(a.max_context),
         });
     }
     let Some(dir) = &a.dir else {
@@ -455,11 +466,12 @@ fn batch_sizes(max: usize) -> Vec<usize> {
 /// Opens the engine with `batch` as the batch size, or, for auto, with 64
 /// and then the batch the step-time line allows within `--target-ms`.
 fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
+    let longest = a.fit.is_some_and(|f| f.most.is_none());
     let max_batch = match a.max_batch {
         Some(BatchChoice::Fixed(n)) => n,
         Some(BatchChoice::Auto) => 64,
         // One chat as long as can be, unless more are asked for.
-        None if a.fit.is_some() && a.command == Command::Serve => 1,
+        None if longest && a.command == Command::Serve => 1,
         None => batch,
     };
     let limits = Limits {
@@ -484,7 +496,16 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         limits,
         a.device,
     )?;
-    if a.fit.is_some() {
+    let codes = a.kv_cache.is_none() && engine.precision().kv_cache.has_codes();
+    if a.fit.is_some() && !longest && (codes || engine.step_tokens() < a.max_tokens) {
+        eprintln!(
+            "context: {} tokens fit with the KV cache as {} and steps of up to {} tokens",
+            engine.max_context(),
+            engine.precision().kv_cache.name(),
+            engine.step_tokens()
+        );
+    }
+    if longest {
         eprintln!(
             "context: up to {} tokens for each of {} at once, KV cache as {}, steps of up to {} tokens",
             engine.max_context(),
@@ -493,10 +514,9 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
             engine.step_tokens()
         );
     }
-    if a.fit.is_none() && engine.max_context() < a.max_context && a.command == Command::Serve {
+    if !longest && engine.max_context() < a.max_context && a.command == Command::Serve {
         eprintln!(
-            "context: {} of the {} tokens asked for: the model reads no more, or no more fits \
-             (--max-context auto makes the most of the GPU's memory)",
+            "context: {} of the {} tokens asked for: the model reads no more, or no more fits",
             engine.max_context(),
             a.max_context
         );
@@ -1212,12 +1232,17 @@ mod tests {
             args(&line).unwrap().fit
         };
         let (free, fixed) = (true, false);
-        let of = |cache, steps| Some(Fit { cache, steps });
+        let up_to = |cache, steps, most| Some(Fit { cache, steps, most });
+        let of = |cache, steps| up_to(cache, steps, None);
         assert_eq!(fit(""), of(free, free));
         assert_eq!(fit("--max-batch 4 --kv-cache int4"), of(fixed, free));
         assert_eq!(fit("--precision f16"), of(fixed, free));
         assert_eq!(fit("--max-tokens 2048"), of(free, fixed));
-        assert_eq!(fit("--max-context 4096"), None);
+        // A context asked for may cost the same, but gets no longer.
+        assert_eq!(fit("--max-context 4096"), up_to(free, free, Some(4096)));
+        let given = "--max-context 4096 --kv-cache f16 --max-tokens 512";
+        assert_eq!(fit(given), up_to(fixed, fixed, Some(4096)));
+        assert_eq!(fit("--max-context 4096 --kv-pages 9"), None);
         let none = args("serve --model-dir m --max-context 4096").unwrap();
         assert_eq!((none.fit, none.max_context), (None, 4096));
         for wrong in [

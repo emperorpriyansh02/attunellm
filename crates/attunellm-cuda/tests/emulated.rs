@@ -48,7 +48,7 @@ fn kernel_name(s: &str) -> usize {
 }
 
 /// The kernels' functions of assembly: name, parameters, emulated form.
-const ASSEMBLY: [(&str, &str, &str); 8] = [
+const ASSEMBLY: [(&str, &str, &str); 9] = [
     (
         "mma_16x8x8",
         "float& d0, float& d1, unsigned a, unsigned b, float c0, float c1",
@@ -58,6 +58,11 @@ const ASSEMBLY: [(&str, &str, &str); 8] = [
         "mma_16x8x8_rows",
         "float (&d)[4], unsigned a0, unsigned a1, unsigned b",
         "emu_mma(d, a0, a1, b);",
+    ),
+    (
+        "mma_16x16x8_rows",
+        "float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1",
+        "emu_mma(d, a0, a1, b0); emu_mma(d, a2, a3, b1);",
     ),
     (
         "ldmatrix_x4",

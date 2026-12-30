@@ -321,6 +321,7 @@ const PAGE: usize = 256;
 const FREE_TO_CHANGE: Fit = Fit {
     cache: true,
     steps: true,
+    most: None,
 };
 
 /// `name`, made to read `LIMIT` tokens, on a device with `memory` bytes.
@@ -340,7 +341,10 @@ fn laid_out(
     let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &config).unwrap();
     let backend = Small::new(memory);
     let model = Llama::with_precision(backend.clone(), config, &weights, layout, precision);
-    (backend, model.unwrap())
+    (
+        backend,
+        model.unwrap_or_else(|e| panic!("{name}, {} MB: {e}", memory / MB)),
+    )
 }
 
 fn fitted(name: &str, memory: usize, chats: usize, fit: Option<Fit>) -> (Small, Llama<Small>) {
@@ -402,6 +406,7 @@ fn every_chat_has_room_at_once_and_only_what_may_change_does() {
         Some(Fit {
             cache: false,
             steps: false,
+            most: None,
         }),
     );
     let (context, cache, step) = found(&fixed);
@@ -410,6 +415,42 @@ fn every_chat_has_room_at_once_and_only_what_may_change_does() {
     // Without `fit` the layout is the caller's.
     let (_, asked) = fitted("tiny_llama", memory, 1, None);
     assert_eq!(found(&asked), (64, Dtype::F16, 1024));
+}
+
+/// A context that is asked for changes nothing where it fits; where not, the
+/// cache's type and then the steps give way before the context does.
+#[test]
+fn a_context_asked_for_is_kept_at_the_cost_of_exactness_then_of_speed() {
+    const ASKED: usize = LIMIT / 2;
+    for name in ["tiny_llama", "tiny_qwen35", "tiny_gemma4"] {
+        let mut seen = Vec::new();
+        for memory in (0..100).map(|i| 360 * MB + i * MB) {
+            let fit = Fit {
+                most: Some(ASKED),
+                ..FREE_TO_CHANGE
+            };
+            let layout = KvLayout {
+                max_tokens: 1024,
+                fit: Some(fit),
+                ..KvLayout::for_batch(4, ASKED, PAGE)
+            };
+            let (device, m) = laid_out(name, memory, layout, Precision::all(Dtype::F16));
+            let now = found(&m);
+            assert!(device.used.load(Relaxed) <= memory);
+            assert!(now.0 <= ASKED);
+            // The four share the cache: one of them may take all of it.
+            assert!(m.total_pages() * m.page_size() >= now.0);
+            if now.0 == ASKED && !seen.contains(&(now.1, now.2)) {
+                seen.push((now.1, now.2));
+            }
+        }
+        println!("{name}: {seen:?}");
+        // From little memory to much.
+        assert!(seen.len() >= 3, "{name}: {seen:?}");
+        assert_eq!(seen[0].0, Dtype::I8, "{name}: {seen:?}");
+        assert!(seen[0].1 < 1024, "{name}: {seen:?}");
+        assert_eq!(seen.last(), Some(&(Dtype::F16, 1024)), "{name}: {seen:?}");
+    }
 }
 
 /// The layouts tried and left leave nothing behind: the model answers as one

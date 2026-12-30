@@ -171,6 +171,10 @@ impl Default for TuneSpec {
 /// head missing, was at 1.7e-1.
 pub const LAYER_LIMIT: f32 = 1e-3;
 
+/// `LAYER_LIMIT` with a KV cache of codes, whose own rounding, half a code in 127,
+/// is as large: a kernel may round its queries and weights to f16 there.
+pub const CODES_LIMIT: f32 = 5e-3;
+
 /// How much faster than the default a kernel must be to replace it: timings
 /// this close are noise.
 const CLEARLY_FASTER: f64 = 0.03;
@@ -569,15 +573,24 @@ impl LayerProbe {
             let Some(found) = model.compare_attention(&step, kernels)? else {
                 return Ok(None);
             };
+            let limit = layer_limit(model);
             for (check, new) in checks.iter_mut().zip(found) {
                 let new = match (new.diff, &new.error) {
-                    (Some(d), None) => KernelCheck::within(d, LAYER_LIMIT),
+                    (Some(d), None) => KernelCheck::within(d, limit),
                     _ => new,
                 };
                 *check = std::mem::take(check).worse(new);
             }
         }
         Ok(Some(checks))
+    }
+}
+
+/// How far a layer's outputs may be from the reference's in this model.
+fn layer_limit(model: &dyn BatchLanguageModel) -> f32 {
+    match model.precision().kv_cache.has_codes() {
+        true => CODES_LIMIT,
+        false => LAYER_LIMIT,
     }
 }
 
@@ -596,7 +609,7 @@ fn check_layers(
     let Some(decode) = LayerProbe::compare(model, kernels, &p.decode, false)? else {
         return Ok(None);
     };
-    let mut prefill = vec![KernelCheck::within(0.0, LAYER_LIMIT); kernels.len()];
+    let mut prefill = vec![KernelCheck::within(0.0, layer_limit(model)); kernels.len()];
     for chunks in [&p.prefill, &p.short] {
         let Some(found) = LayerProbe::compare(model, kernels, chunks, true)? else {
             return Ok(None);

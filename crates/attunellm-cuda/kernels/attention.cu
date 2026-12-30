@@ -1165,6 +1165,23 @@ __device__ inline void mma_16x8x8_rows(float (&d)[4], unsigned int a0, unsigned 
         : "r"(a0), "r"(a1), "r"(b));
 }
 
+// The same with 16 inner values, two of the products above added up: 0-7 in
+// a0, a1 and b0, 8-15 in a2, a3 and b1. Turing has the half only.
+__device__ inline void mma_16x16x8_rows(float (&d)[4], unsigned int a0, unsigned int a1,
+                                        unsigned int a2, unsigned int a3, unsigned int b0,
+                                        unsigned int b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    mma_16x8x8_rows(d, a0, a1, b0);
+    mma_16x8x8_rows(d, a2, a3, b1);
+#else
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+        "{%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
 // Four 8x8 tiles of halves from shared memory: lanes 8i to 8i + 7 give the
 // addresses of tile i's rows (16 bytes each), and lane l gets tile i's
 // (row l / 4, columns 2 (l % 4), +1) in r[i]; transposed, its (rows
@@ -1246,10 +1263,9 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     __shared__ __align__(16) __half vs[KEYS * STRIDE];
     // An int8 cache's scales: the tile holds its codes.
     constexpr bool UNITS = std::is_same<K, Int8Cache>::value;
-    // Query and weights go in as hi + lo halves. Beside values rounded to 8
-    // bits the 11 of the weights' hi alone will do, at half the products: an
-    // output is off by 2^-11 of itself at most. A query's rounding would grow
-    // with the scores, so it keeps both.
+    // Query and weights go in as hi + lo halves. Beside keys and values that
+    // were rounded to 8 bits the 11 of hi alone will do, at half the products:
+    // a key's own rounding moves a score some 40 times as far.
     constexpr bool FINE = !UNITS;
     // A block of 256 threads has an SM to itself: while it waits for a tile
     // of keys nothing runs. So it loads the next tile while it computes one.
@@ -1299,15 +1315,20 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     // A fragments of the scaled query: rows r0 (a0) and r1 (a1), head values
     // 8 s + 2 t and + 1.
     unsigned int qhi[KS][2];
-    unsigned int qlo[KS][2];
+    unsigned int qlo[FINE ? KS : 1][2];
     const float* q0 = q + static_cast<size_t>(first + min(r0, count - 1)) * q_dim + h * HD + head_part * HP + 2 * tig;
     const float* q1 = q + static_cast<size_t>(first + min(r1, count - 1)) * q_dim + h * HD + head_part * HP + 2 * tig;
 #pragma unroll
     for (int s = 0; s < KS; ++s) {
         float2 a = r0 < count ? *reinterpret_cast<const float2*>(q0 + 8 * s) : make_float2(0.0f, 0.0f);
         float2 b = r1 < count ? *reinterpret_cast<const float2*>(q1 + 8 * s) : make_float2(0.0f, 0.0f);
-        split_half2(a.x * scale, a.y * scale, qhi[s][0], qlo[s][0]);
-        split_half2(b.x * scale, b.y * scale, qhi[s][1], qlo[s][1]);
+        if constexpr (FINE) {
+            split_half2(a.x * scale, a.y * scale, qhi[s][0], qlo[s][0]);
+            split_half2(b.x * scale, b.y * scale, qhi[s][1], qlo[s][1]);
+        } else {
+            qhi[s][0] = pack_half2(a.x * scale, a.y * scale);
+            qhi[s][1] = pack_half2(b.x * scale, b.y * scale);
+        }
     }
 
     // Output n-tile s: rows r0 ([0], [1]) and r1 ([2], [3]), head values 8 s + 2 t, +1.
@@ -1393,10 +1414,12 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
                 else  // the head's last 16 values (KS is even)
                     ldmatrix_x2(kb, key_row + 8 * (s4 + ((lane >> 3) & 1)));
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    if (s4 + j >= KS) break;
-                    mma_16x8x8_rows(sc[n], qhi[s4 + j][0], qhi[s4 + j][1], kb[j]);
-                    mma_16x8x8_rows(sc[n], qlo[s4 + j][0], qlo[s4 + j][1], kb[j]);
+                for (int j = 0; j < 4; j += 2) {
+                    const int s = s4 + j;
+                    if (s >= KS) break;
+                    mma_16x16x8_rows(sc[n], qhi[s][0], qhi[s][1], qhi[s + 1][0], qhi[s + 1][1], kb[j], kb[j + 1]);
+                    if constexpr (FINE)
+                        mma_16x16x8_rows(sc[n], qlo[s][0], qlo[s][1], qlo[s + 1][0], qlo[s + 1][1], kb[j], kb[j + 1]);
                 }
             }
         }
@@ -1507,32 +1530,40 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
             o[s][2] *= keep1;
             o[s][3] *= keep1;
         }
-        // Values: A is the weights (the score layout), keys 8 j .. 8 j + 7.
+        // Values: A is the weights (the score layout) of 16 keys, 8 j .. 8 j + 15.
 #pragma unroll
-        for (int j = 0; j < NT; ++j) {
-            unsigned int phi0, plo0 = 0u, phi1, plo1 = 0u;
-            const float u0 = UNITS ? v_unit[8 * j + 2 * tig] : 1.0f;
-            const float u1 = UNITS ? v_unit[8 * j + 2 * tig + 1] : 1.0f;
-            if constexpr (FINE) {
-                split_half2(sc[j][0] * u0, sc[j][1] * u1, phi0, plo0);
-                split_half2(sc[j][2] * u0, sc[j][3] * u1, phi1, plo1);
-            } else {
-                phi0 = pack_half2(sc[j][0] * u0, sc[j][1] * u1);
-                phi1 = pack_half2(sc[j][2] * u0, sc[j][3] * u1);
+        for (int j = 0; j < NT; j += 2) {
+            unsigned int phi[2][2], plo[2][2];  // [8 keys][row]
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float(&p)[4] = sc[j + e];
+                const float u0 = UNITS ? v_unit[8 * (j + e) + 2 * tig] : 1.0f;
+                const float u1 = UNITS ? v_unit[8 * (j + e) + 2 * tig + 1] : 1.0f;
+                if constexpr (FINE) {
+                    split_half2(p[0] * u0, p[1] * u1, phi[e][0], plo[e][0]);
+                    split_half2(p[2] * u0, p[3] * u1, phi[e][1], plo[e][1]);
+                } else {
+                    phi[e][0] = pack_half2(p[0] * u0, p[1] * u1);
+                    phi[e][1] = pack_half2(p[2] * u0, p[3] * u1);
+                }
             }
 #pragma unroll
             for (int d4 = 0; d4 < KS; d4 += 4) {
-                unsigned int vb[4];  // head values 8 (d4 + i) of keys t0 + 8 j ..
-                const __half* value_row = vs + (8 * j + (lane & 7)) * STRIDE + head_part * HP;
-                if (d4 + 4 <= KS)
-                    ldmatrix_x4_trans(vb, value_row + 8 * (d4 + (lane >> 3)));
-                else
-                    ldmatrix_x2_trans(vb, value_row + 8 * (d4 + ((lane >> 3) & 1)));
+                unsigned int vb[2][4];  // head values 8 (d4 + i) of keys t0 + 8 (j + e) ..
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const __half* value_row = vs + (8 * (j + e) + (lane & 7)) * STRIDE + head_part * HP;
+                    if (d4 + 4 <= KS)
+                        ldmatrix_x4_trans(vb[e], value_row + 8 * (d4 + (lane >> 3)));
+                    else
+                        ldmatrix_x2_trans(vb[e], value_row + 8 * (d4 + ((lane >> 3) & 1)));
+                }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (d4 + i >= KS) break;
-                    mma_16x8x8_rows(o[d4 + i], phi0, phi1, vb[i]);
-                    if constexpr (FINE) mma_16x8x8_rows(o[d4 + i], plo0, plo1, vb[i]);
+                    mma_16x16x8_rows(o[d4 + i], phi[0][0], phi[0][1], phi[1][0], phi[1][1], vb[0][i], vb[1][i]);
+                    if constexpr (FINE)
+                        mma_16x16x8_rows(o[d4 + i], plo[0][0], plo[0][1], plo[1][0], plo[1][1], vb[0][i], vb[1][i]);
                 }
             }
         }
