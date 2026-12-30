@@ -1060,6 +1060,75 @@ fn short_chunks_as_rows_and_as_tiles() {
     }
 }
 
+/// The attention of the last `rows` rows of a text of `tokens`, 16 query heads
+/// of `head_dim` over an f16 cache, by `kernel`: milliseconds and what it gives.
+fn gemma_4_s_attention(
+    g: &CudaBackend,
+    (n_kv_heads, head_dim, window): (usize, usize, usize),
+    (rows, tokens): (usize, usize),
+    kernel: AttentionKernel,
+) -> (f64, Vec<f32>) {
+    let page_size = 16;
+    let max_pages = tokens / page_size;
+    let part = data(1 << 20, 61);
+    let all: Vec<f32> = (part.iter().copied().cycle())
+        .take(tokens * n_kv_heads * head_dim)
+        .collect();
+    let cache = g.upload_as(&all, Dtype::F16).unwrap();
+    let on_gpu = |values: &[u32], limit: usize| {
+        let mut i = g.alloc_indices(values.len()).unwrap();
+        g.write_indices(values, limit as u32, &mut i).unwrap();
+        i
+    };
+    let row: Vec<u32> = (0..max_pages as u32).collect();
+    let table = on_gpu(&row.repeat(rows), max_pages);
+    let lens: Vec<u32> = (0..rows).map(|r| (tokens - rows + r + 1) as u32).collect();
+    let lens = on_gpu(&lens, tokens + 1);
+    let mut tiles = Vec::new();
+    attention_tiles([rows], 64, &mut tiles);
+    let tiles = on_gpu(&tiles, rows + 1);
+    let width = 16 * head_dim;
+    let q = up(g, &data(rows * width, 62));
+    let p = PagedAttention {
+        n_heads: 16,
+        n_kv_heads,
+        head_dim,
+        page_size,
+        max_pages,
+        kernel,
+        kv_dtype: Dtype::F16,
+        rules: ScoreRules {
+            window,
+            softcap: 0.0,
+            scale: 1.0 / head_dim as f32,
+        },
+    };
+    assert!(p.supported(), "{kernel:?}");
+    let mut scratch = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
+    let mut out = g.alloc(rows * width).unwrap();
+    let mut time = |n: usize| {
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            g.paged_attention(
+                &q,
+                &cache,
+                &cache,
+                &p,
+                &table,
+                &lens,
+                &tiles,
+                &mut scratch,
+                &mut out,
+            )
+            .unwrap();
+        }
+        g.download(&out, &mut [0.0]).unwrap();
+        start.elapsed().as_secs_f64() * 1e3 / n as f64
+    };
+    time(1);
+    (time(3), down(g, &out, rows * width))
+}
+
 /// A step of 256 prompt tokens after a long text, in both kinds of Gemma 4
 /// 12B's layers: tensor-prefill's time, and split-KV's, which the heads of
 /// 512 ran on before.
@@ -1067,74 +1136,39 @@ fn short_chunks_as_rows_and_as_tiles() {
 #[ignore = "needs a CUDA GPU"]
 fn long_prompts_through_gemma_4_s_heads() {
     let g = gpu();
-    let (rows, page_size) = (256usize, 16);
-    for (n_kv_heads, head_dim, window) in [(1, 512, 0), (8, 256, 1024)] {
+    for heads in [(1, 512, 0), (8, 256, 1024)] {
         for tokens in [1024usize, 16_384] {
-            let max_pages = tokens / page_size;
-            let part = data(1 << 20, 61);
-            let all: Vec<f32> = (part.iter().copied().cycle())
-                .take(tokens * n_kv_heads * head_dim)
-                .collect();
-            let cache = g.upload_as(&all, Dtype::F16).unwrap();
-            let on_gpu = |values: &[u32], limit: usize| {
-                let mut i = g.alloc_indices(values.len()).unwrap();
-                g.write_indices(values, limit as u32, &mut i).unwrap();
-                i
-            };
-            let row: Vec<u32> = (0..max_pages as u32).collect();
-            let table = on_gpu(&row.repeat(rows), max_pages);
-            let lens: Vec<u32> = (0..rows).map(|r| (tokens - rows + r + 1) as u32).collect();
-            let lens = on_gpu(&lens, tokens + 1);
-            let mut tiles = Vec::new();
-            attention_tiles([rows], 64, &mut tiles);
-            let tiles = on_gpu(&tiles, rows + 1);
-            let width = 16 * head_dim;
-            let q = up(&g, &data(rows * width, 62));
-            let run = |kernel| {
-                let p = PagedAttention {
-                    n_heads: 16,
-                    n_kv_heads,
-                    head_dim,
-                    page_size,
-                    max_pages,
-                    kernel,
-                    kv_dtype: Dtype::F16,
-                    rules: ScoreRules {
-                        window,
-                        softcap: 0.0,
-                        scale: 1.0 / head_dim as f32,
-                    },
-                };
-                let mut scratch = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
-                let mut out = g.alloc(rows * width).unwrap();
-                let mut time = |n: usize| {
-                    let start = std::time::Instant::now();
-                    for _ in 0..n {
-                        g.paged_attention(
-                            &q,
-                            &cache,
-                            &cache,
-                            &p,
-                            &table,
-                            &lens,
-                            &tiles,
-                            &mut scratch,
-                            &mut out,
-                        )
-                        .unwrap();
-                    }
-                    g.download(&out, &mut [0.0]).unwrap();
-                    start.elapsed().as_secs_f64() * 1e3 / n as f64
-                };
-                time(1);
-                (time(3), down(&g, &out, rows * width))
-            };
+            let run = |kernel| gemma_4_s_attention(&g, heads, (256, tokens), kernel);
             let (tiles_ms, got) = run(AttentionKernel::TensorPrefill);
             let (rows_ms, want) = run(AttentionKernel::SplitKv);
-            let what = format!("16/{n_kv_heads} heads of {head_dim}, {rows} rows at {tokens}");
+            let what = format!("16/{} heads of {}, 256 rows at {tokens}", heads.0, heads.1);
             assert_scaled(&what, &got, &want, 1e-3);
             println!("long prompt, {what}: {tiles_ms:.2} ms as tiles, {rows_ms:.2} split-KV");
         }
+    }
+}
+
+/// One token after a long text in Gemma 4 12B's full-attention layers, whose
+/// 16 query heads share a KV head: flash-decode reads it 4 times and cuts it
+/// over many blocks, tensor-prefill reads it once a query head.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn a_token_after_a_long_text_through_gemma_4_s_heads() {
+    let g = gpu();
+    for tokens in [512usize, 4096, 65_536] {
+        let run = |kernel| gemma_4_s_attention(&g, (1, 512, 0), (1, tokens), kernel);
+        let (_, want) = run(AttentionKernel::SplitKv);
+        let mut times = Vec::new();
+        for kernel in [
+            AttentionKernel::FlashDecode,
+            AttentionKernel::BatchDecode,
+            AttentionKernel::TensorPrefill,
+        ] {
+            let (ms, got) = run(kernel);
+            assert_scaled(&format!("{kernel:?} at {tokens}"), &got, &want, 1e-3);
+            times.push(format!("{ms:.2} ms {}", kernel.name()));
+        }
+        println!("one token at {tokens}: {}", times.join(", "));
     }
 }
 
@@ -1647,11 +1681,11 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
-    // 96 sequences decoding at 300 to 1,000 tokens, Qwen2.5-1.5B's and
-    // Qwen3-4B's head shapes, f32 and f16 caches: the shape where batch-decode
+    // 96 sequences decoding at 300 to 1,000 tokens, Qwen2.5-1.5B's, Qwen3-4B's
+    // and Gemma 4 12B's wide head shapes, f32 and f16 caches: the shape where batch-decode
     // is meant to win, with the scratch as small as the bound allows.
     let (g, c) = (gpu(), CpuBackend);
-    for (n_heads, n_kv_heads, head_dim) in [(12, 2, 128), (32, 8, 128)] {
+    for (n_heads, n_kv_heads, head_dim) in [(12, 2, 128), (32, 8, 128), (16, 1, 512)] {
         let (page_size, max_pages, rows) = (16, 64, 96);
         let lens: Vec<u32> = (0..rows as u32).map(|r| 300 + (r * 97) % 700).collect();
         let pages = rows * max_pages;

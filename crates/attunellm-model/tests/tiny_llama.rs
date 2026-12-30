@@ -324,6 +324,7 @@ fn prompt_chunks_and_generating_sequences_share_a_step() {
         plans.push(AttentionPlan {
             decode: AttentionKernel::Grouped,
             decode_one: AttentionKernel::Reference,
+            decode_long: AttentionKernel::Reference,
             prefill,
         });
     }
@@ -380,6 +381,7 @@ fn short_chunks_run_as_rows_or_tiles_with_the_same_logits() {
                 model.set_attention_plan(AttentionPlan {
                     decode: AttentionKernel::Grouped,
                     decode_one: AttentionKernel::Reference,
+                    decode_long: AttentionKernel::Reference,
                     prefill,
                 });
                 model.set_short_chunk(short);

@@ -389,6 +389,7 @@ fn a_step_of_prompts_and_generating_sequences_matches_the_cpu() {
                 on_gpu.set_attention_plan(AttentionPlan {
                     decode,
                     decode_one: decode,
+                    decode_long: decode,
                     prefill,
                 });
                 on_gpu.step(&first).unwrap();

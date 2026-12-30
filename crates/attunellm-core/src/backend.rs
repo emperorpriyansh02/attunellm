@@ -215,10 +215,12 @@ pub const FLASH_MAX_SPLITS: usize = 32;
 /// fill a GPU, so the scratch need not grow with rows × splits.
 pub const FLASH_SPLIT_ROWS: usize = 512;
 
-/// The most query heads per KV head the flash-decode kernel holds.
+/// The most query heads per KV head a flash-decode block holds (4 of heads of
+/// 512); a larger group is several blocks' work.
 pub const FLASH_MAX_GROUP: usize = 8;
 
-/// The largest head size the flash-decode kernel holds: 8 values a lane.
+/// The largest head size the flash-decode kernel holds, 8 values a lane, but
+/// for heads of twice as many (Gemma 4's full-attention layers).
 pub const FLASH_MAX_HEAD_DIM: usize = 256;
 
 /// The head sizes the tensor-prefill kernel is built for: 16 values a step,
@@ -432,9 +434,10 @@ impl PagedAttention {
                     && self.head_dim <= TILED_MAX_HEAD_DIM
             }
             AttentionKernel::FlashDecode | AttentionKernel::BatchDecode => {
+                // A larger query group is cut into parts, each a block's.
                 self.head_dim.is_multiple_of(32)
-                    && (32..=FLASH_MAX_HEAD_DIM).contains(&self.head_dim)
-                    && self.group() <= FLASH_MAX_GROUP
+                    && ((32..=FLASH_MAX_HEAD_DIM).contains(&self.head_dim)
+                        || self.head_dim == 2 * FLASH_MAX_HEAD_DIM)
             }
             AttentionKernel::TensorDecode => {
                 self.kv_dtype != Dtype::F32
@@ -2702,20 +2705,21 @@ mod tests {
             ..p
         };
         assert!(wide.supported());
-        assert!(
-            !PagedAttention {
-                n_heads: 18,
+        // A group of 9 or 16 is cut into parts; heads are 32 to 256, or 512.
+        for (n_heads, head_dim, right) in [
+            (18, 64, true),
+            (32, 512, true),
+            (16, 48, false),
+            (16, 384, false),
+            (16, 1024, false),
+        ] {
+            let p = PagedAttention {
+                n_heads,
+                head_dim,
                 ..wide
-            }
-            .supported()
-        ); // a group of 9
-        assert!(
-            !PagedAttention {
-                head_dim: 48,
-                ..wide
-            }
-            .supported()
-        );
+            };
+            assert_eq!(p.supported(), right, "{n_heads} heads of {head_dim}");
+        }
     }
 
     #[test]

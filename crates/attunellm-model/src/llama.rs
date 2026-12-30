@@ -1119,7 +1119,10 @@ impl<B: Backend> Llama<B> {
                 let left = b
                     .free_memory()
                     .map(|free| free.saturating_sub(slots * slot_bytes));
-                let places = places_that_fit(n, slot_bytes, left);
+                // A chat that is to be as long as can be has its last turns'
+                // snapshots, and leaves the rest to the KV cache.
+                let most = layout.fit.map_or(usize::MAX, |_| 2 + 2 * n);
+                let places = places_that_fit(n, slot_bytes, left).min(most);
                 let mut conv_states = Vec::with_capacity(n_linear);
                 let mut rec_states = Vec::with_capacity(n_linear);
                 for _ in 0..n_linear {
@@ -1413,9 +1416,10 @@ impl<B: Backend> Llama<B> {
         }
         let decode = !prefill && short == chunks.len();
         self.width = table_width(chunks.iter().map(|c| c.pages.len()), self.max_pages);
-        let attn = self.fit_kernel(self.plan.kernel_for(rows, decode), rows)?;
+        let longest = self.width * self.cache.page_size();
+        let attn = self.fit_kernel(self.plan.kernel_for(rows, decode, longest), rows)?;
         self.alone = if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&short) {
-            let own = self.fit_kernel(self.plan.kernel_for(leading, true), leading)?;
+            let own = self.fit_kernel(self.plan.kernel_for(leading, true, longest), leading)?;
             (!own.kernel.takes_tiles()).then_some(own)
         } else {
             None

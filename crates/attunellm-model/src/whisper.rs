@@ -1092,7 +1092,8 @@ impl<B: Backend> Whisper<B> {
         let ps = self.cache.page_size();
         let vocab = self.config.vocab_size;
         let sp = self.config.source_positions;
-        let wanted = self.plan.kernel_for(rows, rows == chunks.len());
+        let longest = self.max_context;
+        let wanted = (self.plan).kernel_for(rows, rows == chunks.len(), longest);
         let room = self.scores.len();
         let own = fit(self.self_attention(wanted), wanted, rows, room)?;
         let cross = fit(self.cross_attention(wanted), wanted, rows, room)?;

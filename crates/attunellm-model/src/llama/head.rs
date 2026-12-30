@@ -165,7 +165,7 @@ impl<B: Backend> DeviceHead<B> {
         decode: bool,
         room: usize,
     ) -> Result<PagedAttention, ModelError> {
-        std::iter::once(plan.kernel_for(rows, decode))
+        std::iter::once(plan.kernel_for(rows, decode, max_pages * page_size))
             .chain(LAYER_FALLBACKS)
             .map(|kernel| PagedAttention {
                 n_heads: self.config.n_heads,

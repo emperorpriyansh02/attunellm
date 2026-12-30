@@ -471,6 +471,18 @@ constexpr int FLASH_KEYS = 32;      // must match attunellm_core::backend::FLASH
 constexpr int FLASH_MAX_GROUP = 8;  // must match attunellm_core::backend::FLASH_MAX_GROUP
 constexpr int FLASH_WARPS = 4;
 
+// The most query heads a flash-decode block takes, with lanes of `dpl` head
+// values: each holds a query and an output of so many in registers, and the
+// warps' outputs meet in shared memory.
+__host__ __device__ constexpr int flash_most(int dpl) { return dpl > 8 ? 4 : FLASH_MAX_GROUP; }
+
+// In how many equal parts a KV head's query group goes to blocks.
+inline int flash_parts(int group, int dpl) {
+    int parts = (group + flash_most(dpl) - 1) / flash_most(dpl);
+    while (group % parts != 0) ++parts;
+    return parts;
+}
+
 // A load another block's writes are visible to (after its __threadfence):
 // volatile reads go past the L1 cache, which is not kept coherent.
 __device__ inline float load_l2(const float* p) { return *static_cast<const volatile float*>(p); }
@@ -565,8 +577,10 @@ __global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
                                     const unsigned int* page_table,
                                     const unsigned int* seq_lens, float* scratch, float* out,
                                     unsigned int* tickets, int n_heads, int n_kv_heads,
-                                    int page_size, int max_pages, int max_splits, ScoreRules r) {
+                                    int page_size, int max_pages, int max_splits, int parts,
+                                    ScoreRules r) {
     constexpr int HD = DPL * WARP;
+    constexpr int G = flash_most(DPL);  // query heads a block at most
     // FLASH_WARPS * group * (HD + 2) to merge the warps; with BATCH also the
     // group's queries (group * HD) and each warp's tile of weights
     // (FLASH_WARPS * group * WARP).
@@ -586,16 +600,17 @@ __global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
     int start = first + split * per;
     int end = start + per < seq_len ? start + per : seq_len;
     int group = n_heads / n_kv_heads;
-    int kv_dim = n_kv_heads * HD;
+    int kv_dim = n_kv_heads / parts * HD;
+    int kv_offset = kvh / parts * HD;
     const unsigned int* pages = page_table + static_cast<size_t>(b) * max_pages;
     float scale = r.scale;
 
-    float qv[FLASH_MAX_GROUP][DPL];
-    float m[FLASH_MAX_GROUP];
-    float l[FLASH_MAX_GROUP];
-    float acc[FLASH_MAX_GROUP][DPL];
+    float qv[G][DPL];
+    float m[G];
+    float l[G];
+    float acc[G][DPL];
 #pragma unroll
-    for (int g = 0; g < FLASH_MAX_GROUP; ++g) {
+    for (int g = 0; g < G; ++g) {
         m[g] = -INFINITY;
         l[g] = 0.0f;
 #pragma unroll
@@ -617,16 +632,16 @@ __global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
             // Scores: lane l takes key t0 + l, read once for every query head.
             int t = t0 + lane;
             bool valid = t < end;
-            float sc[FLASH_MAX_GROUP];
+            float sc[G];
 #pragma unroll
-            for (int g = 0; g < FLASH_MAX_GROUP; ++g) sc[g] = 0.0f;
+            for (int g = 0; g < G; ++g) sc[g] = 0.0f;
             if (valid) {
-                K kr = k_cache + slot_of(pages, t, page_size) * kv_dim + kvh * HD;
+                K kr = k_cache + slot_of(pages, t, page_size) * kv_dim + kv_offset;
 #pragma unroll 4
                 for (int d = 0; d < HD; d += 2) {
                     float2 kd = ld2(kr + d);
 #pragma unroll
-                    for (int g = 0; g < FLASH_MAX_GROUP; ++g) {
+                    for (int g = 0; g < G; ++g) {
                         if (g >= group) break;
                         sc[g] += sq[g * HD + d] * kd.x + sq[g * HD + d + 1] * kd.y;
                     }
@@ -634,7 +649,7 @@ __global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
             }
             // One online-softmax update per tile, not per key.
 #pragma unroll
-            for (int g = 0; g < FLASH_MAX_GROUP; ++g) {
+            for (int g = 0; g < G; ++g) {
                 if (g >= group) break;
                 float s_g = valid ? r.cap(sc[g]) : -INFINITY;
                 float m_new = fmaxf(m[g], warp_max_all(s_g));
@@ -651,11 +666,11 @@ __global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
             // shared memory.
             int n = end - t0 < WARP ? end - t0 : WARP;
             for (int j = 0; j < n; ++j) {
-                size_t at = slot_of(pages, t0 + j, page_size) * kv_dim + kvh * HD + lane * DPL;
+                size_t at = slot_of(pages, t0 + j, page_size) * kv_dim + kv_offset + lane * DPL;
                 float vr[DPL];
                 ld_run(v_cache + at, vr);
 #pragma unroll
-                for (int g = 0; g < FLASH_MAX_GROUP; ++g) {
+                for (int g = 0; g < G; ++g) {
                     if (g >= group) break;
                     float pj = my_p[g * WARP + j];
 #pragma unroll
@@ -666,13 +681,13 @@ __global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
         }
     } else
     for (int t = start + warp; t < end; t += FLASH_WARPS) {
-        size_t at = slot_of(pages, t, page_size) * kv_dim + kvh * HD + lane * DPL;
+        size_t at = slot_of(pages, t, page_size) * kv_dim + kv_offset + lane * DPL;
         float kr[DPL];
         float vr[DPL];
         ld_run(k_cache + at, kr);
         ld_run(v_cache + at, vr);
 #pragma unroll
-        for (int g = 0; g < FLASH_MAX_GROUP; ++g) {
+        for (int g = 0; g < G; ++g) {
             if (g >= group) break;
             float dot = 0.0f;
 #pragma unroll
@@ -692,7 +707,7 @@ __global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
     float* sm_m = shared + FLASH_WARPS * group * HD;           // [warp][g]
     float* sm_l = sm_m + FLASH_WARPS * group;                  // [warp][g]
 #pragma unroll
-    for (int g = 0; g < FLASH_MAX_GROUP; ++g) {
+    for (int g = 0; g < G; ++g) {
         if (g >= group) break;
 #pragma unroll
         for (int i = 0; i < DPL; ++i) sm_acc[(warp * group + g) * HD + lane * DPL + i] = acc[g][i];
@@ -710,10 +725,10 @@ static void launch_flash(dim3 grid, size_t shared, const float* q, K k_cache,
                          V v_cache, const unsigned int* page_table,
                          const unsigned int* seq_lens, float* scratch, float* out, int n_heads,
                          int n_kv_heads, int page_size, int max_pages, int max_splits,
-                         ScoreRules r) {
+                         int parts, ScoreRules r) {
     flash_decode_kernel<K, V, DPL, BATCH><<<grid, FLASH_WARPS * WARP, shared, g_stream>>>(
         q, k_cache, v_cache, page_table, seq_lens, scratch, out, g_flash_tickets, n_heads,
-        n_kv_heads, page_size, max_pages, max_splits, r);
+        n_kv_heads, page_size, max_pages, max_splits, parts, r);
 }
 
 // Splits so that the grid has about two blocks per SM, at most max_splits.
@@ -723,8 +738,12 @@ static int flash_decode(const float* q, K k_cache, V v_cache,
                         float* scratch, float* out, int n_heads, int n_kv_heads, int head_dim,
                         int page_size, int max_pages, int batch, int max_splits, bool tiles,
                         ScoreRules r) {
-    if (head_dim % WARP != 0 || head_dim > 8 * WARP || n_heads / n_kv_heads > FLASH_MAX_GROUP)
+    if (head_dim % WARP != 0 || (head_dim > 8 * WARP && head_dim != 16 * WARP))
         return static_cast<int>(cudaErrorInvalidValue);
+    // A query group larger than a block holds is several blocks' work, each
+    // with the KV head to itself: as if there were `parts` times as many.
+    int parts = flash_parts(n_heads / n_kv_heads, head_dim / WARP);
+    n_kv_heads *= parts;
     if (static_cast<size_t>(batch) * n_kv_heads > FLASH_TICKETS)
         return static_cast<int>(cudaErrorInvalidValue);
     int blocks = n_kv_heads * batch;
@@ -740,11 +759,11 @@ static int flash_decode(const float* q, K k_cache, V v_cache,
         if (tiles)                                                                             \
             launch_flash<K, V, D, true>(grid, shared, q, k_cache, v_cache, page_table, seq_lens, \
                                       scratch, out, n_heads, n_kv_heads, page_size, max_pages,  \
-                                      max_splits, r);                                          \
+                                      max_splits, parts, r);                                   \
         else                                                                                   \
             launch_flash<K, V, D, false>(grid, shared, q, k_cache, v_cache, page_table, seq_lens,\
                                        scratch, out, n_heads, n_kv_heads, page_size, max_pages, \
-                                       max_splits, r);                                         \
+                                       max_splits, parts, r);                                  \
         break;
         FLASH_CASE(1)
         FLASH_CASE(2)
@@ -754,6 +773,7 @@ static int flash_decode(const float* q, K k_cache, V v_cache,
         FLASH_CASE(6)
         FLASH_CASE(7)
         FLASH_CASE(8)
+        FLASH_CASE(16)
 #undef FLASH_CASE
         default:
             return static_cast<int>(cudaErrorInvalidValue);

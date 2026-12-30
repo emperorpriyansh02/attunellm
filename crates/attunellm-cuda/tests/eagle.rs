@@ -103,6 +103,7 @@ fn drafts_on_the_gpu_match_pytorch() {
             model.set_attention_plan(AttentionPlan {
                 decode: kernel,
                 decode_one: kernel,
+                decode_long: kernel,
                 prefill: kernel,
             });
             let steps = [((0, 7), (0, 2)), ((7, 8), (2, 13)), ((8, 20), (13, 14))];

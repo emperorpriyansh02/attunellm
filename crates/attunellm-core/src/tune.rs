@@ -25,6 +25,22 @@ use crate::kv::{PagePool, SeqPages};
 /// Decode steps of at most this many sequences use the plan's `decode_one`.
 pub const SMALL_DECODE: usize = 4;
 
+/// Decode steps with a text of more tokens than this take the plan's
+/// `decode_long` where the kernel for their number of sequences does not cut
+/// a text over many blocks. The tuner times shorter ones, where that hardly
+/// counts: tensor-prefill, a block a query head, was the fastest for one
+/// sequence of Gemma 4 12B then, and gave 2.1 tokens/s after 260,000 tokens.
+pub const LONG_DECODE: usize = 4096;
+
+/// The kernels that cut a text's keys over many blocks and read each once
+/// for several query heads, in the order of preference for few sequences.
+const SPLITTING: [AttentionKernel; 4] = [
+    AttentionKernel::FlashDecode,
+    AttentionKernel::TensorDecode,
+    AttentionKernel::BatchDecode,
+    AttentionKernel::SplitKv,
+];
+
 /// Which kernel runs which kind of step: `decode` for steps where every
 /// sequence feeds one token, `decode_one` for such steps of at most
 /// `SMALL_DECODE` sequences (a kernel that splits the work over many blocks
@@ -34,6 +50,8 @@ pub const SMALL_DECODE: usize = 4;
 pub struct AttentionPlan {
     pub decode: AttentionKernel,
     pub decode_one: AttentionKernel,
+    /// For decode steps with a long text: see `LONG_DECODE`.
+    pub decode_long: AttentionKernel,
     pub prefill: AttentionKernel,
 }
 
@@ -43,6 +61,7 @@ impl AttentionPlan {
         Self {
             decode: kernel,
             decode_one: kernel,
+            decode_long: kernel,
             prefill: kernel,
         }
     }
@@ -71,14 +90,19 @@ impl AttentionPlan {
                 AttentionKernel::FlashDecode,
             ]),
             decode_one: pick(&[AttentionKernel::FlashDecode, AttentionKernel::TensorDecode]),
+            decode_long: pick(&SPLITTING),
         }
     }
 
     /// In words: "flash-decode for up to 4 decoding sequences, grouped for
     /// more, tiled for prefill".
     pub fn describe(&self) -> String {
+        let long = match self.kernel_for(1, true, LONG_DECODE + 1) {
+            kernel if kernel == self.decode_one => String::new(),
+            kernel => format!(" ({} for long texts)", kernel.name()),
+        };
         format!(
-            "{} for up to {SMALL_DECODE} decoding sequences, {} for more, {} for prefill",
+            "{} for up to {SMALL_DECODE} decoding sequences{long}, {} for more, {} for prefill",
             self.decode_one.name(),
             self.decode.name(),
             self.prefill.name()
@@ -86,12 +110,19 @@ impl AttentionPlan {
     }
 
     /// The kernel for a step of `rows` rows, of which `decode` says whether
-    /// every one is a single generating token.
-    pub fn kernel_for(&self, rows: usize, decode: bool) -> AttentionKernel {
-        match (decode, rows <= SMALL_DECODE) {
+    /// every one is a single generating token, and whose longest text has
+    /// `longest` tokens.
+    pub fn kernel_for(&self, rows: usize, decode: bool, longest: usize) -> AttentionKernel {
+        let kernel = match (decode, rows <= SMALL_DECODE) {
             (true, true) => self.decode_one,
             (true, false) => self.decode,
-            (false, _) => self.prefill,
+            (false, _) => return self.prefill,
+        };
+        // The reference is a choice of its own: the others are held to it.
+        let splits = SPLITTING.contains(&kernel) || kernel == AttentionKernel::Reference;
+        match longest > LONG_DECODE && !splits {
+            true => self.decode_long,
+            false => kernel,
         }
     }
 }
@@ -828,13 +859,19 @@ pub fn tune_attention(
             .collect();
         choose(&timed, default)
     };
+    let decode_one = pick(default.decode_one, |r| {
+        r.decode_one_ms.filter(|_| r.decode.passed())
+    });
+    let right = |&kernel: &AttentionKernel| {
+        let mut results = report.results.iter();
+        results.any(|r| r.kernel == kernel && r.decode.passed() && r.decode_one_ms.is_some())
+    };
     report.plan = AttentionPlan {
         decode: pick(default.decode, |r| {
             r.decode_ms.filter(|_| r.decode.passed())
         }),
-        decode_one: pick(default.decode_one, |r| {
-            r.decode_one_ms.filter(|_| r.decode.passed())
-        }),
+        decode_one,
+        decode_long: SPLITTING.into_iter().find(right).unwrap_or(decode_one),
         prefill: pick(default.prefill, |r| {
             r.prefill_ms.filter(|_| r.prefill.passed())
         }),
@@ -880,7 +917,7 @@ mod tests {
         fn run(&mut self, chunks: &[SeqChunk<'_>]) -> AttentionKernel {
             let decode = chunks.iter().all(|c| c.tokens.len() == 1);
             let rows: usize = chunks.iter().map(|c| c.tokens.len()).sum();
-            let kernel = self.plan.kernel_for(rows, decode);
+            let kernel = self.plan.kernel_for(rows, decode, 0);
             let alone = decode && chunks.len() == 1;
             if !decode {
                 self.prefill_runs += 1;
@@ -973,6 +1010,7 @@ mod tests {
         let expected = AttentionPlan {
             decode: AttentionKernel::SplitKv,
             decode_one: AttentionKernel::FlashDecode,
+            decode_long: AttentionKernel::FlashDecode,
             prefill: AttentionKernel::Tiled,
         };
         assert_eq!(report.plan, expected);
@@ -1471,6 +1509,7 @@ mod tests {
             AttentionPlan {
                 decode: AttentionKernel::TensorDecode,
                 decode_one: AttentionKernel::FlashDecode,
+                decode_long: AttentionKernel::FlashDecode,
                 prefill: AttentionKernel::TensorPrefill,
             }
         );
@@ -1504,18 +1543,34 @@ mod tests {
         let plan = AttentionPlan {
             decode: AttentionKernel::Grouped,
             decode_one: AttentionKernel::FlashDecode,
+            decode_long: AttentionKernel::FlashDecode,
             prefill: AttentionKernel::Tiled,
         };
-        assert_eq!(plan.kernel_for(1, true), AttentionKernel::FlashDecode);
+        assert_eq!(plan.kernel_for(1, true, 100), AttentionKernel::FlashDecode);
         assert_eq!(
-            plan.kernel_for(SMALL_DECODE, true),
+            plan.kernel_for(SMALL_DECODE, true, 9000),
             AttentionKernel::FlashDecode
         );
         assert_eq!(
-            plan.kernel_for(SMALL_DECODE + 1, true),
+            plan.kernel_for(SMALL_DECODE + 1, true, 100),
             AttentionKernel::Grouped
         );
-        assert_eq!(plan.kernel_for(2, false), AttentionKernel::Tiled);
+        assert_eq!(plan.kernel_for(2, false, 9000), AttentionKernel::Tiled);
+        // A block a query head reads a long text once for each: not then.
+        let plan = AttentionPlan {
+            decode: AttentionKernel::TensorPrefill,
+            decode_one: AttentionKernel::TensorPrefill,
+            ..plan
+        };
+        for rows in [1, SMALL_DECODE + 1] {
+            let kernel = |longest| plan.kernel_for(rows, true, longest);
+            assert_eq!(kernel(LONG_DECODE), AttentionKernel::TensorPrefill);
+            assert_eq!(kernel(LONG_DECODE + 1), AttentionKernel::FlashDecode);
+        }
+        assert!(plan.describe().contains("flash-decode for long texts"));
+        let reference = AttentionPlan::only(AttentionKernel::Reference);
+        let kernel = reference.kernel_for(1, true, 9000);
+        assert_eq!(kernel, AttentionKernel::Reference);
     }
 
     #[test]

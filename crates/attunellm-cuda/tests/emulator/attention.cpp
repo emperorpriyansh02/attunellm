@@ -10,16 +10,20 @@ struct Shape {
 };
 
 int main() {
+    g_sms = 16;
     g_flash_tickets = static_cast<unsigned*>(calloc(1 << 20, sizeof(unsigned)));
     std::mt19937 rng(1);
     std::uniform_real_distribution<float> uniform(-1.7f, 1.7f);
     constexpr int PAGE = 16, MAX_PAGES = 32;
     const unsigned own[] = {3, 7, 1, 9, 5, 2, 8, 6};
-    // Gemma 4 12B's two kinds of layers, Qwen3-4B's, and Qwen3.6 27B's.
-    const Shape shapes[] = {{16, 8, 256, 40, 1.0f}, {16, 1, 512, 0, 1.0f}, {32, 8, 128, 0, 0.0f}, {24, 4, 256, 0, 0.0f}};
+    // Gemma 4 12B's two kinds of layers, Qwen3-4B's, Qwen3.6 27B's, and
+    // query groups that flash-decode cuts in 2, 3 and 1.
+    const Shape shapes[] = {{16, 8, 256, 40, 1.0f}, {16, 1, 512, 0, 1.0f}, {32, 8, 128, 0, 0.0f}, {24, 4, 256, 0, 0.0f},
+                            {32, 2, 64, 0, 0.0f},   {12, 1, 512, 40, 1.0f}, {8, 4, 512, 0, 1.0f}};
     int cases = 0, wrong = 0;
     for (const Shape& s : shapes)
-        for (int rows : {1, 16, 25, 45, 69}) {
+        // Rows of a prompt from its start, and of texts long enough to split.
+        for (auto [rows, before] : {std::pair{1, 0}, {16, 0}, {25, 0}, {45, 0}, {69, 0}, {3, 118}}) {
             const int kv_dim = s.kv_heads * s.dim, q_dim = s.heads * s.dim, slots = 10 * PAGE;
             const float scale = s.scale > 0.0f ? s.scale : 1.0f / sqrtf(s.dim);
             std::vector<float> q(rows * q_dim), k_unit(slots * s.kv_heads), v_unit(slots * s.kv_heads);
@@ -31,36 +35,36 @@ int main() {
                 for (signed char& c : *codes) c = static_cast<signed char>(rng() % 255 - 127);
             std::vector<unsigned> table(rows * MAX_PAGES), lens(rows), tiles;
             for (int r = 0; r < rows; ++r) {
-                lens[r] = r + 1;
+                lens[r] = before + r + 1;
                 std::copy(own, own + 8, &table[r * MAX_PAGES]);
             }
             for (int r = 0; r < rows; r += 64) tiles.insert(tiles.end(), {unsigned(r), unsigned(min(64, rows - r))});
             std::vector<double> want(rows * q_dim);
             for (int r = 0; r < rows; ++r)
                 for (int h = 0; h < s.heads; ++h) {
-                    const int first = window_start(r + 1, s.window);
-                    std::vector<double> score(r + 1);
+                    const int last = before + r, first = window_start(last + 1, s.window);
+                    std::vector<double> score(last + 1);
                     double most = -INFINITY, sum = 0;
                     auto slot = [&](int t) {
                         return size_t(own[t / PAGE] * PAGE + t % PAGE) * s.kv_heads + h / (s.heads / s.kv_heads);
                     };
-                    for (int t = first; t <= r; ++t) {
+                    for (int t = first; t <= last; ++t) {
                         for (int d = 0; d < s.dim; ++d)
                             score[t] += double(q[(r * s.heads + h) * s.dim + d]) * k[slot(t) * s.dim + d];
                         score[t] *= k_unit[slot(t)] * scale;
                         most = max(most, score[t]);
                     }
-                    for (int t = first; t <= r; ++t) sum += score[t] = exp(score[t] - most);
-                    for (int t = first; t <= r; ++t)
+                    for (int t = first; t <= last; ++t) sum += score[t] = exp(score[t] - most);
+                    for (int t = first; t <= last; ++t)
                         for (int d = 0; d < s.dim; ++d)
                             want[(r * s.heads + h) * s.dim + d] +=
                                 score[t] / sum * v[slot(t) * s.dim + d] * v_unit[slot(t)];
                 }
             const Int8Cache keys{k.data(), k_unit.data(), log2_of(s.dim), 0};
             const Int8Cache values{v.data(), v_unit.data(), log2_of(s.dim), 0};
-            // split-KV, batch-decode, tensor-decode and tensor-prefill.
-            for (int kernel : {2, 5, 6, 7}) {
-                if (s.dim == 512 && (kernel == 5 || kernel == 6)) continue;
+            // split-KV, flash-decode, batch-decode, tensor-decode and tensor-prefill.
+            for (int kernel : {2, 4, 5, 6, 7}) {
+                if (kernel == 6 && (s.dim == 512 || s.heads / s.kv_heads > FLASH_MAX_GROUP)) continue;
                 if (kernel != 7 && rows > 25) continue;  // a row a block, all alike
                 const int splits = MAX_PAGES * PAGE / (kernel == 2 ? SPLIT_KEYS : FLASH_KEYS);
                 std::vector<float> scratch(size_t(rows) * s.heads * splits * (s.dim + 2), NAN);
@@ -82,8 +86,8 @@ int main() {
                 ++cases;
                 if (status == 0 && worst < 1e-5) continue;
                 ++wrong;
-                printf("kernel %d, %d/%d heads of %d, %d rows: status %d, off by %g\n", kernel, s.heads, s.kv_heads,
-                       s.dim, rows, status, worst);
+                printf("kernel %d, %d/%d heads of %d, %d rows after %d: status %d, off by %g\n", kernel, s.heads,
+                       s.kv_heads, s.dim, rows, before, status, worst);
             }
         }
     printf("%d cases, %d wrong\n", cases, wrong);
