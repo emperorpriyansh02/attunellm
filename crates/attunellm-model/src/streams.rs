@@ -110,7 +110,8 @@ pub(crate) struct StreamScratch<B: Backend> {
     pub shape: Streams,
     rank: usize,
     /// The streams after a block's norm, and their gates (also a place for
-    /// other rows of streams).
+    /// other rows of streams). They share their memory with what a block
+    /// works in, as `key` does.
     pub normed: B::Buffer,
     pub gate: B::Buffer,
     /// A hyper-connection's low rank with the gains after it, and what of it
@@ -131,20 +132,31 @@ pub(crate) struct StreamScratch<B: Backend> {
     pub lens: B::Indices,
     /// Each table's embeddings of the step's tokens, and their keys.
     ngrams: Vec<B::Buffer>,
-    key: Option<B::Buffer>,
+    key: B::Buffer,
 }
 
 impl<B: Backend> StreamScratch<B> {
-    /// For steps of up to `rows` tokens.
-    pub fn new(b: &B, c: &LlamaConfig, rows: usize) -> Result<Self, ModelError> {
+    /// Values a row of the buffers that hold nothing while a block runs:
+    /// `normed`, `gate` and `key`.
+    pub fn in_turns(c: &LlamaConfig) -> [usize; 3] {
+        let values = c.hyper.map_or(0, |_| c.streams().values());
+        [values, values, if c.ngrams.is_empty() { 0 } else { values }]
+    }
+
+    /// For steps of up to `rows` tokens, with the buffers of `in_turns`.
+    pub fn new(
+        b: &B,
+        c: &LlamaConfig,
+        rows: usize,
+        [normed, gate, key]: [B::Buffer; 3],
+    ) -> Result<Self, ModelError> {
         let (shape, rank) = (c.streams(), c.hyper.map_or(0, |h| h.rank));
         let index = c.index;
-        let values = rows * shape.values();
         Ok(Self {
             shape,
             rank,
-            normed: b.alloc(values)?,
-            gate: b.alloc(values)?,
+            normed,
+            gate,
             low: b.alloc(rows * (rank + shape.count))?,
             up: b.alloc(rows * rank)?,
             repeat: b.alloc_indices(rows * shape.count)?,
@@ -158,10 +170,7 @@ impl<B: Backend> StreamScratch<B> {
             ngrams: (c.ngrams.iter())
                 .map(|n| b.alloc(rows * n.dim))
                 .collect::<Result<_, _>>()?,
-            key: match c.ngrams.is_empty() {
-                true => None,
-                false => Some(b.alloc(values)?),
-            },
+            key,
         })
     }
 
@@ -284,9 +293,9 @@ impl<B: Backend> StreamScratch<B> {
     ) -> Result<(), ModelError> {
         let shape = self.shape;
         let (gated, normed) = (&mut self.gate, &mut self.normed);
-        let (Some(rows_in), Some(key)) = (self.ngrams.get(w.table), &mut self.key) else {
-            return Err(ModelError::Config("n-grams without a table".to_string()));
-        };
+        let (key, tables) = (&mut self.key, &self.ngrams);
+        let rows_in = (tables.get(w.table))
+            .ok_or_else(|| ModelError::Config("n-grams without a table".to_string()))?;
         b.matmul(&w.key, rows_in, rows, w.dim, gated)?;
         b.stream_norm(gated, shape, &w.key_norm, eps, rows, key)?;
         b.stream_norm(x, shape, &w.query_norm, eps, rows, normed)?;
