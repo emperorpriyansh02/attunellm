@@ -4,6 +4,7 @@
 
 #include <cublas_v2.h>
 
+#include <unordered_map>
 #include <vector>
 
 #include "common.cuh"
@@ -13,6 +14,7 @@ int g_sms = 1;
 unsigned int* g_flash_tickets = nullptr;
 
 const char* atl_error_string(int status) {
+    if (status == ATL_OVERRUN) return "a kernel wrote past the start or the end of a buffer";
     if (status >= ATL_CUBLAS_ERROR) {
         return cublasGetStatusString(static_cast<cublasStatus_t>(status - ATL_CUBLAS_ERROR));
     }
@@ -51,9 +53,52 @@ static int to_host(void* dst, const void* src, size_t bytes) {
     return cudaStreamSynchronize(g_stream);
 }
 
+// Guarded buffers by their address, with their bytes.
+constexpr size_t GUARD = 4096;
+static bool guarding = false;
+static std::unordered_map<void*, size_t> guarded;
+
+int atl_guard(int on) {
+    guarding = on != 0;
+    return 0;
+}
+
+static int alloc_guarded(void** out, size_t bytes) {
+    char* base = nullptr;
+    cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&base), GUARD + bytes + GUARD);
+    if (e != cudaSuccess) return e;
+    e = cudaMemsetAsync(base, 0xff, GUARD, g_stream);
+    if (e == cudaSuccess) e = cudaMemsetAsync(base + GUARD, 0, bytes, g_stream);
+    if (e == cudaSuccess) e = cudaMemsetAsync(base + GUARD + bytes, 0xff, GUARD, g_stream);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(g_stream);
+    if (e != cudaSuccess) return e;
+    *out = base + GUARD;
+    guarded[*out] = bytes;
+    return 0;
+}
+
+// Frees `p`; ATL_OVERRUN if its guards are not as they were.
+static int free_buffer(void* p) {
+    const auto found = guarded.find(p);
+    if (found == guarded.end()) return cudaFree(p);
+    const size_t bytes = found->second;
+    guarded.erase(found);
+    char* at = static_cast<char*>(p);
+    std::vector<unsigned char> sides(2 * GUARD);
+    cudaError_t e = cudaStreamSynchronize(g_stream);
+    if (e == cudaSuccess) e = cudaMemcpy(sides.data(), at - GUARD, GUARD, cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess) e = cudaMemcpy(sides.data() + GUARD, at + bytes, GUARD, cudaMemcpyDeviceToHost);
+    const cudaError_t freed = cudaFree(at - GUARD);
+    if (e != cudaSuccess || freed != cudaSuccess) return e != cudaSuccess ? e : freed;
+    for (unsigned char b : sides)
+        if (b != 0xff) return ATL_OVERRUN;
+    return 0;
+}
+
 int atl_alloc_bytes(void** out, size_t bytes) {
     // Never ask for 0 bytes, so every buffer has a real address.
     if (bytes == 0) bytes = 4;
+    if (guarding) return alloc_guarded(out, bytes);
     cudaError_t e = cudaMalloc(out, bytes);
     if (e != cudaSuccess) return e;
     e = cudaMemsetAsync(*out, 0, bytes, g_stream);
@@ -65,7 +110,7 @@ int atl_alloc(float** out, size_t n) {
     return atl_alloc_bytes(reinterpret_cast<void**>(out), n * sizeof(float));
 }
 
-int atl_free(float* p) { return cudaFree(p); }
+int atl_free(float* p) { return free_buffer(p); }
 
 int atl_alloc_host(void** out, size_t bytes) {
     // Mapped into the device's address space, as all pinned memory is.
@@ -98,7 +143,7 @@ int atl_alloc_indices(unsigned int** out, size_t n) {
     return atl_alloc_bytes(reinterpret_cast<void**>(out), n * sizeof(unsigned int));
 }
 
-int atl_free_indices(unsigned int* p) { return cudaFree(p); }
+int atl_free_indices(unsigned int* p) { return free_buffer(p); }
 
 int atl_upload_indices(unsigned int* dst, const unsigned int* host_src, size_t n) {
     return to_device(dst, host_src, n * sizeof(unsigned int));

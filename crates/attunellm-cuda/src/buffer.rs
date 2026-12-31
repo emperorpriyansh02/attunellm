@@ -126,11 +126,21 @@ impl Drop for DeviceBlock {
     fn drop(&mut self) {
         // SAFETY: the pointer came from atl_alloc_bytes and is freed once,
         // after the last buffer in it.
-        unsafe {
-            atl_free(self.0.cast());
-        }
+        found_whole(unsafe { atl_free(self.0.cast()) });
     }
 }
+
+/// Fails a test whose kernels wrote outside a guarded buffer, which freeing
+/// it finds (`CudaBackend::guard_buffers`). Any other failure to free cannot
+/// be reported from drop, and leaves nothing to undo.
+fn found_whole(freed: i32) {
+    if freed == OVERRUN && !std::thread::panicking() {
+        panic!("a kernel wrote past the start or the end of a buffer");
+    }
+}
+
+/// `ATL_OVERRUN` of attunellm.h.
+const OVERRUN: i32 = 9001;
 
 /// Owns `len` values of device memory, stored as `dtype` (`I8`: a quantized
 /// matrix, as `quant` lays it out; so is `F16` when it is packed). It is not `Send`: the engine uses the
@@ -556,10 +566,7 @@ impl Drop for CudaBuffer {
             return; // `host` or the block frees it
         }
         // SAFETY: `ptr` came from atl_alloc_bytes and is freed exactly once, here.
-        // A failure cannot be reported from drop, and leaves nothing to undo.
-        unsafe {
-            atl_free(self.ptr.cast());
-        }
+        found_whole(unsafe { atl_free(self.ptr.cast()) });
     }
 }
 
@@ -621,9 +628,7 @@ impl DeviceIndices for CudaIndices {
 impl Drop for CudaIndices {
     fn drop(&mut self) {
         // SAFETY: `ptr` came from atl_alloc_indices and is freed exactly once, here.
-        unsafe {
-            atl_free_indices(self.ptr);
-        }
+        found_whole(unsafe { atl_free_indices(self.ptr) });
     }
 }
 
@@ -655,3 +660,26 @@ impl Drop for CudaGraph {
 /// `GgmlBlock<14>::STRIDE`).
 const Q6_K_BYTES: usize = 210;
 const Q6_K_STRIDE: usize = 224;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CudaBackend;
+
+    #[test]
+    #[ignore = "needs a CUDA GPU"]
+    fn a_write_past_a_guarded_buffer_fails_when_it_is_freed() {
+        let g = CudaBackend::new().unwrap();
+        g.guard_buffers(true).unwrap();
+        for past in [0usize, 1] {
+            let mut b = CudaBuffer::alloc(100, Dtype::F32).unwrap();
+            let values = vec![1.0f32; 100 + past];
+            // SAFETY: the guard after the buffer has room for one more.
+            check(unsafe { crate::ffi::atl_upload(b.as_mut_ptr(), values.as_ptr(), values.len()) })
+                .unwrap();
+            let freed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(b)));
+            assert_eq!(freed.is_err(), past > 0, "{past} past the end");
+        }
+        g.guard_buffers(false).unwrap();
+    }
+}

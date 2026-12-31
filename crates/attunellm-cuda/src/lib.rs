@@ -11,6 +11,7 @@
 
 mod backend;
 mod buffer;
+mod capture;
 mod deltanet;
 mod ffi;
 mod packed;

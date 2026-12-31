@@ -34,7 +34,9 @@ usage: attunellm --model-dir DIR --prompt TEXT [--prompt TEXT ...] [options]
        attunellm tune --model-dir DIR [options]
        attunellm serve --model-dir DIR [--host H] [--port P] [options]
        attunellm profile --model-dir DIR --device cuda [--max-batch B] [--context C] [--steps N]
-                         [--prefill]   times reading prompts of C tokens in, not decoding
+                         [--prefill]   times reading prompts of C tokens in, not decoding;
+                         with --after N, N tokens into them; --text FILE: of that file's text;
+                         --capture DIR: writes the largest kernels' inputs for tools/kernel_lab
                          [--feed N]    each sequence feeds N tokens a step, as with drafts
                          [--short N]   chunks up to N tokens take the decode attention kernel
        attunellm embed --model-dir DIR --prompt TEXT [--prompt TEXT ...] [--requests N] [--json]
@@ -172,6 +174,10 @@ struct Args {
     context: usize,
     steps: usize,
     prefill: bool,
+    /// profile --prefill: `profile::Reading`.
+    after: usize,
+    text: Option<String>,
+    capture: Option<String>,
     /// profile: tokens each sequence feeds, and `Llama::set_short_chunk`.
     feed: usize,
     short: Option<usize>,
@@ -245,6 +251,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         context: 128,
         steps: 16,
         prefill: false,
+        after: 0,
+        text: None,
+        capture: None,
         feed: 1,
         short: None,
         host: "127.0.0.1".to_string(),
@@ -366,6 +375,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--kv-ram-gb" => a.kv_ram_gb = real(&arg, args.next())?,
             "--no-cuda-graphs" => a.graphs = false,
             "--prefill" => a.prefill = true,
+            "--after" => a.after = number(&arg, args.next())?,
+            "--text" => a.text = Some(args.next().ok_or("--text needs a file")?),
+            "--capture" => a.capture = Some(args.next().ok_or("--capture needs a folder")?),
             "--feed" => a.feed = number(&arg, args.next())?,
             "--short" => a.short = Some(number(&arg, args.next())?),
             "--shared-prefix" => {
@@ -816,7 +828,11 @@ fn profile(a: &Args) -> Result<(), EngineError> {
         batch,
         a.context,
         a.steps,
-        a.prefill,
+        a.prefill.then(|| attunellm_cli::profile::Reading {
+            after: a.after,
+            text: a.text.as_deref().map(std::path::Path::new),
+            capture: a.capture.as_deref().map(std::path::Path::new),
+        }),
         (a.feed, a.short),
     )?;
     let what = if r.prompts {

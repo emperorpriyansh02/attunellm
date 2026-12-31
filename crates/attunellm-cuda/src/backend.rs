@@ -6,6 +6,8 @@
 
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char};
+use std::path::Path;
+use std::rc::Rc;
 
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_bounds, check_channel_norm, check_conv1d, check_copy,
@@ -24,6 +26,7 @@ use attunellm_core::{
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
+use crate::capture::{Capture, Part};
 use crate::deltanet;
 use crate::ffi::{self, check, int};
 use crate::packed::{PackedCode, PackedLayout};
@@ -34,6 +37,8 @@ pub struct CudaBackend {
     name: String,
     /// While profiling: one span per op, between two events on the stream.
     spans: RefCell<Option<Vec<Span>>>,
+    /// While capturing: where a step's calls go.
+    capture: Rc<RefCell<Option<Capture>>>,
 }
 
 /// One timed op: its two event marks.
@@ -79,10 +84,43 @@ impl CudaBackend {
         }
         // SAFETY: no arguments; creates the cuBLAS handle once.
         check(unsafe { ffi::atl_init() })?;
-        Ok(Self {
+        let backend = Self {
             name: format!("cuda: {}", name.to_string_lossy()),
             spans: RefCell::new(None),
-        })
+            capture: Rc::default(),
+        };
+        if std::env::var_os("ATTUNELLM_GUARD").is_some_and(|v| v == "1") {
+            backend.guard_buffers(true)?;
+        }
+        Ok(backend)
+    }
+
+    /// For tests: buffers made from now on (or no longer) have guards, and a
+    /// kernel that writes past one makes dropping it panic. ATTUNELLM_GUARD=1
+    /// turns it on from the start.
+    pub fn guard_buffers(&self, on: bool) -> Result<(), BackendError> {
+        // SAFETY: no pointers.
+        check(unsafe { ffi::atl_guard(i32::from(on)) })
+    }
+
+    /// Writes the first call of every shape of the packed matmul and of the
+    /// attention to `dir` from now on (`tools/kernel_lab` replays them);
+    /// `None` stops.
+    pub fn capture_to(&self, dir: Option<&Path>) {
+        *self.capture.borrow_mut() = dir.map(|d| Capture::new(d.to_path_buf()));
+    }
+
+    fn captured(
+        &self,
+        call: impl FnOnce() -> (String, Vec<(&'static str, f64)>, Vec<Part>),
+    ) -> Result<(), BackendError> {
+        match self.capture.borrow_mut().as_mut() {
+            Some(capture) => {
+                let (name, numbers, parts) = call();
+                capture.save(name, &numbers, &parts)
+            }
+            None => Ok(()),
+        }
     }
 
     /// Starts timing every op on the device, each between two CUDA events.
@@ -174,6 +212,25 @@ impl CudaBackend {
         let bias = p.bias_at.map_or(std::ptr::null(), |at| w.raw_at(at));
         let bytes = w.bytes() + rows * (cols * x.dtype().bytes() + outs * out.dtype().bytes());
         let stride = int(op, stride)?;
+        self.captured(|| {
+            let numbers = [
+                ("code", p.code as i32),
+                ("group", group),
+                ("rows", r),
+                ("cols", c),
+                ("outs", o),
+                ("x_half", x_half),
+                ("out_half", out_half),
+            ];
+            let mut numbers: Vec<_> = numbers.map(|(k, v)| (k, f64::from(v))).into();
+            numbers.push(("scales_at", p.scales_at as f64));
+            numbers.push(("bias_at", p.bias_at.map_or(-1.0, |at| at as f64)));
+            let parts = vec![
+                ("w", w.raw(), w.bytes()),
+                ("x", x.raw(), rows * cols * x.dtype().bytes()),
+            ];
+            (format!("matmul-{outs}x{cols}-{rows}"), numbers, parts)
+        })?;
         // SAFETY: `w` holds what `p` describes, `x` rows × cols values and
         // `out` rows × stride, of which outs from `at`, each of the type
         // said (`matmul` and `matmul_part` checked them).
@@ -2424,6 +2481,40 @@ impl Backend for CudaBackend {
         let (splits, tile_rows) = (int(op, splits)?, int(op, p.tile_rows())?);
         let n_tiles = int(op, tiles.count() / 2)?;
         let window = int(op, p.rules.window)?;
+        self.captured(|| {
+            let numbers = [
+                ("heads", heads),
+                ("kv_heads", kv_heads),
+                ("dim", dim),
+                ("page_size", page_size),
+                ("max_pages", max_pages),
+                ("rows", b),
+                ("kernel", kernel),
+                ("splits", splits),
+                ("n_tiles", n_tiles),
+                ("tile_rows", tile_rows),
+                ("kv_type", kv_type),
+                ("window", window),
+            ];
+            let mut numbers: Vec<_> = numbers.map(|(k, v)| (k, f64::from(v))).into();
+            numbers.push(("k_scales_at", scales_at[0] as f64));
+            numbers.push(("v_scales_at", scales_at[1] as f64));
+            numbers.push(("scratch", scores.len() as f64));
+            numbers.push(("softcap", f64::from(p.rules.softcap)));
+            numbers.push(("scale", f64::from(p.rules.scale)));
+            let words = |i: &CudaIndices| (i.as_ptr().cast(), i.count() * size_of::<u32>());
+            let (table, lens, tiles) = (words(page_table), words(seq_lens), words(tiles));
+            let parts = vec![
+                ("q", q.raw(), batch * p.n_heads * p.head_dim * 4),
+                ("k", k_cache.raw(), k_cache.bytes()),
+                ("v", v_cache.raw(), v_cache.bytes()),
+                ("table", table.0, table.1),
+                ("lens", lens.0, lens.1),
+                ("tiles", tiles.0, tiles.1),
+            ];
+            let name = format!("attention-{kv_heads}x{dim}-{window}-{batch}");
+            (name, numbers, parts)
+        })?;
         // SAFETY: check_paged_attention proved every buffer is large enough
         // for this shape and kernel (including the split-KV scratch), every
         // page id names a page inside both caches, no sequence is longer than

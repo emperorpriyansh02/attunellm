@@ -153,11 +153,14 @@ fn for_the_emulator(source: &str) -> String {
 }
 
 /// Builds the emulator with `kernels/{name}.cu`; `None` where there is no
-/// compiler for it.
+/// compiler for it. ATTUNELLM_KERNELS names another folder of kernels, such
+/// as a version of tools/kernel_lab, and its program is built there.
 fn emulator(name: &str) -> Option<PathBuf> {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let source = std::fs::read_to_string(here.join(format!("kernels/{name}.cu"))).unwrap();
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let others = std::env::var_os("ATTUNELLM_KERNELS").map(PathBuf::from);
+    let out = (others.clone()).unwrap_or(PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
+    let folder = others.unwrap_or(here.join("kernels"));
+    let source = std::fs::read_to_string(folder.join(format!("{name}.cu"))).unwrap();
     let kernels = out.join(format!("{name}_emulated.cpp"));
     let program = out.join(format!("{name}_emulated"));
     std::fs::write(&kernels, for_the_emulator(&source)).unwrap();
@@ -167,7 +170,7 @@ fn emulator(name: &str) -> Option<PathBuf> {
         .args(["-std=c++20", "-O2", "-w", "-fpermissive", "-I"])
         .arg(&emulator)
         .arg("-I")
-        .arg(here.join("kernels"))
+        .arg(&folder)
         .arg(format!("-DKERNELS=\"{}\"", kernels.display()))
         .arg(emulator.join(format!("{name}.cpp")))
         .arg("-o")
@@ -336,7 +339,7 @@ fn packed_kernels_multiply_by_every_code() {
             room,
         });
     }
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let dir = program.parent().unwrap().to_path_buf();
     let parts = std::thread::available_parallelism().map_or(1, |n| n.get());
     let share = cases.len().div_ceil(parts);
     std::thread::scope(|s| {
