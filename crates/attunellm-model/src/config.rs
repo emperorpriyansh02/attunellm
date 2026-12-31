@@ -10,6 +10,7 @@
 //! | `qwen2` | Qwen1.5, Qwen2, Qwen2.5 (and Coder, Math) | biases on q, k and v |
 //! | `qwen3` | Qwen3 (and 2507) | RMSNorm on each query and key head (QK-norm); `head_dim` set apart from `hidden_size / heads` |
 //! | `qwen3_5` | Qwen3.5 (its text model) | three of every four layers are Gated DeltaNet (linear attention with a recurrent state); the others are QK-normed attention with an output gate and rotary over a quarter of each head; every RMSNorm but the DeltaNet's scales by `1 + w` |
+//! | `qwen4_moe`, `qwen4_exp`, `qwen4` | Qwen4 (its text model), Qwen3.8-Flash-Next | Qwen3.5's two kinds of layers with four residual streams joined by hyper-connections in place of the norms, attention to the blocks of the text that an indexer picks, a sigmoid for the DeltaNet's output gate, and hashed n-gram embeddings added before one layer (`ngram.rs`) |
 //! | `mistral` | Mistral 7B v0.1 to v0.3, Ministral 8B 2410 | `sliding_window`, when set, on every layer (as transformers' Mistral) |
 //! | `ministral` | Ministral (transformers' own class) | sliding window on the layers `layer_types` names |
 //! | `ministral3` | Ministral 3 (the text model of `mistral3`) | YaRN RoPE (inverse frequencies blended between theta's and theta's interpolated by `factor`); queries scaled by `1 + β·ln(1 + ⌊pos / original⌋)` (Llama 4's attention temperature) |
@@ -20,7 +21,7 @@
 //! | `gemma4_text` | Gemma 4 (its language model): E2B, E4B, 12B (`gemma4_unified_text`), 31B and the 26B-A4B mixture | Gemma 3's layout with plain RMSNorm weights (`x̂ · w`); the full-attention layers have heads of their own size (512) and proportional rotary (a quarter of the pairs turn, at frequencies over the whole head); an RMSNorm without weights on each value head; `q · k` unscaled; the last layers reuse the keys and values of the last earlier layer of their type, with feed-forwards twice as wide (E2B); per-layer inputs (a token table and a projection of the embeddings, added to each layer's output through a gate); each layer's output multiplied by a scalar; final soft-capping. The larger ones have fewer key heads in the full-attention layers, whose values are their keys; 26B-A4B adds experts beside each feed-forward, chosen from the layer's own norm of the residual, each side normed before they join |
 //!
 //! The mixture-of-experts models of these families (`qwen2_moe`,
-//! `qwen3_moe`, `qwen3_5_moe`, `mixtral`: Mistral's decoder) are the same
+//! `qwen3_moe`, `qwen3_5_moe`, `qwen4_moe`, `mixtral`: Mistral's decoder) are the same
 //! decoders with experts for a feed-forward (`MoeConfig`): a router's softmax
 //! picks a few a token, whose outputs are summed by weight, with a gated
 //! expert for every token besides in Qwen2's and Qwen3.5's.
@@ -39,11 +40,12 @@
 //! implemented (RoPE scalings other than YaRN, Qwen2's `use_sliding_window`,
 //! biases elsewhere, another activation) is refused.
 
-use attunellm_core::{DeltaNet, MoeRoute};
+use attunellm_core::{BlockIndex, CausalConv, DeltaNet, MoeRoute, Streams};
 use serde::Deserialize;
 
 use crate::error::ModelError;
 use crate::matrix::CheckpointQuant;
+use crate::ngram::{NgramConfig, NgramSpec};
 
 /// Which variant of the Llama layout a model uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +54,7 @@ pub enum Architecture {
     Qwen2,
     Qwen3,
     Qwen35,
+    Qwen4,
     Gemma,
     Gemma2,
     Gemma3,
@@ -79,6 +82,7 @@ impl Architecture {
             Architecture::Qwen2 => "qwen2",
             Architecture::Qwen3 => "qwen3",
             Architecture::Qwen35 => "qwen3_5",
+            Architecture::Qwen4 => "qwen4",
             Architecture::Gemma => "gemma",
             Architecture::Gemma2 => "gemma2",
             Architecture::Gemma3 => "gemma3",
@@ -88,6 +92,14 @@ impl Architecture {
             Architecture::Gemma4 => "gemma4",
         }
     }
+}
+
+/// Qwen4's hyper-connections: `streams` residual streams, which a block of a
+/// layer reads through gates of a low `rank` and adds to by gains of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HyperConnections {
+    pub streams: usize,
+    pub rank: usize,
 }
 
 /// The activation that gates the feed-forward.
@@ -279,6 +291,12 @@ pub struct LlamaConfig {
     /// Rows of the per-layer token table when fewer than the vocabulary
     /// (Gemma 3n: ids past it read row 0).
     pub ple_vocab: Option<usize>,
+    /// Qwen4's residual streams.
+    pub hyper: Option<HyperConnections>,
+    /// The indexer that picks what the attention layers see (Qwen4).
+    pub index: Option<BlockIndex>,
+    /// The layers whose input takes n-gram embeddings (Qwen4).
+    pub ngrams: Vec<NgramConfig>,
     /// Mixture-of-experts layers, when there are any...
     pub moe: Option<MoeConfig>,
     /// ...and which layers are, `n_layers` of them. In one, the feed-forward
@@ -370,6 +388,25 @@ struct RawConfig {
     norm_topk_prob: Option<bool>,
     decoder_sparse_step: Option<usize>,
     mlp_only_layers: Option<Vec<usize>>,
+    /// Qwen4's.
+    output_gate_type: Option<String>,
+    full_attention_interval: Option<usize>,
+    hc_count: Option<usize>,
+    hc_lowrank: Option<usize>,
+    indexer_n_heads: Option<usize>,
+    indexer_kv_heads: Option<usize>,
+    indexer_head_dim: Option<usize>,
+    indexer_budget: Option<usize>,
+    indexer_compress_ratio: Option<usize>,
+    ple_layer_ids: Option<Vec<usize>>,
+    ple_embed_dim: Option<usize>,
+    ple_conv_kernel_size: Option<usize>,
+    ngram_size: Option<usize>,
+    heads_per_ngram: Option<usize>,
+    ngram_vocab_size_base: Option<u64>,
+    make_ngram_vocab_size_divisible_by: Option<u64>,
+    seed: Option<u64>,
+    eos_token_id: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -448,6 +485,8 @@ impl LlamaConfig {
             "qwen2" | "qwen2_moe" => Architecture::Qwen2,
             "qwen3" | "qwen3_moe" => Architecture::Qwen3,
             "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => Architecture::Qwen35,
+            "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp"
+            | "qwen4_exp_text" => Architecture::Qwen4,
             "gemma" => Architecture::Gemma,
             "gemma2" => Architecture::Gemma2,
             "gemma3_text" => Architecture::Gemma3,
@@ -586,7 +625,8 @@ impl LlamaConfig {
         if raw.mlp_bias {
             return Err(ModelError::Unsupported("feed-forward biases".to_string()));
         }
-        let hybrid = architecture == Architecture::Qwen35;
+        let qwen4 = architecture == Architecture::Qwen4;
+        let hybrid = architecture == Architecture::Qwen35 || qwen4;
         // transformers' Mistral and Ministral 3 put `sliding_window`, when
         // set, on every layer whatever `layer_types` says (Ministral 8B
         // 2410's config has both); its Ministral class follows the types.
@@ -628,6 +668,16 @@ impl LlamaConfig {
                     .collect();
                 Some(&derived)
             }
+            (None, _) if qwen4 => {
+                let every = raw.full_attention_interval.unwrap_or(4).max(1);
+                derived = (0..raw.num_hidden_layers)
+                    .map(|i| match (i + 1) % every {
+                        0 => "full_attention".to_string(),
+                        _ => "linear_attention".to_string(),
+                    })
+                    .collect();
+                Some(&derived)
+            }
             (types, _) => types.as_ref(),
         };
         let layer_types = if window_everywhere { None } else { layer_types };
@@ -638,6 +688,8 @@ impl LlamaConfig {
                 .enumerate()
                 .map(|(i, t)| match t.as_str() {
                     "full_attention" => Ok(LayerKind::Attention),
+                    // transformers' name for Qwen4's.
+                    "indexed_attention" if qwen4 => Ok(LayerKind::Attention),
                     "linear_attention" if hybrid => Ok(LayerKind::Linear),
                     "sliding_attention" if per_type_windows => {
                         if let Some(s) = sliding_layers.get_mut(i) {
@@ -843,6 +895,15 @@ impl LlamaConfig {
                 conv_kernel: need(raw.linear_conv_kernel_dim, "linear_conv_kernel_dim")?,
                 tiled: raw.gguf_tiled_value_heads,
                 half_state: false,
+                sigmoid_gate: match raw.output_gate_type.as_deref() {
+                    None | Some("silu" | "swish") => false,
+                    Some("sigmoid") => true,
+                    Some(other) => {
+                        return Err(ModelError::Unsupported(format!(
+                            "a DeltaNet output gate of `{other}`"
+                        )));
+                    }
+                },
             };
             if !net.valid() {
                 return Err(ModelError::Unsupported(format!(
@@ -852,6 +913,10 @@ impl LlamaConfig {
             Some(net)
         } else {
             None
+        };
+        let (hyper, index, ngrams) = match qwen4 {
+            true => qwen4_parts(&raw, &layer_kinds, rotary_dim)?,
+            false => (None, None, Vec::new()),
         };
         let gemma4_parts = if gemma4 {
             gemma4_layers(
@@ -903,6 +968,9 @@ impl LlamaConfig {
             laurel_rank: raw.laurel_rank.filter(|&r| gemma3n && r > 0),
             activation_sparsity,
             ple_vocab,
+            hyper,
+            index,
+            ngrams,
             moe,
             moe_layers,
             architecture,
@@ -912,6 +980,7 @@ impl LlamaConfig {
                 architecture,
                 Architecture::Qwen3
                     | Architecture::Qwen35
+                    | Architecture::Qwen4
                     | Architecture::Gemma3
                     | Architecture::Gemma3n
                     | Architecture::Gemma4
@@ -1103,10 +1172,113 @@ impl LlamaConfig {
             .count()
     }
 
+    /// The shape of a row of the residual: Qwen4's streams, or one.
+    pub fn streams(&self) -> Streams {
+        Streams {
+            count: self.hyper.map_or(1, |h| h.streams),
+            width: self.hidden_size,
+        }
+    }
+
+    /// The convolution over a layer's n-gram embeddings.
+    pub fn ngram_conv(&self, n: &NgramConfig) -> CausalConv {
+        CausalConv {
+            channels: self.streams().values(),
+            kernel: n.conv_kernel,
+            dilation: n.order,
+        }
+    }
+
     /// Whether any layer keeps a recurrent state per sequence.
     pub fn recurrent(&self) -> bool {
-        self.delta_net.is_some()
+        self.delta_net.is_some() || self.index.is_some() || !self.ngrams.is_empty()
     }
+}
+
+/// What Qwen4 has beside Qwen3.5: its residual streams, its attention's
+/// indexer, and the layers that take n-gram embeddings.
+type Qwen4Parts = (
+    Option<HyperConnections>,
+    Option<BlockIndex>,
+    Vec<NgramConfig>,
+);
+
+/// `Qwen4Parts` as transformers' Qwen4ExpTextConfig and its families read them.
+fn qwen4_parts(
+    raw: &RawConfig,
+    kinds: &[LayerKind],
+    rotary: usize,
+) -> Result<Qwen4Parts, ModelError> {
+    let hyper = HyperConnections {
+        streams: raw.hc_count.unwrap_or(4),
+        rank: raw.hc_lowrank.unwrap_or(320),
+    };
+    if !(2..=attunellm_core::MAX_STREAMS).contains(&hyper.streams) || hyper.rank == 0 {
+        return Err(ModelError::Unsupported(format!("{hyper:?}")));
+    }
+    let index = if kinds.contains(&LayerKind::Attention) {
+        let need = |v: Option<usize>, name: &str| {
+            v.ok_or_else(|| ModelError::Config(format!("`{name}` is missing")))
+        };
+        let index = BlockIndex {
+            heads: need(raw.indexer_n_heads, "indexer_n_heads")?,
+            dim: need(raw.indexer_head_dim, "indexer_head_dim")?,
+            rotary,
+            block: need(raw.indexer_compress_ratio, "indexer_compress_ratio")?,
+            budget: need(raw.indexer_budget, "indexer_budget")?,
+        };
+        if !index.valid() || raw.indexer_kv_heads.unwrap_or(1) != 1 {
+            return Err(ModelError::Unsupported(format!(
+                "{index:?} with {:?} key heads",
+                raw.indexer_kv_heads
+            )));
+        }
+        Some(index)
+    } else {
+        None
+    };
+    let mut layers = raw.ple_layer_ids.clone().unwrap_or_default();
+    layers.sort_unstable();
+    layers.dedup();
+    let spec = NgramSpec {
+        vocab: raw.vocab_size,
+        seed: raw.seed.unwrap_or(1234),
+        base: raw.ngram_vocab_size_base.unwrap_or(20_000_000),
+        multiple: raw.make_ngram_vocab_size_divisible_by.unwrap_or(128),
+    };
+    let ngrams = layers
+        .iter()
+        .enumerate()
+        .map(|(i, &layer)| {
+            // Counted from 1, and among the linear layers, as transformers
+            // has it.
+            let of = layer
+                .checked_sub(1)
+                .filter(|&l| kinds.get(l) == Some(&LayerKind::Linear));
+            let of = of
+                .ok_or_else(|| ModelError::Config(format!("n-gram embeddings at layer {layer}")))?;
+            let eos = match &raw.eos_token_id {
+                Some(serde_json::Value::Array(all)) => all.first().and_then(|v| v.as_u64()),
+                Some(one) => one.as_u64(),
+                None => None,
+            };
+            let eos = eos.and_then(|v| u32::try_from(v).ok()).ok_or_else(|| {
+                ModelError::Config("n-gram embeddings without eos_token_id".to_string())
+            })?;
+            NgramConfig::new(
+                [i, of],
+                raw.ple_embed_dim.unwrap_or(raw.hidden_size),
+                raw.ple_conv_kernel_size.unwrap_or(4),
+                [
+                    raw.ngram_size.unwrap_or(3),
+                    raw.heads_per_ngram.unwrap_or(8),
+                ],
+                eos,
+                &spec,
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((Some(hyper), index, ngrams))
 }
 
 /// Gemma 4's per-layer shapes, from its config.
@@ -1130,6 +1302,9 @@ fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError
         "qwen3_moe" => (raw.norm_topk_prob.unwrap_or(false), false),
         "qwen2_moe" => (raw.norm_topk_prob.unwrap_or(false), true),
         "qwen3_5_moe" | "qwen3_5_moe_text" => (true, true),
+        "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text" => {
+            (raw.norm_topk_prob.unwrap_or(true), true)
+        }
         // Its shared feed-forward is the layer's own, `intermediate_size`.
         "gemma4_text" if raw.enable_moe_block => (true, true),
         _ => return Ok((None, vec![false; n])),

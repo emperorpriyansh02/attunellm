@@ -1,4 +1,4 @@
-// Enough of CUDA to run attention.cu and packed.cu on a CPU (tests/emulated.rs): a block's
+// Enough of CUDA to run attention.cu, packed.cu and others on a CPU (tests/emulated.rs): a block's
 // threads take turns, each until it waits for its warp or its block. Blocks
 // run one after another, so races between blocks do not show. What shared
 // memory holds when a block starts is not a number, as on a GPU it may be.
@@ -81,6 +81,19 @@ T __shfl_down_sync(unsigned, T v, int by) {
 template <typename T>
 T __shfl_sync(unsigned, T v, int lane) { return emu_from(v, lane & 31); }
 inline unsigned atomicAdd(unsigned* p, unsigned v) { return std::exchange(*p, *p + v); }
+inline int atomicAdd(int* p, int v) { return std::exchange(*p, *p + v); }
+inline unsigned __float_as_uint(float v) { unsigned b; return memcpy(&b, &v, 4), b; }
+inline int __popc(unsigned v) { return __builtin_popcount(v); }
+// Every lane's answer; a lane that did not come would leave its last word.
+inline unsigned __ballot_sync(unsigned, bool yes) {
+    const int w = threadIdx.x / 32;
+    emu_box[w][threadIdx.x % 32][0] = yes;
+    emu_wait(1);
+    unsigned all = 0;
+    for (int i = 0; i < 32; ++i) all |= emu_box[w][i][0] << i;
+    emu_wait(1);
+    return all;
+}
 inline unsigned __byte_perm(unsigned a, unsigned b, unsigned s) {
     const uint64_t v = static_cast<uint64_t>(b) << 32 | a;
     unsigned r = 0;

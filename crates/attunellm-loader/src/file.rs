@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use attunellm_core::{RawTensor, TensorInfo, WeightError, WeightSource};
+use attunellm_core::{RawTensor, SharedBytes, TensorInfo, WeightError, WeightSource};
 
 use crate::index::TensorIndex;
 use crate::storage::Storage;
@@ -44,7 +44,7 @@ impl WeightFile {
 
     /// Indexes a weight file already held in memory.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, WeightError> {
-        Self::from_storage(Storage::Owned(bytes))
+        Self::from_storage(Storage::owned(bytes))
     }
 
     fn from_storage(storage: Storage) -> Result<Self, WeightError> {
@@ -122,6 +122,14 @@ impl WeightSource for WeightFile {
             }
         };
         Ok(values)
+    }
+
+    fn shared_bytes(&self, name: &str) -> Result<SharedBytes, WeightError> {
+        let range = match self.index.skipped(name) {
+            Some((_, range, _)) => range,
+            None => self.index.get(name)?.1,
+        };
+        self.storage.share(range)
     }
 
     fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {

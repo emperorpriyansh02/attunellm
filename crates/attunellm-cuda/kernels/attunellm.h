@@ -287,10 +287,48 @@ int atl_gated_delta_rule(const float* conv, const float* input, int in_width, in
                          const float* dt_bias, const unsigned int* spans, int n_spans, int slots,
                          int max_rows, int one_token, int half, float* state, float* out);
 // RMSNorm of each value head of x (rows x n_v_heads x v_dim) times silu(z),
-// z at column z_at of each row of input.
+// or sigmoid(z) with `sigmoid_gate`, z at column z_at of each row of input.
 int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_at,
                        int n_v_heads, int v_dim, const float* weight, float eps, int rows,
-                       float* out);
+                       int sigmoid_gate, float* out);
+
+// Qwen4 (streams.cu): rows of `count` residual streams of `width` values.
+// RMSNorm of each stream with its own `width` weights.
+int atl_stream_norm(const float* x, int count, int width, const float* weight, float eps, int rows, float* out);
+// x[r][s] += 2 sigmoid(gains[r][at + s] / count) y[r], rows of gains `stride`
+// long; then, with a `weight`, the norm of that into out.
+int atl_add_streams(float* x, const float* y, const float* gains, int at, int stride, int count, int width,
+                    const float* weight, float eps, int rows, float* out);
+// out[r][i] = silu(low[r][i] / count) for the first `rank` of `stride` values.
+int atl_stream_rank(const float* low, int rank, int stride, int count, int rows, float* out);
+// out[r] = the mean over the streams of sigmoid(gate) x.
+int atl_mix_streams(const float* gate, const float* x, int count, int width, int rows, float* out);
+// out[r][s] = sigmoid(signed root of key[r][s] . query[r][s] / sqrt(width)) value[r].
+int atl_gate_streams(const float* key, const float* query, const float* value, int count, int width, int rows,
+                     float* out);
+// out += silu(a causal depthwise convolution of x, `kernel` taps `dilation`
+// rows apart); state: slots x (kernel - 1) dilation x channels. Chunks as in
+// atl_conv1d_silu.
+int atl_add_causal_conv1d(const float* x, const float* weight, int channels, int kernel, int dilation,
+                          const unsigned int* spans, int n_spans, int slots, int rows, float* state, float* out);
+
+// Qwen4's indexer (blocks.cu). The keys of the blocks that a step finishes:
+// for each of `n` touches (first row, rows, tokens before, slot) the sum of
+// the last `dim` of its rows' `width` values, with the slot's if it began
+// before; kept in the slot, or normed, turned and written to its entry of
+// `cache` (halves or floats).
+int atl_index_keys(const float* qk, int width, int dim, int rotary, int block, const float* weight, float eps,
+                   float theta, const unsigned int* positions, int rows, const unsigned int* touches,
+                   const unsigned int* entries, int n, int slots, float* sums, void* cache, int half);
+// For each row the `picks` best complete blocks of its text and its unfinished
+// one, as entries of `table` (picks + 1 a row), and in `lens` their tokens.
+// scores: PICK_ROWS (256) rows of `stride` floats, one a block of the longest
+// text. tiles: (first row, rows) of a chunk's rows that read keys together.
+int atl_pick_blocks(const float* qk, int width, int heads, int dim, int rotary, int block, int picks,
+                    const float* weight, float eps, float theta, const unsigned int* positions, const void* cache,
+                    int half, const unsigned int* page_table, int per_page, int max_pages,
+                    const unsigned int* seq_lens, int rows, const unsigned int* tiles, int n_tiles, float* scores,
+                    int stride, unsigned int* table, unsigned int* lens);
 // Rows of fused gate|up, ff each: out = silu(gate) * up; either side halves
 // if in_half or out_half, else floats.
 int atl_swiglu(const void* gate_up, int in_half, int ff, int rows, void* out, int out_half);

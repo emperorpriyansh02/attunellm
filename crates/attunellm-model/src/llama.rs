@@ -30,9 +30,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError, HeadAsk,
-    KernelCheck, LanguageModel, NearLayout, PageMove, PagedAttention, Pooling, Precision,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, BlockIndex, DeltaNet,
+    DeviceBuffer, DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError,
+    HeadAsk, KernelCheck, LanguageModel, NearLayout, PageMove, PagedAttention, Pooling, Precision,
     QkvLayout, QkvPrep, RankPlan, Ranked, RowMix, SPAN, SeqChunk, TENSOR_PREFILL_ROWS,
     WeightSource, attention_tiles, int8_cache_fits, pool, worst_head,
 };
@@ -44,9 +44,11 @@ use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
+use crate::ngram::NgramTable;
 use head::{DeviceHead, HeadRoom};
 
 use crate::stacked::Stacked;
+use crate::streams::{DeviceHyper, DeviceIndex, DeviceNgram, StreamScratch};
 use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights};
 
 /// One layer on the device, with the matrices one step reads together
@@ -69,6 +71,10 @@ struct DeviceLayer<T> {
     altup: Option<DeviceAltUp<T>>,
     laurel: Option<DeviceLaurel<T>>,
     sparsity: Option<f32>,
+    /// Qwen4's hyper-connections before the mixer and the feed-forward, whose
+    /// norms are `attn_norm` and `mlp_norm`, and its n-gram embeddings.
+    hyper: Option<[DeviceHyper<T>; 2]>,
+    ngram: Option<DeviceNgram<T>>,
 }
 
 /// A feed-forward's gate and up in one matrix, and its down.
@@ -152,6 +158,8 @@ enum DeviceMixer<T> {
         k_norm: Option<T>,
         /// Qwen3.5's output gate projection.
         w_out_gate: Option<T>,
+        /// What picks the blocks a token sees (Qwen4).
+        index: Option<DeviceIndex<T>>,
     },
     /// A Gated DeltaNet: its input projections stacked into one matrix
     /// (`DeltaNet::in_width` rows: q, k and v, z, b, a).
@@ -208,6 +216,10 @@ struct DeviceWeights<T> {
     /// Gemma 3n: the embeddings into AltUp streams 1 to k - 1, and back.
     altup_in: Vec<T>,
     altup_out: Vec<T>,
+    /// Qwen4: what mixes the streams for the output layer, its norm
+    /// `final_norm`; and the n-gram embeddings' tables, in their file.
+    mixer: Option<DeviceHyper<T>>,
+    ngrams: Vec<Arc<NgramTable>>,
 }
 
 /// Gemma 3n's AltUp scratch: the streams, their predictions, the router's
@@ -330,8 +342,8 @@ enum Recording<G> {
 
 /// Host-side copies of one step's indices, reused every step.
 #[derive(Default)]
-struct HostSteps {
-    ids: Vec<u32>,
+pub(crate) struct HostSteps {
+    pub(crate) ids: Vec<u32>,
     positions: Vec<u32>,
     slots: Vec<u32>,
     table: Vec<u32>,
@@ -340,7 +352,7 @@ struct HostSteps {
     near_table: Vec<u32>,
     lens: Vec<u32>,
     last_rows: Vec<u32>,
-    tiles: Vec<u32>,
+    pub(crate) tiles: Vec<u32>,
     spans: Vec<u32>,
     /// Every row's final hidden state, and the pooled vectors (embeddings).
     hidden: Vec<f32>,
@@ -352,6 +364,15 @@ struct HostSteps {
     /// One layer's per-layer token rows, looked up on the host.
     ple: Vec<f32>,
     ple_ids: Vec<u32>,
+    /// Qwen4: for each layer with n-grams, every state slot's last tokens;
+    /// a step's rows of a table and what they hold; and the blocks it
+    /// touches.
+    pub(crate) contexts: Vec<Vec<u32>>,
+    pub(crate) ngram_rows: Vec<u64>,
+    pub(crate) ngrams: Vec<f32>,
+    pub(crate) touches: Vec<u32>,
+    pub(crate) entries: Vec<u32>,
+    pub(crate) repeat: Vec<u32>,
 }
 
 /// The one sequence of the single-sequence API.
@@ -423,10 +444,17 @@ pub struct Llama<B: Backend> {
     /// (Gemma 3n's: other ids read row 0).
     ple_ids: Option<B::Indices>,
     altup: Option<AltUpScratch<B::Buffer>>,
+    /// Qwen4's streams, the blocks it picks and its n-grams.
+    streams: Option<StreamScratch<B>>,
     moe: Option<MoeScratch<B::Buffer, B::Indices>>,
     /// Per linear layer, every slot's convolution state and recurrent state.
     conv_states: Vec<B::Buffer>,
     rec_states: Vec<B::Buffer>,
+    /// Qwen4's, for every slot too: per attention layer the sum of an
+    /// unfinished block's keys, and per layer with n-grams its convolution's
+    /// rows.
+    block_sums: Vec<B::Buffer>,
+    ngram_states: Vec<B::Buffer>,
     // ...and one row per chunk, for its last token.
     last: B::Buffer,
     last_normed: B::Buffer,
@@ -667,6 +695,10 @@ impl<B: Backend> Llama<B> {
                             .as_ref()
                             .map(|w| upload_matrix(b, &[w], wd, hidden))
                             .transpose()?,
+                        index: match &a.index {
+                            Some(i) => Some(DeviceIndex::upload(b, i, wd, hidden)?),
+                            None => None,
+                        },
                     }
                 }
                 Mixer::Linear(w) => {
@@ -763,6 +795,19 @@ impl<B: Backend> Llama<B> {
                     .copied()
                     .filter(|&p| p > 0.0)
                     .map(|p| normal_quantile(f64::from(p)) as f32),
+                hyper: match &l.hyper {
+                    Some([mixer, mlp]) => Some([
+                        DeviceHyper::upload(b, mixer, wd, c.streams())?,
+                        DeviceHyper::upload(b, mlp, wd, c.streams())?,
+                    ]),
+                    None => None,
+                },
+                ngram: match (&l.ngram, c.ngrams.iter().position(|n| n.layer == i)) {
+                    (Some(n), Some(at)) => {
+                        Some(DeviceNgram::upload(b, n, wd, at, (c, &c.ngrams[at]))?)
+                    }
+                    _ => None,
+                },
             });
         }
         // A tied output layer reads the whole table every step, so with int8
@@ -849,6 +894,11 @@ impl<B: Backend> Llama<B> {
         };
         let head = weights.head()?;
         let on_device = DeviceWeights {
+            mixer: match weights.stream_mixer()? {
+                Some(m) => Some(DeviceHyper::upload(b, &m, wd, c.streams())?),
+                None => None,
+            },
+            ngrams: weights.ngram_tables()?,
             embed,
             embed_scale: c.embed_scale.filter(|_| scales_rows),
             altup_in: altup_in
@@ -975,7 +1025,11 @@ impl<B: Backend> Llama<B> {
         // An EAGLE-3 head's keys and values are one more layer.
         let head = shape.head.as_ref();
         if head.is_some()
-            && (c.recurrent() || c.altup.is_some() || c.embed_scale.is_some() || c.yarn.is_some())
+            && (c.recurrent()
+                || c.hyper.is_some()
+                || c.altup.is_some()
+                || c.embed_scale.is_some()
+                || c.yarn.is_some())
         {
             return Err(ModelError::Unsupported(
                 "an EAGLE-3 head for this family of models".to_string(),
@@ -1004,7 +1058,11 @@ impl<B: Backend> Llama<B> {
                 ));
             }
         };
-        let x = b.alloc(rows * c.hidden_size)?;
+        let x = b.alloc(rows * c.streams().values())?;
+        let streams = match c.hyper {
+            Some(_) => Some(StreamScratch::new(b, c, rows)?),
+            None => None,
+        };
         let xb = b.alloc(rows * c.hidden_size)?;
         let with_head =
             |own: usize, of: fn(&HeadRoom) -> usize| own.max(head_room.as_ref().map_or(0, of));
@@ -1060,6 +1118,16 @@ impl<B: Backend> Llama<B> {
             head.as_ref()
                 .map_or(0, |h| HeadRoom::scratch(&h.config, room)),
         );
+        let scores = scores.max(match &c.index {
+            // Its scores of the blocks, and attention to those it picks.
+            Some(i) => {
+                let picked = picked_shapes(c, i, precision.kv_cache, layout.page_size)
+                    .find_map(|p| p.scratch(rows));
+                let picks = i.scratch(max_pages * layout.page_size, rows);
+                picks.max(picked.unwrap_or(0))
+            }
+            None => 0,
+        });
         let scores = b.alloc(scores)?;
         let (ple_in, ple_tmp, ple_gate) = match c.per_layer_input {
             Some(dim) => (
@@ -1131,6 +1199,8 @@ impl<B: Backend> Llama<B> {
             c.max_intermediate(),
             c.max_q_dim(),
             net.map_or(0, |net| net.value_dim()),
+            c.streams().values(),
+            c.ngrams.iter().map(|n| n.dim).max().unwrap_or(0),
         ];
         let pairs = c.moe.map_or(0, |m| {
             m.route.pairs(rows) * c.hidden_size.max(m.intermediate)
@@ -1147,37 +1217,58 @@ impl<B: Backend> Llama<B> {
             None => reserve,
         };
         // Recurrent state for as many sequences as fit in half of what is
-        // left; the KV cache takes the rest.
-        let (slots, places, conv_states, rec_states) = match net {
-            Some(net) => {
-                let recurrent = b.recurrent_state_len(net);
-                let slot_bytes = n_linear * (net.conv_state() + recurrent) * 4;
-                let slots = slots_that_fit(n, slot_bytes, b.free_memory(), kept);
-                if slots == 0 {
-                    return Err(ModelError::Batch(format!(
-                        "no room on the device for one sequence's state of {slot_bytes} bytes"
-                    )));
-                }
-                let left = b
-                    .free_memory()
-                    .map(|free| free.saturating_sub(slots * slot_bytes));
-                // A chat that is to be as long as can be has its last turns'
-                // snapshots, and leaves the rest to the KV cache.
-                let most = layout.fit.map_or(usize::MAX, |_| 2 + 2 * n);
-                let places = places_that_fit(n, slot_bytes, left, kept).min(most);
-                let mut conv_states = Vec::with_capacity(n_linear);
-                let mut rec_states = Vec::with_capacity(n_linear);
-                for _ in 0..n_linear {
-                    conv_states.push(b.alloc((slots + places) * net.conv_state())?);
-                    rec_states.push(b.alloc((slots + places) * recurrent)?);
-                }
-                (slots, places, conv_states, rec_states)
-            }
-            None => (n, 0, Vec::new(), Vec::new()),
+        // left; the KV cache takes the rest. A sequence's: for each linear
+        // layer its convolution's and its matrices; and Qwen4's sums of
+        // unfinished blocks and its n-gram embeddings' convolutions.
+        let state_lens = {
+            let (conv, rec) =
+                net.map_or((0, 0), |net| (net.conv_state(), b.recurrent_state_len(net)));
+            let sums = c.index.map_or(0, |i| i.dim);
+            let own = [
+                vec![conv; n_linear],
+                vec![rec; n_linear],
+                vec![sums; n_attention],
+            ];
+            let ngrams = c.ngrams.iter().map(|n| c.ngram_conv(n).state()).collect();
+            [own.to_vec(), vec![ngrams]].concat()
         };
+        let slot_bytes = 4 * state_lens.iter().flatten().sum::<usize>();
+        let (slots, places) = if c.recurrent() {
+            let slots = slots_that_fit(n, slot_bytes, b.free_memory(), kept);
+            if slots == 0 {
+                return Err(ModelError::Batch(format!(
+                    "no room on the device for one sequence's state of {slot_bytes} bytes"
+                )));
+            }
+            let left = b
+                .free_memory()
+                .map(|free| free.saturating_sub(slots * slot_bytes));
+            // A chat that is to be as long as can be has its last turns'
+            // snapshots, and leaves the rest to the KV cache.
+            let most = layout.fit.map_or(usize::MAX, |_| 2 + 2 * n);
+            (slots, places_that_fit(n, slot_bytes, left, kept).min(most))
+        } else {
+            (n, 0)
+        };
+        let mut states = state_lens
+            .iter()
+            .map(|lens| {
+                (lens.iter().filter(|&&len| len > 0))
+                    .map(|len| b.alloc((slots + places) * len))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        let mut state = || states.next().unwrap_or_default();
+        let (conv_states, rec_states) = (state(), state());
+        let (block_sums, ngram_states) = (state(), state());
         // The cache last, in what memory is left: the attention layers only.
         let page_bytes =
-            PagedKvCache::<B>::page_bytes(&kv_heads, layout.page_size, precision.kv_cache);
+            PagedKvCache::<B>::page_bytes(&kv_heads, layout.page_size, precision.kv_cache)
+                + c.index.map_or(0, |i| {
+                    let of = PagedKvCache::<B>::block_bytes;
+                    n_attention * of(&i, layout.page_size, precision.kv_cache)
+                });
         let free = b.free_memory().map(|free| match expert_bytes {
             0 => free,
             bytes => kv_room(free, bytes, max_pages * page_bytes),
@@ -1252,6 +1343,10 @@ impl<B: Backend> Llama<B> {
             precision.kv_cache,
         )?
         .with_host_pages(b, &kv_heads, layout.host_bytes / page_bytes.max(1))?;
+        let cache = match &c.index {
+            Some(index) => cache.with_blocks(b, index)?,
+            None => cache,
+        };
         debug_assert!(n_attention == kv_heads.len());
         // A smaller cache may hold fewer tokens than one sequence wanted.
         let max_context = max_context.min(pages / at_once * layout.page_size);
@@ -1310,9 +1405,12 @@ impl<B: Backend> Llama<B> {
             ple_gate,
             ple_ids,
             altup,
+            streams,
             moe,
             conv_states,
             rec_states,
+            block_sums,
+            ngram_states,
             last,
             last_normed,
             one_row: None,
@@ -1338,6 +1436,9 @@ impl<B: Backend> Llama<B> {
                 next: vec![0; n],
                 slot_used: vec![false; slots],
                 ple: vec![0.0; ple_values],
+                contexts: (config.ngrams.iter())
+                    .map(|n| vec![n.eos; (slots + places) * n.context()])
+                    .collect(),
                 ..HostSteps::default()
             },
             solo: Solo {
@@ -1629,6 +1730,11 @@ impl<B: Backend> Llama<B> {
                 b.write(out, dst)?;
             }
         }
+        if let Some(streams) = &mut self.streams {
+            let slots = self.max_batch + self.state_places;
+            streams.prepare(b, chunks, [ps, self.cache.pages(), slots], h)?;
+            streams.look_up(b, &self.config, &self.weights.ngrams, chunks, h)?;
+        }
         Ok((rows, attn))
     }
 
@@ -1708,15 +1814,16 @@ impl<B: Backend> Llama<B> {
         self.layers(n, attn, inject)?;
         let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
         let b = &self.backend;
+        let norm = &self.weights.final_norm;
         // Only the rows a result is wanted of go on to the logits.
-        b.gather_rows(&self.x, d, &self.last_rows, &mut self.last)?;
-        b.rms_norm(
-            &self.last,
-            &self.weights.final_norm,
-            eps,
-            outs,
-            &mut self.last_normed,
-        )?;
+        if let (Some(s), Some(mixer)) = (&mut self.streams, &self.weights.mixer) {
+            b.gather_rows(&self.x, s.shape.values(), &self.last_rows, &mut s.gate)?;
+            b.stream_norm(&s.gate, s.shape, norm, eps, outs, &mut s.normed)?;
+            s.mix(b, mixer, outs, &mut self.last_normed)?;
+        } else {
+            b.gather_rows(&self.x, d, &self.last_rows, &mut self.last)?;
+            b.rms_norm(&self.last, norm, eps, outs, &mut self.last_normed)?;
+        }
         let output = self.weights.output.as_ref().unwrap_or(&self.weights.embed);
         b.matmul(output, &self.last_normed, outs, d, &mut self.logits)?;
         if let Some(cap) = self.config.final_softcap {
@@ -1741,12 +1848,20 @@ impl<B: Backend> Llama<B> {
 
         let b = &self.backend;
         let layers = &self.weights.layers;
-        b.gather_rows(&self.weights.embed, d, &self.ids, &mut self.x)?;
+        let into = match self.streams {
+            Some(_) => &mut self.proj,
+            None => &mut self.x,
+        };
+        b.gather_rows(&self.weights.embed, d, &self.ids, into)?;
         if let Some(scale) = self.weights.embed_scale {
-            b.scale(&mut self.x, n * d, scale)?;
+            b.scale(into, n * d, scale)?;
         }
         if let Some(i) = inject {
-            b.scatter_rows(i.rows, d, i.at, &mut self.x)?;
+            b.scatter_rows(i.rows, d, i.at, into)?;
+        }
+        if let Some(s) = &self.streams {
+            // Every stream starts as the embedding.
+            b.gather_rows(&self.proj, d, &s.repeat, &mut self.x)?;
         }
         // Gemma 4's per-layer inputs, from the embeddings and the tokens.
         if let (Some(ple), Some(dim), Some(tmp), Some(normed)) = (
@@ -1766,6 +1881,14 @@ impl<B: Backend> Llama<B> {
             }
         }
         let max_room = self.scores.len();
+        let index = (self.streams.as_ref()).and_then(|s| s.picks_for(attn));
+        let seen = match index {
+            Some(index) => {
+                let own = self.plan.kernel_for(n, true, index.whole());
+                Some(fit_picked(c, &index, attn, own, n, max_room)?)
+            }
+            None => None,
+        };
         // Gemma 3n: stream 0 is the embeddings, the others projections of
         // them at the same magnitude.
         if let Some(alt) = &mut self.altup {
@@ -1774,7 +1897,7 @@ impl<B: Backend> Llama<B> {
                 b.matmul(w, &self.x, n, d, stream)?;
                 b.match_magnitude(stream, &self.x, n, d, MAGNITUDE_FLOOR)?;
             }
-        } else if let Some(first) = layers.first() {
+        } else if let Some(first) = layers.first().filter(|_| self.streams.is_none()) {
             b.rms_norm(&self.x, &first.attn_norm, eps, n, &mut self.xb)?;
         }
         // Activations that go straight into a matmul of f16 are written as
@@ -1786,6 +1909,28 @@ impl<B: Backend> Llama<B> {
         for (l, layer) in layers.iter().enumerate() {
             if let Some(head) = &mut self.head {
                 head.read_state(b, l, &self.x, n, &mut self.proj)?;
+            }
+            // Qwen4: the n-gram embeddings, then a gated mean of the streams.
+            // (The layer before normed them, if there is one and no n-grams.)
+            if let (Some(s), Some([mixer, _])) = (&mut self.streams, &layer.hyper) {
+                if let Some(w) = &layer.ngram {
+                    let state = &mut self.ngram_states[w.table];
+                    s.add_ngrams(
+                        b,
+                        w,
+                        &self.spans,
+                        eps,
+                        n,
+                        state,
+                        &mut self.proj,
+                        &mut self.x,
+                    )?;
+                }
+                if l == 0 || layer.ngram.is_some() {
+                    let norm = &layer.attn_norm;
+                    b.stream_norm(&self.x, s.shape, norm, eps, n, &mut s.normed)?;
+                }
+                s.mix(b, mixer, n, &mut self.xb)?;
             }
             // Gemma 3n: predict every stream, then run the layer on stream
             // 0's prediction, with LAuReL beside it.
@@ -1829,6 +1974,7 @@ impl<B: Backend> Llama<B> {
                     q_norm,
                     k_norm,
                     w_out_gate,
+                    index,
                 } => {
                     let layout = *layout;
                     let q_dim = layout.q_dim();
@@ -1839,6 +1985,20 @@ impl<B: Backend> Llama<B> {
                     if let (Some(w), Some(gate)) = (w_out_gate, &mut self.gate) {
                         b.matmul(w, &self.xb, n, d, gate)?;
                     }
+                    let picking = match (index, &mut self.streams) {
+                        (Some(w), Some(s)) => {
+                            w.qk.matmul(b, &self.xb, n, d, &mut s.qk)?;
+                            let Some(cache) = self.cache.blocks_mut(*cache_layer) else {
+                                return Err(ModelError::Config(
+                                    "an indexer without its keys".to_string(),
+                                ));
+                            };
+                            let sums = &mut self.block_sums[*cache_layer];
+                            s.index(b, w, eps, c.theta(l), &self.positions, sums, cache)?;
+                            seen.map(|seen| (w, s, seen))
+                        }
+                        _ => None,
+                    };
                     b.store_as(&mut self.xb, Dtype::F32)?;
                     let near = (self.near.as_ref()).filter(|_| self.cache.is_near(*cache_layer));
                     let (slots, table, alone_table) = match near {
@@ -1874,8 +2034,38 @@ impl<B: Backend> Llama<B> {
                     let (k_cache, v_cache) = self.cache.layer(*cache_layer);
                     // This layer's heads and window, on the step's kernel if
                     // it runs them.
+                    let picked = picking.is_some();
+                    if let Some((w, s, seen)) = picking {
+                        // The blocks each row sees, then attention to them as
+                        // to the pages of a short text.
+                        let keys = self.cache.blocks(*cache_layer);
+                        s.pick(
+                            b,
+                            w,
+                            (eps, c.theta(l)),
+                            attn,
+                            &self.positions,
+                            [&self.table, &self.lens],
+                            keys,
+                            &mut self.scores,
+                        )?;
+                        b.paged_attention(
+                            &self.q,
+                            k_cache,
+                            v_cache,
+                            &seen,
+                            &s.table,
+                            &s.lens,
+                            &self.tiles,
+                            &mut self.scores,
+                            &mut self.att,
+                        )?;
+                    }
                     let layer_attn = fit_layer(c, attn, l, n, max_room)?;
-                    if let Some(own) = self.alone.filter(|_| layer_attn.kernel.takes_tiles()) {
+                    if let Some(own) = self
+                        .alone
+                        .filter(|_| !picked && layer_attn.kernel.takes_tiles())
+                    {
                         let rows = self.alone_lens.count();
                         b.paged_attention(
                             &self.q,
@@ -1889,18 +2079,20 @@ impl<B: Backend> Llama<B> {
                             &mut self.att,
                         )?;
                     }
-                    b.paged_attention(
-                        &self.q,
-                        k_cache,
-                        v_cache,
-                        &layer_attn,
-                        table,
-                        &self.lens,
-                        &self.tiles,
-                        &mut self.scores,
-                        &mut self.att,
-                    )?;
-                    if let Some(cmp) = &mut self.comparing {
+                    if !picked {
+                        b.paged_attention(
+                            &self.q,
+                            k_cache,
+                            v_cache,
+                            &layer_attn,
+                            table,
+                            &self.lens,
+                            &self.tiles,
+                            &mut self.scores,
+                            &mut self.att,
+                        )?;
+                    }
+                    if let Some(cmp) = self.comparing.as_mut().filter(|_| !picked) {
                         let values = n * q_dim;
                         cmp.want.resize(values, 0.0);
                         cmp.got.resize(values, 0.0);
@@ -2001,6 +2193,9 @@ impl<B: Backend> Llama<B> {
                     b.scale(&mut self.x, n * d, std::f32::consts::FRAC_1_SQRT_2)?;
                 }
                 b.rms_norm(&self.x, &layer.mlp_norm, eps, n, &mut self.xb)?;
+            } else if let (Some(s), Some([_, mlp])) = (&mut self.streams, &layer.hyper) {
+                s.add(b, out, Some(&layer.mlp_norm), eps, n, &mut self.x)?;
+                s.mix(b, mlp, n, &mut self.xb)?;
             } else {
                 // x += attention; xb = norm(x), in one kernel.
                 let only_mlp = layer.mlp.as_ref().filter(|_| layer.moe.is_none());
@@ -2086,6 +2281,12 @@ impl<B: Backend> Llama<B> {
                 }
                 _ => &self.proj,
             };
+            if let Some(s) = &mut self.streams {
+                let next = layers.get(l + 1).filter(|next| next.ngram.is_none());
+                let norm = next.map(|next| &next.attn_norm);
+                s.add(b, out, norm, eps, n, &mut self.x)?;
+                continue;
+            }
             // Gemma 3n: correct every stream from stream 0's result, and add
             // the per-layer input to streams 1 to k - 1.
             if let (Some(alt), Some(a)) = (&mut self.altup, &layer.altup) {
@@ -2201,8 +2402,14 @@ impl<B: Backend> Llama<B> {
         let (rows, attn) = self.prepare(chunks, true)?;
         self.layers(rows, &attn, None)?;
         let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
-        self.backend
-            .rms_norm(&self.x, &self.weights.final_norm, eps, rows, &mut self.xb)?;
+        let (b, norm) = (&self.backend, &self.weights.final_norm);
+        match (&mut self.streams, &self.weights.mixer) {
+            (Some(s), Some(mixer)) => {
+                b.stream_norm(&self.x, s.shape, norm, eps, rows, &mut s.normed)?;
+                s.mix(b, mixer, rows, &mut self.xb)?;
+            }
+            _ => b.rms_norm(&self.x, norm, eps, rows, &mut self.xb)?,
+        }
         self.host.hidden.resize(rows * d, 0.0);
         self.backend.download(&self.xb, &mut self.host.hidden)?;
         Ok(&self.host.hidden)
@@ -2691,6 +2898,61 @@ fn fit_layer(
         })
 }
 
+/// The kernels for attention to picked blocks, whose rows share no pages and
+/// so go in no tiles: the best first, the leanest but one last.
+const PICKED_KERNELS: [AttentionKernel; 5] = [
+    AttentionKernel::TensorDecode,
+    AttentionKernel::BatchDecode,
+    AttentionKernel::FlashDecode,
+    AttentionKernel::SplitKv,
+    AttentionKernel::Reference,
+];
+
+/// Attention to the blocks `index` picks on each kernel that runs it.
+fn picked_shapes(
+    c: &LlamaConfig,
+    index: &BlockIndex,
+    kv_dtype: Dtype,
+    page_size: usize,
+) -> impl Iterator<Item = PagedAttention> {
+    let p = PagedAttention {
+        n_heads: c.n_heads,
+        n_kv_heads: c.n_kv_heads,
+        head_dim: c.head_dim,
+        page_size,
+        max_pages: 1,
+        kernel: AttentionKernel::Reference,
+        kv_dtype,
+        rules: c.score_rules(),
+    };
+    let p = index.over_picks(&p);
+    (PICKED_KERNELS.into_iter())
+        .map(move |kernel| PagedAttention { kernel, ..p })
+        .filter(PagedAttention::supported)
+}
+
+/// The same for a step of `rows` rows whose attention is `step`, on kernel
+/// `own` if that runs it within `room` scratch values, or another.
+fn fit_picked(
+    c: &LlamaConfig,
+    index: &BlockIndex,
+    step: &PagedAttention,
+    own: AttentionKernel,
+    rows: usize,
+    room: usize,
+) -> Result<PagedAttention, ModelError> {
+    let all = || picked_shapes(c, index, step.kv_dtype, step.page_size);
+    all()
+        .filter(|p| p.kernel == own)
+        .chain(all())
+        .find(|p| p.scratch(rows).is_some_and(|need| need <= room))
+        .ok_or_else(|| {
+            ModelError::Batch(format!(
+                "no attention kernel sees picked blocks in {rows} rows within {room} scratch values"
+            ))
+        })
+}
+
 /// Whether some attention layer has only kernels whose scratch grows with
 /// the rows, so that steps must stay within `SCRATCH_ROWS` rows.
 fn row_limited(c: &LlamaConfig, page_size: usize, max_pages: usize, kv_dtype: Dtype) -> bool {
@@ -3111,7 +3373,15 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
                 ))
                 .into());
             }
-            for state in self.conv_states.iter_mut().chain(&mut self.rec_states) {
+            for (c, n) in self.host.contexts.iter_mut().zip(&self.config.ngrams) {
+                let n = n.context();
+                c.copy_within(from * n..(from + 1) * n, to * n);
+            }
+            let states = self.conv_states.iter_mut().chain(&mut self.rec_states);
+            let states = states
+                .chain(&mut self.block_sums)
+                .chain(&mut self.ngram_states);
+            for state in states {
                 let len = state.len() / slots;
                 self.backend
                     .copy_within(state, from * len, to * len, len)

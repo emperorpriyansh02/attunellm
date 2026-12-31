@@ -17,6 +17,7 @@ use crate::config::{Architecture, LayerKind, LlamaConfig, MoeConfig};
 use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack};
+use crate::ngram::{NgramConfig, NgramTable};
 
 /// A layer as `LlamaWeightSet` hands it over: matrices dense or quantized.
 pub type LoadedLayer = LayerWeights<Vec<f32>, Matrix>;
@@ -40,6 +41,47 @@ pub struct AttentionWeights<T = Vec<f32>, M = T> {
     /// Qwen3.5's output gate projection (`q_dim × hidden`): the second half
     /// of each head's rows in its `q_proj`.
     pub w_out_gate: Option<M>,
+    /// The indexer that picks what a token sees (Qwen4).
+    pub index: Option<IndexWeights<T, M>>,
+}
+
+/// The indexer of a layer's sparse attention (`BlockIndex`).
+#[derive(Clone)]
+pub struct IndexWeights<T = Vec<f32>, M = T> {
+    /// The query heads' projections and the key's, one above another in one
+    /// matrix or two: `(heads + 1)·dim × hidden`.
+    pub qk: Vec<M>,
+    /// RMSNorm weights over a query head and over a block's key (`dim`).
+    pub q_norm: T,
+    pub k_norm: T,
+}
+
+/// A hyper-connection in front of a block of a Qwen4 layer: the gates its
+/// input is mixed with, and the gains its output joins the streams by. Its
+/// norm, a value for each of a row's `streams · hidden`, is the block's
+/// (`attn_norm`, `mlp_norm`, and the model's `final_norm`).
+#[derive(Clone)]
+pub struct HyperWeights<M = Vec<f32>> {
+    /// To the low rank, and below it the gains (none before the output
+    /// layer), in one matrix or two: `rank + streams` rows.
+    pub down: Vec<M>,
+    /// And back: `streams·hidden × rank`.
+    pub up: M,
+}
+
+/// A Qwen4 layer's n-gram embeddings: how much of a token's each stream takes.
+#[derive(Clone)]
+pub struct NgramWeights<T = Vec<f32>, M = T> {
+    /// `streams·hidden × dim` and `hidden × dim`.
+    pub key: M,
+    pub value: M,
+    /// RMSNorms over each stream, of the keys, the residual and the gated
+    /// values.
+    pub key_norm: T,
+    pub query_norm: T,
+    pub conv_norm: T,
+    /// The convolution's taps: `streams·hidden × kernel`.
+    pub conv: T,
 }
 
 /// A Gated DeltaNet's weights (Qwen3.5's linear attention).
@@ -147,6 +189,28 @@ pub struct LayerWeights<T = Vec<f32>, M = T> {
     pub altup: Option<LayerAltUp<T>>,
     /// Gemma 3n's LAuReL beside attention.
     pub laurel: Option<Laurel<T, M>>,
+    /// Qwen4's hyper-connections before the mixer and the feed-forward.
+    pub hyper: Option<[HyperWeights<M>; 2]>,
+    /// Qwen4's n-gram embeddings, before both.
+    pub ngram: Option<NgramWeights<T, M>>,
+}
+
+impl<M> HyperWeights<M> {
+    fn map<N, E>(self, mut f: impl FnMut(M) -> Result<N, E>) -> Result<HyperWeights<N>, E> {
+        Ok(HyperWeights {
+            down: (self.down.into_iter())
+                .map(&mut f)
+                .collect::<Result<_, _>>()?,
+            up: f(self.up)?,
+        })
+    }
+
+    fn as_ref(&self) -> HyperWeights<&M> {
+        HyperWeights {
+            down: self.down.iter().collect(),
+            up: &self.up,
+        }
+    }
 }
 
 /// Gemma 3n's and 4's per-layer input in one layer: `x += norm(proj(gelu(gate
@@ -204,6 +268,14 @@ impl<T, M> LayerWeights<T, M> {
                 q_norm: a.q_norm,
                 k_norm: a.k_norm,
                 w_out_gate: a.w_out_gate.map(&mut f).transpose()?,
+                index: match a.index {
+                    Some(i) => Some(IndexWeights {
+                        qk: i.qk.into_iter().map(&mut f).collect::<Result<_, _>>()?,
+                        q_norm: i.q_norm,
+                        k_norm: i.k_norm,
+                    }),
+                    None => None,
+                },
             }),
             Mixer::Linear(w) => Mixer::Linear(LinearWeights {
                 w_qkv: f(w.w_qkv)?,
@@ -252,6 +324,21 @@ impl<T, M> LayerWeights<T, M> {
                     left: f(l.left)?,
                     right: f(l.right)?,
                     norm: l.norm,
+                }),
+                None => None,
+            },
+            hyper: match self.hyper {
+                Some([mixer, mlp]) => Some([mixer.map(&mut f)?, mlp.map(&mut f)?]),
+                None => None,
+            },
+            ngram: match self.ngram {
+                Some(n) => Some(NgramWeights {
+                    key: f(n.key)?,
+                    value: f(n.value)?,
+                    key_norm: n.key_norm,
+                    query_norm: n.query_norm,
+                    conv_norm: n.conv_norm,
+                    conv: n.conv,
                 }),
                 None => None,
             },
@@ -446,6 +533,10 @@ pub struct LlamaWeights<T = Vec<f32>> {
     /// k - 1, and of those streams back at the end (`hidden × hidden`).
     pub altup_in: Vec<T>,
     pub altup_out: Vec<T>,
+    /// Qwen4: what mixes the streams for the output layer.
+    pub mixer: Option<HyperWeights<T>>,
+    /// Qwen4: the table of each of the config's `ngrams`.
+    pub ngrams: Vec<Arc<NgramTable>>,
 }
 
 /// Loads one tensor after checking its shape.
@@ -588,11 +679,13 @@ fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
         let table = format!("{p}embed_tokens.weight");
         source.tensor_info(&table).is_ok() || source.raw_tensor(&table).is_ok()
     })
-    .unwrap_or(if c.architecture == Architecture::Qwen35 {
-        "model.language_model."
-    } else {
-        "model."
-    })
+    .unwrap_or(
+        if matches!(c.architecture, Architecture::Qwen35 | Architecture::Qwen4) {
+            "model.language_model."
+        } else {
+            "model."
+        },
+    )
 }
 
 /// Layer `i`'s weights, by Hugging Face's names.
@@ -611,7 +704,18 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
     // Gemma's post_attention_layernorm is the norm after attention;
     // its pre_feedforward_layernorm is the usual one before the MLP.
     let norm = |n: &str| r.norm(&format!("{p}.{n}.weight"), d);
-    let (post_attn_norm, mlp_norm, post_mlp_norm) = if c.sandwich_norms {
+    let hyper = |n: &str| load_hyper(r, c, &format!("{p}.{n}"), true);
+    let ([before_mixer, before_mlp], hyper) = match c.hyper {
+        Some(_) => {
+            let (attn_norm, mixer) = hyper("attn_hyper_connection")?;
+            let (mlp_norm, mlp) = hyper("mlp_hyper_connection")?;
+            ([Some(attn_norm), Some(mlp_norm)], Some([mixer, mlp]))
+        }
+        None => ([None, None], None),
+    };
+    let (post_attn_norm, mlp_norm, post_mlp_norm) = if let Some(norm) = before_mlp {
+        (None, norm, None)
+    } else if c.sandwich_norms {
         (
             Some(norm("post_attention_layernorm")?),
             norm("pre_feedforward_layernorm")?,
@@ -621,7 +725,10 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
         (None, norm("post_attention_layernorm")?, None)
     };
     Ok(LayerWeights {
-        attn_norm: norm("input_layernorm")?,
+        attn_norm: match before_mixer {
+            Some(norm) => norm,
+            None => norm("input_layernorm")?,
+        },
         mixer,
         post_attn_norm,
         mlp_norm,
@@ -677,7 +784,85 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
             }),
             None => None,
         },
+        hyper,
+        ngram: match c.ngrams.iter().find(|n| n.layer == i) {
+            Some(n) => Some(load_ngram(r, c, n, &format!("{p}.ple"))?),
+            None => None,
+        },
     })
+}
+
+/// The hyper-connection `at`: its norm, and its matrices.
+fn load_hyper(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+    at: &str,
+    gains: bool,
+) -> Result<(Vec<f32>, HyperWeights<Matrix>), ModelError> {
+    let Some(h) = c.hyper else {
+        return Err(ModelError::Config(format!("`{at}` in a model without")));
+    };
+    let values = c.streams().values();
+    let both = format!("{at}.down_inject"); // llama.cpp's, one above the other
+    let mut down = Vec::with_capacity(2);
+    if gains && has(r, &format!("{both}.weight")) {
+        down.push(r.matrix(&both, [h.rank + h.streams, values])?);
+    } else {
+        down.push(r.matrix(&format!("{at}.input_mix_weight_down"), [h.rank, values])?);
+        if gains {
+            down.push(r.matrix(&format!("{at}.block_inject_weight"), [h.streams, values])?);
+        }
+    }
+    let up = r.matrix(&format!("{at}.input_mix_weight_up"), [values, h.rank])?;
+    let norm = r.norm(&format!("{at}.hc_norm.weight"), values)?;
+    Ok((norm, HyperWeights { down, up }))
+}
+
+/// A layer's n-gram embeddings without their table.
+fn load_ngram(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+    n: &NgramConfig,
+    at: &str,
+) -> Result<NgramWeights<Vec<f32>, Matrix>, ModelError> {
+    let values = c.streams().values();
+    let norm = |name: &str| r.norm(&format!("{at}.{name}.weight"), values);
+    let (taps, conv) = (n.conv_kernel, format!("{at}.conv1d.weight"));
+    Ok(NgramWeights {
+        key: r.matrix(&format!("{at}.key_proj"), [values, n.dim])?,
+        value: r.matrix(&format!("{at}.value_proj"), [c.hidden_size, n.dim])?,
+        key_norm: norm("norm_key")?,
+        query_norm: norm("norm_query")?,
+        conv_norm: norm("norm_conv")?,
+        conv: r
+            .get(&conv, &[values, 1, taps])
+            .or_else(|_| r.get(&conv, &[values, taps, 1]))?, // MLX's
+    })
+}
+
+/// The table of each layer with n-gram embeddings, left in its file.
+fn load_ngram_tables(r: &Reader<'_>, c: &LlamaConfig) -> Result<Vec<Arc<NgramTable>>, ModelError> {
+    (c.ngrams.iter())
+        .map(|n| {
+            let at = format!("{}layers.{}.ple.ple_embedding", r.prefix, n.layer);
+            let table = NgramTable::open(r.source, &format!("{at}.ngram_embedding"), n)?;
+            Ok(Arc::new(table))
+        })
+        .collect()
+}
+
+/// The norm before the output layer, and what mixes Qwen4's streams there.
+fn load_final(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+) -> Result<(Vec<f32>, Option<HyperWeights<Matrix>>), ModelError> {
+    match c.hyper {
+        Some(_) => {
+            let (norm, mixer) = load_hyper(r, c, "hyper_connection_mixer", false)?;
+            Ok((norm, Some(mixer)))
+        }
+        None => Ok((r.norm("norm.weight", c.hidden_size)?, None)),
+    }
 }
 
 /// A feed-forward's matrices' names: gate, up and down.
@@ -892,10 +1077,14 @@ impl LlamaWeights {
             })
             .collect::<Result<Vec<_>, ModelError>>()?;
         let (altup_in, altup_out) = load_altup(&r, c)?;
+        let (final_norm, mixer) = load_final(&r, c)?;
+        let dense = |m: Matrix| Ok::<_, ModelError>(m.into_dense());
         Ok(Self {
             embed: r.matrix("embed_tokens", [c.vocab_size, d])?.into_dense(),
             layers,
-            final_norm: r.norm("norm.weight", d)?,
+            final_norm,
+            mixer: mixer.map(|m| m.map(dense)).transpose()?,
+            ngrams: load_ngram_tables(&r, c)?,
             lm_head: load_lm_head(&r, c)?.map(Matrix::into_dense),
             ple: load_ple(&r, c)?,
             altup_in,
@@ -949,6 +1138,14 @@ pub trait LlamaWeightSet {
     fn altup(&self) -> Result<AltUpProjections, ModelError> {
         Ok((Vec::new(), Vec::new()))
     }
+    /// What mixes Qwen4's streams for the output layer.
+    fn stream_mixer(&self) -> Result<Option<HyperWeights<Matrix>>, ModelError> {
+        Ok(None)
+    }
+    /// The table of each of the config's `ngrams`.
+    fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
+        Ok(Vec::new())
+    }
     /// An EAGLE-3 head to load beside the model (`WithHead`).
     fn head(&self) -> Result<Option<(HeadConfig, HeadWeights)>, ModelError> {
         Ok(None)
@@ -992,6 +1189,12 @@ impl LlamaWeightSet for WithHead<'_> {
     }
     fn altup(&self) -> Result<AltUpProjections, ModelError> {
         self.model.altup()
+    }
+    fn stream_mixer(&self) -> Result<Option<HyperWeights<Matrix>>, ModelError> {
+        self.model.stream_mixer()
+    }
+    fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
+        self.model.ngram_tables()
     }
     fn head(&self) -> Result<Option<(HeadConfig, HeadWeights)>, ModelError> {
         Ok(Some((self.config.clone(), self.weights.clone())))
@@ -1040,6 +1243,13 @@ impl LlamaWeightSet for LlamaWeights {
     fn altup(&self) -> Result<AltUpProjections, ModelError> {
         Ok((self.altup_in.clone(), self.altup_out.clone()))
     }
+    fn stream_mixer(&self) -> Result<Option<HyperWeights<Matrix>>, ModelError> {
+        let dense = |m: Vec<f32>| Ok(Matrix::Dense(m));
+        self.mixer.clone().map(|m| m.map(dense)).transpose()
+    }
+    fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
+        Ok(self.ngrams.clone())
+    }
 }
 
 /// A decoder's weights read from `source` only when the constructor asks
@@ -1078,9 +1288,7 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
         Ok(Held::Read(table.into_dense()))
     }
     fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError> {
-        Ok(Held::Read(
-            self.reader.norm("norm.weight", self.config.hidden_size)?,
-        ))
+        Ok(Held::Read(load_final(&self.reader, &self.config)?.0))
     }
     fn lm_head(&self) -> Result<Option<Matrix>, ModelError> {
         load_lm_head(&self.reader, &self.config)
@@ -1107,6 +1315,12 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
     }
     fn altup(&self) -> Result<AltUpProjections, ModelError> {
         load_altup(&self.reader, &self.config)
+    }
+    fn stream_mixer(&self) -> Result<Option<HyperWeights<Matrix>>, ModelError> {
+        Ok(load_final(&self.reader, &self.config)?.1)
+    }
+    fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
+        load_ngram_tables(&self.reader, &self.config)
     }
 }
 
@@ -1171,6 +1385,25 @@ fn attention(
         q_norm: optional(c.qk_norm, || r.norm(&name("q_norm.weight"), hd))?,
         k_norm: optional(c.qk_norm && own_kv, || r.norm(&name("k_norm.weight"), hd))?,
         w_out_gate,
+        index: match c.index {
+            Some(i) => {
+                let name = |t: &str| format!("{p}.self_attn.indexer.{t}");
+                let both = name("index_qk_proj");
+                Some(IndexWeights {
+                    // llama.cpp keeps the queries and the key apart.
+                    qk: match has(r, &format!("{}.weight", name("q_proj"))) {
+                        true => vec![
+                            r.matrix(&name("q_proj"), [i.heads * i.dim, d])?,
+                            r.matrix(&name("k_proj"), [i.dim, d])?,
+                        ],
+                        false => vec![r.matrix(&both, [i.width(), d])?],
+                    },
+                    q_norm: r.norm(&name("q_layernorm.weight"), i.dim)?,
+                    k_norm: r.norm(&name("k_layernorm.weight"), i.dim)?,
+                })
+            }
+            None => None,
+        },
     })
 }
 
@@ -1228,7 +1461,9 @@ impl LlamaWeights {
             Ok::<(), ()>(())
         })
         .unwrap_or_else(|()| unreachable!());
-        total + self.ple.as_ref().map_or(0, |p| p.tables.values())
+        total
+            + self.ple.as_ref().map_or(0, |p| p.tables.values())
+            + self.ngrams.iter().map(|t| t.values()).sum::<usize>()
     }
 }
 
@@ -1269,6 +1504,16 @@ impl<T> LlamaWeights<T> {
                         q_norm,
                         k_norm,
                         w_out_gate,
+                        index: match &a.index {
+                            Some(i) => Some(IndexWeights {
+                                qk: (i.qk.iter())
+                                    .map(|t| f(t, Matrix))
+                                    .collect::<Result<_, _>>()?,
+                                q_norm: f(&i.q_norm, Norm)?,
+                                k_norm: f(&i.k_norm, Norm)?,
+                            }),
+                            None => None,
+                        },
                     })
                 }
                 Mixer::Linear(w) => Mixer::Linear(LinearWeights {
@@ -1321,6 +1566,22 @@ impl<T> LlamaWeights<T> {
                 }),
                 None => None,
             };
+            let mut hyper_of = |h: &HyperWeights<T>| h.as_ref().map(|t| f(t, Matrix));
+            let hyper = match &l.hyper {
+                Some([mixer, mlp]) => Some([hyper_of(mixer)?, hyper_of(mlp)?]),
+                None => None,
+            };
+            let ngram = match &l.ngram {
+                Some(n) => Some(NgramWeights {
+                    key: f(&n.key, Matrix)?,
+                    value: f(&n.value, Matrix)?,
+                    key_norm: f(&n.key_norm, Norm)?,
+                    query_norm: f(&n.query_norm, Norm)?,
+                    conv_norm: f(&n.conv_norm, Norm)?,
+                    conv: f(&n.conv, Small)?,
+                }),
+                None => None,
+            };
             let mut mlp_of = |m: &Mlp<T>| m.as_ref().map(|t| f(t, Matrix));
             let mlp = l.mlp.as_ref().map(&mut mlp_of).transpose()?;
             let experts = l.moe.as_ref().map(|m| {
@@ -1362,6 +1623,8 @@ impl<T> LlamaWeights<T> {
                 scalar,
                 altup,
                 laurel,
+                hyper,
+                ngram,
             });
         }
         let lm_head = match &self.lm_head {
@@ -1386,7 +1649,13 @@ impl<T> LlamaWeights<T> {
             .iter()
             .map(|t| f(t, Matrix))
             .collect::<Result<Vec<_>, _>>()?;
+        let mixer = match &self.mixer {
+            Some(m) => Some(m.as_ref().map(|t| f(t, Matrix))?),
+            None => None,
+        };
         Ok(LlamaWeights {
+            mixer,
+            ngrams: self.ngrams.clone(),
             embed: f(&self.embed, Embedding)?,
             layers,
             final_norm: f(&self.final_norm, Norm)?,
@@ -1417,6 +1686,7 @@ mod tests {
                 q_norm: Some(t.clone()),
                 k_norm: Some(t.clone()),
                 w_out_gate: None,
+                index: None,
             }),
             post_attn_norm: None,
             mlp_norm: t.clone(),
@@ -1431,6 +1701,8 @@ mod tests {
             scalar: None,
             altup: None,
             laurel: None,
+            hyper: None,
+            ngram: None,
         }
     }
 
@@ -1462,6 +1734,8 @@ mod tests {
             scalar: None,
             altup: None,
             laurel: None,
+            hyper: None,
+            ngram: None,
         }
     }
 
@@ -1475,6 +1749,8 @@ mod tests {
             ple: None,
             altup_in: Vec::new(),
             altup_out: Vec::new(),
+            mixer: None,
+            ngrams: Vec::new(),
         };
         let sums = w.map(|t| Ok::<f32, ()>(t.iter().sum())).unwrap();
         assert_eq!(sums.embed, 6.0);
@@ -1499,6 +1775,8 @@ mod tests {
             ple: None,
             altup_in: Vec::new(),
             altup_out: Vec::new(),
+            mixer: None,
+            ngrams: Vec::new(),
         };
         // An attention test layer has 14 one-value tensors, a linear one 14.
         assert_eq!(w.values(), 10 + 2 + 3 * 14);
@@ -1514,6 +1792,8 @@ mod tests {
             ple: None,
             altup_in: Vec::new(),
             altup_out: Vec::new(),
+            mixer: None,
+            ngrams: Vec::new(),
         };
         let kinds = w.map_kinds(|_, kind| Ok::<_, ()>(kind)).unwrap();
         assert_eq!(kinds.embed, TensorKind::Embedding);

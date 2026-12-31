@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod batch;
+pub mod blocks;
 pub mod calibrate;
 pub mod clip;
 pub mod constraint;
@@ -25,6 +26,7 @@ pub mod sampling;
 pub mod scheduler;
 pub mod serve;
 mod step_time;
+pub mod streams;
 pub mod thought;
 pub mod tokenizer;
 pub mod tune;
@@ -38,6 +40,7 @@ pub use backend::{
     cache_scale_bytes, check_mix_rows,
 };
 pub use batch::{BatchLanguageModel, HeadAsk, Media, NearLayout, SeqChunk, generate_batch};
+pub use blocks::{BlockIndex, PICK_ROWS, TOUCH, best_blocks, touched_blocks};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use clip::{ClipModel, serve_clip_live, transcribe_all};
 pub use constraint::{Constraint, SharedConstraint, keep_allowed};
@@ -69,9 +72,12 @@ pub use serve::{
     Arrival, Clock, LoadReport, Percentiles, RequestStats, SystemClock, percentile,
     poisson_arrivals, serve,
 };
+pub use streams::{CausalConv, MAX_STREAMS, Streams};
 pub use tokenizer::{TextTokenizer, TokenText, TokenizerError};
 pub use tune::{
     AttentionPlan, KernelCheck, KernelResult, LAYER_LIMIT, SMALL_DECODE, TuneReport, TuneSpec,
     tune_attention, worst_head,
 };
-pub use weights::{RawTensor, TensorInfo, WeightError, WeightSource, load_f32};
+pub use weights::{
+    ByteStore, RawTensor, SharedBytes, TensorInfo, WeightError, WeightSource, load_f32,
+};

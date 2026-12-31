@@ -13,24 +13,32 @@ use attunellm_core::backend::{
     check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_spans, check_swiglu,
     check_write_kv, int4_is_a_cache,
 };
+use attunellm_core::blocks::{check_index_keys, check_pick_blocks};
 use attunellm_core::moe::{
     check_combine, check_matmul_experts, check_route, check_upload_experts, group_experts,
 };
+use attunellm_core::streams::{
+    check_add_streams, check_causal_conv1d, check_gate_streams, check_mix_streams,
+    check_stream_norm, check_stream_rank,
+};
 use attunellm_core::{
-    Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceIndices,
-    Dtype, ExpertPicks, HostIndices, LISTED, MoeRoute, PagedAttention, QkvLayout, QkvPrep,
-    QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention, RowMix, TILE_FIELDS, check_mix_rows,
-    rank_row, round_head_to_int4, round_head_to_int8, round_to_f16, round_to_i8, spread_head,
+    Activation, AttentionKernel, Backend, BackendError, BlockIndex, CausalConv, Conv1d, Conv2d,
+    DeltaNet, DeviceIndices, Dtype, ExpertPicks, HostIndices, LISTED, MoeRoute, PagedAttention,
+    QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention, RowMix, Streams,
+    TILE_FIELDS, check_mix_rows, rank_row, round_head_to_int4, round_head_to_int8, round_to_f16,
+    round_to_i8, spread_head,
 };
 
 use crate::activation::gelu;
 use crate::batch;
+use crate::blocks;
 use crate::conformer;
 use crate::conv;
 use crate::deltanet;
 use crate::moe;
 use crate::norm::{layer_norm, rms_norm};
 use crate::rope::{frequencies, query_scale, rope_table};
+use crate::streams;
 use crate::{add_in_place, silu_mul};
 
 /// The CPU, running the reference kernels on host memory.
@@ -919,6 +927,178 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         check_gated_rms_norm(net, x.len(), input.len(), weight.len(), rows, out.len())?;
         deltanet::gated_rms_norm(x, input, net, weight, eps, rows, out);
+        Ok(())
+    }
+
+    fn stream_norm(
+        &self,
+        x: &Vec<f32>,
+        s: Streams,
+        weight: &Vec<f32>,
+        eps: f32,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_stream_norm(s, rows, weight.len(), &[x.len(), out.len()])?;
+        streams::stream_norm(x, s, weight, eps, rows, out);
+        Ok(())
+    }
+
+    fn add_streams(
+        &self,
+        x: &mut Vec<f32>,
+        y: &Vec<f32>,
+        gains: &Vec<f32>,
+        at: usize,
+        stride: usize,
+        s: Streams,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        check_add_streams(s, rows, [x.len(), y.len(), gains.len()], [at, stride])?;
+        streams::add_streams(x, y, gains, [at, stride], s, rows);
+        Ok(())
+    }
+
+    fn stream_rank(
+        &self,
+        low: &Vec<f32>,
+        rank: usize,
+        stride: usize,
+        count: usize,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_stream_rank([rank, stride], rows, low.len(), out.len())?;
+        streams::stream_rank(low, [rank, stride], count, rows, out);
+        Ok(())
+    }
+
+    fn mix_streams(
+        &self,
+        gate: &Vec<f32>,
+        x: &Vec<f32>,
+        s: Streams,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_mix_streams(s, rows, [gate.len(), x.len(), out.len()])?;
+        streams::mix_streams(gate, x, s, rows, out);
+        Ok(())
+    }
+
+    fn gate_streams(
+        &self,
+        key: &Vec<f32>,
+        query: &Vec<f32>,
+        value: &Vec<f32>,
+        s: Streams,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_gate_streams(s, rows, [key.len(), query.len(), value.len(), out.len()])?;
+        streams::gate_streams(key, query, value, s, rows, out);
+        Ok(())
+    }
+
+    fn add_causal_conv1d(
+        &self,
+        x: &Vec<f32>,
+        weight: &Vec<f32>,
+        conv: CausalConv,
+        spans: &HostIndices,
+        rows: usize,
+        state: &mut Vec<f32>,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let lens = [x.len(), weight.len(), state.len(), out.len()];
+        let slots = check_causal_conv1d(conv, rows, lens)?;
+        check_spans("add_causal_conv1d", spans.values(), slots, rows)?;
+        streams::add_causal_conv1d(x, weight, conv, spans.values(), state, out);
+        Ok(())
+    }
+
+    fn index_keys(
+        &self,
+        qk: &Vec<f32>,
+        index: &BlockIndex,
+        weight: &Vec<f32>,
+        eps: f32,
+        theta: f32,
+        positions: &HostIndices,
+        touches: &HostIndices,
+        entries: &HostIndices,
+        sums: &mut Vec<f32>,
+        cache: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_index_keys(
+            index,
+            qk.len(),
+            weight.len(),
+            positions.count(),
+            touches.values(),
+            (entries.count(), entries.limit()),
+            sums.len(),
+            cache.len(),
+        )?;
+        blocks::index_keys(
+            qk,
+            index,
+            &weight[..index.dim],
+            eps,
+            theta,
+            positions.values(),
+            touches.values(),
+            entries.values(),
+            sums,
+            cache,
+        );
+        Ok(())
+    }
+
+    fn pick_blocks(
+        &self,
+        qk: &Vec<f32>,
+        index: &BlockIndex,
+        weight: &Vec<f32>,
+        eps: f32,
+        theta: f32,
+        positions: &HostIndices,
+        cache: &Vec<f32>,
+        p: &PagedAttention,
+        page_table: &HostIndices,
+        seq_lens: &HostIndices,
+        tiles: &HostIndices,
+        scores: &mut Vec<f32>,
+        table: &mut HostIndices,
+        lens: &mut HostIndices,
+    ) -> Result<(), BackendError> {
+        let limits = check_pick_blocks(
+            index,
+            p,
+            [qk.len(), weight.len(), cache.len(), scores.len()],
+            positions,
+            page_table,
+            seq_lens,
+            tiles,
+            [table.capacity(), lens.capacity()],
+        )?;
+        let (mut own, mut own_lens) = (Vec::new(), Vec::new());
+        blocks::pick_blocks(
+            qk,
+            index,
+            &weight[..index.dim],
+            eps,
+            theta,
+            positions.values(),
+            cache,
+            p,
+            page_table.values(),
+            seq_lens.values(),
+            &mut own,
+            &mut own_lens,
+        );
+        table.set(&own, limits[0]);
+        lens.set(&own_lens, limits[1]);
         Ok(())
     }
 

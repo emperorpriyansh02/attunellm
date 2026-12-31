@@ -135,7 +135,7 @@ pub fn gated_delta_rule(
     }
 }
 
-/// RMSNorm of each value head, times `silu(z)`; see `Backend::gated_rms_norm`.
+/// RMSNorm of each value head, times `silu(z)` or `sigmoid(z)`; see `Backend::gated_rms_norm`.
 pub fn gated_rms_norm(
     x: &[f32],
     input: &[f32],
@@ -146,6 +146,7 @@ pub fn gated_rms_norm(
     out: &mut [f32],
 ) {
     let (dv, w, vd) = (net.v_dim, net.in_width(), net.value_dim());
+    let act = if net.sigmoid_gate { sigmoid } else { silu };
     for r in 0..rows {
         for h in 0..net.n_v_heads {
             let at = r * vd + h * dv;
@@ -153,7 +154,7 @@ pub fn gated_rms_norm(
             let inv = 1.0 / (head.iter().map(|v| v * v).sum::<f32>() / dv as f32 + eps).sqrt();
             let z = &input[r * w + net.z_at() + h * dv..r * w + net.z_at() + (h + 1) * dv];
             for j in 0..dv {
-                out[at + j] = head[j] * inv * weight[j] * silu(z[j]);
+                out[at + j] = head[j] * inv * weight[j] * act(z[j]);
             }
         }
     }
@@ -179,6 +180,7 @@ mod tests {
         conv_kernel: 2,
         tiled: false,
         half_state: false,
+        sigmoid_gate: false,
     };
 
     #[test]
@@ -279,6 +281,7 @@ mod tests {
             conv_kernel: 2,
             tiled: false,
             half_state: false,
+            sigmoid_gate: false,
         };
         let conv = [0.6, 0.8, 1.0, 0.0, 5.0, 5.0]; // q (2), k (2), v (2)
         let input = vec![0.0; net.in_width()];
@@ -307,6 +310,7 @@ mod tests {
             conv_kernel: 2,
             tiled: false,
             half_state: false,
+            sigmoid_gate: false,
         };
         let x = [3.0, 4.0, 1.0, -1.0];
         let mut input = vec![0.0; net.in_width()];
@@ -317,6 +321,13 @@ mod tests {
         assert!((out[0] - 3.0 * inv0 * silu(1.0)).abs() < 1e-6);
         assert!((out[1] - 4.0 * inv0 * 0.5 * silu(2.0)).abs() < 1e-6);
         assert!((out[3] - 0.0).abs() < 1e-6); // silu(0) = 0
+        let net = DeltaNet {
+            sigmoid_gate: true,
+            ..net
+        };
+        gated_rms_norm(&x, &input, net, &[1.0, 0.5], 0.0, 1, &mut out);
+        assert!((out[0] - 3.0 * inv0 * sigmoid(1.0)).abs() < 1e-6);
+        assert!((out[3] + 0.5 * 0.5).abs() < 1e-6); // sigmoid(0) = 1/2
     }
 
     #[test]

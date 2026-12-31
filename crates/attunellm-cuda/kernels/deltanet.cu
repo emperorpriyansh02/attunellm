@@ -552,7 +552,7 @@ __global__ void settle_kernel(const unsigned int* spans, int n_spans, int slots,
 // One warp per (row, value head).
 __global__ void gated_rms_norm_kernel(const float* x, const float* input, int in_width, int z_at,
                                       int n_v_heads, int v_dim, const float* weight, float eps,
-                                      int rows, float* out) {
+                                      int rows, int sigmoid_gate, float* out) {
     int w = (blockIdx.x * blockDim.x + threadIdx.x) / WARP;
     int lane = threadIdx.x % WARP;
     if (w >= rows * n_v_heads) return;
@@ -564,7 +564,7 @@ __global__ void gated_rms_norm_kernel(const float* x, const float* input, int in
     float inv = rsqrtf(warp_sum_all(squares) / v_dim + eps);
     const float* z = input + static_cast<size_t>(r) * in_width + z_at + h * v_dim;
     for (int i = lane; i < v_dim; i += WARP)
-        out[static_cast<size_t>(w) * v_dim + i] = head[i] * inv * weight[i] * silu(z[i]);
+        out[static_cast<size_t>(w) * v_dim + i] = head[i] * inv * weight[i] * (sigmoid_gate ? sigmoid(z[i]) : silu(z[i]));
 }
 
 }  // namespace
@@ -646,11 +646,11 @@ int atl_gated_delta_rule(const float* conv, const float* input, int in_width, in
 
 int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_at,
                        int n_v_heads, int v_dim, const float* weight, float eps, int rows,
-                       float* out) {
+                       int sigmoid_gate, float* out) {
     int warps = rows * n_v_heads;
     if (warps == 0) return 0;
     int blocks = (warps * WARP + BLOCK - 1) / BLOCK;
     gated_rms_norm_kernel<<<blocks, BLOCK, 0, g_stream>>>(x, input, in_width, z_at, n_v_heads,
-                                                          v_dim, weight, eps, rows, out);
+                                                          v_dim, weight, eps, rows, sigmoid_gate, out);
     return launch_status();
 }
