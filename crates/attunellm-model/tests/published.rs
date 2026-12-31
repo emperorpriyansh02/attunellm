@@ -154,8 +154,15 @@ fn check(dir: &Path) -> Result<String, ModelError> {
             .iter()
             .any(|t| name.contains(t));
         let left_out = !read_experts && name.contains(".experts");
-        // Scales for quantizing activations, which this engine does not.
-        let aside = [".input_scale", ".input_global_scale", ".inv_freq"];
+        // Scales for quantizing activations, which this engine does not, and
+        // the KV cache, whose scales it finds itself.
+        let aside = [
+            ".input_scale",
+            ".input_global_scale",
+            ".k_scale",
+            ".v_scale",
+            ".inv_freq",
+        ];
         let aside = aside.iter().any(|t| name.ends_with(t));
         !(own && ours) || left_out || aside || read.contains(name)
     };

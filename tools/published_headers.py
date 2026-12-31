@@ -42,10 +42,17 @@ def safetensors(url, path):
     start = 8 + struct.unpack("<Q", length)[0]
     head, _ = fetch(url, 0, start - 1)
     with_a_hole(path, head, size)
-    # The constants of a model's hashing and the like: small, and few.
-    whole = [t["data_offsets"] for t in json.loads(head[8:]).values()
-             if t.get("dtype") in ("I64", "I32") and t["data_offsets"][1] - t["data_offsets"][0] < 1024]
-    for at, end in whole:
+    # The constants of a model's hashing and the like: small, and beside each
+    # other in the file, so that one request brings many.
+    small = sorted(t["data_offsets"] for t in json.loads(head[8:]).values()
+                   if t.get("dtype") in ("I64", "I32") and t["data_offsets"][1] - t["data_offsets"][0] < 1024)
+    runs = []
+    for at, end in small:
+        if runs and at - runs[-1][1] < 65536:
+            runs[-1][1] = end
+        else:
+            runs.append([at, end])
+    for at, end in runs:
         with open(path, "r+b") as f:
             f.seek(start + at)
             f.write(fetch(url, start + at, start + end - 1)[0])
