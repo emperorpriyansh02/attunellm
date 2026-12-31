@@ -118,6 +118,12 @@ jobs:
           echo "${{ github.token }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
           docker build --build-arg WHEEL="$(ls dist/*.whl)" -t $image:${GITHUB_REF_NAME#v} -t $image:latest .
           docker push --all-tags $image
-      - run: gh release create "$GITHUB_REF_NAME" dist/*.whl --generate-notes
+      - name: The GitHub release, which is there if the tag was made with it
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.whl --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.whl --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
