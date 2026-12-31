@@ -41,11 +41,6 @@ Run the GPU tests first: each kernel is checked against the CPU, so they show th
 cargo test --release -p attunellm-cuda --features cuda --no-fail-fast -- --ignored --test-threads=1
 ```
 
-Three of them fail in 0.1.0 (seen on an L4): `qwen_with_an_int8_or_int4_cache_matches_the_cpu` and the two
-`an_int8_cache_…` and `an_int4_cache_written_moved_and_read_matches_the_cpu`. With such a cache the prompt kernel
-rounds queries and weights to f16, up to 2.6e-3 away from the reference where the tests allow 1e-3.
-Gemma 4 12B answers 92 of 100 maths questions right with it, as before.
-
 The other crates' ignored tests compare whole models with files on disk (`ATTUNELLM_MODEL_DIR`) and do not use the GPU.
 
 Keep `--test-threads=1`: the kernels share one stream and one scratch buffer, as the engine uses the GPU from one thread. Tests side by side overwrite each other's inputs and fail falsely.
