@@ -1,6 +1,9 @@
 //! The `WeightSource` port: anything that can list a model's tensors and hand
 //! over their encoded bytes. Safetensors and GGUF files are two adapters.
 
+use std::ops::{Deref, Range};
+use std::sync::Arc;
+
 use attunellm_quant::{DequantRegistry, NumberFormat, QuantError};
 
 /// What the engine knows about one tensor, whatever file it came from.
@@ -28,6 +31,69 @@ pub struct RawTensor<'a> {
     pub kind: &'a str,
     pub shape: &'a [usize],
     pub bytes: &'a [u8],
+}
+
+/// What holds the bytes of a `SharedBytes`: memory, or a file mapped into it.
+pub trait ByteStore: Send + Sync {
+    fn bytes(&self) -> &[u8];
+
+    /// The bytes in `range` will be read soon: a store that reads a disk may
+    /// begin now, many at once, and not wait.
+    fn will_need(&self, _range: Range<usize>) {}
+}
+
+impl ByteStore for Vec<u8> {
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+}
+
+/// A tensor's encoded bytes that outlive the source they came from. Of a
+/// mapped file only the parts that are read take memory: a table far larger
+/// than that can be looked up a row at a time.
+#[derive(Clone)]
+pub struct SharedBytes {
+    store: Arc<dyn ByteStore>,
+    range: Range<usize>,
+}
+
+impl SharedBytes {
+    /// `range` of what `store` holds.
+    pub fn new(store: Arc<dyn ByteStore>, range: Range<usize>) -> Result<Self, WeightError> {
+        if range.start > range.end || range.end > store.bytes().len() {
+            return Err(WeightError::Malformed(format!(
+                "bytes {range:?} of {}",
+                store.bytes().len()
+            )));
+        }
+        Ok(Self { store, range })
+    }
+
+    /// `range` of these bytes, within them.
+    pub fn part(&self, range: Range<usize>) -> Result<Self, WeightError> {
+        let at = |i: usize| self.range.start.saturating_add(i);
+        if range.end > self.range.len() {
+            return Err(WeightError::Malformed(format!(
+                "bytes {range:?} of {}",
+                self.range.len()
+            )));
+        }
+        Self::new(Arc::clone(&self.store), at(range.start)..at(range.end))
+    }
+
+    /// See `ByteStore::will_need`; `range` is within these bytes.
+    pub fn will_need(&self, range: Range<usize>) {
+        let end = (self.range.start + range.end).min(self.range.end);
+        self.store.will_need(self.range.start + range.start..end);
+    }
+}
+
+impl Deref for SharedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.store.bytes()[self.range.clone()]
+    }
 }
 
 /// Everything that can go wrong while reading weights.
@@ -77,6 +143,18 @@ pub trait WeightSource {
     /// the default has none.
     fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {
         Err(WeightError::NotFound(name.to_string()))
+    }
+
+    /// `tensor_bytes`, or `raw_tensor`'s, to keep after the source is gone.
+    /// An adapter that maps its files hands out the mapping; the default
+    /// copies them.
+    fn shared_bytes(&self, name: &str) -> Result<SharedBytes, WeightError> {
+        let bytes = match self.tensor_bytes(name) {
+            Ok(bytes) => bytes.to_vec(),
+            Err(e) => self.raw_tensor(name).map_err(|_| e)?.bytes.to_vec(),
+        };
+        let all = 0..bytes.len();
+        SharedBytes::new(Arc::new(bytes), all)
     }
 }
 
@@ -162,6 +240,20 @@ mod tests {
         assert!(matches!(
             source.tensor_info("nope"),
             Err(WeightError::NotFound(name)) if name == "nope"
+        ));
+    }
+
+    #[test]
+    fn shared_bytes_outlive_their_source() {
+        let bytes = fake().shared_bytes("quant").unwrap();
+        assert_eq!(bytes.len(), 34);
+        let part = bytes.part(2..5).unwrap();
+        assert_eq!(&part[..], [0, 1, 2]);
+        part.will_need(1..9); // past the end: only a hint
+        assert!(part.part(1..4).is_err());
+        assert!(matches!(
+            fake().shared_bytes("nope"),
+            Err(WeightError::NotFound(_))
         ));
     }
 

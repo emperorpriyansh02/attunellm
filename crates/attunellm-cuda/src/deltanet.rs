@@ -89,6 +89,7 @@ mod tests {
             conv_kernel: 2,
             tiled: false,
             half_state: false,
+            sigmoid_gate: false,
         };
         let mut state = vec![0.0; 2 * state_len(net)];
         state[..4].copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
@@ -105,6 +106,7 @@ mod tests {
         // The same with 1, 2, 3 and 4 as f16.
         let half = DeltaNet {
             half_state: true,
+            sigmoid_gate: false,
             ..net
         };
         let two = |a: u32, b: u32| f32::from_bits(a | b << 16);

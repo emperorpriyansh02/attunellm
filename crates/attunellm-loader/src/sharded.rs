@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use attunellm_core::{RawTensor, TensorInfo, WeightError, WeightSource};
+use attunellm_core::{RawTensor, SharedBytes, TensorInfo, WeightError, WeightSource};
 
 use crate::file::WeightFile;
 
@@ -110,6 +110,14 @@ impl WeightSource for ShardedWeights {
             .get(name)
             .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
         self.shards[*k].int_tensor(name)
+    }
+
+    fn shared_bytes(&self, name: &str) -> Result<SharedBytes, WeightError> {
+        let k = self
+            .owner
+            .get(name)
+            .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
+        self.shards[*k].shared_bytes(name)
     }
 
     fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {

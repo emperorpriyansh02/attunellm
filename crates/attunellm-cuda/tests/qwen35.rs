@@ -202,6 +202,7 @@ fn the_delta_net_kernels_match_the_cpu() {
             conv_kernel: 4,
             tiled: false,
             half_state: false,
+            sigmoid_gate: false,
         },
         DeltaNet {
             n_k_heads: 16,
@@ -211,6 +212,7 @@ fn the_delta_net_kernels_match_the_cpu() {
             conv_kernel: 4,
             tiled: false,
             half_state: false,
+            sigmoid_gate: false,
         },
         // Qwen3.6 27B's.
         DeltaNet {
@@ -221,12 +223,14 @@ fn the_delta_net_kernels_match_the_cpu() {
             conv_kernel: 4,
             tiled: false,
             half_state: true,
+            sigmoid_gate: false,
         },
     ] {
         delta_net_matches_the_cpu(net);
         delta_net_matches_the_cpu(DeltaNet { tiled: true, ..net });
         delta_net_matches_the_cpu(DeltaNet {
             half_state: true,
+            sigmoid_gate: false,
             ..net
         });
     }

@@ -501,7 +501,117 @@ unsafe extern "C" {
         weight: *const f32,
         eps: f32,
         rows: i32,
+        sigmoid_gate: i32,
         out: *mut f32,
+    ) -> i32;
+    pub fn atl_stream_norm(
+        x: *const f32,
+        count: i32,
+        width: i32,
+        weight: *const f32,
+        eps: f32,
+        rows: i32,
+        out: *mut f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_add_streams(
+        x: *mut f32,
+        y: *const f32,
+        gains: *const f32,
+        at: i32,
+        stride: i32,
+        count: i32,
+        width: i32,
+        weight: *const f32,
+        eps: f32,
+        rows: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub fn atl_stream_rank(
+        low: *const f32,
+        rank: i32,
+        stride: i32,
+        count: i32,
+        rows: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub fn atl_mix_streams(
+        gate: *const f32,
+        x: *const f32,
+        count: i32,
+        width: i32,
+        rows: i32,
+        out: *mut f32,
+    ) -> i32;
+    pub fn atl_gate_streams(
+        key: *const f32,
+        query: *const f32,
+        value: *const f32,
+        count: i32,
+        width: i32,
+        rows: i32,
+        out: *mut f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_add_causal_conv1d(
+        x: *const f32,
+        weight: *const f32,
+        channels: i32,
+        kernel: i32,
+        dilation: i32,
+        spans: *const u32,
+        n_spans: i32,
+        slots: i32,
+        rows: i32,
+        state: *mut f32,
+        out: *mut f32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_index_keys(
+        qk: *const f32,
+        width: i32,
+        dim: i32,
+        rotary: i32,
+        block: i32,
+        weight: *const f32,
+        eps: f32,
+        theta: f32,
+        positions: *const u32,
+        rows: i32,
+        touches: *const u32,
+        entries: *const u32,
+        n: i32,
+        slots: i32,
+        sums: *mut f32,
+        cache: *mut c_void,
+        half: i32,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn atl_pick_blocks(
+        qk: *const f32,
+        width: i32,
+        heads: i32,
+        dim: i32,
+        rotary: i32,
+        block: i32,
+        picks: i32,
+        weight: *const f32,
+        eps: f32,
+        theta: f32,
+        positions: *const u32,
+        cache: *const c_void,
+        half: i32,
+        page_table: *const u32,
+        per_page: i32,
+        max_pages: i32,
+        seq_lens: *const u32,
+        rows: i32,
+        tiles: *const u32,
+        n_tiles: i32,
+        scores: *mut f32,
+        stride: i32,
+        table: *mut u32,
+        lens: *mut u32,
     ) -> i32;
     pub fn atl_swiglu(
         gate_up: *const c_void,

@@ -2,7 +2,7 @@
 //! pool of equal pages on the backend. Which page belongs to which sequence
 //! is decided outside (`attunellm_core::PagePool`); this only holds the memory.
 
-use attunellm_core::{Backend, BackendError, Dtype, PageMove, cache_bytes};
+use attunellm_core::{Backend, BackendError, BlockIndex, Dtype, PageMove, cache_bytes};
 
 /// How the KV cache is laid out, and the batch the model is sized for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +77,21 @@ pub struct PagedKvCache<B: Backend> {
     /// Each layer's values per token.
     kv_dims: Vec<usize>,
     dtype: Dtype,
+    /// Each layer's keys of blocks of tokens, if an indexer picks what its
+    /// attention sees (`BlockIndex`), on the device and in the host's memory,
+    /// and the values of a page of them.
+    blocks: Vec<B::Buffer>,
+    host_blocks: Vec<B::Buffer>,
+    block_page: usize,
+}
+
+/// How a cache of `dtype` keeps the keys of blocks: they are read whole for
+/// every token, and are too few to be worth codes.
+fn block_dtype(dtype: Dtype) -> Dtype {
+    match dtype {
+        Dtype::F32 => Dtype::F32,
+        _ => Dtype::F16,
+    }
 }
 
 impl<B: Backend> PagedKvCache<B> {
@@ -162,7 +177,47 @@ impl<B: Backend> PagedKvCache<B> {
             near_pages,
             kv_dims: heads.iter().map(|&(n, dim)| n * dim).collect(),
             dtype,
+            blocks: Vec::new(),
+            host_blocks: Vec::new(),
+            block_page: 0,
         })
+    }
+
+    /// Bytes the keys of blocks add to a page, for each layer.
+    pub fn block_bytes(index: &BlockIndex, page_size: usize, dtype: Dtype) -> usize {
+        page_size / index.block * index.dim * block_dtype(dtype).bytes()
+    }
+
+    /// Adds every layer's keys of blocks, in the pages it has here and in the
+    /// host's memory.
+    pub fn with_blocks(mut self, backend: &B, index: &BlockIndex) -> Result<Self, BackendError> {
+        if !self.page_size.is_multiple_of(index.block) {
+            return Err(BackendError::Shape {
+                op: "cache",
+                detail: format!("pages of {} for {index:?}", self.page_size),
+            });
+        }
+        let (dtype, keys) = (block_dtype(self.dtype), self.page_size / index.block);
+        for _ in &self.kv_dims {
+            self.blocks
+                .push(backend.alloc_cache(self.pages * keys, 1, index.dim, dtype)?);
+            if self.host_pages > 0 {
+                let keys = self.host_pages * keys;
+                self.host_blocks
+                    .push(backend.alloc_host_cache(keys, 1, index.dim, dtype)?);
+            }
+        }
+        self.block_page = keys * index.dim;
+        Ok(self)
+    }
+
+    /// Layer `l`'s keys of blocks.
+    pub fn blocks(&self, l: usize) -> Option<&B::Buffer> {
+        self.blocks.get(l)
+    }
+
+    pub fn blocks_mut(&mut self, l: usize) -> Option<&mut B::Buffer> {
+        self.blocks.get_mut(l)
     }
 
     /// Adds room for `pages` pages in the host's memory.
@@ -192,20 +247,24 @@ impl<B: Backend> PagedKvCache<B> {
     /// or back.
     pub fn move_page(&mut self, backend: &B, m: PageMove) -> Result<(), BackendError> {
         let layers = self.keys.iter_mut().zip(&mut self.values);
+        let copy = |device: &mut B::Buffer, host: &mut B::Buffer, len: usize| match m {
+            PageMove::ToHost { page, host: to } => {
+                let (from, to) = (page as usize * len, to as usize * len);
+                backend.copy_cache(device, from, host, to, len)
+            }
+            PageMove::ToDevice { host: from, page } => {
+                let (from, to) = (from as usize * len, page as usize * len);
+                backend.copy_cache(host, from, device, to, len)
+            }
+        };
         for (((k, v), host), kv_dim) in layers.zip(&mut self.host).zip(&self.kv_dims) {
             let len = self.page_size * kv_dim;
             for (device, host) in [k, v].into_iter().zip(host) {
-                match m {
-                    PageMove::ToHost { page, host: to } => {
-                        let (from, to) = (page as usize * len, to as usize * len);
-                        backend.copy_cache(device, from, host, to, len)?;
-                    }
-                    PageMove::ToDevice { host: from, page } => {
-                        let (from, to) = (from as usize * len, page as usize * len);
-                        backend.copy_cache(host, from, device, to, len)?;
-                    }
-                }
+                copy(device, host, len)?;
             }
+        }
+        for (device, host) in self.blocks.iter_mut().zip(&mut self.host_blocks) {
+            copy(device, host, self.block_page)?;
         }
         Ok(())
     }
@@ -263,6 +322,10 @@ impl<B: Backend> PagedKvCache<B> {
                 backend.copy_within(buffer, from as usize * page, to as usize * page, page)?;
             }
         }
+        for buffer in self.blocks.iter_mut().filter(|_| !near) {
+            let page = self.block_page;
+            backend.copy_within(buffer, from as usize * page, to as usize * page, page)?;
+        }
         Ok(())
     }
 
@@ -304,6 +367,40 @@ mod tests {
             let (k, v) = c.layer(l);
             assert_eq!((k, v), (&want[2 * l], &want[2 * l + 1]), "layer {l}");
         }
+    }
+
+    #[test]
+    fn the_keys_of_blocks_go_with_their_page() {
+        let index = BlockIndex {
+            heads: 2,
+            dim: 6,
+            rotary: 2,
+            block: 2,
+            budget: 8,
+        };
+        let b = CpuBackend;
+        let (heads, dtype) = ([(1, 2)], Dtype::F32);
+        let make = || PagedKvCache::with_layer_heads(&b, &heads, 4, 3, dtype).unwrap();
+        // 4 tokens a page: 2 blocks of 6 values.
+        assert_eq!(
+            PagedKvCache::<CpuBackend>::block_bytes(&index, 4, dtype),
+            2 * 6 * 4
+        );
+        let cache = make().with_host_pages(&b, &heads, 2).unwrap();
+        let mut c = cache.with_blocks(&b, &index).unwrap();
+        for (i, v) in c.blocks_mut(0).unwrap().iter_mut().enumerate() {
+            *v = i as f32;
+        }
+        let page: Vec<f32> = (12..24).map(|i| i as f32).collect();
+        c.copy_page(&b, 1, 2).unwrap();
+        assert_eq!(c.blocks(0).unwrap()[24..], page);
+        c.move_page(&b, PageMove::ToHost { page: 1, host: 1 })
+            .unwrap();
+        c.move_page(&b, PageMove::ToDevice { host: 1, page: 0 })
+            .unwrap();
+        assert_eq!(c.blocks(0).unwrap()[..12], page);
+        let odd = BlockIndex { block: 3, ..index };
+        assert!(make().with_blocks(&b, &odd).is_err());
     }
 
     #[test]

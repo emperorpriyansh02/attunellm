@@ -12,11 +12,13 @@
 //! a stray index from becoming an out-of-bounds access on the device, so the
 //! checks live here, once, and every backend uses them.
 
+use crate::blocks::BlockIndex;
 use crate::half::Dtype;
 use crate::kv_int8::{INT4_GROUP, int8_cache_fits};
 use crate::moe::{ExpertPicks, MoeRoute};
 use crate::quant::{QuantCode, QuantMatrix};
 use crate::rank::{NO_MASK, RankPlan, Ranked, mask_words};
+use crate::streams::{CausalConv, Streams};
 
 /// What can go wrong on a device.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -745,6 +747,8 @@ pub struct DeltaNet {
     pub tiled: bool,
     /// Whether a backend may keep the recurrent matrices in f16.
     pub half_state: bool,
+    /// The output gate is `sigmoid(z)` (Qwen4), not `silu(z)`.
+    pub sigmoid_gate: bool,
 }
 
 impl DeltaNet {
@@ -1679,7 +1683,8 @@ pub trait Backend {
 
     /// For the first `rows` rows of `x` (`net.value_dim()` long) and each
     /// value head: RMSNorm of the head with `weight` (`v_dim`), times
-    /// `silu(z)`, where `z` is that head's gate in the row of `input`.
+    /// `silu(z)`, or `sigmoid(z)` if `net` says so, where `z` is that head's
+    /// gate in the row of `input`.
     #[allow(clippy::too_many_arguments)]
     fn gated_rms_norm(
         &self,
@@ -1695,6 +1700,173 @@ pub trait Backend {
             op: "gated_rms_norm",
             detail: "this backend has no Gated DeltaNet".to_string(),
         })
+    }
+
+    /// RMSNorm of every stream of each of the first `rows` rows of `x`, each
+    /// value scaled by its own of `weight` (a row of streams).
+    fn stream_norm(
+        &self,
+        _x: &Self::Buffer,
+        _streams: Streams,
+        _weight: &Self::Buffer,
+        _eps: f32,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(no_streams("stream_norm"))
+    }
+
+    /// `x[r][s] += 2 · sigmoid(g / count) · y[r]` for every stream `s` of each
+    /// row, `g` being value `at + s` of the row of `gains`, `stride` long.
+    #[allow(clippy::too_many_arguments)]
+    fn add_streams(
+        &self,
+        _x: &mut Self::Buffer,
+        _y: &Self::Buffer,
+        _gains: &Self::Buffer,
+        _at: usize,
+        _stride: usize,
+        _streams: Streams,
+        _rows: usize,
+    ) -> Result<(), BackendError> {
+        Err(no_streams("add_streams"))
+    }
+
+    /// `add_streams`, then `stream_norm` of the result into `out`: a backend
+    /// may do both in one pass.
+    #[allow(clippy::too_many_arguments)]
+    fn add_streams_norm(
+        &self,
+        x: &mut Self::Buffer,
+        y: &Self::Buffer,
+        gains: &Self::Buffer,
+        at: usize,
+        stride: usize,
+        streams: Streams,
+        weight: &Self::Buffer,
+        eps: f32,
+        rows: usize,
+        out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        self.add_streams(x, y, gains, at, stride, streams, rows)?;
+        self.stream_norm(x, streams, weight, eps, rows, out)
+    }
+
+    /// `out[r][i] = silu(low[r][i] / count)` for the first `rank` values of
+    /// each row of `low`, `stride` long.
+    fn stream_rank(
+        &self,
+        _low: &Self::Buffer,
+        _rank: usize,
+        _stride: usize,
+        _count: usize,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(no_streams("stream_rank"))
+    }
+
+    /// The streams of each row of `x` gated and averaged into one:
+    /// `out[r][j] = mean_s sigmoid(gate[r][s][j]) · x[r][s][j]`.
+    fn mix_streams(
+        &self,
+        _gate: &Self::Buffer,
+        _x: &Self::Buffer,
+        _streams: Streams,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(no_streams("mix_streams"))
+    }
+
+    /// `out[r][s] = sigmoid(sign(g) · √max(|g|, 1e-6)) · value[r]`, `g` being
+    /// `key[r][s] · query[r][s] / √width`: how much of a token's n-gram
+    /// embedding each stream takes (Qwen4).
+    fn gate_streams(
+        &self,
+        _key: &Self::Buffer,
+        _query: &Self::Buffer,
+        _value: &Self::Buffer,
+        _streams: Streams,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(no_streams("gate_streams"))
+    }
+
+    /// `out[t] += silu(conv(x)[t])` for each chunk of `spans`, with the rows
+    /// before it from its slot's `state` (zeros when it starts its sequence),
+    /// which then keeps the last `conv.reach()` rows. `weight` is
+    /// `channels × kernel`; `state` holds `conv.state()` values a slot, the
+    /// oldest row first.
+    #[allow(clippy::too_many_arguments)]
+    fn add_causal_conv1d(
+        &self,
+        _x: &Self::Buffer,
+        _weight: &Self::Buffer,
+        _conv: CausalConv,
+        _spans: &Self::Indices,
+        _rows: usize,
+        _state: &mut Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(no_streams("add_causal_conv1d"))
+    }
+
+    /// The keys of the blocks a step's rows finish (`blocks.rs`). `qk` has a
+    /// row of `index.width()` values a token, the last `dim` of which are its
+    /// part of the key; `touches` and `entries` are `touched_blocks`'s. A
+    /// block's parts are summed, with what `sums` has of it for its slot if
+    /// it began in an earlier step. One that is not finished leaves its sum
+    /// there; of one that is, the mean, normed with `weight` and turned by the
+    /// position of its first token, goes to its entry in `cache`.
+    #[allow(clippy::too_many_arguments)]
+    fn index_keys(
+        &self,
+        _qk: &Self::Buffer,
+        _index: &BlockIndex,
+        _weight: &Self::Buffer,
+        _eps: f32,
+        _theta: f32,
+        _positions: &Self::Indices,
+        _touches: &Self::Indices,
+        _entries: &Self::Indices,
+        _sums: &mut Self::Buffer,
+        _cache: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(no_blocks("index_keys"))
+    }
+
+    /// The blocks each row attends to: of the complete ones among its
+    /// `seq_lens` tokens, the `index.picks()` with the largest
+    /// `Σ_h relu(q_h · key)`, the earlier of equals first (all of them if
+    /// there are no more), in the order of the text, and then its unfinished
+    /// one. Each row of `table` (`index.entries()` long) gets where they are
+    /// in the caches, in blocks, and `lens` how many tokens they have:
+    /// `paged_attention` over them is that of `index.over_picks(p)`. `q_h` are
+    /// the row's query heads in `qk`, normed with `weight` and turned by its
+    /// position; `p` gives the pages; `tiles` are `attention_tiles` of
+    /// `index.tile_rows()` that cover the step; `scores` is scratch of
+    /// `index.scratch(p.max_len(), rows)`.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_blocks(
+        &self,
+        _qk: &Self::Buffer,
+        _index: &BlockIndex,
+        _weight: &Self::Buffer,
+        _eps: f32,
+        _theta: f32,
+        _positions: &Self::Indices,
+        _cache: &Self::Buffer,
+        _p: &PagedAttention,
+        _page_table: &Self::Indices,
+        _seq_lens: &Self::Indices,
+        _tiles: &Self::Indices,
+        _scores: &mut Self::Buffer,
+        _table: &mut Self::Indices,
+        _lens: &mut Self::Indices,
+    ) -> Result<(), BackendError> {
+        Err(no_blocks("pick_blocks"))
     }
 
     /// The attention kernels this backend has. Every backend accepts every
@@ -1752,6 +1924,14 @@ fn unsupported(dtype: Dtype) -> BackendError {
 
 fn shape(op: &'static str, detail: String) -> BackendError {
     BackendError::Shape { op, detail }
+}
+
+fn no_streams(op: &'static str) -> BackendError {
+    shape(op, "this backend has no hyper-connections".to_string())
+}
+
+fn no_blocks(op: &'static str) -> BackendError {
+    shape(op, "this backend has no sparse attention".to_string())
 }
 
 fn no_experts(op: &'static str) -> BackendError {

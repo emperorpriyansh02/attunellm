@@ -17,12 +17,18 @@ use attunellm_core::backend::{
     check_paged_attention, check_rank, check_rel_pos_attention, check_rope, check_rope_write_kv,
     check_rows, check_scatter, check_sigmoid_mul, check_swiglu, check_write_kv, int4_is_a_cache,
 };
+use attunellm_core::blocks::{check_index_sizes, check_pick_blocks};
 use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, check_upload_experts};
+use attunellm_core::streams::{
+    check_add_streams, check_causal_conv1d, check_gate_streams, check_mix_streams,
+    check_stream_norm, check_stream_rank,
+};
 use attunellm_core::{
-    Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
-    DeviceIndices, Dtype, ExpertPicks, IQ_FORMATS, LISTED, MAX_MIX, MoeRoute, NumberFormat,
-    PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention,
-    RowMix, SPAN, TILE_FIELDS, check_mix_rows, f32_to_f16, mask_words,
+    Activation, AttentionKernel, Backend, BackendError, BlockIndex, CausalConv, Conv1d, Conv2d,
+    DeltaNet, DeviceBuffer, DeviceIndices, Dtype, ExpertPicks, IQ_FORMATS, LISTED, MAX_MIX,
+    MoeRoute, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan,
+    Ranked, RelPosAttention, RowMix, SPAN, Streams, TILE_FIELDS, check_mix_rows, f32_to_f16,
+    mask_words,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
@@ -422,6 +428,18 @@ fn ggml_type(f: NumberFormat) -> Option<i32> {
         NumberFormat::Q6_K => 14,
         _ => return None,
     })
+}
+
+/// 1 for a buffer of halves, 0 for one of floats.
+fn halves_or_floats(op: &'static str, buffer: &CudaBuffer) -> Result<i32, BackendError> {
+    match buffer.dtype() {
+        Dtype::F32 => Ok(0),
+        Dtype::F16 => Ok(1),
+        other => Err(BackendError::Shape {
+            op,
+            detail: format!("a buffer of {}", other.name()),
+        }),
+    }
 }
 
 impl Backend for CudaBackend {
@@ -2291,11 +2309,375 @@ impl Backend for CudaBackend {
                         weight.as_ptr(),
                         eps,
                         r,
+                        i32::from(net.sigmoid_gate),
                         out.as_mut_ptr(),
                     )
                 })
             },
         )
+    }
+
+    fn stream_norm(
+        &self,
+        x: &CudaBuffer,
+        s: Streams,
+        weight: &CudaBuffer,
+        eps: f32,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "stream_norm";
+        check_stream_norm(s, rows, weight.len(), &[x.len(), out.len()])?;
+        f32s(op, &[x, weight, out])?;
+        let (k, d, r) = (int(op, s.count)?, int(op, s.width)?, int(op, rows)?);
+        // SAFETY: `x` and `out` hold `rows` rows of streams and `weight` one
+        // (checked above).
+        self.timed(op, [rows, s.count, s.width], rows * s.values() * 8, || {
+            check(unsafe {
+                ffi::atl_stream_norm(x.as_ptr(), k, d, weight.as_ptr(), eps, r, out.as_mut_ptr())
+            })
+        })
+    }
+
+    fn add_streams(
+        &self,
+        x: &mut CudaBuffer,
+        y: &CudaBuffer,
+        gains: &CudaBuffer,
+        at: usize,
+        stride: usize,
+        s: Streams,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let op = "add_streams";
+        check_add_streams(s, rows, [x.len(), y.len(), gains.len()], [at, stride])?;
+        f32s(op, &[x, y, gains])?;
+        let (k, d, r) = (int(op, s.count)?, int(op, s.width)?, int(op, rows)?);
+        let (at, stride) = (int(op, at)?, int(op, stride)?);
+        // SAFETY: `x` holds `rows` rows of streams, `y` of one stream and
+        // `gains` of `stride` values, a stream's within them (checked above).
+        // Without weights nothing else is read or written.
+        self.timed(op, [rows, s.count, s.width], rows * s.values() * 8, || {
+            check(unsafe {
+                ffi::atl_add_streams(
+                    x.as_mut_ptr(),
+                    y.as_ptr(),
+                    gains.as_ptr(),
+                    at,
+                    stride,
+                    k,
+                    d,
+                    std::ptr::null(),
+                    0.0,
+                    r,
+                    std::ptr::null_mut(),
+                )
+            })
+        })
+    }
+
+    fn add_streams_norm(
+        &self,
+        x: &mut CudaBuffer,
+        y: &CudaBuffer,
+        gains: &CudaBuffer,
+        at: usize,
+        stride: usize,
+        s: Streams,
+        weight: &CudaBuffer,
+        eps: f32,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "add_streams_norm";
+        check_add_streams(s, rows, [x.len(), y.len(), gains.len()], [at, stride])?;
+        check_stream_norm(s, rows, weight.len(), &[x.len(), out.len()])?;
+        f32s(op, &[x, y, gains, weight, out])?;
+        let (k, d, r) = (int(op, s.count)?, int(op, s.width)?, int(op, rows)?);
+        let (at, stride) = (int(op, at)?, int(op, stride)?);
+        // SAFETY: as in `add_streams`; `weight` holds a row of streams and
+        // `out` `rows` of them (checked above).
+        self.timed(op, [rows, s.count, s.width], rows * s.values() * 16, || {
+            check(unsafe {
+                ffi::atl_add_streams(
+                    x.as_mut_ptr(),
+                    y.as_ptr(),
+                    gains.as_ptr(),
+                    at,
+                    stride,
+                    k,
+                    d,
+                    weight.as_ptr(),
+                    eps,
+                    r,
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn stream_rank(
+        &self,
+        low: &CudaBuffer,
+        rank: usize,
+        stride: usize,
+        count: usize,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "stream_rank";
+        check_stream_rank([rank, stride], rows, low.len(), out.len())?;
+        f32s(op, &[low, out])?;
+        int(op, rows * rank)?;
+        let (n, st) = (int(op, rank)?, int(op, stride)?);
+        let (k, r) = (int(op, count)?, int(op, rows)?);
+        // SAFETY: `low` holds `rows` rows of `stride` values and `out` of
+        // `rank` (checked above).
+        self.timed(op, [rows, rank, 0], rows * rank * 8, || {
+            check(unsafe { ffi::atl_stream_rank(low.as_ptr(), n, st, k, r, out.as_mut_ptr()) })
+        })
+    }
+
+    fn mix_streams(
+        &self,
+        gate: &CudaBuffer,
+        x: &CudaBuffer,
+        s: Streams,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "mix_streams";
+        check_mix_streams(s, rows, [gate.len(), x.len(), out.len()])?;
+        f32s(op, &[gate, x, out])?;
+        int(op, rows * s.width)?;
+        let (k, d, r) = (int(op, s.count)?, int(op, s.width)?, int(op, rows)?);
+        // SAFETY: `gate` and `x` hold `rows` rows of streams and `out` of one
+        // (checked above).
+        self.timed(op, [rows, s.count, s.width], rows * s.values() * 8, || {
+            check(unsafe {
+                ffi::atl_mix_streams(gate.as_ptr(), x.as_ptr(), k, d, r, out.as_mut_ptr())
+            })
+        })
+    }
+
+    fn gate_streams(
+        &self,
+        key: &CudaBuffer,
+        query: &CudaBuffer,
+        value: &CudaBuffer,
+        s: Streams,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "gate_streams";
+        check_gate_streams(s, rows, [key.len(), query.len(), value.len(), out.len()])?;
+        f32s(op, &[key, query, value, out])?;
+        let (k, d, r) = (int(op, s.count)?, int(op, s.width)?, int(op, rows)?);
+        // SAFETY: `key`, `query` and `out` hold `rows` rows of streams and
+        // `value` of one (checked above).
+        self.timed(op, [rows, s.count, s.width], rows * s.values() * 16, || {
+            check(unsafe {
+                ffi::atl_gate_streams(
+                    key.as_ptr(),
+                    query.as_ptr(),
+                    value.as_ptr(),
+                    k,
+                    d,
+                    r,
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn add_causal_conv1d(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        conv: CausalConv,
+        spans: &CudaIndices,
+        rows: usize,
+        state: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "add_causal_conv1d";
+        let lens = [x.len(), weight.len(), state.len(), out.len()];
+        let slots = check_causal_conv1d(conv, rows, lens)?;
+        f32s(op, &[x, weight, state, out])?;
+        let (c, k, d) = (
+            int(op, conv.channels)?,
+            int(op, conv.kernel)?,
+            int(op, conv.dilation)?,
+        );
+        let (n, sl, r) = (
+            int(op, spans.count() / SPAN)?,
+            int(op, slots)?,
+            int(op, rows)?,
+        );
+        let bytes = rows * conv.channels * 4 * (conv.kernel + 2);
+        // SAFETY: `x` and `out` hold `rows` rows of the channels, `weight`
+        // the taps of each (checked above). The spans' values are on the
+        // device: the kernel clamps every chunk to `rows` and skips a slot
+        // that is not below `slots`.
+        self.timed(op, [rows, conv.channels, conv.kernel], bytes, || {
+            check(unsafe {
+                ffi::atl_add_causal_conv1d(
+                    x.as_ptr(),
+                    weight.as_ptr(),
+                    c,
+                    k,
+                    d,
+                    spans.as_ptr(),
+                    n,
+                    sl,
+                    r,
+                    state.as_mut_ptr(),
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn index_keys(
+        &self,
+        qk: &CudaBuffer,
+        index: &BlockIndex,
+        weight: &CudaBuffer,
+        eps: f32,
+        theta: f32,
+        positions: &CudaIndices,
+        touches: &CudaIndices,
+        entries: &CudaIndices,
+        sums: &mut CudaBuffer,
+        cache: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "index_keys";
+        let slots = check_index_sizes(
+            index,
+            [qk.len(), weight.len(), sums.len(), cache.len()],
+            positions.count(),
+            touches.count(),
+            (entries.count(), entries.limit()),
+        )?;
+        f32s(op, &[qk, weight, sums])?;
+        let half = halves_or_floats(op, cache)?;
+        let (w, dim) = (int(op, index.width())?, int(op, index.dim)?);
+        let (rotary, block) = (int(op, index.rotary)?, int(op, index.block)?);
+        let (r, n) = (int(op, positions.count())?, int(op, entries.count())?);
+        let sl = int(op, slots)?;
+        let bytes = positions.count() * index.dim * 4;
+        // SAFETY: `qk` holds a row for each position, `weight` a head, and
+        // every entry is a place in `cache` (checked above). What the touches
+        // say is on the device: the kernel skips one whose rows or slot are
+        // not within `r` and `sl`.
+        self.timed(op, [positions.count(), index.dim, 0], bytes, || {
+            check(unsafe {
+                ffi::atl_index_keys(
+                    qk.as_ptr(),
+                    w,
+                    dim,
+                    rotary,
+                    block,
+                    weight.as_ptr(),
+                    eps,
+                    theta,
+                    positions.as_ptr(),
+                    r,
+                    touches.as_ptr(),
+                    entries.as_ptr(),
+                    n,
+                    sl,
+                    sums.as_mut_ptr(),
+                    cache.raw_mut(),
+                    half,
+                )
+            })
+        })
+    }
+
+    fn pick_blocks(
+        &self,
+        qk: &CudaBuffer,
+        index: &BlockIndex,
+        weight: &CudaBuffer,
+        eps: f32,
+        theta: f32,
+        positions: &CudaIndices,
+        cache: &CudaBuffer,
+        p: &PagedAttention,
+        page_table: &CudaIndices,
+        seq_lens: &CudaIndices,
+        tiles: &CudaIndices,
+        scores: &mut CudaBuffer,
+        table: &mut CudaIndices,
+        lens: &mut CudaIndices,
+    ) -> Result<(), BackendError> {
+        const { assert!(attunellm_core::PICK_ROWS == 256, "PICK_ROWS in blocks.cu") };
+        let op = "pick_blocks";
+        let limits = check_pick_blocks(
+            index,
+            p,
+            [qk.len(), weight.len(), cache.len(), scores.len()],
+            positions,
+            page_table,
+            seq_lens,
+            tiles,
+            [table.capacity(), lens.capacity()],
+        )?;
+        f32s(op, &[qk, weight, scores])?;
+        let half = halves_or_floats(op, cache)?;
+        let rows = seq_lens.count();
+        let blocks = p.max_len().div_ceil(index.block);
+        let (w, heads, dim) = (
+            int(op, index.width())?,
+            int(op, index.heads)?,
+            int(op, index.dim)?,
+        );
+        let (rotary, block) = (int(op, index.rotary)?, int(op, index.block)?);
+        let (picks, r, stride) = (int(op, index.picks())?, int(op, rows)?, int(op, blocks)?);
+        let (per_page, max_pages) = (int(op, p.page_size / index.block)?, int(op, p.max_pages)?);
+        let n_tiles = int(op, tiles.count() / 2)?;
+        let read = tiles.count() / 2 * blocks * index.dim * if half == 1 { 2 } else { 4 };
+        // SAFETY: `qk` holds a row for each length and position, the page
+        // table a row of pages for each, every page's keys in `cache`, and
+        // `scores` a score a block for as many rows as go at once; `table` and
+        // `lens` have room for every row's (checked above). The kernel keeps
+        // a tile to `r` rows, and a text to `stride` blocks.
+        self.timed(op, [rows, blocks, index.heads], read, || {
+            check(unsafe {
+                ffi::atl_pick_blocks(
+                    qk.as_ptr(),
+                    w,
+                    heads,
+                    dim,
+                    rotary,
+                    block,
+                    picks,
+                    weight.as_ptr(),
+                    eps,
+                    theta,
+                    positions.as_ptr(),
+                    cache.raw(),
+                    half,
+                    page_table.as_ptr(),
+                    per_page,
+                    max_pages,
+                    seq_lens.as_ptr(),
+                    r,
+                    tiles.as_ptr(),
+                    n_tiles,
+                    scores.as_mut_ptr(),
+                    stride,
+                    table.as_mut_ptr(),
+                    lens.as_mut_ptr(),
+                )
+            })
+        })?;
+        // Places the page table has, which is checked; and at most the picks
+        // and an unfinished block.
+        table.set_in_use(rows * index.entries(), limits[0]);
+        lens.set_in_use(rows, limits[1]);
+        Ok(())
     }
 
     fn geglu(
