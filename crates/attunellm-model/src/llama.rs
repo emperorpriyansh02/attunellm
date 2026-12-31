@@ -1059,18 +1059,15 @@ impl<B: Backend> Llama<B> {
             }
         };
         let x = b.alloc(rows * c.streams().values())?;
-        let streams = match c.hyper {
-            Some(_) => Some(StreamScratch::new(b, c, rows)?),
-            None => None,
-        };
         let xb = b.alloc(rows * c.hidden_size)?;
         let with_head =
             |own: usize, of: fn(&HeadRoom) -> usize| own.max(head_room.as_ref().map_or(0, of));
         let q_dim = with_head(c.max_q_dim(), |h| h.q);
         let widest_ff = with_head(c.max_intermediate(), |h| h.ff);
-        // A layer's attention or linear mixer and its feed-forward block take
-        // turns, each with buffers that hold nothing for another. (Not in an
-        // EAGLE-3 head, whose attention has a sum in the other's.)
+        // A layer's attention or linear mixer, its feed-forward block with the
+        // experts, and what mixes Qwen4's streams for both take turns, each
+        // with buffers that hold nothing for another. (Not in an EAGLE-3
+        // head, whose attention has a sum in the other's.)
         let mixes = [
             with_head(c.max_q_dim() + 2 * c.max_kv_dim(), |h| h.qkv),
             q_dim,
@@ -1082,7 +1079,16 @@ impl<B: Backend> Llama<B> {
             [net.in_width(), net.conv_dim(), value, value]
         });
         let feeds = [2 * widest_ff, widest_ff];
-        let parts = [&mixes[..], &linear, &feeds];
+        let experts = c.moe.map_or([0; 7], |m| {
+            let (each, d) = (m.route.top_k, c.hidden_size);
+            let shared = if m.shared.is_some() { [d, 1] } else { [0; 2] };
+            let pairs = [d, 2 * m.intermediate, m.intermediate, d].map(|v| each * v);
+            let [x, gate_up, ffn, out] = pairs;
+            [m.route.experts, x, gate_up, ffn, out, shared[0], shared[1]]
+        });
+        let feeds = [&feeds[..], &experts].concat();
+        let streams = StreamScratch::<B>::in_turns(c);
+        let parts = [&mixes[..], &linear, &feeds, &streams];
         let parts: Vec<Vec<usize>> = match head {
             Some(_) => vec![parts.concat()],
             None => parts.map(<[usize]>::to_vec).into(),
@@ -1103,6 +1109,24 @@ impl<B: Backend> Llama<B> {
             normed: part()?,
         };
         let (gate_up, ffn) = (part()?, part()?);
+        let (scores, pair_in, pair_gate_up) = (part()?, part()?, part()?);
+        let (pair_ffn, pair_out, shared) = (part()?, part()?, (part()?, part()?));
+        let moe = match c.moe {
+            Some(m) => Some(MoeScratch {
+                scores,
+                picks: ExpertPicks::new(b, m.route, rows)?,
+                pair_in,
+                pair_gate_up,
+                pair_ffn,
+                pair_out,
+                shared: m.shared.map(|_| shared),
+            }),
+            None => None,
+        };
+        let streams = match c.hyper {
+            Some(_) => Some(StreamScratch::new(b, c, rows, [part()?, part()?, part()?])?),
+            None => None,
+        };
         let linear = net.map(|_| linear);
         let gate = c.attn_output_gate.then_some(gate);
         let room = ScratchRoom {
@@ -1155,24 +1179,6 @@ impl<B: Backend> Llama<B> {
                     laurel_rank: b.alloc(rows * c.laurel_rank.unwrap_or(1))?,
                     laurel: b.alloc(rows * c.hidden_size)?,
                     plus_minus: b.upload(&per_row)?,
-                })
-            }
-            None => None,
-        };
-        let moe = match c.moe {
-            Some(m) => {
-                let pairs = m.route.pairs(rows);
-                Some(MoeScratch {
-                    scores: b.alloc(rows * m.route.experts)?,
-                    picks: ExpertPicks::new(b, m.route, rows)?,
-                    pair_in: b.alloc(pairs * c.hidden_size)?,
-                    pair_gate_up: b.alloc(pairs * 2 * m.intermediate)?,
-                    pair_ffn: b.alloc(pairs * m.intermediate)?,
-                    pair_out: b.alloc(pairs * c.hidden_size)?,
-                    shared: match m.shared {
-                        Some(_) => Some((b.alloc(rows * c.hidden_size)?, b.alloc(rows)?)),
-                        None => None,
-                    },
                 })
             }
             None => None,
