@@ -849,6 +849,9 @@ async fn completions(
 /// How much the model may think in answer to `b`: what it says itself, or
 /// what the server was told. `kwargs` come to say so too.
 fn effort(served: &Served, b: &ChatBody, kwargs: &mut Map<String, Value>) -> Effort {
+    if let Some(Value::String(level)) = kwargs.get_mut("reasoning_effort") {
+        *level = tools::known_level(served.chat.source(), level).to_string();
+    }
     let switch = kwargs.get("enable_thinking").and_then(Value::as_bool);
     let level = kwargs.get("reasoning_effort").and_then(Value::as_str);
     let effort = match (b.thinking_budget, switch, level) {

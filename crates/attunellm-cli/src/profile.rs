@@ -131,7 +131,8 @@ pub fn profile_decode(
     let vocab = config.vocab_size as u32;
     let text: Vec<u32> = match prompts.as_ref().and_then(|r| r.text) {
         Some(file) => {
-            let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+            let tokenizer =
+                HfTokenizer::from_file(crate::tokenizer_dir(dir).join("tokenizer.json"))?;
             tokenizer.encode_plain(&read(file)?)?
         }
         None => (0..context as u32).map(|i| (i * 7 + 3) % vocab).collect(),

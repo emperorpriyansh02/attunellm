@@ -12,17 +12,22 @@
 //! of Qwen3.5, whose value heads stay in llama.cpp's order too
 //! (`gguf_tiled_value_heads`): the columns of an output matrix cannot be put
 //! back without taking its blocks apart.
+//!
+//! A model over some gigabytes may come in several files, named
+//! `…-00001-of-00002.gguf` and so on, the first of which has the metadata.
 
 use std::collections::HashMap;
 
-use attunellm_core::{NumberFormat, RawTensor, TensorInfo, WeightError, WeightSource};
+use std::path::{Path, PathBuf};
+
+use attunellm_core::{NumberFormat, RawTensor, SharedBytes, TensorInfo, WeightError, WeightSource};
 use serde_json::{Value, json};
 
 use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 11] = [
+const ARCHITECTURES: [(&str, &str, bool); 13] = [
     ("llama", "llama", true),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
@@ -30,6 +35,8 @@ const ARCHITECTURES: [(&str, &str, bool); 11] = [
     ("qwen3moe", "qwen3_moe", false),
     ("qwen35", "qwen3_5_text", false),
     ("qwen35moe", "qwen3_5_moe_text", false),
+    ("qwen3next", QWEN3_NEXT, false),
+    ("qwen4exp", "qwen4_moe_text", false),
     ("gemma", "gemma", false),
     ("gemma2", "gemma2", false),
     ("gemma3", "gemma3_text", false),
@@ -54,8 +61,13 @@ const ROPE_FREQS: &str = "rope_freqs.weight";
 fn hf_name(arch: &str, name: &str) -> Option<String> {
     let gemma = arch.starts_with("gemma");
     let gemma4 = arch == "gemma4";
-    let qwen35 = is_qwen35(arch);
+    let (hybrid, qwen4) = (is_hybrid(arch), arch == QWEN4);
     let fixed = match name {
+        "output_hc_norm.weight" => Some("model.hyper_connection_mixer.hc_norm.weight"),
+        "output_hc_down.weight" => {
+            Some("model.hyper_connection_mixer.input_mix_weight_down.weight")
+        }
+        "output_hc_up.weight" => Some("model.hyper_connection_mixer.input_mix_weight_up.weight"),
         "token_embd.weight" => Some("model.embed_tokens.weight"),
         "output_norm.weight" => Some("model.norm.weight"),
         "output.weight" => Some("lm_head.weight"),
@@ -70,10 +82,10 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
     let rest = name.strip_prefix("blk.")?;
     let (layer, tail) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
-    if qwen35 && tail.trim_end_matches(".weight") == "ssm_a" {
+    if hybrid && tail.trim_end_matches(".weight") == "ssm_a" {
         return Some(format!("model.layers.{layer}.linear_attn.A_log"));
     }
-    if qwen35 && tail == "ssm_dt.bias" {
+    if hybrid && tail == "ssm_dt.bias" {
         return Some(format!("model.layers.{layer}.linear_attn.dt_bias"));
     }
     let (part, kind) = tail.rsplit_once('.')?;
@@ -99,14 +111,37 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
         "inp_gate" if gemma4 => "per_layer_input_gate",
         "proj" if gemma4 => "per_layer_projection",
         "post_norm" if gemma4 => "post_per_layer_input_norm",
-        "attn_qkv" if qwen35 => "linear_attn.in_proj_qkv",
-        "attn_gate" if qwen35 => "linear_attn.in_proj_z",
-        "ssm_beta" if qwen35 => "linear_attn.in_proj_b",
-        "ssm_alpha" if qwen35 => "linear_attn.in_proj_a",
-        "ssm_conv1d" if qwen35 => "linear_attn.conv1d",
-        "ssm_norm" if qwen35 => "linear_attn.norm",
-        "ssm_out" if qwen35 => "linear_attn.out_proj",
-        "post_attention_norm" if qwen35 => "post_attention_layernorm",
+        "attn_qkv" if hybrid => "linear_attn.in_proj_qkv",
+        "attn_gate" if hybrid => "linear_attn.in_proj_z",
+        "ssm_beta" if hybrid => "linear_attn.in_proj_b",
+        "ssm_alpha" if hybrid => "linear_attn.in_proj_a",
+        "ssm_ba" if hybrid => "linear_attn.in_proj_ba",
+        // Qwen's own files of Qwen3-Next: rows as in its checkpoint.
+        "ssm_in" if arch == "qwen3next" => "linear_attn.in_proj_qkvz",
+        "ssm_conv1d" if hybrid => "linear_attn.conv1d",
+        "ssm_norm" if hybrid => "linear_attn.norm",
+        "ssm_out" if hybrid => "linear_attn.out_proj",
+        "post_attention_norm" if hybrid => "post_attention_layernorm",
+        "hc_attn_norm" if qwen4 => "attn_hyper_connection.hc_norm",
+        "hc_attn_down_inject" if qwen4 => "attn_hyper_connection.down_inject",
+        "hc_attn_down" if qwen4 => "attn_hyper_connection.input_mix_weight_down",
+        "hc_attn_inject" if qwen4 => "attn_hyper_connection.block_inject_weight",
+        "hc_attn_up" if qwen4 => "attn_hyper_connection.input_mix_weight_up",
+        "hc_ffn_norm" if qwen4 => "mlp_hyper_connection.hc_norm",
+        "hc_ffn_down_inject" if qwen4 => "mlp_hyper_connection.down_inject",
+        "hc_ffn_down" if qwen4 => "mlp_hyper_connection.input_mix_weight_down",
+        "hc_ffn_inject" if qwen4 => "mlp_hyper_connection.block_inject_weight",
+        "hc_ffn_up" if qwen4 => "mlp_hyper_connection.input_mix_weight_up",
+        "indexer.q_proj" if qwen4 => "self_attn.indexer.q_proj",
+        "indexer.k_proj" if qwen4 => "self_attn.indexer.k_proj",
+        "indexer.q_norm" if qwen4 => "self_attn.indexer.q_layernorm",
+        "indexer.k_norm" if qwen4 => "self_attn.indexer.k_layernorm",
+        "ple_key" if qwen4 => "ple.key_proj",
+        "ple_value" if qwen4 => "ple.value_proj",
+        "ple_norm_key" if qwen4 => "ple.norm_key",
+        "ple_norm_query" if qwen4 => "ple.norm_query",
+        "ple_norm_conv" if qwen4 => "ple.norm_conv",
+        "ple_conv1d" if qwen4 => "ple.conv1d",
         "attn_norm" => "input_layernorm",
         "attn_q" => "self_attn.q_proj",
         "attn_k" => "self_attn.k_proj",
@@ -135,21 +170,61 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
     Some(format!("model.layers.{layer}.{hf}.{kind}"))
 }
 
-/// A GGUF file's tensors under Hugging Face's names.
+/// The `model_type` of Qwen3-Next.
+const QWEN3_NEXT: &str = "qwen3_next";
+
+/// llama.cpp's name for Qwen4 and Qwen3.8-Flash-Next.
+const QWEN4: &str = "qwen4exp";
+
+/// The tensor of Qwen4's table of n-gram embeddings, which names no layer.
+const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
+
+/// A GGUF model's tensors under Hugging Face's names.
 pub struct GgufWeights {
-    file: WeightFile,
+    /// The first has the model's metadata.
+    files: Vec<WeightFile>,
     infos: Vec<TensorInfo>,
-    /// Hugging Face name → GGUF name.
-    names: HashMap<String, String>,
+    /// Hugging Face name → its file and its name there.
+    names: HashMap<String, (usize, String)>,
     /// q and k matrices with llama.cpp's row order undone, and the decay rates
     /// of Qwen3.5 as their logarithms.
     reordered: HashMap<String, Vec<u8>>,
     /// Matrices that share a GGUF tensor: their bytes of it.
     parts: HashMap<String, std::ops::Range<usize>>,
+    /// The constants of Qwen4's n-gram hashing, which are metadata here and
+    /// tensors in a checkpoint of Hugging Face's.
+    constants: HashMap<String, Vec<i64>>,
 }
 
-fn is_qwen35(arch: &str) -> bool {
-    matches!(arch, "qwen35" | "qwen35moe")
+/// Whether most layers are Gated DeltaNets.
+fn is_hybrid(arch: &str) -> bool {
+    matches!(arch, "qwen35" | "qwen35moe" | "qwen3next") || arch == QWEN4
+}
+
+/// The files of the model `path` is a file of: itself, or all of those a
+/// split model is in, whichever of them it is.
+pub fn gguf_parts(path: &Path) -> Result<Vec<PathBuf>, WeightError> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string());
+    let split = name.as_deref().and_then(|n| {
+        let (rest, of) = n.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+        let (stem, part) = rest.rsplit_once('-')?;
+        let digits = |t: &str| t.len() == 5 && t.bytes().all(|b| b.is_ascii_digit());
+        let count: usize = of.parse().ok()?;
+        (digits(of) && digits(part) && count > 0).then_some((stem.to_string(), count))
+    });
+    let Some((stem, count)) = split else {
+        return Ok(vec![path.to_path_buf()]);
+    };
+    let parts: Vec<PathBuf> = (1..=count)
+        .map(|i| path.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf")))
+        .collect();
+    match parts.iter().find(|p| !p.exists()) {
+        Some(missing) => Err(malformed(format!(
+            "the model is in {count} files, and {} is not there",
+            missing.display()
+        ))),
+        None => Ok(parts),
+    }
 }
 
 /// Two matrices newer files keep one above the other, and the first one's
@@ -182,15 +257,34 @@ fn halves(
 }
 
 impl GgufWeights {
-    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, WeightError> {
-        Self::new(WeightFile::open(path)?)
+    /// Opens the model `path` is a file of (`gguf_parts`).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, WeightError> {
+        let files = gguf_parts(path.as_ref())?;
+        Self::of_files(
+            files
+                .iter()
+                .map(WeightFile::open)
+                .collect::<Result<_, _>>()?,
+        )
     }
 
     pub fn new(file: WeightFile) -> Result<Self, WeightError> {
-        let meta = file
-            .gguf_metadata()
+        Self::of_files(vec![file])
+    }
+
+    /// The model in `files`, in their order.
+    fn of_files(files: Vec<WeightFile>) -> Result<Self, WeightError> {
+        let meta = (files.first())
+            .and_then(WeightFile::gguf_metadata)
             .ok_or_else(|| malformed("not a GGUF file"))?
             .clone();
+        let count = meta["split.count"].as_u64().unwrap_or(1).max(1);
+        if count != files.len() as u64 {
+            return Err(malformed(format!(
+                "a model of {count} files, opened with {} of them",
+                files.len()
+            )));
+        }
         let arch = architecture(&meta)?;
         let permuted = ARCHITECTURES
             .iter()
@@ -198,9 +292,12 @@ impl GgufWeights {
             .is_some_and(|a| a.2);
         let (mut infos, mut names, mut reordered) = (Vec::new(), HashMap::new(), HashMap::new());
         let mut parts = HashMap::new();
-        let qwen35 = is_qwen35(&arch);
+        let hybrid = is_hybrid(&arch);
         let layers = layers(&meta, &arch)?;
-        for info in file.tensors() {
+        let table = ngram_table(&meta, &arch);
+        let all = (files.iter().enumerate())
+            .flat_map(|(at, file)| file.tensors().iter().map(move |info| (at, file, info)));
+        for (at, file, info) in all {
             if info.name == ROPE_FREQS && arch == "gemma4" {
                 continue; // which pairs turn: `gemma4_config` reads it
             }
@@ -212,10 +309,10 @@ impl GgufWeights {
             }
             let layer = (info.name.strip_prefix("blk."))
                 .and_then(|n| n.split('.').next()?.parse::<usize>().ok());
-            if qwen35 && layer.is_some_and(|l| l >= layers) {
+            if hybrid && layer.is_some_and(|l| l >= layers) {
                 continue; // the layers that draft (MTP), which are not run
             }
-            if let Some(two) = halves(&meta, &arch, &info.name)?.filter(|_| qwen35) {
+            if let Some(two) = halves(&meta, &arch, &info.name)?.filter(|_| hybrid) {
                 let rows: usize = two.iter().map(|t| t.1).sum();
                 let bytes = file.tensor_bytes(&info.name)?.len();
                 if info.shape.first() != Some(&rows) || !bytes.is_multiple_of(rows) {
@@ -229,7 +326,7 @@ impl GgufWeights {
                     let hf = hf_name(&arch, &own).ok_or_else(|| malformed(own.clone()))?;
                     let row = bytes / rows;
                     parts.insert(hf.clone(), from * row..(from + n) * row);
-                    names.insert(hf.clone(), info.name.clone());
+                    names.insert(hf.clone(), (at, info.name.clone()));
                     let mut shape = info.shape.clone();
                     shape[0] = n;
                     infos.push(TensorInfo {
@@ -241,7 +338,11 @@ impl GgufWeights {
                 }
                 continue;
             }
-            let hf = hf_name(&arch, &info.name).ok_or_else(|| {
+            let hf = match &table {
+                Some(table) if info.name == NGRAM_TABLE => Some(format!("{table}.weight")),
+                _ => hf_name(&arch, &info.name),
+            };
+            let hf = hf.ok_or_else(|| {
                 unsupported(
                     &info.name,
                     format!("a tensor with no place in a {arch} model"),
@@ -272,7 +373,7 @@ impl GgufWeights {
                 });
                 reordered.insert(hf.clone(), logs.collect());
             }
-            names.insert(hf.clone(), info.name.clone());
+            names.insert(hf.clone(), (at, info.name.clone()));
             let mut info = TensorInfo {
                 name: hf,
                 ..info.clone()
@@ -282,18 +383,57 @@ impl GgufWeights {
             }
             infos.push(info);
         }
+        let mut constants = HashMap::new();
+        if let Some((base, _)) = table.as_deref().and_then(|t| t.rsplit_once('.')) {
+            for (own, key) in [
+                ("layer_multipliers", "layer_multipliers"),
+                ("ngram_heads_offsets", "head_offsets"),
+                ("ngram_heads_vocab_sizes", "head_vocab_sizes"),
+            ] {
+                let values = meta[format!("{arch}.ple.{key}")].as_array();
+                let values = values.and_then(|v| v.iter().map(Value::as_i64).collect());
+                let values = values.ok_or_else(|| malformed(format!("no {arch}.ple.{key}")))?;
+                constants.insert(format!("{base}.{own}"), values);
+            }
+        }
+        // One file after another: a tensor in two of them is an error.
+        if names.len() != infos.len() {
+            return Err(malformed("a tensor is there twice"));
+        }
         Ok(Self {
-            file,
+            files,
             infos,
             names,
             reordered,
             parts,
+            constants,
         })
     }
 
     pub fn metadata(&self) -> &Value {
-        self.file.gguf_metadata().expect("a GGUF file")
+        self.files[0].gguf_metadata().expect("a GGUF file")
     }
+
+    /// The tensor `name` of the files, by its own name.
+    fn own_bytes(&self, name: &str) -> Option<&[u8]> {
+        self.files.iter().find_map(|f| f.tensor_bytes(name).ok())
+    }
+
+    /// The file a tensor is in, and its name there.
+    fn find(&self, name: &str) -> Result<(&WeightFile, &str), WeightError> {
+        let (at, own) =
+            (self.names.get(name)).ok_or_else(|| WeightError::NotFound(name.to_string()))?;
+        Ok((&self.files[*at], own))
+    }
+}
+
+/// Hugging Face's name for Qwen4's table of n-gram embeddings, if the model
+/// has one.
+fn ngram_table(meta: &Value, arch: &str) -> Option<String> {
+    let layer = meta[format!("{arch}.ple.layers")].get(0)?.as_u64()?;
+    Some(format!(
+        "model.layers.{layer}.ple.ple_embedding.ngram_embedding"
+    ))
 }
 
 /// Undoes llama.cpp's `permute`: within each of `heads` heads, Hugging
@@ -332,11 +472,8 @@ impl WeightSource for GgufWeights {
         if let Some(b) = self.reordered.get(name) {
             return Ok(b);
         }
-        let gguf = self
-            .names
-            .get(name)
-            .ok_or_else(|| WeightError::NotFound(name.to_string()))?;
-        let bytes = self.file.tensor_bytes(gguf)?;
+        let (file, own) = self.find(name)?;
+        let bytes = file.tensor_bytes(own)?;
         Ok(match self.parts.get(name) {
             Some(part) => &bytes[part.clone()],
             None => bytes,
@@ -352,6 +489,22 @@ impl WeightSource for GgufWeights {
 
     fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {
         Err(WeightError::NotFound(name.to_string()))
+    }
+
+    fn int_tensor(&self, name: &str) -> Result<Vec<i64>, WeightError> {
+        (self.constants.get(name).cloned()).ok_or_else(|| WeightError::NotFound(name.to_string()))
+    }
+
+    fn shared_bytes(&self, name: &str) -> Result<SharedBytes, WeightError> {
+        if let Some(bytes) = self.reordered.get(name) {
+            return SharedBytes::new(std::sync::Arc::new(bytes.clone()), 0..bytes.len());
+        }
+        let (file, own) = self.find(name)?;
+        let bytes = file.shared_bytes(own)?;
+        match self.parts.get(name) {
+            Some(part) => bytes.part(part.clone()),
+            None => Ok(bytes),
+        }
     }
 }
 
@@ -542,8 +695,11 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
     if arch == "gemma4" {
         gemma4_config(weights, &mut config)?;
     }
-    if is_qwen35(&arch) {
-        qwen35_config(meta, &arch, &mut config)?;
+    if is_hybrid(&arch) {
+        hybrid_config(meta, &arch, &mut config)?;
+    }
+    if arch == QWEN4 {
+        qwen4_config(weights, &mut config)?;
     }
     let id = |k: &str| meta[format!("tokenizer.ggml.{k}")].as_u64();
     let token = |i: Option<u64>| -> Value {
@@ -577,7 +733,7 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
 /// What Qwen3.5 has beside the other Qwens: the layers of linear attention
 /// (Gated DeltaNet) and their shape, a rotary embedding over a part of each
 /// head, and norms stored with their 1 added.
-fn qwen35_config(meta: &Value, arch: &str, config: &mut Value) -> Result<(), WeightError> {
+fn hybrid_config(meta: &Value, arch: &str, config: &mut Value) -> Result<(), WeightError> {
     let key = |k: &str| format!("{arch}.{k}");
     let ssm = |k: &str| number(meta, &key(&format!("ssm.{k}")));
     let n = layers(meta, arch)?;
@@ -613,7 +769,61 @@ fn qwen35_config(meta: &Value, arch: &str, config: &mut Value) -> Result<(), Wei
         "partial_rotary_factor": turning.map_or(0.25, |t| t / head),
     });
     config["gguf_norms_offset"] = true.into();
-    config["gguf_tiled_value_heads"] = true.into();
+    // The converter puts the value heads of all but Qwen3-Next in its order.
+    config["gguf_tiled_value_heads"] = (config["model_type"] != QWEN3_NEXT).into();
+    Ok(())
+}
+
+/// What Qwen4 has beside Qwen3.5: hyper-connections, an indexer for its
+/// attention, and n-gram embeddings.
+fn qwen4_config(weights: &GgufWeights, config: &mut Value) -> Result<(), WeightError> {
+    let meta = weights.metadata();
+    let key = |k: &str| format!("{QWEN4}.{k}");
+    let of = |k: &str| number(meta, &key(k));
+    if !config["num_experts"].is_u64() {
+        config["model_type"] = "qwen4_text".into();
+    }
+    // llama.cpp's graph has no other gate.
+    config["output_gate_type"] = "sigmoid".into();
+    config["hc_count"] = of("hyper_connection.count")?.into();
+    config["hc_lowrank"] = of("hyper_connection.low_rank")?.into();
+    config["indexer_n_heads"] = of("attention.indexer.head_count")?.into();
+    config["indexer_head_dim"] = of("attention.indexer.key_length")?.into();
+    config["indexer_budget"] = of("attention.indexer.top_k")?.into();
+    // A block's tokens for each layer, 0 for those of linear attention.
+    let ratio = match &meta[key("attention.compress_ratios")] {
+        Value::Array(layers) => layers.iter().filter_map(Value::as_u64).max(),
+        one => one.as_u64(),
+    };
+    let ratio = ratio.ok_or_else(|| malformed("no qwen4exp.attention.compress_ratios"))?;
+    config["indexer_compress_ratio"] = ratio.into();
+    let layers: Vec<u64> = (meta[key("ple.layers")].as_array())
+        .map(|l| l.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let [layer] = layers[..] else {
+        return match layers.len() {
+            0 => Ok(()),
+            n => Err(unsupported(
+                &key("ple.layers"),
+                format!("{n} layers with one table"),
+            )),
+        };
+    };
+    let (order, heads) = (of("ple.ngram_size")?, of("ple.heads_per_ngram")?);
+    config["ple_layer_ids"] = json!([layer + 1]);
+    config["ple_conv_kernel_size"] = of("ple.conv_kernel")?.into();
+    config["ngram_size"] = order.into();
+    config["heads_per_ngram"] = heads.into();
+    config["eos_token_id"] = of("ple.eos_token_id")?.into();
+    let row = of("embedding_length_per_layer_input")?;
+    config["ple_embed_dim"] = (row * heads * order.saturating_sub(1)).into();
+    // The heads' sizes are the primes from the first of them on, and the
+    // table is as long as it is: the loader compares both with the file's.
+    let sizes = &meta[key("ple.head_vocab_sizes")];
+    config["ngram_vocab_size_base"] = sizes[0].clone();
+    let table = format!("model.layers.{layer}.ple.ple_embedding.ngram_embedding.weight");
+    let rows = weights.tensor_info(&table)?.shape.first().copied();
+    config["make_ngram_vocab_size_divisible_by"] = rows.unwrap_or(0).into();
     Ok(())
 }
 
@@ -675,8 +885,8 @@ fn gemma4_config(weights: &GgufWeights, config: &mut Value) -> Result<(), Weight
         .into();
     config["enable_moe_block"] = config["num_experts"].is_u64().into();
     // The frequency factors turn the first pairs and stop the others.
-    let share = match weights.file.tensor_bytes(ROPE_FREQS) {
-        Ok(bytes) => {
+    let share = match weights.own_bytes(ROPE_FREQS) {
+        Some(bytes) => {
             let pairs = bytes.len() / 4;
             let turning = bytes
                 .chunks_exact(4)
@@ -684,7 +894,7 @@ fn gemma4_config(weights: &GgufWeights, config: &mut Value) -> Result<(), Weight
                 .count();
             turning as f64 / pairs.max(1) as f64
         }
-        Err(_) => 0.25,
+        None => 0.25,
     };
     config["rope_parameters"] = json!({
         "full_attention": {
@@ -712,6 +922,9 @@ fn pre_tokenizer(pre: &str) -> Option<(&'static str, bool)> {
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             true,
         ),
+        // Qwen4's has Qwen3.5's words, not normalized, and takes a word that
+        // is a token whole (`ignore_merges`).
+        "qwen4" => (pre_tokenizer("qwen35")?.0, false),
         "llama-bpe" | "llama3" => (
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             false,
@@ -957,7 +1170,7 @@ fn byte_level_bpe(meta: &Value) -> Result<Option<Value>, WeightError> {
         "model": {
             "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
             "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
-            "ignore_merges": matches!(meta["tokenizer.ggml.pre"].as_str(), Some("llama-bpe" | "llama3")),
+            "ignore_merges": matches!(meta["tokenizer.ggml.pre"].as_str(), Some("llama-bpe" | "llama3" | "qwen4")),
             "vocab": vocab,
             "merges": merges,
         },
@@ -1002,6 +1215,20 @@ mod tests {
             hf_name("qwen2", "blk.0.attn_q.bias").unwrap(),
             "model.layers.0.self_attn.q_proj.bias"
         );
+        for (gguf, hf) in [
+            ("indexer.q_proj", "self_attn.indexer.q_proj"),
+            ("hc_attn_down_inject", "attn_hyper_connection.down_inject"),
+            ("ple_norm_conv", "ple.norm_conv"),
+            ("ssm_out", "linear_attn.out_proj"),
+        ] {
+            let got = hf_name(QWEN4, &format!("blk.3.{gguf}.weight")).unwrap();
+            assert_eq!(got, format!("model.layers.3.{hf}.weight"));
+            assert!(hf_name("qwen3", &format!("blk.3.{gguf}.weight")).is_none());
+        }
+        assert_eq!(
+            hf_name("qwen3next", "blk.0.ssm_in.weight").unwrap(),
+            "model.layers.0.linear_attn.in_proj_qkvz.weight"
+        );
         assert!(hf_name("llama", "blk.0.post_ffw_norm.weight").is_none());
         assert!(hf_name("llama", "something.else").is_none());
     }
@@ -1015,6 +1242,25 @@ mod tests {
             vec![0, 1, 2, 3, 4, 5, 6, 7]
         );
         assert!(unpermute(&gguf, &[8, 1], 3).is_err());
+    }
+
+    #[test]
+    fn a_split_model_is_all_of_its_files() {
+        let dir = std::env::temp_dir().join(format!("attunellm-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name);
+        let alone = at("m-Q4_K_M.gguf");
+        assert_eq!(gguf_parts(&alone).unwrap(), [alone]);
+        std::fs::write(at("m-00001-of-00002.gguf"), "").unwrap();
+        let e = gguf_parts(&at("m-00001-of-00002.gguf")).unwrap_err();
+        assert!(e.to_string().contains("m-00002-of-00002.gguf"), "{e}");
+        std::fs::write(at("m-00002-of-00002.gguf"), "").unwrap();
+        let all = gguf_parts(&at("m-00002-of-00002.gguf")).unwrap();
+        assert_eq!(
+            all,
+            ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"].map(at)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -14,6 +14,6 @@ pub mod sharded;
 pub mod storage;
 
 pub use file::{Container, WeightFile};
-pub use gguf_model::{GgufWeights, HfFiles, hf_files};
+pub use gguf_model::{GgufWeights, HfFiles, gguf_parts, hf_files};
 pub use index::TensorIndex;
 pub use sharded::{ShardedWeights, open_model_weights};

@@ -205,6 +205,7 @@ impl ChatTemplate {
     /// `tokenizer_config.json`'s `chat_template` (a string, or a list whose
     /// "default" entry is used), else ChatML.
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
+        let dir = &crate::tokenizer_dir(dir);
         let config: serde_json::Value = std::fs::read_to_string(dir.join("tokenizer_config.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())

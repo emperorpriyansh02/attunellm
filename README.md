@@ -83,7 +83,7 @@ One chat of about 129,000 tokens on the same L4, 30 December 2026, against Ollam
 
 | Family | Models |
 | --- | --- |
-| Qwen | Qwen 1.5, 2, 2.5, 3, 3.5 and 3.6 (text), and their mixtures of experts |
+| Qwen | Qwen 1.5, 2, 2.5, 3, 3-Next, 3.5, 3.6, 3.8 and 4 (text), and their mixtures of experts |
 | Llama | Llama 2 and 3, SmolLM2 and other models of `model_type` `llama` (RoPE scaling of Llama 3.1 and later is not supported yet) |
 | Mistral | Mistral 7B, Ministral, Ministral 3, Mixtral |
 | Gemma | Gemma 1, 2, 3, 3n and 4 (text) |

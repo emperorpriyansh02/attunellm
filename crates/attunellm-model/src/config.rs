@@ -10,6 +10,7 @@
 //! | `qwen2` | Qwen1.5, Qwen2, Qwen2.5 (and Coder, Math) | biases on q, k and v |
 //! | `qwen3` | Qwen3 (and 2507) | RMSNorm on each query and key head (QK-norm); `head_dim` set apart from `hidden_size / heads` |
 //! | `qwen3_5` | Qwen3.5 (its text model) | three of every four layers are Gated DeltaNet (linear attention with a recurrent state); the others are QK-normed attention with an output gate and rotary over a quarter of each head; every RMSNorm but the DeltaNet's scales by `1 + w` |
+//! | `qwen3_next` | Qwen3-Next, Qwen3-Coder-Next | Qwen3.5's mixture of experts with a DeltaNet's projections interleaved by key head |
 //! | `qwen4_moe`, `qwen4_exp`, `qwen4` | Qwen4 (its text model), Qwen3.8-Flash-Next | Qwen3.5's two kinds of layers with four residual streams joined by hyper-connections in place of the norms, attention to the blocks of the text that an indexer picks, a sigmoid for the DeltaNet's output gate, and hashed n-gram embeddings added before one layer (`ngram.rs`) |
 //! | `mistral` | Mistral 7B v0.1 to v0.3, Ministral 8B 2410 | `sliding_window`, when set, on every layer (as transformers' Mistral) |
 //! | `ministral` | Ministral (transformers' own class) | sliding window on the layers `layer_types` names |
@@ -391,6 +392,7 @@ struct RawConfig {
     /// Qwen4's.
     output_gate_type: Option<String>,
     full_attention_interval: Option<usize>,
+    partial_rotary_factor: Option<f32>,
     hc_count: Option<usize>,
     hc_lowrank: Option<usize>,
     indexer_n_heads: Option<usize>,
@@ -484,7 +486,9 @@ impl LlamaConfig {
             // feed-forward.
             "qwen2" | "qwen2_moe" => Architecture::Qwen2,
             "qwen3" | "qwen3_moe" => Architecture::Qwen3,
-            "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => Architecture::Qwen35,
+            "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_next" => {
+                Architecture::Qwen35
+            }
             "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp"
             | "qwen4_exp_text" => Architecture::Qwen4,
             "gemma" => Architecture::Gemma,
@@ -668,7 +672,7 @@ impl LlamaConfig {
                     .collect();
                 Some(&derived)
             }
-            (None, _) if qwen4 => {
+            (None, _) if hybrid => {
                 let every = raw.full_attention_interval.unwrap_or(4).max(1);
                 derived = (0..raw.num_hidden_layers)
                     .map(|i| match (i + 1) % every {
@@ -772,6 +776,11 @@ impl LlamaConfig {
                 .or(raw.rope_theta)
                 .ok_or_else(|| ModelError::Config("rope_parameters without rope_theta".to_string()))
         };
+        // Unsaid, a quarter of each head turns in the hybrids, and else all.
+        let rotary_default = match hybrid {
+            true => raw.partial_rotary_factor.unwrap_or(0.25),
+            false => 1.0,
+        };
         let mut yarn = None;
         let mut query_scale = None;
         // transformers 5 nests RoPE per layer type when the types differ
@@ -831,7 +840,11 @@ impl LlamaConfig {
                     })?;
                     query_scale = Some((beta, original as f32));
                 }
-                (theta_of(&p)?, p.partial_rotary_factor.unwrap_or(1.0), None)
+                (
+                    theta_of(&p)?,
+                    p.partial_rotary_factor.unwrap_or(rotary_default),
+                    None,
+                )
             }
             // Unset, Gemma 3's bases are transformers' defaults: 1e6 for the
             // global layers, 1e4 for the sliding ones.
@@ -842,7 +855,7 @@ impl LlamaConfig {
             ),
             None => (
                 raw.rope_theta.unwrap_or(10_000.0),
-                1.0,
+                rotary_default,
                 raw.rope_local_base_freq,
             ),
         };
@@ -1302,6 +1315,7 @@ fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError
         "qwen3_moe" => (raw.norm_topk_prob.unwrap_or(false), false),
         "qwen2_moe" => (raw.norm_topk_prob.unwrap_or(false), true),
         "qwen3_5_moe" | "qwen3_5_moe_text" => (true, true),
+        "qwen3_next" => (raw.norm_topk_prob.unwrap_or(true), true),
         "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text" => {
             (raw.norm_topk_prob.unwrap_or(true), true)
         }
@@ -1352,7 +1366,7 @@ fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError
     // Some Qwen layers may stay dense.
     let step = raw.decoder_sparse_step.unwrap_or(1).max(1);
     let dense = raw.mlp_only_layers.as_deref().unwrap_or_default();
-    let by_step = kind == "qwen2_moe" || kind == "qwen3_moe";
+    let by_step = matches!(kind, "qwen2_moe" | "qwen3_moe" | "qwen3_next");
     let layers = (0..n)
         .map(|i| !by_step || (!dense.contains(&i) && (i + 1).is_multiple_of(step)))
         .collect();

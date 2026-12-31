@@ -53,7 +53,8 @@ def _download(repo, quant):
     files = HfApi().list_repo_files(repo)
     ggufs = sorted(f for f in files if f.endswith(".gguf"))
     if quant or (ggufs and "config.json" not in files):
-        return hf_hub_download(repo, pick_gguf(repo, ggufs, quant))
+        found = [hf_hub_download(repo, f) for f in gguf_parts(pick_gguf(repo, ggufs, quant))]
+        return found[0]
     return snapshot_download(repo, allow_patterns=WANTED, ignore_patterns=UNWANTED)
 
 
@@ -70,15 +71,24 @@ def _whole(folder):
     return any(n.endswith(".safetensors") for n in names)
 
 
+def gguf_parts(file):
+    """The files of the model `file` is the first of, itself mostly."""
+    split = re.fullmatch(r"(.*)-00001-of-(\d{5})\.gguf", file)
+    if not split:
+        return [file]
+    return [f"{split[1]}-{i:05}-of-{split[2]}.gguf" for i in range(1, int(split[2]) + 1)]
+
+
 def pick_gguf(repo, files, quant):
-    """The file of quantization `quant`, or the first usual one."""
+    """The file of quantization `quant`, or the first usual one; of a model in
+    several files the first."""
     files = [f for f in files if not re.search(BESIDE, f, re.IGNORECASE)]
-    single = [f for f in files if not re.search(r"-\d{5}-of-\d{5}", f)]
+    files = [f for f in files if not re.search(r"-(?!00001)\d{5}-of-\d{5}", f)]
     for want in [quant] if quant else GGUF_FIRST:
         # Q4_K_M must not find IQ4_K_M or Q4_K_M_L.
-        fits = [f for f in single if re.search(rf"(?<![A-Za-z0-9]){re.escape(want)}(?![A-Za-z0-9_])", f, re.IGNORECASE)]
+        fits = [f for f in files if re.search(rf"(?<![A-Za-z0-9]){re.escape(want)}(?![A-Za-z0-9_])", f, re.IGNORECASE)]
         if fits:
             return min(fits, key=len)
-    if not quant and len(single) == 1:
-        return single[0]
+    if not quant and len(files) == 1:
+        return files[0]
     raise ModelNotFound(f"{repo}: name one of its files, as in {repo}:Q4_K_M: {', '.join(files) or 'it has no .gguf'}")

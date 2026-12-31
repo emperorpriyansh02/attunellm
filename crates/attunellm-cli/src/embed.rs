@@ -177,7 +177,7 @@ impl Embedder {
     ) -> Result<Self, EngineError> {
         let dir = dir.as_ref();
         let text = read(&dir.join("config.json"))?;
-        let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+        let tokenizer = HfTokenizer::from_file(crate::tokenizer_dir(dir).join("tokenizer.json"))?;
         let file = open_model_weights(dir)?;
         let registry = DequantRegistry::with_defaults();
         // f16 weights on a GPU; the CPU computes in f32 anyway.

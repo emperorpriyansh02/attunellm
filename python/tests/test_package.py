@@ -131,6 +131,14 @@ class Package(unittest.TestCase):
         self.assertEqual(hub.pick_gguf("r", files, "Q8_0"), "Qwen3.6-27B-Q8_0.gguf")
         with self.assertRaises(hub.ModelNotFound):  # a drafter's alone
             hub.pick_gguf("r", files, "Q4_0")
+        # And of Qwen4 35B: a folder for each, whose models are in two files.
+        name = "Qwen4-35B-A3B"
+        files = [f"{q}/{name}-{q}-0000{i}-of-00002.gguf" for q in ("Q8_0", "UD-IQ4_XS", "UD-Q4_K_M") for i in (1, 2)]
+        files += [f"MTP/mtp-{name}-Q4_K.gguf", "mmproj-F16.gguf"]
+        first = f"UD-Q4_K_M/{name}-UD-Q4_K_M-00001-of-00002.gguf"
+        self.assertEqual(hub.pick_gguf("r", files, ""), first)
+        self.assertEqual(hub.gguf_parts(first), [first, first.replace("00001", "00002")])
+        self.assertEqual(hub.gguf_parts("m-Q8_0.gguf"), ["m-Q8_0.gguf"])
 
     def test_a_half_download_is_not_whole(self):
         folder = Path(self.model)

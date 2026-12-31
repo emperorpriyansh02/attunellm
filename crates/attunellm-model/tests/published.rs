@@ -1,0 +1,214 @@
+//! Published checkpoints opened by the names, types and shapes of their
+//! tensors: `tools/published_headers.py` copies the headers of a model's
+//! files from Hugging Face and leaves their weights out (holes in the files,
+//! read as zeros), so a model of 400 GB takes some megabytes. Every kind of
+//! layer is loaded as the engine loads it, and no tensor of it may be left
+//! over: one the engine does not know would change the model's answers.
+//!
+//! ATTUNELLM_PUBLISHED=<folder> cargo test -p attunellm-model --test published -- --ignored --nocapture
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use attunellm_core::{RawTensor, SharedBytes, TensorInfo, WeightError, WeightSource};
+use attunellm_loader::{GgufWeights, hf_files, open_model_weights};
+use attunellm_model::{
+    LazyLlamaWeights, LlamaConfig, LlamaWeightSet, LoadedLayer, Matrix, Mixer, Mlp, ModelError,
+};
+use attunellm_quant::DequantRegistry;
+
+/// A source that notes which tensors were read.
+struct Noting {
+    of: Box<dyn WeightSource>,
+    read: RefCell<BTreeSet<String>>,
+}
+
+impl Noting {
+    fn note<T>(&self, name: &str, got: Result<T, WeightError>) -> Result<T, WeightError> {
+        if got.is_ok() {
+            self.read.borrow_mut().insert(name.to_string());
+        }
+        got
+    }
+}
+
+impl WeightSource for Noting {
+    fn tensors(&self) -> &[TensorInfo] {
+        self.of.tensors()
+    }
+    fn tensor_info(&self, name: &str) -> Result<&TensorInfo, WeightError> {
+        self.of.tensor_info(name)
+    }
+    fn tensor_bytes(&self, name: &str) -> Result<&[u8], WeightError> {
+        self.note(name, self.of.tensor_bytes(name))
+    }
+    fn int_tensor(&self, name: &str) -> Result<Vec<i64>, WeightError> {
+        self.note(name, self.of.int_tensor(name))
+    }
+    fn raw_tensor(&self, name: &str) -> Result<RawTensor<'_>, WeightError> {
+        self.note(name, self.of.raw_tensor(name))
+    }
+    fn shared_bytes(&self, name: &str) -> Result<SharedBytes, WeightError> {
+        self.note(name, self.of.shared_bytes(name))
+    }
+}
+
+/// A model's settings and tensors: a folder of Hugging Face's, or of a GGUF
+/// file's parts.
+fn open(dir: &Path) -> Result<(LlamaConfig, Noting), ModelError> {
+    let mut files: Vec<_> = (std::fs::read_dir(dir).unwrap())
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+        .collect();
+    files.sort();
+    let (config, of): (String, Box<dyn WeightSource>) = match files.first() {
+        Some(first) => {
+            let weights = GgufWeights::open(first)?;
+            (hf_files(&weights)?.config.to_string(), Box::new(weights))
+        }
+        None => (
+            std::fs::read_to_string(dir.join("config.json")).unwrap(),
+            open_model_weights(dir)?,
+        ),
+    };
+    let read = RefCell::default();
+    Ok((LlamaConfig::from_json(&config)?, Noting { of, read }))
+}
+
+/// How a layer's matrices are kept: by code, or as values.
+fn kept(layer: LoadedLayer, forms: &mut BTreeMap<String, usize>) {
+    let mut count = |m: &Matrix| {
+        let name = match m {
+            Matrix::Quantized(q) => q.code.name(),
+            Matrix::Dense(v) if v.is_empty() => return,
+            Matrix::Dense(_) => "values".to_string(),
+        };
+        *forms.entry(name).or_default() += 1;
+    };
+    match &layer.mixer {
+        Mixer::Attention(a) => [&a.wq, &a.wk, &a.wv, &a.wo]
+            .into_iter()
+            .for_each(&mut count),
+        Mixer::Linear(l) => ([&l.w_qkv, &l.w_z, &l.w_out, &l.w_b].into_iter()).for_each(&mut count),
+    }
+    if let Some(m) = &layer.mlp {
+        [&m.gate, &m.up, &m.down].into_iter().for_each(count);
+    }
+}
+
+/// The most values of a layer's experts worth reading as f32 here: 5 GB.
+const MOST: usize = 1_300_000_000;
+
+fn check(dir: &Path) -> Result<String, ModelError> {
+    let (c, source) = open(dir)?;
+    let registry = DequantRegistry::with_defaults();
+    let weights = LazyLlamaWeights::new(&source, &registry, &c);
+    // The first layer of each kind, those with n-grams, and the last.
+    let mut layers: BTreeSet<usize> = c.ngrams.iter().map(|n| n.layer).collect();
+    for i in 0..c.n_layers {
+        let same = |j: &usize| {
+            c.layer_kinds[*j] == c.layer_kinds[i] && c.moe_of(*j).is_some() == c.moe_of(i).is_some()
+        };
+        if !(0..i).any(|j| same(&j)) {
+            layers.insert(i);
+        }
+    }
+    layers.insert(c.n_layers - 1);
+    let mut forms = BTreeMap::new();
+    let mut read_experts = true;
+    for &i in &layers {
+        kept(weights.layer(i)?, &mut forms);
+        let Some(m) = c.moe_of(i) else { continue };
+        read_experts = 3 * m.route.experts * m.intermediate * c.hidden_size <= MOST;
+        if read_experts {
+            let experts = weights.experts(i)?;
+            assert_eq!(experts.len(), m.route.experts);
+            let Mlp { gate, .. } = &experts[0];
+            let form = match gate {
+                Matrix::Quantized(q) => q.code.name(),
+                Matrix::Dense(_) => "values".to_string(),
+            };
+            *forms.entry(format!("experts {form}")).or_default() += 1;
+        }
+    }
+    weights.final_norm()?;
+    weights.lm_head()?;
+    weights.stream_mixer()?;
+    let mut table = String::new();
+    for (t, n) in weights.ngram_tables()?.iter().zip(&c.ngrams) {
+        // The last row is in the hole at the end of the last file.
+        let mut out = vec![1.0; 2 * n.row_dim()];
+        t.read(&[0, n.rows - 1], &mut out)?;
+        assert!(out[n.row_dim()..].iter().all(|&v| v == 0.0));
+        table = format!(", n-gram table of {:.1} GB", t.bytes() as f64 / 1e9);
+    }
+    let read = source.read.borrow();
+    let known = |name: &str| {
+        let layer = name
+            .split("layers.")
+            .nth(1)
+            .and_then(|r| r.split('.').next()?.parse().ok());
+        let own = layer.is_some_and(|l: usize| layers.contains(&l));
+        let ours = !["visual", "mtp.", "vision"]
+            .iter()
+            .any(|t| name.contains(t));
+        let left_out = !read_experts && name.contains(".experts");
+        // Scales for quantizing activations, which this engine does not.
+        let aside = [".input_scale", ".input_global_scale", ".inv_freq"];
+        let aside = aside.iter().any(|t| name.ends_with(t));
+        !(own && ours) || left_out || aside || read.contains(name)
+    };
+    let unknown: Vec<&str> = (source.tensors().iter())
+        .map(|t| t.name.as_str())
+        .filter(|n| !known(n))
+        .collect();
+    assert!(unknown.is_empty(), "not used: {unknown:?}");
+    let forms: Vec<String> = forms.iter().map(|(k, n)| format!("{n} {k}")).collect();
+    let skipped = if read_experts {
+        ""
+    } else {
+        ", experts not read (too large)"
+    };
+    Ok(format!(
+        "{} layers, {}: {}{table}{skipped}",
+        c.n_layers,
+        c.quant.name(),
+        forms.join(", ")
+    ))
+}
+
+#[test]
+#[ignore = "needs ATTUNELLM_PUBLISHED: headers of published models (tools/published_headers.py)"]
+fn published_checkpoints_open() {
+    let folder = std::env::var("ATTUNELLM_PUBLISHED").expect("ATTUNELLM_PUBLISHED");
+    let only = std::env::var("ATTUNELLM_ONLY").unwrap_or_default();
+    let mut dirs: Vec<_> = (std::fs::read_dir(folder).unwrap())
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir() && p.to_string_lossy().contains(&only))
+        .collect();
+    dirs.sort();
+    let mut failed = Vec::new();
+    for dir in &dirs {
+        let name = dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace("__", "/");
+        let from = std::time::Instant::now();
+        let ran = std::panic::catch_unwind(|| check(dir));
+        let said = match ran {
+            Ok(Ok(said)) => format!("ok      {said}"),
+            Ok(Err(e)) => format!("FAILED  {e}"),
+            Err(p) => {
+                let why = p.downcast_ref::<String>().cloned();
+                format!("FAILED  {}", why.unwrap_or_default())
+            }
+        };
+        println!("{name}: {said} [{:.1} s]", from.elapsed().as_secs_f32());
+        if said.starts_with("FAILED") {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty() && !dirs.is_empty(), "{failed:?}");
+}
