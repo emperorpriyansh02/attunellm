@@ -36,6 +36,11 @@ int atl_alloc_bytes(void** out, size_t bytes);  // zeroed
 int atl_upload_bytes(void* dst, const void* host_src, size_t bytes);
 int atl_alloc(float** out, size_t n);  // n zeroed floats
 int atl_free(float* p);
+// For tests: from now on (or no longer) a buffer has GUARD bytes of ones
+// before and after it, NaNs to a kernel that reads them, and freeing it gives
+// ATL_OVERRUN if a kernel wrote there.
+int atl_guard(int on);
+enum { ATL_OVERRUN = 9001 };
 int atl_upload(float* dst, const float* host_src, size_t n);
 int atl_download(float* host_dst, const float* src, size_t n);
 int atl_copy(float* dst, const float* src, size_t n);

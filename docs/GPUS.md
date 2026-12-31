@@ -38,8 +38,10 @@ was built for and how to rebuild.
 Run the GPU tests first: each kernel is checked against the CPU, so they show the GPU gives the same answers.
 
 ```bash
-cargo test --release -p attunellm-cuda --features cuda --no-fail-fast -- --ignored --test-threads=1
+ATTUNELLM_GUARD=1 cargo test --release -p attunellm-cuda --features cuda --no-fail-fast -- --ignored --test-threads=1
 ```
+
+With `ATTUNELLM_GUARD=1` every buffer has a strip of NaNs on either side, and a kernel that writes there fails its test.
 
 The other crates' ignored tests compare whole models with files on disk (`ATTUNELLM_MODEL_DIR`) and do not use the GPU.
 
@@ -49,3 +51,27 @@ Then the speed: compare with vLLM and SGLang on the same GPU, not with T4 number
 The KV cache is capped by the GPU's free memory; on a 48 GB L40 or a 96 GB RTX PRO 6000
 raise `--max-batch` and `--max-context` (or `--kv-pages`) to use the room.
 `--max-context auto` finds the longest context that fits.
+
+## Try changed kernels
+
+`tools/kernel_lab` tries versions of the two kernels that take most of a prompt's time, and says which are faster
+and still right. A version is some edits of the kernels' files, in `tools/kernel_lab/variants.py`; the lab builds it
+beside the present kernels, compares their answers (at most 0.001 of the largest output apart), looks for writes
+outside its buffers, and only then times the two in turns. Versions that are clearly faster are timed again and tried
+together. It changes no kernel, and goes on where it was stopped.
+
+```bash
+python tools/kernel_lab/lab.py matmul --out ~/kernel-lab
+```
+```bash
+python tools/kernel_lab/lab.py attention --out ~/kernel-lab
+```
+
+To try them on a real model's numbers too, capture a step first: here 2,048 tokens of a text, 14,336 tokens into it.
+
+```bash
+attunellm profile MODEL --prefill --context 2048 --after 14336 --text FILE --kv-cache int8 --max-batch 1 --capture ~/step
+```
+```bash
+python tools/kernel_lab/lab.py matmul --out ~/kernel-lab --captured ~/step
+```

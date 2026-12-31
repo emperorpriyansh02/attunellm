@@ -17,6 +17,7 @@ use attunellm_core::{
 use attunellm_cuda::{CudaBackend, OpTime};
 use attunellm_model::{LazyLlamaWeights, Llama, LlamaConfig, ModelError};
 use attunellm_quant::DequantRegistry;
+use attunellm_tokenizer::HfTokenizer;
 
 use crate::{EngineError, Limits, PrecisionChoice, read, tune_tolerance};
 
@@ -55,6 +56,20 @@ pub struct ProfileReport {
     pub ops: Vec<OpRow>,
 }
 
+/// What a profile of prompts reads: `Default` is made-up tokens from the
+/// start of the cache.
+#[derive(Clone, Debug, Default)]
+pub struct Reading<'a> {
+    /// Tokens of the same text that every sequence has read before the step.
+    pub after: usize,
+    /// A file whose text the prompts are, from its start and as often as it
+    /// takes.
+    pub text: Option<&'a Path>,
+    /// Where the inputs of the step's largest kernels are written, for
+    /// `tools/kernel_lab`.
+    pub capture: Option<&'a Path>,
+}
+
 /// Loads the model on the GPU as `limits` say (auto precision means f16
 /// here: the profile does not check it), tunes attention for this shape,
 /// and profiles `steps` decode steps of `batch` sequences that already
@@ -66,9 +81,11 @@ pub fn profile_decode(
     batch: usize,
     context: usize,
     steps: usize,
-    prompts: bool,
+    prompts: Option<Reading<'_>>,
     (tokens, short): (usize, Option<usize>),
 ) -> Result<ProfileReport, EngineError> {
+    let after = prompts.as_ref().map_or(0, |r| r.after);
+    let context_with = |more: usize| (after + context + more).max(limits.max_context);
     let config = LlamaConfig::from_json(&read(&dir.join("config.json"))?)?;
     let file = attunellm_loader::open_model_weights(dir)?;
     // A layer at a time, as `Engine::open`: an 8B model is 33 GB in f32, more
@@ -88,9 +105,9 @@ pub fn profile_decode(
     let layout = crate::Limits {
         // Every token has a result, as those of a draft do.
         max_batch: batch * tokens,
-        max_context: limits.max_context.max(context + (steps + 8) * tokens),
+        max_context: context_with((steps + 8) * tokens),
         kv_pages: (limits.kv_pages).or_else(|| {
-            let full = limits.max_context.max(context + (steps + 8) * tokens);
+            let full = context_with((steps + 8) * tokens);
             (tokens > 1).then(|| batch * full.div_ceil(limits.page_size))
         }),
         ..limits
@@ -111,14 +128,34 @@ pub fn profile_decode(
         model.set_short_chunk(short);
     }
     model.set_graphs(true);
-    let run = |model: &mut _, batch, context, steps, timed| match prompts {
-        true => prefill(model, batch, context, steps, timed),
-        false => decode(model, batch, tokens, context, steps, timed),
+    let vocab = config.vocab_size as u32;
+    let text: Vec<u32> = match prompts.as_ref().and_then(|r| r.text) {
+        Some(file) => {
+            let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+            tokenizer.encode_plain(&read(file)?)?
+        }
+        None => (0..context as u32).map(|i| (i * 7 + 3) % vocab).collect(),
+    };
+    if text.is_empty() {
+        return Err(ModelError::Batch("a text without tokens".to_string()).into());
+    }
+    let text: Vec<u32> = (text.into_iter().cycle()).take(after + context).collect();
+    // What comes before the step is read once: its pages are the same in
+    // every run.
+    let mut before = after;
+    let mut run = |model: &mut _, batch, context, steps, timed| match prompts {
+        Some(_) => prefill(model, batch, &text, context, steps, timed, &mut before),
+        None => decode(model, batch, tokens, context, steps, timed),
     };
     let step_ms_graphs = run(&mut model, batch, context, steps, false)?.0;
     model.set_graphs(false);
     let step_ms_plain = run(&mut model, batch, context, steps, false)?.0;
     let (step_ms_timed, times) = run(&mut model, batch, context, steps, true)?;
+    if let Some(to) = prompts.as_ref().and_then(|r| r.capture) {
+        model.backend().capture_to(Some(to));
+        run(&mut model, batch, context, 1, false)?;
+        model.backend().capture_to(None);
+    }
     model.set_graphs(true);
 
     let mut rows: HashMap<(&'static str, [usize; 3]), (usize, f64, usize)> = HashMap::new();
@@ -152,7 +189,7 @@ pub fn profile_decode(
         batch,
         context,
         steps,
-        prompts,
+        prompts: prompts.is_some(),
         step_ms_graphs,
         step_ms_plain,
         step_ms_timed,
@@ -161,41 +198,51 @@ pub fn profile_decode(
     })
 }
 
-/// Reads `batch` prompts of `context` tokens in at once, 2 times to warm up
-/// and `steps` more: what `decode` returns, for those.
+/// Reads the last `context` tokens of `text` in for `batch` sequences at once,
+/// 2 times to warm up and `steps` more: what `decode` returns, for those. The
+/// first `before` tokens are read first, and are none after that.
 fn prefill(
     model: &mut Llama<CudaBackend>,
     batch: usize,
+    text: &[u32],
     context: usize,
     steps: usize,
     timed: bool,
+    before: &mut usize,
 ) -> Result<(f64, Vec<OpTime>), EngineError> {
     const WARM: usize = 2;
     let ps = attunellm_core::BatchLanguageModel::page_size(model);
-    let vocab = model.config().vocab_size as u32;
+    let after = text.len() - context;
     let mut pool = PagePool::new(attunellm_core::BatchLanguageModel::total_pages(model));
     let mut seqs: Vec<SeqPages> = (0..batch).map(|_| SeqPages::new()).collect();
     for s in &mut seqs {
-        if !s.ensure(context - 1, ps, &mut pool) {
+        if !s.ensure(text.len() - 1, ps, &mut pool) {
             return Err(ModelError::Batch(format!(
-                "{batch} prompts of {context} tokens do not fit the KV cache"
+                "{batch} prompts of {} tokens do not fit the KV cache",
+                text.len()
             ))
             .into());
         }
     }
-    let prompt: Vec<u32> = (0..context as u32).map(|i| (i * 7 + 3) % vocab).collect();
-    let chunks: Vec<SeqChunk<'_>> = (seqs.iter().enumerate())
-        .map(|(slot, s)| SeqChunk {
-            tokens: &prompt,
-            pos: 0,
-            pages: s.pages(),
-            near: None,
-            slot,
-            media: None,
-            prompt_len: context,
-            outs: 1,
-        })
-        .collect();
+    let whole = text.len();
+    let chunks = |from: usize, to: usize| -> Vec<SeqChunk<'_>> {
+        (seqs.iter().enumerate())
+            .map(|(slot, s)| SeqChunk {
+                tokens: &text[from..to],
+                pos: from,
+                pages: s.pages(),
+                near: None,
+                slot,
+                media: None,
+                prompt_len: whole,
+                outs: 1,
+            })
+            .collect()
+    };
+    for from in (0..std::mem::take(before)).step_by(context) {
+        model.step(&chunks(from, (from + context).min(after)))?;
+    }
+    let chunks = chunks(after, whole);
     let mut wall = 0.0;
     for k in 0..WARM + steps {
         if k == WARM && timed {

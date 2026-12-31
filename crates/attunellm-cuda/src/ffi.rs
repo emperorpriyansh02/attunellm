@@ -33,6 +33,7 @@ unsafe extern "C" {
     pub fn atl_alloc_bytes(out: *mut *mut c_void, bytes: usize) -> i32;
     pub fn atl_upload_bytes(dst: *mut c_void, host_src: *const c_void, bytes: usize) -> i32;
     pub fn atl_free(p: *mut f32) -> i32;
+    pub fn atl_guard(on: i32) -> i32;
     pub fn atl_upload(dst: *mut f32, host_src: *const f32, n: usize) -> i32;
     pub fn atl_download(host_dst: *mut f32, src: *const f32, n: usize) -> i32;
     pub fn atl_copy(dst: *mut f32, src: *const f32, n: usize) -> i32;
