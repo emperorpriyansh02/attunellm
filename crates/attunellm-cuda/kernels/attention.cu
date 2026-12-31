@@ -1263,9 +1263,10 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     __shared__ __align__(16) __half vs[KEYS * STRIDE];
     // An int8 cache's scales: the tile holds its codes.
     constexpr bool UNITS = std::is_same<K, Int8Cache>::value;
-    // Query and weights go in as hi + lo halves. Beside keys and values that
-    // were rounded to 8 bits the 11 of hi alone will do, at half the products:
-    // a key's own rounding moves a score some 40 times as far.
+    // Query and weights go in as hi + lo halves. Beside values rounded to 8
+    // bits the 11 of the weights' hi alone will do, at half the products: an
+    // output is off by 2^-11 of itself at most. A query's rounding grows with
+    // the scores (2.6e-3 of an output in 0.1.0), so it keeps both.
     constexpr bool FINE = !UNITS;
     // A block of 256 threads has an SM to itself: while it waits for a tile
     // of keys nothing runs. So it loads the next tile while it computes one.
@@ -1315,20 +1316,15 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     // A fragments of the scaled query: rows r0 (a0) and r1 (a1), head values
     // 8 s + 2 t and + 1.
     unsigned int qhi[KS][2];
-    unsigned int qlo[FINE ? KS : 1][2];
+    unsigned int qlo[KS][2];
     const float* q0 = q + static_cast<size_t>(first + min(r0, count - 1)) * q_dim + h * HD + head_part * HP + 2 * tig;
     const float* q1 = q + static_cast<size_t>(first + min(r1, count - 1)) * q_dim + h * HD + head_part * HP + 2 * tig;
 #pragma unroll
     for (int s = 0; s < KS; ++s) {
         float2 a = r0 < count ? *reinterpret_cast<const float2*>(q0 + 8 * s) : make_float2(0.0f, 0.0f);
         float2 b = r1 < count ? *reinterpret_cast<const float2*>(q1 + 8 * s) : make_float2(0.0f, 0.0f);
-        if constexpr (FINE) {
-            split_half2(a.x * scale, a.y * scale, qhi[s][0], qlo[s][0]);
-            split_half2(b.x * scale, b.y * scale, qhi[s][1], qlo[s][1]);
-        } else {
-            qhi[s][0] = pack_half2(a.x * scale, a.y * scale);
-            qhi[s][1] = pack_half2(b.x * scale, b.y * scale);
-        }
+        split_half2(a.x * scale, a.y * scale, qhi[s][0], qlo[s][0]);
+        split_half2(b.x * scale, b.y * scale, qhi[s][1], qlo[s][1]);
     }
 
     // Output n-tile s: rows r0 ([0], [1]) and r1 ([2], [3]), head values 8 s + 2 t, +1.
@@ -1418,8 +1414,7 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
                     const int s = s4 + j;
                     if (s >= KS) break;
                     mma_16x16x8_rows(sc[n], qhi[s][0], qhi[s][1], qhi[s + 1][0], qhi[s + 1][1], kb[j], kb[j + 1]);
-                    if constexpr (FINE)
-                        mma_16x16x8_rows(sc[n], qlo[s][0], qlo[s][1], qlo[s + 1][0], qlo[s + 1][1], kb[j], kb[j + 1]);
+                    mma_16x16x8_rows(sc[n], qlo[s][0], qlo[s][1], qlo[s + 1][0], qlo[s + 1][1], kb[j], kb[j + 1]);
                 }
             }
         }
