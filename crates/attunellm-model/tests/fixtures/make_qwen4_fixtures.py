@@ -10,6 +10,9 @@ transformers (CPU, float32), saved next to this script.
   tiny_qwen4/       Qwen4ForConditionalGeneration: the same with dense
                     feed-forwards, no n-grams, two streams, blocks of two
                     tokens and SiLU for the DeltaNet's output gate
+  tiny_qwen3_next/  Qwen3NextForCausalLM (Qwen3-Next, Qwen3-Coder-Next): one
+                    residual, plain attention, and a DeltaNet's projections
+                    interleaved by key head
   <name>_ref.safetensors  logits for every position of a fixed input
   <name>_ref.json         the input, 16 greedy tokens, versions
 
@@ -54,7 +57,7 @@ moe = dict(
     shared, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16,
     shared_expert_intermediate_size=16, output_gate_type="sigmoid", hc_count=4, hc_lowrank=8,
     indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=12,
-    indexer_compress_ratio=4, ple_layer_ids=[2], ple_embed_dim=32, ple_conv_kernel_size=3,
+    indexer_compress_ratio=4, ple_layer_ids=[2], ple_embed_dim=128, ple_conv_kernel_size=3,
     ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=60,
     make_ngram_vocab_size_divisible_by=8, split_ngram_parts=4,
 )
@@ -70,7 +73,8 @@ ids = torch.tensor([[1, 5, 17, 42, 9, 63, 3, 30, 11, 77, 24, 58, 5, 17, 42, 88, 
 
 
 def make(name, config, model_class, text):
-    cfg = config(text_config=text, vision_config=vision, tie_word_embeddings=False)
+    nested = "vision_config" in config.sub_configs
+    cfg = config(text_config=text, vision_config=vision, tie_word_embeddings=False) if nested else config(**text)
     torch.manual_seed(0)
     model = model_class(cfg)
     for pname, param in model.named_parameters():
@@ -84,13 +88,20 @@ def make(name, config, model_class, text):
             torch.nn.init.normal_(param, mean=0.0, std=0.3)
     model = model.float().eval()
     model.config._attn_implementation = "eager"
-    model.config.text_config._attn_implementation = "eager"
+    if nested:
+        model.config.text_config._attn_implementation = "eager"
     out = os.path.join(HERE, name)
     shutil.rmtree(out, ignore_errors=True)
     model.save_pretrained(out, safe_serialization=True)
     logits = model(input_ids=ids).logits[0].numpy().astype(np.float32)
     gen = model.generate(input_ids=ids, max_new_tokens=16, do_sample=False, num_beams=1,
                          eos_token_id=None, pad_token_id=0)[0, ids.shape[1]:].tolist()
+    save_file({"logits": logits}, os.path.join(HERE, f"{name}_ref.safetensors"))
+    with open(os.path.join(HERE, f"{name}_ref.json"), "w") as f:
+        json.dump({"versions": versions, "input_ids": ids[0].tolist(), "greedy_16": gen}, f, indent=1)
+    print(name, "greedy:", gen)
+    if not nested:
+        return
     # What the choice of blocks is worth: the same input seen whole.
     text_config = model.config.text_config
     budget, text_config.indexer_budget = text_config.indexer_budget, 64
@@ -101,11 +112,12 @@ def make(name, config, model_class, text):
     first = budget + text_config.indexer_compress_ratio - 1
     assert np.abs(whole[:first] - logits[:first]).max() < 1e-4
     assert np.abs(whole[first + 4:] - logits[first + 4:]).max() > 1e-2, "the budget changes nothing"
-    save_file({"logits": logits}, os.path.join(HERE, f"{name}_ref.safetensors"))
-    with open(os.path.join(HERE, f"{name}_ref.json"), "w") as f:
-        json.dump({"versions": versions, "input_ids": ids[0].tolist(), "greedy_16": gen}, f, indent=1)
-    print(name, "greedy:", gen)
 
 
 make("tiny_qwen4_moe", transformers.Qwen4MoeConfig, transformers.Qwen4MoeForConditionalGeneration, moe)
 make("tiny_qwen4", transformers.Qwen4Config, transformers.Qwen4ForConditionalGeneration, dense)
+next_ = {k: v for k, v in dict(shared, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16,
+                               shared_expert_intermediate_size=16, intermediate_size=48).items()
+         if k != "layer_types"}
+next_["rope_parameters"] = {"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.25}
+make("tiny_qwen3_next", transformers.Qwen3NextConfig, transformers.Qwen3NextForCausalLM, next_)

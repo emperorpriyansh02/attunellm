@@ -132,8 +132,12 @@ impl WeightSource for ShardedWeights {
 /// A model folder's weights: sharded if it has an index, else one file.
 pub fn open_model_weights(dir: &Path) -> Result<Box<dyn WeightSource>, WeightError> {
     // A GGUF model, as `gguf_folder` (attunellm-cli) lays it out.
-    if dir.join("model.gguf").exists() {
-        return Ok(Box::new(crate::GgufWeights::open(dir.join("model.gguf"))?));
+    // One file, or the first of several (`gguf_parts`).
+    let first = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .find(|n| n == "model.gguf" || (n.starts_with("model-00001-of-") && n.ends_with(".gguf")));
+    if let Some(first) = first {
+        return Ok(Box::new(crate::GgufWeights::open(dir.join(first))?));
     }
     if dir.join(INDEX).exists() {
         Ok(Box::new(ShardedWeights::open(dir)?))

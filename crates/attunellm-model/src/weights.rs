@@ -610,24 +610,33 @@ impl Reader<'_> {
     }
 }
 
-/// Qwen3.5's `q_proj` rows hold, for each head, its query rows and then its
-/// gate rows: they are split into the two matrices.
-fn split_query_gate(
-    both: &[f32],
-    n_heads: usize,
-    head_dim: usize,
-    d: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let head = head_dim * d;
-    let (mut q, mut gate) = (
-        Vec::with_capacity(n_heads * head),
-        Vec::with_capacity(n_heads * head),
-    );
-    for h in both.chunks_exact(2 * head) {
-        q.extend_from_slice(&h[..head]);
-        gate.extend_from_slice(&h[head..]);
+/// The rows of `m` (`cols` values each) in `ranges`, one range after another:
+/// as `m` is stored, or as values where a block of it has rows of two.
+fn pick_rows(m: &Matrix, ranges: &[std::ops::Range<usize>], cols: usize) -> Matrix {
+    let picked = match m {
+        Matrix::Quantized(q) => q.select_rows(ranges.iter().cloned()),
+        Matrix::Dense(_) => None,
+    };
+    if let Some(q) = picked {
+        return Matrix::Quantized(q);
     }
-    (q, gate)
+    let of = |all: &[f32]| {
+        let rows = ranges.iter().map(|r| &all[r.start * cols..r.end * cols]);
+        rows.collect::<Vec<_>>().concat()
+    };
+    Matrix::Dense(match m {
+        Matrix::Dense(all) => of(all),
+        Matrix::Quantized(q) => of(&q.dequantize()),
+    })
+}
+
+/// Rows that each of `heads` heads has the same parts of, one head after
+/// another: `parts[which]` rows of every head.
+fn part_of_heads(heads: usize, parts: &[usize], which: usize) -> Vec<std::ops::Range<usize>> {
+    let (each, before): (usize, usize) = (parts.iter().sum(), parts[..which].iter().sum());
+    (0..heads)
+        .map(|h| h * each + before..h * each + before + parts[which])
+        .collect()
 }
 
 /// Whether the checkpoint was converted by MLX, whose convolutions have their
@@ -675,10 +684,7 @@ fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
         "",
     ]
     .into_iter()
-    .find(|p| {
-        let table = format!("{p}embed_tokens.weight");
-        source.tensor_info(&table).is_ok() || source.raw_tensor(&table).is_ok()
-    })
+    .find(|p| has_tensor(source, &format!("{p}embed_tokens.weight")))
     .unwrap_or(
         if matches!(c.architecture, Architecture::Qwen35 | Architecture::Qwen4) {
             "model.language_model."
@@ -887,6 +893,20 @@ fn load_mlp(
 /// Whether the checkpoint has the tensor `name` of the decoder.
 fn has(r: &Reader<'_>, name: &str) -> bool {
     r.source.tensor_info(&format!("{}{name}", r.prefix)).is_ok()
+}
+
+/// Whether the checkpoint has the decoder's matrix `name`, in any form.
+fn has_matrix(r: &Reader<'_>, name: &str) -> bool {
+    let name = format!("{}{name}", r.prefix);
+    has_tensor(r.source, &format!("{name}.weight"))
+        || ["qweight", "weight_packed"]
+            .iter()
+            .any(|of| r.source.raw_tensor(&format!("{name}.{of}")).is_ok())
+}
+
+/// Whether `source` has the tensor `name`, of values or of another type.
+fn has_tensor(source: &dyn WeightSource, name: &str) -> bool {
+    source.tensor_info(name).is_ok() || source.raw_tensor(name).is_ok()
 }
 
 /// Where a layer's mixture is, and what its experts' matrices are called.
@@ -1341,22 +1361,10 @@ fn attention(
     let own_kv = c.kv_shared_from.get(l).is_none_or(Option::is_none);
     let name = |t: &str| format!("{p}.self_attn.{t}");
     let (wq, w_out_gate) = if c.attn_output_gate {
-        // Split by rows; a quantized matrix whose blocks hold values of two
-        // is dequantized first.
+        // Each head's queries, then its gate.
         let both = r.matrix(&name("q_proj"), [2 * q, d])?;
-        let part = |gate: usize| {
-            let Matrix::Quantized(m) = &both else {
-                return None;
-            };
-            m.select_rows((0..c.n_heads).map(|h| (2 * h + gate) * hd..(2 * h + gate + 1) * hd))
-        };
-        match (part(0), part(1)) {
-            (Some(wq), Some(gate)) => (Matrix::Quantized(wq), Some(Matrix::Quantized(gate))),
-            _ => {
-                let (wq, gate) = split_query_gate(&both.into_dense(), c.n_heads, hd, d);
-                (Matrix::Dense(wq), Some(Matrix::Dense(gate)))
-            }
-        }
+        let part = |which| pick_rows(&both, &part_of_heads(c.n_heads, &[hd, hd], which), d);
+        (part(0), Some(part(1)))
     } else {
         (r.matrix(&name("q_proj"), [q, d])?, None)
     };
@@ -1418,11 +1426,36 @@ fn linear(
     let d = c.hidden_size;
     let (conv, value, nv) = (net.conv_dim(), net.value_dim(), net.n_v_heads);
     let name = |t: &str| format!("{p}.linear_attn.{t}");
+    // Qwen3-Next has a key head's q, k, v and z together, and its b and a
+    // (llama.cpp those alone).
+    let (nk, share) = (net.n_k_heads, nv / net.n_k_heads);
+    let (w_qkv, w_z) = if has_matrix(r, &name("in_proj_qkvz")) {
+        let all = r.matrix(&name("in_proj_qkvz"), [conv + value, d])?;
+        let parts = [net.k_dim, net.k_dim, share * net.v_dim, share * net.v_dim];
+        let part = |which| part_of_heads(nk, &parts, which);
+        let qkv = [part(0), part(1), part(2)].concat();
+        (pick_rows(&all, &qkv, d), pick_rows(&all, &part(3), d))
+    } else {
+        (
+            r.matrix(&name("in_proj_qkv"), [conv, d])?,
+            r.matrix(&name("in_proj_z"), [value, d])?,
+        )
+    };
+    let (w_b, w_a) = if has_matrix(r, &name("in_proj_ba")) {
+        let both = r.matrix(&name("in_proj_ba"), [2 * nv, d])?;
+        let part = |which| pick_rows(&both, &part_of_heads(nk, &[share, share], which), d);
+        (part(0), part(1))
+    } else {
+        (
+            r.matrix(&name("in_proj_b"), [nv, d])?,
+            r.matrix(&name("in_proj_a"), [nv, d])?,
+        )
+    };
     Ok(LinearWeights {
-        w_qkv: r.matrix(&name("in_proj_qkv"), [conv, d])?,
-        w_z: r.matrix(&name("in_proj_z"), [value, d])?,
-        w_b: r.matrix(&name("in_proj_b"), [nv, d])?,
-        w_a: r.matrix(&name("in_proj_a"), [nv, d])?,
+        w_qkv,
+        w_z,
+        w_b,
+        w_a,
         conv: {
             let (name, taps) = (name("conv1d.weight"), net.conv_kernel);
             r.get(&name, &[conv, 1, taps])
@@ -1821,11 +1854,18 @@ mod tests {
     }
 
     #[test]
-    fn a_query_gate_projection_splits_by_head() {
-        // 2 heads of 2 values, hidden 1: rows q0 q0 g0 g0 q1 q1 g1 g1.
-        let both = [1.0, 2.0, 10.0, 20.0, 3.0, 4.0, 30.0, 40.0];
-        let (q, g) = split_query_gate(&both, 2, 2, 1);
-        assert_eq!(q, [1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(g, [10.0, 20.0, 30.0, 40.0]);
+    fn rows_are_picked_by_head() {
+        // 2 heads with 2 rows of queries and 1 of a gate, 2 values a row.
+        let all: Vec<f32> = (0..12).map(|v| v as f32).collect();
+        let parts = [2, 1];
+        let (q, gate) = (part_of_heads(2, &parts, 0), part_of_heads(2, &parts, 1));
+        assert_eq!(
+            (q.clone(), gate.clone()),
+            (vec![0..2, 3..5], vec![2..3, 5..6])
+        );
+        let m = Matrix::Dense(all);
+        let picked = |ranges: &[_]| pick_rows(&m, ranges, 2).into_dense();
+        assert_eq!(picked(&q), [0.0, 1.0, 2.0, 3.0, 6.0, 7.0, 8.0, 9.0]);
+        assert_eq!(picked(&gate), [4.0, 5.0, 10.0, 11.0]);
     }
 }

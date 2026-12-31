@@ -126,6 +126,31 @@ impl Effort {
     }
 }
 
+/// The names of the levels of thinking, the least first: OpenAI's.
+const LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// `level` as a template with `source` knows it. Templates name levels of
+/// their own and refuse others (Qwen3.8's has low, medium and xhigh, Qwen4's
+/// low, high and xhigh): then the next above, or the highest there is. One
+/// that names no two passes on whatever it is told.
+pub fn known_level<'a>(source: &str, level: &'a str) -> &'a str {
+    let quoted = |name: &str| {
+        ["'", "\""]
+            .iter()
+            .any(|q| source.contains(&format!("{q}{name}{q}")))
+    };
+    let Some(at) = LEVELS.iter().position(|&l| l == level) else {
+        return level;
+    };
+    let known = LEVELS.map(quoted);
+    if known[at] || known.iter().filter(|&&k| k).count() < 2 {
+        return level;
+    }
+    let above = (at..LEVELS.len()).find(|&i| known[i]);
+    let near = above.or((0..at).rev().find(|&i| known[i]));
+    near.map_or(level, |i| LEVELS[i])
+}
+
 /// The markers around a model's thinking.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Thinking {
@@ -1299,6 +1324,23 @@ mod tests {
             .map(|(n, a)| (n.as_str(), serde_json::from_str(a).expect(a)))
             .collect();
         assert_eq!(got, calls, "{answer}");
+    }
+
+    #[test]
+    fn a_level_becomes_one_the_template_has() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat_tools");
+        let read = |name: &str| std::fs::read_to_string(format!("{folder}/{name}.jinja")).unwrap();
+        let of = |source: &str| LEVELS.map(|l| known_level(source, l));
+        let (qwen38, qwen4) = (read("qwen38"), read("qwen4"));
+        assert_eq!(
+            of(&qwen38),
+            ["low", "low", "medium", "xhigh", "xhigh", "xhigh"]
+        );
+        assert_eq!(of(&qwen4), ["low", "low", "high", "high", "xhigh", "xhigh"]);
+        assert_eq!(known_level(&qwen4, "off"), "off");
+        // One that only has a default of its own (gpt-oss's) takes any.
+        let free = r#"{% set effort = reasoning_effort | default("medium") %}{{ effort }}"#;
+        assert_eq!(of(free), LEVELS);
     }
 
     #[test]

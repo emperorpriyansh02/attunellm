@@ -23,7 +23,7 @@ Not read: MXFP4 and MXFP8, sparse weights, weights under a transform (SpinQuant,
 
 `Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `NVFP4`, `F16`, `BF16` and `F32`, in any mix: also the files whose names have `_S`, `_M`, `_L` or `UD-`.
 
-Not read: `IQ1`, `TQ1`, `TQ2`, and files split in parts (`-00001-of-00002`).
+Not read: `IQ1`, `TQ1`, `TQ2`, `Q1_0` and `Q2_0`. A model in several files (`-00001-of-00002`) opens by any of them, if all are in one folder.
 
 ## Qwen3.6 27B on a 24 GB GPU
 
@@ -40,3 +40,16 @@ Sizes of the weights on the GPU. The rest of the memory holds the chats.
 | `unsloth/Qwen3.6-27B-GGUF:Q5_K_M` | 19.8 GB |
 
 `Q6_K` (22.5 GB), `Qwen/Qwen3.6-27B-FP8` (27.3 GB) and `Q8_0` need a larger GPU. When an embedding table would take more than a quarter of the memory left, it stays in the computer's memory, and the GPU reads the few rows a step needs from there.
+
+## Qwen4 35B on a 24 GB GPU
+
+Beside its 35 billion weights Qwen4-35B-A3B has a table of 20 billion more, embeddings of two- and three-token n-grams. The table stays in the model's file: each token reads sixteen short rows of it, so the file should be on an SSD, and what memory the computer has to spare keeps the rows read lately. Only the rest goes to the GPU:
+
+| Model | On the GPU | Table, on the disk |
+| --- | --- | --- |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL` | 19.4 GB | 11.5 GB |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` | 20.5 GB | 11.5 GB |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | 23.7 GB | 11.5 GB |
+| `Qwen/Qwen4-35B-A3B-FP8` | 39.7 GB | 20.5 GB |
+
+Experts the GPU has no room for wait in the computer's memory, and a step that needs one brings it over. These GGUF models are in two files; the name above downloads both.

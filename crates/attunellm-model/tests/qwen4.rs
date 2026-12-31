@@ -5,7 +5,8 @@
 //! streams joined by hyper-connections, Gated DeltaNet layers and one whose
 //! attention sees the blocks an indexer picks; the first also has n-gram
 //! embeddings and experts. The input is longer than what the indexer may
-//! pick, and has ends of texts in it.
+//! pick, and has ends of texts in it. `tiny_qwen3_next/`, Qwen4's forebear, has
+//! the DeltaNet and the experts alone.
 
 use std::path::PathBuf;
 
@@ -18,9 +19,19 @@ use attunellm_loader::WeightFile;
 use attunellm_model::{Architecture, KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
 
-const TOLERANCE: f32 = 2e-4;
 const VOCAB: usize = 96;
-const MODELS: [&str; 2] = ["tiny_qwen4_moe", "tiny_qwen4"];
+const MODELS: [&str; 3] = ["tiny_qwen4_moe", "tiny_qwen4", "tiny_qwen3_next"];
+
+/// How far logits may be from transformers'. The tiny Qwen3-Next magnifies
+/// what is rounded: transformers' own logits for a whole text and for a token
+/// at a time are up to 3.1e-4 apart.
+fn tolerance(name: &str) -> f32 {
+    if name == "tiny_qwen3_next" {
+        1e-3
+    } else {
+        2e-4
+    }
+}
 
 fn fixture(name: &str) -> PathBuf {
     [env!("CARGO_MANIFEST_DIR"), "tests", "fixtures", name]
@@ -93,6 +104,10 @@ fn the_fixtures_have_every_part_of_the_design() {
     assert!(dense.moe.is_none() && dense.ngrams.is_empty());
     assert_eq!(dense.hyper.unwrap().streams, 2);
     assert!(!dense.delta_net.unwrap().sigmoid_gate);
+    let next = config("tiny_qwen3_next");
+    assert_eq!(next.architecture, Architecture::Qwen35);
+    assert_eq!((next.layer_kinds, next.rotary_dim), (c.layer_kinds, 8));
+    assert!(next.hyper.is_none() && next.index.is_none() && next.moe.is_some());
 }
 
 #[test]
@@ -104,17 +119,23 @@ fn logits_match_transformers_at_every_position() {
         for (pos, &token) in input.iter().enumerate() {
             let got = model.forward(token, pos).unwrap();
             let diff = max_difference(got, &logits[pos * VOCAB..(pos + 1) * VOCAB]);
-            assert!(diff < TOLERANCE, "{name}, position {pos}: {diff}");
+            assert!(diff < tolerance(name), "{name}, position {pos}: {diff}");
             worst = worst.max(diff);
         }
         println!("{name}: logits within {worst:.1e} of transformers'");
         // Texts too short to be picked from go through plain attention.
-        let short = config(name).index.unwrap().budget;
+        let Some(index) = config(name).index else {
+            continue;
+        };
+        let short = index.budget;
         let mut model = tiny(name, KvLayout::for_batch(1, short, 4), Precision::default());
         for (pos, &token) in input[..short].iter().enumerate() {
             let got = model.forward(token, pos).unwrap();
             let diff = max_difference(got, &logits[pos * VOCAB..(pos + 1) * VOCAB]);
-            assert!(diff < TOLERANCE, "{name}, short, position {pos}: {diff}");
+            assert!(
+                diff < tolerance(name),
+                "{name}, short, position {pos}: {diff}"
+            );
         }
     }
 }
@@ -158,7 +179,7 @@ fn a_prompt_read_in_one_chunk_or_several_gives_the_same_logits() {
             .step_logits(&[chunk(&input, 0, &pages, 1)])
             .unwrap()
             .to_vec();
-        assert!(max_difference(&whole, last) < TOLERANCE, "{name}");
+        assert!(max_difference(&whole, last) < tolerance(name), "{name}");
         // Cuts within a block, an n-gram, and right after an end of text.
         for (start, end) in [(0, 5), (5, 17), (17, 18), (18, 40), (40, n)] {
             let got = model
@@ -166,7 +187,7 @@ fn a_prompt_read_in_one_chunk_or_several_gives_the_same_logits() {
                 .unwrap();
             let want = &logits[(end - 1) * VOCAB..end * VOCAB];
             let diff = max_difference(got, want);
-            assert!(diff < TOLERANCE, "{name}, {start}..{end}: {diff}");
+            assert!(diff < tolerance(name), "{name}, {start}..{end}: {diff}");
         }
     }
 }

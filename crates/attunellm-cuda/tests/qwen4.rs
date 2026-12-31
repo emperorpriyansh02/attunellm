@@ -20,9 +20,19 @@ use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
 
-const TOLERANCE: f32 = 2e-4;
 const VOCAB: usize = 96;
-const MODELS: [&str; 2] = ["tiny_qwen4_moe", "tiny_qwen4"];
+const MODELS: [&str; 3] = ["tiny_qwen4_moe", "tiny_qwen4", "tiny_qwen3_next"];
+
+/// How far logits may be from transformers'. The tiny Qwen3-Next magnifies
+/// what is rounded: transformers' own logits for a whole text and for a token
+/// at a time are up to 3.1e-4 apart.
+fn tolerance(name: &str) -> f32 {
+    if name == "tiny_qwen3_next" {
+        1e-3
+    } else {
+        2e-4
+    }
+}
 
 fn data(n: usize, seed: u64) -> Vec<f32> {
     let mut state = seed.wrapping_mul(6364136223846793005) | 1;
@@ -286,7 +296,7 @@ fn tiny_qwen4_on_the_gpu_matches_transformers() {
         for (pos, &token) in input.iter().enumerate() {
             let got = model.forward(token, pos).unwrap();
             let diff = max_difference(got, &logits[pos * VOCAB..][..VOCAB]);
-            assert!(diff < TOLERANCE, "{name}, position {pos}: {diff}");
+            assert!(diff < tolerance(name), "{name}, position {pos}: {diff}");
         }
         // Again from position 0, now with recorded decode steps.
         assert!(model.recorded_graphs() > 0);
@@ -308,7 +318,7 @@ fn tiny_qwen4_on_the_gpu_matches_transformers() {
                 };
                 let got = model.step_logits(&[chunk]).unwrap();
                 let diff = max_difference(got, &logits[(to - 1) * VOCAB..][..VOCAB]);
-                assert!(diff < TOLERANCE, "{name}, {from}..{to}: {diff}");
+                assert!(diff < tolerance(name), "{name}, {from}..{to}: {diff}");
                 from = to;
             }
         }

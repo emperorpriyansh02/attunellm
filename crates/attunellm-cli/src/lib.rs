@@ -527,7 +527,8 @@ fn stop_tokens(config: &serde_json::Value) -> Vec<u32> {
 /// holds one and no `config.json`), a folder under the system's temporary
 /// one with `config.json`, `tokenizer.json`, `tokenizer_config.json` and
 /// `generation_config.json` built from the file's metadata and `model.gguf`
-/// linking to it; any other path as it is. A `tokenizer.json` (and
+/// linking to it (of a model in several files, any of which will do, a
+/// link to each); any other path as it is. A `tokenizer.json` (and
 /// `tokenizer_config.json`) beside the `.gguf` is used in place of the one
 /// built from its metadata: needed when that one cannot be built (an
 /// unknown pre-tokenizer).
@@ -543,24 +544,39 @@ pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
             .collect();
-        match ggufs.as_slice() {
-            [one] => one.clone(),
+        // One model: a file, or all the files of one.
+        match ggufs.first().map(|one| attunellm_loader::gguf_parts(one)) {
+            Some(Ok(parts)) if parts.len() == ggufs.len() => parts[0].clone(),
+            Some(Err(e)) if ggufs.len() == 1 => return Err(e.into()),
             _ => return Ok(path.to_path_buf()),
         }
     } else {
         return Ok(path.to_path_buf());
     };
-    let file = file.canonicalize().map_err(|source| EngineError::Read {
-        path: file.display().to_string(),
-        source,
-    })?;
+    // The names of a split model's files say which they are, and Hugging
+    // Face's cache has links of those names to files of others.
+    let parts = attunellm_loader::gguf_parts(&file)?;
+    let named = parts[0].clone();
+    let real = |file: &Path| {
+        file.canonicalize().map_err(|source| EngineError::Read {
+            path: file.display().to_string(),
+            source,
+        })
+    };
+    let parts: Vec<_> = parts.iter().map(|p| real(p)).collect::<Result<_, _>>()?;
+    let file = match parts.len() {
+        1 => parts[0].clone(),
+        _ => named,
+    };
     let weights = attunellm_loader::GgufWeights::open(&file)?;
     let files = attunellm_loader::hf_files(&weights)?;
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+    let size: u64 = (parts.iter())
+        .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+        .sum();
     let dir = std::env::temp_dir().join(format!("attunellm-gguf-{stem}-{size}"));
     let io = |path: &Path| {
         let path = path.display().to_string();
@@ -614,11 +630,29 @@ pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
             ))));
         }
     }
-    let link = temporary("model.gguf");
-    let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(&file, &link).map_err(io(&link))?;
-    std::fs::rename(&link, dir.join("model.gguf")).map_err(io(&dir.join("model.gguf")))?;
+    for (i, part) in parts.iter().enumerate() {
+        let name = match parts.len() {
+            1 => "model.gguf".to_string(),
+            n => format!("model-{:05}-of-{n:05}.gguf", i + 1),
+        };
+        let link = temporary(&name);
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(part, &link).map_err(io(&link))?;
+        std::fs::rename(&link, dir.join(&name)).map_err(io(&dir.join(&name)))?;
+    }
     Ok(dir)
+}
+
+/// The folder of a model's `tokenizer.json`, `tokenizer_config.json` and chat
+/// template: the model's own, or the `tokenizer-compat` in it, where Qwen4
+/// keeps them beside a tokenizer that is a Python program.
+pub fn tokenizer_dir(dir: &Path) -> std::path::PathBuf {
+    let beside = dir.join("tokenizer-compat");
+    let has = |dir: &Path| dir.join("tokenizer.json").exists();
+    match !has(dir) && has(&beside) {
+        true => beside,
+        false => dir.to_path_buf(),
+    }
 }
 
 pub(crate) fn read(path: &Path) -> Result<String, EngineError> {
@@ -680,7 +714,7 @@ impl Engine {
             return Err(EngineError::NoCuda);
         }
         let file = open_model_weights(dir)?;
-        let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+        let tokenizer = HfTokenizer::from_file(tokenizer_dir(dir).join("tokenizer.json"))?;
         // Read a layer at a time while the model uploads it: an 8B model is
         // 33 GB in f32, more than the host may have.
         let registry = DequantRegistry::with_defaults();

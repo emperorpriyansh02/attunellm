@@ -946,7 +946,9 @@ fn serve_embeddings(a: &Args) -> Result<(), EngineError> {
     let args = a.clone();
     let thread = EmbedThread::start(move || open_embedder(&args).map_err(|e| e.to_string()))
         .map_err(fail)?;
-    let tokenizer = attunellm_tokenizer::HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+    let tokenizer = attunellm_tokenizer::HfTokenizer::from_file(
+        attunellm_cli::tokenizer_dir(&dir).join("tokenizer.json"),
+    )?;
     let name = a.served_name.clone().unwrap_or_else(|| {
         dir.file_name()
             .map_or("model".to_string(), |n| n.to_string_lossy().into_owned())
@@ -1136,7 +1138,9 @@ fn serve(a: &Args) -> Result<(), EngineError> {
             .map_err(|e| e.to_string())
     })
     .map_err(fail)?;
-    let tokenizer = attunellm_tokenizer::HfTokenizer::from_file(dir.join("tokenizer.json"))?;
+    let tokenizer = attunellm_tokenizer::HfTokenizer::from_file(
+        attunellm_cli::tokenizer_dir(&dir).join("tokenizer.json"),
+    )?;
     let stop = attunellm_cli::served_stop_tokens(&dir, &tokenizer, &engine.facts.stop);
     let chat = server::chat::ChatTemplate::from_dir(&dir).map_err(fail)?;
     let name = a.served_name.clone().unwrap_or_else(|| {

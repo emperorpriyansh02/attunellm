@@ -53,6 +53,9 @@ CASES = {
     "after": (ONE + [{"role": "assistant", "content": "21.5 degrees."}, {"role": "user", "content": "And Rome?"}], TOOLS, {}),
     "thinking": ([ASK], TOOLS, {"enable_thinking": True}),
     "not_thinking": ([ASK], TOOLS, {"enable_thinking": False}),
+    "little_thinking": ([ASK], None, {"enable_thinking": True, "reasoning_effort": "low"}),
+    "thoughts": ([ASK, {"role": "assistant", "reasoning_content": "Paris, so France.\n", "content": "Sunny."},
+                  {"role": "user", "content": "And Rome?"}], None, {}),
 }
 
 out, models = sys.argv[1], sys.argv[2:]
