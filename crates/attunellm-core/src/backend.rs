@@ -849,6 +849,66 @@ impl DeltaNet {
     }
 }
 
+/// A Real-Gated Linear Recurrent Unit (RecurrentGemma's): `width` channels,
+/// each a leaky sum of its own input, whose leak and input gate are of the
+/// channels of its block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgLru {
+    pub width: usize,
+    /// The blocks the gates' matrices are made of.
+    pub blocks: usize,
+    /// Of the causal convolution before it.
+    pub taps: usize,
+}
+
+impl RgLru {
+    /// Channels of a block.
+    pub fn block(&self) -> usize {
+        self.width / self.blocks.max(1)
+    }
+
+    /// Values of a sequence's convolution state: the last `taps - 1` inputs.
+    pub fn conv_state(&self) -> usize {
+        self.width * (self.taps - 1)
+    }
+
+    /// Values of `rg_lru`'s scratch for `rows` rows.
+    pub fn scratch(&self, rows: usize) -> usize {
+        3 * self.width * rows
+    }
+
+    pub fn valid(&self) -> bool {
+        self.width > 0
+            && self.blocks > 0
+            && self.width.is_multiple_of(self.blocks)
+            && self.block() <= 1024
+            && (2..=8).contains(&self.taps)
+    }
+}
+
+/// An `RgLru`'s weights.
+#[derive(Debug)]
+pub struct RgLruWeights<'a, T> {
+    /// The convolution's taps, [width][taps], the last for the newest input,
+    /// and its bias.
+    pub conv: &'a T,
+    pub conv_bias: &'a T,
+    /// The input gate's blocks, then the leak's: [2][blocks][from][to], and
+    /// their biases, [2][width].
+    pub gates: &'a T,
+    pub gate_bias: &'a T,
+    /// Each channel's leak with its gate open: `−8 · softplus(a)`.
+    pub decay: &'a T,
+}
+
+impl<T> Clone for RgLruWeights<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for RgLruWeights<'_, T> {}
+
 /// Values per chunk in a step's spans: its first row, its rows, its state
 /// slot, and 1 if it starts its sequence (position 0) or else 0.
 pub const SPAN: usize = 4;
@@ -1782,6 +1842,33 @@ pub trait Backend {
         })
     }
 
+    /// An `RgLru` over each chunk of `spans`, token by token. Each channel of
+    /// `x` (rows of `lru.width`) goes through its causal convolution; with `y`
+    /// its output, a row's gates are `g = sigmoid(W_i y + b_i)` and `l =
+    /// decay · sigmoid(W_a y + b_a)`, and the slot's `state` becomes `h =
+    /// e^l · h + √(1 − e^(2 l)) · g · y`, which is `out`'s row too. A chunk
+    /// that starts its sequence has `h = g · y` in its first row, and no
+    /// inputs before it. `conv_state` holds each slot's last inputs, oldest
+    /// first; `scratch`, `lru.scratch(rows)` values.
+    #[allow(clippy::too_many_arguments)]
+    fn rg_lru(
+        &self,
+        _x: &Self::Buffer,
+        _lru: RgLru,
+        _w: RgLruWeights<'_, Self::Buffer>,
+        _spans: &Self::Indices,
+        _rows: usize,
+        _conv_state: &mut Self::Buffer,
+        _state: &mut Self::Buffer,
+        _scratch: &mut Self::Buffer,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "rg_lru",
+            detail: "this backend has no RG-LRU".to_string(),
+        })
+    }
+
     /// Values of `gated_delta_rule`'s state a slot takes: a backend may keep
     /// more than the matrices themselves.
     fn recurrent_state_len(&self, net: DeltaNet) -> usize {
@@ -2604,6 +2691,32 @@ pub fn check_spans(
         return Err(shape(op, format!("spans reach row {next} of {rows}")));
     }
     Ok(next)
+}
+
+/// Sizes for `rg_lru`, all but the spans': of `x`, `out`, the weights in their
+/// order, the two states and the scratch. Returns the slots there are.
+pub fn check_rg_lru(
+    lru: RgLru,
+    rows: usize,
+    [x, out]: [usize; 2],
+    weights: [usize; 5],
+    [conv_state, state]: [usize; 2],
+    scratch: usize,
+) -> Result<usize, BackendError> {
+    let op = "rg_lru";
+    if !lru.valid() {
+        return Err(shape(op, format!("{lru:?} is not a shape the kernels run")));
+    }
+    let w = lru.width;
+    let needed = [w * lru.taps, w, 2 * w * lru.block(), 2 * w, w];
+    if weights != needed {
+        return Err(shape(op, format!("weights of {weights:?}, not {needed:?}")));
+    }
+    check_rows(op, rows, w, &[x, out])?;
+    check_rows(op, 1, lru.scratch(rows), &[scratch])?;
+    let slots = state / w;
+    check_rows(op, slots, lru.conv_state(), &[conv_state])?;
+    Ok(slots)
 }
 
 /// Sizes for `conv1d_silu`: `rows` input rows of `in_width`, the weights,

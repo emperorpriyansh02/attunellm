@@ -10,8 +10,8 @@ use attunellm_core::backend::{
     check_depthwise_conv2d, check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col,
     check_im2col_2d, check_indices, check_int8_cache, check_layer_norm, check_lstm_cell,
     check_matmul, check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention,
-    check_rope, check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_spans,
-    check_swiglu, check_write_kv, int4_is_a_cache,
+    check_rg_lru, check_rope, check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul,
+    check_spans, check_swiglu, check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_keys, check_pick_blocks};
 use attunellm_core::moe::{
@@ -24,9 +24,9 @@ use attunellm_core::streams::{
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, BlockIndex, CausalConv, Conv1d, Conv2d,
     DeltaNet, DeviceIndices, Dtype, ExpertPicks, HostIndices, LISTED, MoeRoute, PagedAttention,
-    QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention, RowMix, Streams,
-    TILE_FIELDS, check_mix_rows, rank_row, round_head_to_int4, round_head_to_int8, round_to_f16,
-    round_to_i8, spread_head,
+    QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention, RgLru,
+    RgLruWeights, RowMix, Streams, TILE_FIELDS, check_mix_rows, rank_row, round_head_to_int4,
+    round_head_to_int8, round_to_f16, round_to_i8, spread_head,
 };
 
 use crate::activation::gelu;
@@ -35,6 +35,7 @@ use crate::blocks;
 use crate::conformer;
 use crate::conv;
 use crate::deltanet;
+use crate::griffin;
 use crate::moe;
 use crate::norm::{layer_norm, rms_norm};
 use crate::rope::{frequencies, query_scale, rope_table};
@@ -948,6 +949,26 @@ impl Backend for CpuBackend {
         let slots = check_conv1d(net, input.len(), weight.len(), state.len(), rows, out.len())?;
         check_spans("conv1d_silu", spans, slots, rows)?;
         deltanet::conv1d_silu(input, net, weight, spans, state, out);
+        Ok(())
+    }
+
+    fn rg_lru(
+        &self,
+        x: &Vec<f32>,
+        lru: RgLru,
+        w: RgLruWeights<'_, Vec<f32>>,
+        spans: &HostIndices,
+        rows: usize,
+        conv_state: &mut Vec<f32>,
+        state: &mut Vec<f32>,
+        scratch: &mut Vec<f32>,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let weights = [w.conv, w.conv_bias, w.gates, w.gate_bias, w.decay].map(Vec::len);
+        let (own, states) = ([x.len(), out.len()], [conv_state.len(), state.len()]);
+        let slots = check_rg_lru(lru, rows, own, weights, states, scratch.len())?;
+        check_spans("rg_lru", spans.values(), slots, rows)?;
+        griffin::rg_lru(x, lru, w, spans.values(), [conv_state, state], out);
         Ok(())
     }
 
