@@ -17,6 +17,7 @@
 //! | `ministral3` | Ministral 3 (the text model of `mistral3`) | YaRN RoPE (inverse frequencies blended between theta's and theta's interpolated by `factor`); queries scaled by `1 + β·ln(1 + ⌊pos / original⌋)` (Llama 4's attention temperature) |
 //! | `gemma` | Gemma 1 (2B, 7B) | embeddings scaled by √hidden; GELU (tanh) gates the feed-forward; every RMSNorm scales by `1 + w`; head of 256 (2B: one KV head) |
 //! | `gemma2` | Gemma 2 (2B, 9B) | Gemma 1's, plus a norm after attention and after the feed-forward as well as before each; every other layer attends within a sliding window; attention scores and the final logits soft-capped (`cap · tanh(x / cap)`); queries scaled by `query_pre_attn_scalar^-1/2` |
+//! | `recurrent_gemma` | RecurrentGemma (2B, 9B) | Gemma 1's layers with biases, two of every three with an RG-LRU (a causal convolution and a leaky sum of each channel, `RgLru`) beside a gate in place of attention, which slides and turns half of each head; the final logits are soft-capped |
 //! | `vaultgemma` | VaultGemma (1B) | Gemma 2's, with Gemma 1's two norms a layer |
 //! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer; 4B's language model) | Gemma 2's norms, plus QK-norm; five of every six layers slide, with their own RoPE theta; no soft-capping |
 //! | `embedding_gemma2_text` | EmbeddingGemma 2 (its language model) | Gemma 4's layers with attention both ways, per-layer inputs without token tables, and a projection of the vectors |
@@ -43,7 +44,7 @@
 //! implemented (RoPE scalings other than YaRN, Qwen2's `use_sliding_window`,
 //! biases elsewhere, another activation) is refused.
 
-use attunellm_core::{BlockIndex, CausalConv, DeltaNet, MoeRoute, Streams};
+use attunellm_core::{BlockIndex, CausalConv, DeltaNet, MoeRoute, RgLru, Streams};
 use serde::Deserialize;
 
 use crate::error::ModelError;
@@ -66,6 +67,7 @@ pub enum Architecture {
     Gemma3n,
     Gemma4,
     VaultGemma,
+    RecurrentGemma,
 }
 
 /// Gemma 3n's AltUp: `inputs` streams of the hidden state; stream 0 goes
@@ -95,6 +97,7 @@ impl Architecture {
             Architecture::Gemma3n => "gemma3n",
             Architecture::Gemma4 => "gemma4",
             Architecture::VaultGemma => "vaultgemma",
+            Architecture::RecurrentGemma => "recurrent_gemma",
         }
     }
 }
@@ -181,6 +184,8 @@ pub enum LayerKind {
     Attention,
     /// A Gated DeltaNet: a recurrent state per sequence, no KV cache.
     Linear,
+    /// An RG-LRU beside a gate: a recurrent state too (RecurrentGemma).
+    Recurrence,
 }
 
 /// A model's mixture-of-experts layers.
@@ -229,6 +234,11 @@ pub struct LlamaConfig {
     pub attn_output_gate: bool,
     /// The Gated DeltaNet layers' shape, when there are any.
     pub delta_net: Option<DeltaNet>,
+    /// The RG-LRU layers', likewise.
+    pub rg_lru: Option<RgLru>,
+    /// Biases on what a layer's two halves give, and on its feed-forward's
+    /// gate (RecurrentGemma).
+    pub layer_biases: bool,
     /// RMSNorm weights stored as offsets from 1 (`x̂ · (1 + w)`, Qwen3.5,
     /// Gemma); the loader adds the 1.
     pub zero_centered_norms: bool,
@@ -406,6 +416,9 @@ struct RawConfig {
     /// Qwen4's.
     output_gate_type: Option<String>,
     full_attention_interval: Option<usize>,
+    /// RecurrentGemma's.
+    lru_width: Option<usize>,
+    conv1d_width: Option<usize>,
     partial_rotary_factor: Option<f32>,
     hc_count: Option<usize>,
     hc_lowrank: Option<usize>,
@@ -478,6 +491,13 @@ impl RopeParameters {
     }
 }
 
+/// The bfloat16 nearest to `x`.
+fn to_bf16(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let up = (bits & 0x8000) != 0 && (bits & 0x1_7fff) != 0;
+    f32::from_bits((bits & 0xffff_0000) + (u32::from(up) << 16))
+}
+
 /// What transformers' Gemma and Gemma 2 configs say by themselves, where
 /// PaliGemma's `text_config` does not.
 fn fill_gemma(text: &mut serde_json::Value) {
@@ -501,6 +521,38 @@ fn fill_gemma(text: &mut serde_json::Value) {
     }
 }
 
+/// A RecurrentGemma's config in the words of the others, with what
+/// transformers fills in.
+fn fill_recurrent_gemma(config: &mut serde_json::Value) {
+    fill_gemma(config);
+    let n = config["num_hidden_layers"].as_u64().unwrap_or(0) as usize;
+    let usual = ["recurrent", "recurrent", "attention"].map(String::from);
+    let blocks = config["block_types"].as_array().map(|all| {
+        let names = all.iter().filter_map(|t| t.as_str());
+        names.map(String::from).collect::<Vec<_>>()
+    });
+    let blocks = blocks.unwrap_or(usual.to_vec());
+    let of = |t: &String| match t.as_str() {
+        "recurrent" => "recurrent".to_string(),
+        "attention" => "sliding_attention".to_string(),
+        other => other.to_string(),
+    };
+    let types: Vec<String> = blocks.iter().map(of).cycle().take(n).collect();
+    config["layer_types"] = types.into();
+    for (here, there) in [
+        ("sliding_window", "attention_window_size"),
+        ("final_logit_softcapping", "logits_soft_cap"),
+    ] {
+        if config[here].is_null() {
+            config[here] = config[there].take();
+        }
+    }
+    // Half of it for the gate.
+    if let Some(both) = config["intermediate_size"].as_u64() {
+        config["intermediate_size"] = (both / 2).into();
+    }
+}
+
 impl LlamaConfig {
     /// Parses and checks a `config.json`.
     pub fn from_json(text: &str) -> Result<Self, ModelError> {
@@ -519,6 +571,9 @@ impl LlamaConfig {
             // (`whole_prompt`).
             json["use_bidirectional_attention"] = false.into();
             fill_gemma(&mut json);
+        }
+        if json["model_type"] == "recurrent_gemma" {
+            fill_recurrent_gemma(&mut json);
         }
         let mut raw: RawConfig = serde_json::from_value(json).map_err(config)?;
         if let Some(tie) = tie_on_top {
@@ -543,6 +598,7 @@ impl LlamaConfig {
             "ministral3" => Architecture::Ministral3,
             "gemma4_text" | "gemma4_unified_text" | "embedding_gemma2_text" => Architecture::Gemma4,
             "gemma3n_text" => Architecture::Gemma3n,
+            "recurrent_gemma" => Architecture::RecurrentGemma,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
             }
@@ -555,7 +611,9 @@ impl LlamaConfig {
                 | Architecture::Gemma3n
                 | Architecture::Gemma4
                 | Architecture::VaultGemma
+                | Architecture::RecurrentGemma
         );
+        let griffin = architecture == Architecture::RecurrentGemma;
         let gemma3 = architecture == Architecture::Gemma3;
         let gemma3n = architecture == Architecture::Gemma3n;
         let gemma4 = architecture == Architecture::Gemma4;
@@ -745,6 +803,7 @@ impl LlamaConfig {
                     // transformers' name for Qwen4's.
                     "indexed_attention" if qwen4 => Ok(LayerKind::Attention),
                     "linear_attention" if hybrid => Ok(LayerKind::Linear),
+                    "recurrent" if griffin => Ok(LayerKind::Recurrence),
                     "sliding_attention" if per_type_windows => {
                         if let Some(s) = sliding_layers.get_mut(i) {
                             *s = true;
@@ -829,9 +888,11 @@ impl LlamaConfig {
                 .ok_or_else(|| ModelError::Config("rope_parameters without rope_theta".to_string()))
         };
         // Unsaid, a quarter of each head turns in the hybrids, and else all.
-        let rotary_default = match hybrid {
-            true => raw.partial_rotary_factor.unwrap_or(0.25),
-            false => 1.0,
+        // (half in RecurrentGemma).
+        let rotary_default = match (hybrid, griffin) {
+            (true, _) => raw.partial_rotary_factor.unwrap_or(0.25),
+            (_, true) => raw.partial_rotary_factor.unwrap_or(0.5),
+            _ => 1.0,
         };
         let mut yarn = None;
         let mut query_scale = None;
@@ -981,6 +1042,20 @@ impl LlamaConfig {
         } else {
             None
         };
+        let rg_lru = match layer_kinds.contains(&LayerKind::Recurrence) {
+            true => {
+                let lru = RgLru {
+                    width: raw.lru_width.unwrap_or(raw.hidden_size),
+                    blocks: n_heads,
+                    taps: raw.conv1d_width.unwrap_or(4),
+                };
+                if !lru.valid() {
+                    return Err(ModelError::Unsupported(format!("{lru:?}")));
+                }
+                Some(lru)
+            }
+            false => None,
+        };
         let (hyper, index, ngrams) = match qwen4 {
             true => qwen4_parts(&raw, &layer_kinds, rotary_dim)?,
             false => (None, None, Vec::new()),
@@ -1061,6 +1136,8 @@ impl LlamaConfig {
             rotary_dim,
             attn_output_gate: hybrid,
             delta_net,
+            rg_lru,
+            layer_biases: griffin,
             // Gemma 4's norms scale by their weights as stored; GGUF files
             // already hold Gemma's 1 + w.
             zero_centered_norms: (hybrid || (gemma && !gemma_late)) && !raw.gguf_norms_offset,
@@ -1073,9 +1150,16 @@ impl LlamaConfig {
             } else {
                 None
             },
-            embed_scale: gemma.then(|| (raw.hidden_size as f32).sqrt()),
+            embed_scale: gemma.then(|| {
+                let root = (raw.hidden_size as f32).sqrt();
+                // In RecurrentGemma a bfloat16 whatever the rest is.
+                if griffin { to_bf16(root) } else { root }
+            }),
             sandwich_norms: gemma
-                && !matches!(architecture, Architecture::Gemma | Architecture::VaultGemma),
+                && !matches!(
+                    architecture,
+                    Architecture::Gemma | Architecture::VaultGemma | Architecture::RecurrentGemma
+                ),
             yarn,
             query_scale,
             vocab_size: raw.vocab_size,
@@ -1271,7 +1355,10 @@ impl LlamaConfig {
 
     /// Whether any layer keeps a recurrent state per sequence.
     pub fn recurrent(&self) -> bool {
-        self.delta_net.is_some() || self.index.is_some() || !self.ngrams.is_empty()
+        self.delta_net.is_some()
+            || self.rg_lru.is_some()
+            || self.index.is_some()
+            || !self.ngrams.is_empty()
     }
 }
 

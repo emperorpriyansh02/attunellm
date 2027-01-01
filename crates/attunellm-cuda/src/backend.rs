@@ -14,8 +14,8 @@ use attunellm_core::backend::{
     check_copy_within, check_cumulative_norm, check_delta_rule, check_depthwise_conv1d,
     check_depthwise_conv2d, check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col,
     check_im2col_2d, check_indices, check_layer_norm, check_lstm_cell, check_matmul,
-    check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention, check_rope,
-    check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_swiglu,
+    check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention, check_rg_lru,
+    check_rope, check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_swiglu,
     check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_sizes, check_pick_blocks};
@@ -28,8 +28,8 @@ use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, BlockIndex, CausalConv, Conv1d, Conv2d,
     DeltaNet, DeviceBuffer, DeviceIndices, Dtype, ExpertPicks, IQ_FORMATS, LISTED, MAX_MIX,
     MoeRoute, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan,
-    Ranked, RelPosAttention, RowMix, SPAN, Streams, TILE_FIELDS, check_mix_rows, f32_to_f16,
-    mask_words,
+    Ranked, RelPosAttention, RgLru, RgLruWeights, RowMix, SPAN, Streams, TILE_FIELDS,
+    check_mix_rows, f32_to_f16, mask_words,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
@@ -2284,6 +2284,67 @@ impl Backend for CudaBackend {
                 )
             })
         })
+    }
+
+    fn rg_lru(
+        &self,
+        x: &CudaBuffer,
+        lru: RgLru,
+        w: RgLruWeights<'_, CudaBuffer>,
+        spans: &CudaIndices,
+        rows: usize,
+        conv_state: &mut CudaBuffer,
+        state: &mut CudaBuffer,
+        scratch: &mut CudaBuffer,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "rg_lru";
+        let all = [w.conv, w.conv_bias, w.gates, w.gate_bias, w.decay];
+        f32s(op, &all)?;
+        f32s(op, &[x, conv_state, state, scratch, out])?;
+        let weights = all.map(DeviceBuffer::len);
+        let (own, states) = ([x.len(), out.len()], [conv_state.len(), state.len()]);
+        // The spans' values are on the device: the kernels clamp every chunk
+        // to `rows` and skip a slot beyond the state.
+        let slots = check_rg_lru(lru, rows, own, weights, states, scratch.len())?;
+        let n_spans = spans.count() / SPAN;
+        let (d, blocks, taps) = (
+            int(op, lru.width)?,
+            int(op, lru.blocks)?,
+            int(op, lru.taps)?,
+        );
+        let (n, sl, r) = (int(op, n_spans)?, int(op, slots)?, int(op, rows)?);
+        // SAFETY: the kernels read rows below `rows` of `x` and write those of
+        // `scratch` and `out`, and only slots below `slots` of the states,
+        // whose sizes, and the weights', were checked above.
+        self.timed(
+            op,
+            [n_spans, lru.width, rows],
+            rows * lru.width * 32,
+            || {
+                check(unsafe {
+                    ffi::atl_rg_lru(
+                        x.as_ptr(),
+                        d,
+                        blocks,
+                        taps,
+                        w.conv.as_ptr(),
+                        w.conv_bias.as_ptr(),
+                        w.gates.as_ptr(),
+                        w.gate_bias.as_ptr(),
+                        w.decay.as_ptr(),
+                        spans.as_ptr(),
+                        n,
+                        sl,
+                        r,
+                        conv_state.as_mut_ptr(),
+                        state.as_mut_ptr(),
+                        scratch.as_mut_ptr(),
+                        out.as_mut_ptr(),
+                    )
+                })
+            },
+        )
     }
 
     fn gated_delta_rule(

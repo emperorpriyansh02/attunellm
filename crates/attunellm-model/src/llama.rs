@@ -33,8 +33,9 @@ use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, BlockIndex, DeltaNet,
     DeviceBuffer, DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError,
     HeadAsk, KernelCheck, LanguageModel, NearLayout, PageMove, PagedAttention, Pooling, Precision,
-    QkvLayout, QkvPrep, RankPlan, Ranked, RowMix, SPAN, ScoreRules, SeqChunk, TENSOR_PREFILL_ROWS,
-    WeightSource, attention_tiles, int8_cache_fits, is_media_token, pool, worst_head,
+    QkvLayout, QkvPrep, RankPlan, Ranked, RgLruWeights, RowMix, SPAN, ScoreRules, SeqChunk,
+    TENSOR_PREFILL_ROWS, WeightSource, attention_tiles, int8_cache_fits, is_media_token, pool,
+    worst_head,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -50,7 +51,10 @@ use head::{DeviceHead, HeadRoom};
 
 use crate::stacked::Stacked;
 use crate::streams::{DeviceHyper, DeviceIndex, DeviceNgram, StreamScratch};
-use crate::weights::{LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights};
+use crate::weights::{
+    LayerBiases, LlamaWeightSet, LlamaWeights, Mixer, Mlp, MoeNorms, PleTables, PleWeights,
+    RecurrenceWeights,
+};
 
 /// One layer on the device, with the matrices one step reads together
 /// stacked: gate and up in one.
@@ -76,6 +80,7 @@ struct DeviceLayer<T> {
     /// norms are `attn_norm` and `mlp_norm`, and its n-gram embeddings.
     hyper: Option<[DeviceHyper<T>; 2]>,
     ngram: Option<DeviceNgram<T>>,
+    biases: Option<LayerBiases<T>>,
 }
 
 /// A feed-forward's gate and up in one matrix, and its down.
@@ -176,6 +181,12 @@ enum DeviceMixer<T> {
         norm: T,
         w_out: T,
     },
+    /// An RG-LRU and the gate beside it (RecurrentGemma).
+    Recurrence {
+        /// As `Linear`'s.
+        state: usize,
+        w: Box<RecurrenceWeights<T>>,
+    },
 }
 
 impl<T: DeviceBuffer> DeviceMixer<T> {
@@ -189,17 +200,23 @@ impl<T: DeviceBuffer> DeviceMixer<T> {
                 wqkv.takes_halves(b, rows) && gate.is_none_or(|w| b.matmul_takes_halves(w, rows))
             }
             DeviceMixer::Linear { w_in, .. } => w_in.takes_halves(b, rows),
+            DeviceMixer::Recurrence { w, .. } => {
+                let mut both = [&w.w_x, &w.w_y].into_iter();
+                both.all(|w| b.matmul_takes_halves(w, rows))
+            }
         }
     }
 }
 
-/// Scratch for the Gated DeltaNet layers, one row per token.
+/// Scratch for the Gated DeltaNet layers, one row per token, or for the
+/// RG-LRU ones.
 struct LinearScratch<T> {
-    /// The stacked input projections.
+    /// The stacked input projections; the unit's input.
     input: T,
-    /// The convolution's output: q, k and v.
+    /// The convolution's output: q, k and v; the gate beside the unit.
     conv: T,
-    /// The delta rule's output, then its gated norm.
+    /// The delta rule's output, then its gated norm; the unit's own scratch,
+    /// then its output.
     core: T,
     normed: T,
 }
@@ -726,8 +743,34 @@ impl<B: Backend> Llama<B> {
                         w_out: upload_matrix(b, &[&w.w_out], wd, w.w_out.len() / hidden)?,
                     }
                 }
+                Mixer::Recurrence(w) => {
+                    n_linear += 1;
+                    DeviceMixer::Recurrence {
+                        state: n_linear - 1,
+                        w: Box::new(RecurrenceWeights {
+                            w_x: upload_matrix(b, &[&w.w_x], wd, hidden)?,
+                            w_y: upload_matrix(b, &[&w.w_y], wd, hidden)?,
+                            b_x: b.upload(&w.b_x)?,
+                            b_y: b.upload(&w.b_y)?,
+                            conv: b.upload(&w.conv)?,
+                            conv_bias: b.upload(&w.conv_bias)?,
+                            gates: b.upload(&w.gates)?,
+                            gate_bias: b.upload(&w.gate_bias)?,
+                            decay: b.upload(&w.decay)?,
+                            w_out: upload_matrix(b, &[&w.w_out], wd, w.w_out.len() / hidden)?,
+                        }),
+                    }
+                }
             };
             layers.push(DeviceLayer {
+                biases: match &l.biases {
+                    Some(l) => Some(LayerBiases {
+                        mixed: b.upload(&l.mixed)?,
+                        down: b.upload(&l.down)?,
+                        gate_up: b.upload(&l.gate_up)?,
+                    }),
+                    None => None,
+                },
                 attn_norm: b.upload(&l.attn_norm)?,
                 mixer,
                 post_attn_norm: l.post_attn_norm.as_ref().map(|w| b.upload(w)).transpose()?,
@@ -1065,6 +1108,7 @@ impl<B: Backend> Llama<B> {
         let net = match (c.delta_net, n_linear) {
             (_, 0) => None,
             (Some(net), _) => Some(stored_as(net, wd)),
+            (None, _) if c.rg_lru.is_some() => None,
             (None, _) => {
                 return Err(ModelError::Config(
                     "linear layers without a Gated DeltaNet shape".to_string(),
@@ -1087,10 +1131,14 @@ impl<B: Backend> Llama<B> {
             q_dim,
             if c.attn_output_gate { c.q_dim() } else { 0 },
         ];
-        let linear = net.map_or([0; 4], |net| {
-            let value = net.value_dim();
-            [net.in_width(), net.conv_dim(), value, value]
-        });
+        let linear = match (net, c.rg_lru) {
+            (Some(net), _) => {
+                let value = net.value_dim();
+                [net.in_width(), net.conv_dim(), value, value]
+            }
+            (None, Some(lru)) => [lru.width, lru.width, lru.scratch(1), lru.width],
+            (None, None) => [0; 4],
+        };
         let feeds = [2 * widest_ff, widest_ff];
         let experts = c.moe.map_or([0; 7], |m| {
             let (each, d) = (m.route.top_k, c.hidden_size);
@@ -1140,7 +1188,7 @@ impl<B: Backend> Llama<B> {
             Some(_) => Some(StreamScratch::new(b, c, rows, [part()?, part()?, part()?])?),
             None => None,
         };
-        let linear = net.map(|_| linear);
+        let linear = (n_linear > 0).then_some(linear);
         let gate = c.attn_output_gate.then_some(gate);
         let room = ScratchRoom {
             page_size: layout.page_size,
@@ -1240,8 +1288,11 @@ impl<B: Backend> Llama<B> {
         // layer its convolution's and its matrices; and Qwen4's sums of
         // unfinished blocks and its n-gram embeddings' convolutions.
         let state_lens = {
-            let (conv, rec) =
-                net.map_or((0, 0), |net| (net.conv_state(), b.recurrent_state_len(net)));
+            let (conv, rec) = match (net, c.rg_lru) {
+                (Some(net), _) => (net.conv_state(), b.recurrent_state_len(net)),
+                (None, Some(lru)) => (lru.conv_state(), lru.width),
+                (None, None) => (0, 0),
+            };
             let sums = c.index.map_or(0, |i| i.dim);
             let own = [
                 vec![conv; n_linear],
@@ -2320,6 +2371,42 @@ impl<B: Backend> Llama<B> {
                     b.gated_rms_norm(&s.core, &s.input, net, norm, eps, n, &mut s.normed)?;
                     b.matmul(w_out, &s.normed, n, net.value_dim(), &mut self.proj)?;
                 }
+                DeviceMixer::Recurrence { state, w } => {
+                    let (Some(lru), Some(s)) = (c.rg_lru, &mut self.linear) else {
+                        return Err(ModelError::Config(
+                            "a recurrent layer without its scratch".to_string(),
+                        ));
+                    };
+                    b.matmul(&w.w_x, &self.xb, n, d, &mut s.input)?;
+                    b.bias_add(&mut s.input, &w.b_x, n)?;
+                    b.matmul(&w.w_y, &self.xb, n, d, &mut s.conv)?;
+                    b.store_as(&mut self.xb, Dtype::F32)?;
+                    b.bias_add(&mut s.conv, &w.b_y, n)?;
+                    b.gelu(&mut s.conv, n * lru.width, true)?;
+                    let unit = RgLruWeights {
+                        conv: &w.conv,
+                        conv_bias: &w.conv_bias,
+                        gates: &w.gates,
+                        gate_bias: &w.gate_bias,
+                        decay: &w.decay,
+                    };
+                    b.rg_lru(
+                        &s.input,
+                        lru,
+                        unit,
+                        &self.spans,
+                        n,
+                        &mut self.conv_states[*state],
+                        &mut self.rec_states[*state],
+                        &mut s.core,
+                        &mut s.normed,
+                    )?;
+                    b.mul(&mut s.normed, &s.conv, n * lru.width)?;
+                    b.matmul(&w.w_out, &s.normed, n, lru.width, &mut self.proj)?;
+                }
+            }
+            if let Some(biases) = &layer.biases {
+                b.bias_add(&mut self.proj, &biases.mixed, n)?;
             }
             // Gemma norms the mixer's output before it joins the residual.
             let out = match (&layer.post_attn_norm, &mut self.post) {
@@ -2369,6 +2456,9 @@ impl<B: Backend> Llama<B> {
                     // Gemma 3n: each row's gate cut at mean + multiplier · std.
                     b.gaussian_topk(&mut self.gate_up, n, ff, 2 * ff, multiplier)?;
                 }
+                if let Some(biases) = &layer.biases {
+                    b.bias_add(&mut self.gate_up, &biases.gate_up, n)?;
+                }
                 act(&self.gate_up, ff, n, &mut self.ffn)?;
                 // A shared expert's waits for the others'.
                 let out = match self.moe.as_mut().and_then(|s| s.shared.as_mut()) {
@@ -2376,6 +2466,9 @@ impl<B: Backend> Llama<B> {
                     _ => &mut self.proj,
                 };
                 b.matmul(&mlp.down, &self.ffn, n, ff, out)?;
+                if let Some(biases) = &layer.biases {
+                    b.bias_add(out, &biases.down, n)?;
+                }
             }
             if let (Some(m), Some(s)) = (&layer.moe, &mut self.moe) {
                 let (route, ff) = (m.config.route, m.config.intermediate);

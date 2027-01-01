@@ -105,11 +105,42 @@ pub struct LinearWeights<T = Vec<f32>, M = T> {
     pub w_out: M,
 }
 
+/// An RG-LRU layer's weights (RecurrentGemma): `w_out · (lru(x) · gelu(y))`.
+#[derive(Clone)]
+pub struct RecurrenceWeights<T = Vec<f32>, M = T> {
+    /// What goes through the unit, and what gates it: `width × hidden` each,
+    /// and their biases.
+    pub w_x: M,
+    pub w_y: M,
+    pub b_x: T,
+    pub b_y: T,
+    /// `RgLruWeights`.
+    pub conv: T,
+    pub conv_bias: T,
+    pub gates: T,
+    pub gate_bias: T,
+    pub decay: T,
+    /// `hidden × width`.
+    pub w_out: M,
+}
+
 /// What mixes tokens in one layer.
 #[derive(Clone)]
 pub enum Mixer<T = Vec<f32>, M = T> {
     Attention(AttentionWeights<T, M>),
     Linear(LinearWeights<T, M>),
+    Recurrence(RecurrenceWeights<T, M>),
+}
+
+/// Biases on what a layer's halves give, and on its feed-forward's inner
+/// values (RecurrentGemma).
+#[derive(Clone)]
+pub struct LayerBiases<T = Vec<f32>> {
+    /// On the mixer's output, and the feed-forward's.
+    pub mixed: T,
+    pub down: T,
+    /// On the gate's values, then the others'.
+    pub gate_up: T,
 }
 
 /// A gated feed-forward (SwiGLU, or GeGLU): `down · (act(gate · x) · up · x)`.
@@ -193,6 +224,7 @@ pub struct LayerWeights<T = Vec<f32>, M = T> {
     pub hyper: Option<[HyperWeights<M>; 2]>,
     /// Qwen4's n-gram embeddings, before both.
     pub ngram: Option<NgramWeights<T, M>>,
+    pub biases: Option<LayerBiases<T>>,
 }
 
 impl<M> HyperWeights<M> {
@@ -288,8 +320,21 @@ impl<T, M> LayerWeights<T, M> {
                 norm: w.norm,
                 w_out: f(w.w_out)?,
             }),
+            Mixer::Recurrence(w) => Mixer::Recurrence(RecurrenceWeights {
+                w_x: f(w.w_x)?,
+                w_y: f(w.w_y)?,
+                b_x: w.b_x,
+                b_y: w.b_y,
+                conv: w.conv,
+                conv_bias: w.conv_bias,
+                gates: w.gates,
+                gate_bias: w.gate_bias,
+                decay: w.decay,
+                w_out: f(w.w_out)?,
+            }),
         };
         Ok(LayerWeights {
+            biases: self.biases,
             attn_norm: self.attn_norm,
             mixer,
             post_attn_norm: self.post_attn_norm,
@@ -576,6 +621,8 @@ struct Reader<'a> {
     zero_centered: bool,
     /// How the checkpoint stores its matrices.
     quant: CheckpointQuant,
+    /// What the checkpoint calls parts of names, for what the others do.
+    names: &'static [(&'static str, &'static str)],
 }
 
 impl Reader<'_> {
@@ -586,18 +633,20 @@ impl Reader<'_> {
             self.source,
             self.registry,
             &self.quant,
-            &format!("{}{name}", self.prefix),
+            &self.full(name),
             shape,
         )
     }
 
+    /// The checkpoint's name for the decoder's tensor `name`.
+    fn full(&self, name: &str) -> String {
+        let parts = self.names.iter();
+        let name = parts.fold(name.to_string(), |n, (of, own)| n.replace(of, own));
+        format!("{}{name}", self.prefix)
+    }
+
     fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, ModelError> {
-        tensor(
-            self.source,
-            self.registry,
-            &format!("{}{name}", self.prefix),
-            shape,
-        )
+        tensor(self.source, self.registry, &self.full(name), shape)
     }
 
     /// An RMSNorm's weights, as the plain scale `x̂ · w` uses.
@@ -651,6 +700,14 @@ fn from_mlx(source: &dyn WeightSource, prefix: &str, c: &LlamaConfig) -> bool {
     })
 }
 
+/// RecurrentGemma's names of a layer's parts for the others'.
+const RECURRENT_GEMMA: [(&str, &str); 4] = [
+    ("input_layernorm", "temporal_pre_norm"),
+    ("post_attention_layernorm", "channel_pre_norm"),
+    (".self_attn.", ".temporal_block."),
+    (".mlp.", ".mlp_block."),
+];
+
 /// Reads `c`'s decoder from `source`.
 fn reader<'a>(
     source: &'a dyn WeightSource,
@@ -664,6 +721,10 @@ fn reader<'a>(
         prefix,
         zero_centered: c.zero_centered_norms && !from_mlx(source, prefix, c),
         quant: c.quant.clone(),
+        names: match c.architecture {
+            Architecture::RecurrentGemma => &RECURRENT_GEMMA,
+            _ => &[],
+        },
     }
 }
 
@@ -708,6 +769,7 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
     let mixer = match kind {
         LayerKind::Attention => Mixer::Attention(attention(r, c, &p, i)?),
         LayerKind::Linear => Mixer::Linear(linear(r, c, &p)?),
+        LayerKind::Recurrence => Mixer::Recurrence(recurrence(r, c, &p)?),
     };
     // Gemma's post_attention_layernorm is the norm after attention;
     // its pre_feedforward_layernorm is the usual one before the MLP.
@@ -736,7 +798,19 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
         };
         (None, norm(before_mlp)?, None)
     };
+    let bias = |name: &str, n| r.get(&format!("{p}.{name}.bias"), &[n]);
     Ok(LayerWeights {
+        biases: optional(c.layer_biases, || {
+            let mixed = match kind {
+                LayerKind::Recurrence => "self_attn.linear_out",
+                _ => "self_attn.o_proj",
+            };
+            Ok(LayerBiases {
+                mixed: bias(mixed, d)?,
+                down: bias("mlp.down_proj", d)?,
+                gate_up: [bias("mlp.gate_proj", ff)?, bias("mlp.up_proj", ff)?].concat(),
+            })
+        })?,
         attn_norm: match before_mixer {
             Some(norm) => norm,
             None => norm("input_layernorm")?,
@@ -879,7 +953,13 @@ fn load_final(
             let (norm, mixer) = load_hyper(r, c, "hyper_connection_mixer", false)?;
             Ok((norm, Some(mixer)))
         }
-        None => Ok((r.norm("norm.weight", c.hidden_size)?, None)),
+        None => {
+            let name = match c.architecture {
+                Architecture::RecurrentGemma => "final_norm.weight",
+                _ => "norm.weight",
+            };
+            Ok((r.norm(name, c.hidden_size)?, None))
+        }
     }
 }
 
@@ -904,12 +984,12 @@ fn load_mlp(
 
 /// Whether the checkpoint has the tensor `name` of the decoder.
 fn has(r: &Reader<'_>, name: &str) -> bool {
-    r.source.tensor_info(&format!("{}{name}", r.prefix)).is_ok()
+    r.source.tensor_info(&r.full(name)).is_ok()
 }
 
 /// Whether the checkpoint has the decoder's matrix `name`, in any form.
 fn has_matrix(r: &Reader<'_>, name: &str) -> bool {
-    let name = format!("{}{name}", r.prefix);
+    let name = r.full(name);
     has_tensor(r.source, &format!("{name}.weight"))
         || ["qweight", "weight_packed"]
             .iter()
@@ -1500,6 +1580,43 @@ fn linear(
     })
 }
 
+fn recurrence(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+    p: &str,
+) -> Result<RecurrenceWeights<Vec<f32>, Matrix>, ModelError> {
+    let lru = (c.rg_lru)
+        .ok_or_else(|| ModelError::Config("a recurrent layer without its shape".to_string()))?;
+    let (d, w, block) = (c.hidden_size, lru.width, lru.block());
+    let name = |t: &str| format!("{p}.self_attn.{t}");
+    let gate = |of: &str| {
+        let weights = r.get(
+            &name(&format!("rg_lru.{of}_gate_weight")),
+            &[lru.blocks, block, block],
+        )?;
+        let bias = r.get(
+            &name(&format!("rg_lru.{of}_gate_bias")),
+            &[lru.blocks, block],
+        )?;
+        Ok::<_, ModelError>((weights, bias))
+    };
+    let (input, leak) = (gate("input")?, gate("recurrent")?);
+    let decay = r.get(&name("rg_lru.recurrent_param"), &[w])?;
+    let softplus = |a: f32| f64::from(a).exp().ln_1p() as f32;
+    Ok(RecurrenceWeights {
+        w_x: r.matrix(&name("linear_x"), [w, d])?,
+        w_y: r.matrix(&name("linear_y"), [w, d])?,
+        b_x: r.get(&name("linear_x.bias"), &[w])?,
+        b_y: r.get(&name("linear_y.bias"), &[w])?,
+        conv: r.get(&name("conv_1d.weight"), &[w, 1, lru.taps])?,
+        conv_bias: r.get(&name("conv_1d.bias"), &[w])?,
+        gates: [input.0, leak.0].concat(),
+        gate_bias: [input.1, leak.1].concat(),
+        decay: decay.into_iter().map(|a| -8.0 * softplus(a)).collect(),
+        w_out: r.matrix(&name("linear_out"), [d, w])?,
+    })
+}
+
 /// What a tensor is used for, which decides how it may be stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorKind {
@@ -1595,6 +1712,18 @@ impl<T> LlamaWeights<T> {
                     norm: f(&w.norm, Norm)?,
                     w_out: f(&w.w_out, Matrix)?,
                 }),
+                Mixer::Recurrence(w) => Mixer::Recurrence(RecurrenceWeights {
+                    w_x: f(&w.w_x, Matrix)?,
+                    w_y: f(&w.w_y, Matrix)?,
+                    b_x: f(&w.b_x, Bias)?,
+                    b_y: f(&w.b_y, Bias)?,
+                    conv: f(&w.conv, Small)?,
+                    conv_bias: f(&w.conv_bias, Bias)?,
+                    gates: f(&w.gates, Small)?,
+                    gate_bias: f(&w.gate_bias, Bias)?,
+                    decay: f(&w.decay, Small)?,
+                    w_out: f(&w.w_out, Matrix)?,
+                }),
             };
             let post_attn_norm = match &l.post_attn_norm {
                 Some(t) => Some(f(t, Norm)?),
@@ -1679,7 +1808,16 @@ impl<T> LlamaWeights<T> {
                 }),
                 _ => None,
             };
+            let biases = match &l.biases {
+                Some(b) => Some(LayerBiases {
+                    mixed: f(&b.mixed, Bias)?,
+                    down: f(&b.down, Bias)?,
+                    gate_up: f(&b.gate_up, Bias)?,
+                }),
+                None => None,
+            };
             layers.push(LayerWeights {
+                biases,
                 attn_norm: f(&l.attn_norm, Norm)?,
                 mixer,
                 post_attn_norm,
@@ -1742,6 +1880,7 @@ mod tests {
     fn layer(v: f32) -> LayerWeights {
         let t = vec![v];
         LayerWeights {
+            biases: None,
             attn_norm: t.clone(),
             mixer: Mixer::Attention(AttentionWeights {
                 wq: t.clone(),
@@ -1777,6 +1916,7 @@ mod tests {
     fn linear_layer(v: f32) -> LayerWeights {
         let t = vec![v];
         LayerWeights {
+            biases: None,
             attn_norm: t.clone(),
             mixer: Mixer::Linear(LinearWeights {
                 w_qkv: t.clone(),

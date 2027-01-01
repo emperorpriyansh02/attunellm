@@ -2460,3 +2460,79 @@ fn cache_pages_go_to_the_host_and_come_back() {
         assert_ne!(read(&k, &v, [3, 6]), want, "{}", dtype.name());
     }
 }
+
+/// RecurrentGemma's recurrent unit: one token a chunk, and chunks of several,
+/// one of which starts its sequence, then a step that takes up their states.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn the_rg_lru_matches_the_cpu() {
+    use attunellm_core::{RgLru, RgLruWeights};
+    let (g, c) = (gpu(), CpuBackend);
+    // The 9B's, the 2B's and a small one.
+    for (width, blocks, taps) in [(4096, 16, 4), (2560, 10, 4), (48, 2, 3)] {
+        let lru = RgLru {
+            width,
+            blocks,
+            taps,
+        };
+        let small =
+            |len: usize, seed| -> Vec<f32> { data(len, seed).iter().map(|v| v * 0.05).collect() };
+        let weights = [
+            data(width * taps, 41),
+            small(width, 42),
+            small(2 * width * lru.block(), 43),
+            data(2 * width, 44),
+            data(width, 45).iter().map(|v| -v.abs() - 0.01).collect(),
+        ];
+        let on_gpu = weights.each_ref().map(|w| up(&g, w));
+        let slots = 4;
+        let (conv, state) = (data(slots * lru.conv_state(), 46), data(slots * width, 47));
+        let mut host = [conv.clone(), state.clone()];
+        let mut device = [up(&g, &conv), up(&g, &state)];
+        let steps: [(&[u32], usize); 3] = [
+            (&[0, 7, 2, 1, 7, 5, 0, 0], 12),
+            (&[0, 1, 2, 0, 1, 1, 0, 0, 2, 1, 3, 1], 3),
+            (&[0, 40, 3, 0], 40),
+        ];
+        for (k, (spans, rows)) in steps.into_iter().enumerate() {
+            let x = data(rows * width, 50 + k as u64);
+            let mut hi = attunellm_core::HostIndices::new(spans.len());
+            c.write_indices(spans, 1000, &mut hi).unwrap();
+            let mut gi = g.alloc_indices(spans.len()).unwrap();
+            g.write_indices(spans, 1000, &mut gi).unwrap();
+            let (mut want, mut room) = (vec![0.0; rows * width], vec![0.0; lru.scratch(rows)]);
+            let [hc, hs] = &mut host;
+            let [conv, conv_bias, gates, gate_bias, decay] = &weights;
+            let w = RgLruWeights {
+                conv,
+                conv_bias,
+                gates,
+                gate_bias,
+                decay,
+            };
+            c.rg_lru(&x, lru, w, &hi, rows, hc, hs, &mut room, &mut want)
+                .unwrap();
+            let mut got = g.alloc(rows * width).unwrap();
+            let mut room = g.alloc(lru.scratch(rows)).unwrap();
+            let [dc, ds] = &mut device;
+            let [conv, conv_bias, gates, gate_bias, decay] = &on_gpu;
+            let w = RgLruWeights {
+                conv,
+                conv_bias,
+                gates,
+                gate_bias,
+                decay,
+            };
+            g.rg_lru(&up(&g, &x), lru, w, &gi, rows, dc, ds, &mut room, &mut got)
+                .unwrap();
+            assert_close("rg_lru", &down(&g, &got, rows * width), &want, TOL);
+            assert_close(
+                "its inputs",
+                &down(&g, dc, slots * lru.conv_state()),
+                &host[0],
+                TOL,
+            );
+            assert_close("its state", &down(&g, ds, slots * width), &host[1], TOL);
+        }
+    }
+}
