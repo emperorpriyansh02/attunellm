@@ -6,7 +6,7 @@
 //! and feed-forward, query, key and value norms, an unscaled product, a GELU
 //! gate. Its rotary has two axes: half of each head turns by a patch's place
 //! across, half by its place down. The mean of every 3 × 3 patches becomes a
-//! token.
+//! token. E2B and E4B also hear, with a conformer (`gemma_audio`).
 
 use attunellm_core::{
     AttentionKernel, Backend, DeviceBuffer, Piece, PieceKind, Precision, ScoreRules, WeightSource,
@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::audio_encoder::LayerBuffers;
 use crate::error::ModelError;
+use crate::gemma_audio::{Ear, EarShape, EarWeights};
 use crate::media::{MediaTower, Sees};
 use crate::siglip::{by_squares, encoder_attention};
 use crate::weights::{has_tensor, tensor};
@@ -35,8 +36,7 @@ pub struct Gemma4SightConfig {
     pub both_ways: bool,
     /// The most tokens of a picture.
     pub most: usize,
-    /// Samples a token of sound stands for, where they are read as they are.
-    pub samples: Option<usize>,
+    pub ear: Option<Hearing>,
     pub eps: f32,
 }
 
@@ -49,6 +49,23 @@ pub enum Eye {
         patch: usize,
         hidden: usize,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hearing {
+    /// So many samples a token, as they are.
+    Samples(usize),
+    Tower(EarShape),
+}
+
+impl Hearing {
+    /// Values of a row of features, and of a row before the projection.
+    fn widths(&self) -> [usize; 2] {
+        match self {
+            Self::Samples(n) => [*n, *n],
+            Self::Tower(e) => [e.bins, e.out],
+        }
+    }
 }
 
 /// The vision tower's shape.
@@ -133,19 +150,19 @@ impl Gemma4SightConfig {
             )));
         }
         let a = &v["audio_config"];
-        let samples = match a["model_type"].as_str() {
+        let ear = match a["model_type"].as_str() {
             Some("gemma4_unified_audio") => {
                 let n = a["audio_embed_dim"].as_u64().or(a["hidden_size"].as_u64());
-                n.map(|n| n as usize)
+                Some(Hearing::Samples(n.unwrap_or(640).max(1) as usize))
             }
-            _ => None,
+            _ => EarShape::from_json(a)?.map(Hearing::Tower),
         };
         Ok(Some(Self {
             eye,
             out: out as usize,
             both_ways: text["use_bidirectional_attention"] == "vision",
             most,
-            samples,
+            ear,
             eps: c["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
         }))
     }
@@ -259,7 +276,9 @@ pub struct Gemma4SightWeights {
     pub places: Vec<f32>,
     /// [out][hidden].
     pub projection: Vec<f32>,
-    /// [out][samples].
+    /// The audio tower, and [out][values of its rows] (or of a token's
+    /// samples).
+    pub ear: Option<EarWeights>,
     pub sound: Option<Vec<f32>>,
 }
 
@@ -354,14 +373,26 @@ impl Gemma4SightWeights {
             }
         };
         let projection = get("embed_vision.embedding_projection.weight", &[c.out, hidden])?;
-        let sound = c
-            .samples
-            .map(|n| get("embed_audio.embedding_projection.weight", &[c.out, n]));
+        let sound = match &c.ear {
+            Some(ear) => {
+                let shape = [c.out, ear.widths()[1]];
+                Some(get("embed_audio.embedding_projection.weight", &shape)?)
+            }
+            None => None,
+        };
+        let ear = match &c.ear {
+            Some(Hearing::Tower(e)) => {
+                let prefix = format!("{p}audio_tower.");
+                Some(EarWeights::load(source, registry, &prefix, e)?)
+            }
+            _ => None,
+        };
         Ok(Self {
             eye,
             places,
             projection,
-            sound: sound.transpose()?,
+            ear,
+            sound,
         })
     }
 
@@ -380,6 +411,7 @@ impl Gemma4SightWeights {
             EyeWeights::Patches(p) => p.dense.0.len(),
         };
         let sound = self.sound.as_ref().map_or(0, Vec::len);
+        let sound = sound + self.ear.as_ref().map_or(0, EarWeights::values);
         eye + self.places.len() + self.projection.len() + sound
     }
 }
@@ -509,6 +541,7 @@ pub struct Gemma4Sight<B: Backend> {
     eye: DeviceEye<B>,
     places: B::Buffer,
     projection: B::Buffer,
+    ear: Option<Ear<B>>,
     sound: Option<B::Buffer>,
     /// As wide as the rows before the projection, and as the sound's.
     ones: B::Buffer,
@@ -626,10 +659,18 @@ impl<B: Backend> Gemma4Sight<B> {
             }
         };
         // As long as a picture's tokens, or 30 s of sound.
-        let samples = c.samples.unwrap_or(0);
-        let sound_rows = if samples > 0 { MOST_SOUND } else { 0 };
+        let (sound_rows, width) = match &c.ear {
+            Some(ear) => (MOST_SOUND, ear.widths()[1]),
+            None => (0, 1),
+        };
         let tokens = c.most.max(sound_rows);
-        let values = (rows * c.patch_values()).max(sound_rows * samples);
+        let values = (rows * c.patch_values()).max(sound_rows * width);
+        let ear = match (&c.ear, &w.ear) {
+            (Some(Hearing::Tower(e)), Some(w)) => {
+                Some(Ear::new(b, e.clone(), w, MOST_SOUND, precision)?)
+            }
+            _ => None,
+        };
         Ok(Self {
             places: b.upload_as(&w.places, crate::table_dtype(precision.weights))?,
             projection: b.upload_as(&w.projection, precision.weights)?,
@@ -637,10 +678,11 @@ impl<B: Backend> Gemma4Sight<B> {
                 .map(|m| b.upload_as(m, precision.weights))
                 .transpose()?,
             ones: b.upload(&vec![1.0; hidden])?,
-            sound_ones: b.upload(&vec![1.0; samples.max(1)])?,
+            ear,
+            sound_ones: b.upload(&vec![1.0; width])?,
             features: b.alloc(values)?,
             pooled: b.alloc(c.most * hidden)?,
-            normed: b.alloc((c.most * hidden).max(sound_rows * samples))?,
+            normed: b.alloc((c.most * hidden).max(sound_rows * width))?,
             out: b.alloc(tokens * c.out)?,
             host: Default::default(),
             eye,
@@ -797,13 +839,25 @@ impl<B: Backend> MediaTower<B> for Gemma4Sight<B> {
                 b.matmul(&self.projection, &self.normed, tokens, d, &mut self.out)?;
             }
             PieceKind::Sound => {
-                let (Some(w), Some(samples)) = (&self.sound, c.samples) else {
+                let (Some(w), Some(ear)) = (&self.sound, &c.ear) else {
                     return wrong("this model reads no sound".to_string());
                 };
-                if piece.rows != tokens || piece.width != samples || tokens > MOST_SOUND {
-                    return wrong(format!("at most {MOST_SOUND} tokens of {samples} samples"));
+                let [values, width] = ear.widths();
+                let rows = match ear {
+                    Hearing::Samples(_) => piece.rows,
+                    Hearing::Tower(e) => e.rows(piece.rows),
+                };
+                if rows != tokens || piece.width != values || tokens > MOST_SOUND {
+                    return wrong(format!(
+                        "{rows} tokens, at most {MOST_SOUND}, of {values} values"
+                    ));
                 }
-                b.write(features, &mut self.features)?;
+                match &mut self.ear {
+                    Some(ear) => {
+                        ear.hear(b, features, &mut self.features)?;
+                    }
+                    None => b.write(features, &mut self.features)?,
+                }
                 b.rms_norm(
                     &self.features,
                     &self.sound_ones,
@@ -811,7 +865,7 @@ impl<B: Backend> MediaTower<B> for Gemma4Sight<B> {
                     tokens,
                     &mut self.normed,
                 )?;
-                b.matmul(w, &self.normed, tokens, samples, &mut self.out)?;
+                b.matmul(w, &self.normed, tokens, width, &mut self.out)?;
             }
         }
         Ok(&self.out)
