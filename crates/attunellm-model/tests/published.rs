@@ -98,6 +98,7 @@ fn kept(layer: LoadedLayer, forms: &mut BTreeMap<String, usize>) {
             .into_iter()
             .for_each(&mut count),
         Mixer::Linear(l) => ([&l.w_qkv, &l.w_z, &l.w_out, &l.w_b].into_iter()).for_each(&mut count),
+        Mixer::Recurrence(w) => [&w.w_x, &w.w_y, &w.w_out].into_iter().for_each(&mut count),
     }
     if let Some(m) = &layer.mlp {
         [&m.gate, &m.up, &m.down].into_iter().for_each(count);

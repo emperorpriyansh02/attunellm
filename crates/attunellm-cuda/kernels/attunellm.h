@@ -299,6 +299,15 @@ int atl_gated_delta_rule(const float* conv, const float* input, int in_width, in
                          int n_v_heads, int k_dim, int v_dim, int tiled, const float* a_log,
                          const float* dt_bias, const unsigned int* spans, int n_spans, int slots,
                          int max_rows, int one_token, int half, float* state, float* out);
+// RecurrentGemma's recurrent unit (griffin.cu) over rows of `width` channels: a
+// causal convolution of `taps`, two gates from `blocks` square blocks of weights
+// each (gates: 2 x blocks x from x to), and each channel's leaky sum. conv_state:
+// slots x (taps - 1) x width; state: slots x width; scratch: rows x 3 width. Chunks
+// as in atl_conv1d_silu.
+int atl_rg_lru(const float* x, int width, int blocks, int taps, const float* conv,
+               const float* conv_bias, const float* gates, const float* gate_bias,
+               const float* decay, const unsigned int* spans, int n_spans, int slots, int rows,
+               float* conv_state, float* state, float* scratch, float* out);
 // RMSNorm of each value head of x (rows x n_v_heads x v_dim) times silu(z),
 // or sigmoid(z) with `sigmoid_gate`, z at column z_at of each row of input.
 int atl_gated_rms_norm(const float* x, const float* input, int in_width, int z_at,

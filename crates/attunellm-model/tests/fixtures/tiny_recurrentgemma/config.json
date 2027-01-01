@@ -1,0 +1,40 @@
+{
+  "architectures": [
+    "RecurrentGemmaForCausalLM"
+  ],
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "attention_window_size": 8,
+  "block_types": [
+    "recurrent",
+    "recurrent",
+    "attention"
+  ],
+  "bos_token_id": 2,
+  "conv1d_width": 4,
+  "dtype": "float32",
+  "eos_token_id": 1,
+  "final_w_init_variance_scale": 0.3333333333333333,
+  "head_dim": 16,
+  "hidden_activation": "gelu_pytorch_tanh",
+  "hidden_size": 48,
+  "intermediate_size": 128,
+  "logits_soft_cap": 3.0,
+  "lru_width": 48,
+  "model_type": "recurrent_gemma",
+  "num_attention_heads": 2,
+  "num_hidden_layers": 6,
+  "num_key_value_heads": 1,
+  "pad_token_id": 0,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {
+    "partial_rotary_factor": 0.5,
+    "rope_theta": 10000.0,
+    "rope_type": "default"
+  },
+  "tie_word_embeddings": true,
+  "transformers_version": "5.27.1",
+  "use_cache": true,
+  "vocab_size": 96,
+  "w_init_variance_scale": 0.01
+}
