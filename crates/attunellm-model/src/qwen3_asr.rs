@@ -430,7 +430,7 @@ fn conv_shapes(c: &AudioTowerConfig) -> [Conv2d; 3] {
         channels: 1,
         kernel: 3,
         stride: 2,
-        pad: 1,
+        pad: [[1, 1]; 2],
     }; 3];
     for (k, conv) in out.iter_mut().enumerate() {
         *conv = Conv2d {
@@ -439,7 +439,7 @@ fn conv_shapes(c: &AudioTowerConfig) -> [Conv2d; 3] {
             channels: if k == 0 { 1 } else { c.channels },
             kernel: 3,
             stride: 2,
-            pad: 1,
+            pad: [[1, 1]; 2],
         };
         rows = conv_len_once(rows);
         cols = conv_len_once(cols);

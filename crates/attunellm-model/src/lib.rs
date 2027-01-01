@@ -10,16 +10,19 @@
 pub mod audio_encoder;
 pub mod cache;
 pub mod config;
+mod conv2d;
 pub mod eagle;
 pub mod encoder;
 pub mod error;
 pub mod fastconformer;
+pub mod gemma3n_sight;
 pub mod gemma4_sight;
 pub mod gemma_audio;
 pub mod hima;
 pub mod llama;
 pub mod matrix;
 pub mod media;
+pub mod mobilenet;
 pub mod ngram;
 pub mod qwen3_asr;
 pub mod siglip;
@@ -41,6 +44,7 @@ pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeight
 pub use error::ModelError;
 pub use fastconformer::{FastConformer, FastConformerConfig, FastConformerWeights, ctc_greedy};
 pub use gemma_audio::{Ear, EarShape, EarWeights};
+pub use gemma3n_sight::{Gemma3nSight, Gemma3nSightConfig, Gemma3nSightWeights};
 pub use gemma4_sight::{Gemma4Sight, Gemma4SightConfig, Gemma4SightWeights};
 pub use hima::{HIMA_LANGUAGES, HimaConfig, HimaWeights};
 pub use llama::{Injection, Llama, PLE_ON_HOST, SCRATCH_ROWS, TABLE_ON_HOST};

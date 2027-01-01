@@ -1,0 +1,4 @@
+{{ bos_token }}{% for m in messages %}{{ 'user' if m.role != 'assistant' else 'model' }}{{ '
+' }}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}<image_soft_token>{% elif p.type == 'audio' %}<audio_soft_token>{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% endif %}{{ '
+' }}{% endfor %}{% if add_generation_prompt %}{{ 'model
+' }}{% endif %}

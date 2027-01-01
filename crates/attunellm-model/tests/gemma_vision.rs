@@ -39,6 +39,24 @@ fn a_tower_makes_what_transformers_does_of_pictures_and_sound() {
     }
 }
 
+/// The towers of a published model that `tools/real_towers.py` fetched.
+#[test]
+#[ignore = "needs ATTUNELLM_TOWER, a folder of tools/real_towers.py's"]
+fn a_published_tower_makes_what_transformers_does() {
+    let dir = std::path::PathBuf::from(std::env::var("ATTUNELLM_TOWER").unwrap());
+    let b = CpuBackend;
+    for (k, (off, size)) in sight::published(&b, &dir, Precision::default())
+        .into_iter()
+        .enumerate()
+    {
+        println!(
+            "{}, piece {k}: off by {off:.2e} of {size:.2}",
+            dir.display()
+        );
+        assert!(off < 2e-3 * size, "piece {k}: {off} of {size}");
+    }
+}
+
 #[test]
 fn prompts_with_pictures_give_transformers_logits() {
     for name in NAMES {
@@ -46,7 +64,7 @@ fn prompts_with_pictures_give_transformers_logits() {
         for i in 0..t.prompts() {
             let (ids, media) = t.prompt(i);
             let all = t.values(&format!("logits_{i}"));
-            let want = &all[all.len() - 96..];
+            let want = &all[all.len() - t.model.config().vocab_size..];
             // Whole, then the same text from two places its pictures allow.
             let mut splits = vec![0];
             if !t.whole_prompt {

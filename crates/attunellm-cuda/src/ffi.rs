@@ -362,10 +362,20 @@ unsafe extern "C" {
         channels: i32,
         kernel: i32,
         stride: i32,
-        pad: i32,
+        above: i32,
+        left: i32,
         out_rows: i32,
         out_cols: i32,
         out: *mut f32,
+    ) -> i32;
+    pub fn atl_cumulative_norm(
+        x: *mut f32,
+        w: *const f32,
+        rows: i32,
+        row_len: i32,
+        last: i32,
+        eps: f32,
+        stats: *mut f32,
     ) -> i32;
     pub fn atl_clamp(
         x: *mut f32,
@@ -419,7 +429,8 @@ unsafe extern "C" {
         channels: i32,
         kernel: i32,
         stride: i32,
-        pad: i32,
+        above: i32,
+        left: i32,
         out_rows: i32,
         out_cols: i32,
         out: *mut f32,
