@@ -14,9 +14,10 @@ use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
 const VOCAB: usize = 96;
-const MODELS: [&str; 5] = [
+const MODELS: [&str; 6] = [
     "tiny_gemma",
     "tiny_gemma2",
+    "tiny_vaultgemma",
     "tiny_gemma3_long",
     "tiny_gemma3_scaled",
     "tiny_gemma3_vlm",
@@ -68,6 +69,15 @@ fn reads_each_gemma_s_config() {
     assert!(g2.sandwich_norms && !g2.qk_norm);
     assert_eq!(g2.rope_theta_local, None);
 
+    let vault = config("tiny_vaultgemma");
+    assert_eq!(vault.architecture, Architecture::VaultGemma);
+    assert_eq!(vault.sliding_layers, g2.sliding_layers);
+    assert_eq!(
+        (vault.attn_scale, vault.attn_softcap),
+        (g2.attn_scale, g2.attn_softcap)
+    );
+    assert!(vault.zero_centered_norms && !vault.sandwich_norms);
+
     // transformers 4's layout, as unsloth's gemma-3-4b-it: linear RoPE
     // scaling in the global layers only, and tied without saying so.
     let scaled = config("tiny_gemma3_scaled");
@@ -81,6 +91,37 @@ fn reads_each_gemma_s_config() {
     let vlm = config("tiny_gemma3_vlm");
     assert_eq!(vlm.architecture, Architecture::Gemma3);
     assert!(vlm.tie_word_embeddings);
+}
+
+#[test]
+fn attention_to_later_tokens_is_refused_where_it_is_the_model_s() {
+    let json = std::fs::read_to_string(fixture("tiny_gemma3_long").join("config.json")).unwrap();
+    let with = |value: serde_json::Value| {
+        let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+        config["use_bidirectional_attention"] = value;
+        LlamaConfig::from_json(&config.to_string())
+    };
+    // EmbeddingGemma's; and what the models that write say.
+    let refused = with(true.into()).unwrap_err().to_string();
+    assert!(refused.contains("later tokens"), "{refused}");
+    for written in [serde_json::Value::Null, false.into(), "vision".into()] {
+        assert!(with(written).is_ok());
+    }
+}
+
+#[test]
+fn a_per_layer_vocabulary_without_per_layer_inputs_is_no_obstacle() {
+    // google/gemma-4-12B-it-qat-w4a16-ct says 0 for both.
+    let json = std::fs::read_to_string(fixture("tiny_gemma4_moe").join("config.json")).unwrap();
+    let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let text = match config.get("text_config") {
+        Some(_) => &mut config["text_config"],
+        None => &mut config,
+    };
+    text["hidden_size_per_layer_input"] = 0.into();
+    text["vocab_size_per_layer_input"] = 0.into();
+    let c = LlamaConfig::from_json(&config.to_string()).unwrap();
+    assert_eq!(c.per_layer_input, None);
 }
 
 #[test]

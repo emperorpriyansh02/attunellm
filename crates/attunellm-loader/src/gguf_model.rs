@@ -27,7 +27,7 @@ use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 13] = [
+const ARCHITECTURES: [(&str, &str, bool); 14] = [
     ("llama", "llama", true),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
@@ -40,6 +40,7 @@ const ARCHITECTURES: [(&str, &str, bool); 13] = [
     ("gemma", "gemma", false),
     ("gemma2", "gemma2", false),
     ("gemma3", "gemma3_text", false),
+    ("gemma3n", "gemma3n_text", false),
     ("gemma4", "gemma4_text", false),
 ];
 
@@ -60,7 +61,8 @@ const ROPE_FREQS: &str = "rope_freqs.weight";
 /// The Hugging Face name of a GGUF tensor in an `arch` model.
 fn hf_name(arch: &str, name: &str) -> Option<String> {
     let gemma = arch.starts_with("gemma");
-    let gemma4 = arch == "gemma4";
+    let (gemma4, gemma3n) = (arch == "gemma4", arch == "gemma3n");
+    let late = gemma4 || gemma3n;
     let (hybrid, qwen4) = (is_hybrid(arch), arch == QWEN4);
     let fixed = match name {
         "output_hc_norm.weight" => Some("model.hyper_connection_mixer.hc_norm.weight"),
@@ -99,6 +101,9 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
     if let (true, Some(scale)) = (gemma4, scale) {
         return Some(format!("model.layers.{layer}.{scale}"));
     }
+    if gemma3n && tail == "altup_correct_scale.weight" {
+        return Some(format!("model.layers.{layer}.altup.correct_output_scale"));
+    }
     let hf = match part {
         "ffn_gate_inp" if gemma4 => "router.proj",
         "ffn_gate_exps" if gemma4 => "experts.gate_proj",
@@ -108,9 +113,16 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
         "post_ffw_norm_1" if gemma4 => "post_feedforward_layernorm_1",
         "post_ffw_norm_2" if gemma4 => "post_feedforward_layernorm_2",
         "pre_ffw_norm_2" if gemma4 => "pre_feedforward_layernorm_2",
-        "inp_gate" if gemma4 => "per_layer_input_gate",
-        "proj" if gemma4 => "per_layer_projection",
-        "post_norm" if gemma4 => "post_per_layer_input_norm",
+        "altup_correct_coef" if gemma3n => "altup.correction_coefs",
+        "altup_predict_coef" if gemma3n => "altup.prediction_coefs",
+        "altup_router" if gemma3n => "altup.modality_router",
+        "altup_router_norm" if gemma3n => "altup.router_norm",
+        "laurel_l" if gemma3n => "laurel.linear_left",
+        "laurel_r" if gemma3n => "laurel.linear_right",
+        "laurel_post_norm" if gemma3n => "laurel.post_laurel_norm",
+        "inp_gate" if late => "per_layer_input_gate",
+        "proj" if late => "per_layer_projection",
+        "post_norm" if late => "post_per_layer_input_norm",
         "attn_qkv" if hybrid => "linear_attn.in_proj_qkv",
         "attn_gate" if hybrid => "linear_attn.in_proj_z",
         "ssm_beta" if hybrid => "linear_attn.in_proj_b",
@@ -311,6 +323,26 @@ impl GgufWeights {
                 .and_then(|n| n.split('.').next()?.parse::<usize>().ok());
             if hybrid && layer.is_some_and(|l| l >= layers) {
                 continue; // the layers that draft (MTP), which are not run
+            }
+            // Gemma 3n's projections into the other streams, and out of them.
+            let altup = match info.name.as_str() {
+                "altup_proj.weight" => Some("altup_projections"),
+                "altup_unembd_proj.weight" => Some("altup_unembed_projections"),
+                _ => None,
+            };
+            if let (Some(hf), [streams, shape @ ..]) = (altup, &info.shape[..]) {
+                let bytes = file.tensor_bytes(&info.name)?.len() / (*streams).max(1);
+                for i in 0..*streams {
+                    let hf = format!("model.{hf}.{i}.weight");
+                    parts.insert(hf.clone(), i * bytes..(i + 1) * bytes);
+                    names.insert(hf.clone(), (at, info.name.clone()));
+                    infos.push(TensorInfo {
+                        name: hf,
+                        shape: shape.to_vec(),
+                        ..info.clone()
+                    });
+                }
+                continue;
             }
             if let Some(two) = halves(&meta, &arch, &info.name)?.filter(|_| hybrid) {
                 let rows: usize = two.iter().map(|t| t.1).sum();
@@ -692,6 +724,9 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
         config["rope_local_base_freq"] = 10000.0.into();
         config["sliding_window_pattern"] = 6.into();
     }
+    if arch == "gemma3n" {
+        gemma3n_config(weights, &mut config)?;
+    }
     if arch == "gemma4" {
         gemma4_config(weights, &mut config)?;
     }
@@ -827,16 +862,75 @@ fn qwen4_config(weights: &GgufWeights, config: &mut Value) -> Result<(), WeightE
     Ok(())
 }
 
+/// The layers that slide, one a layer, and their `layer_types`.
+fn sliding_layers(meta: &Value, arch: &str) -> Result<(Vec<bool>, Value), WeightError> {
+    let key = format!("{arch}.attention.sliding_window_pattern");
+    let sliding: Vec<bool> = (meta[&key].as_array())
+        .and_then(|a| a.iter().map(Value::as_bool).collect())
+        .ok_or_else(|| malformed(format!("no {key}, one a layer")))?;
+    let kinds = ["full_attention", "sliding_attention"];
+    let types: Vec<_> = sliding.iter().map(|&s| kinds[usize::from(s)]).collect();
+    Ok((sliding, types.into()))
+}
+
+/// The share of a normal distribution that is below `x`, to six digits.
+fn normal_share(x: f64) -> f64 {
+    // erfc by Numerical Recipes' Chebyshev fit, good to 1.2e-7.
+    let z = x.abs() / std::f64::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let fit = [
+        0.17087277,
+        -0.82215223,
+        1.48851587,
+        -1.13520398,
+        0.27886807,
+        -0.18628806,
+        0.09678418,
+        0.37409196,
+        1.00002368,
+        -1.26551223,
+    ];
+    let poly = fit.iter().fold(0.0, |sum, c| sum * t + c);
+    let above = 0.5 * t * (-z * z + poly).exp();
+    let share = if x > 0.0 { 1.0 - above } else { above };
+    (share * 1e6).round() / 1e6
+}
+
+/// What Gemma 3n has beside the other families. What its files leave out is
+/// fixed in llama.cpp too: the cap on the logits and the sliding layers' theta.
+fn gemma3n_config(weights: &GgufWeights, config: &mut Value) -> Result<(), WeightError> {
+    let meta = weights.metadata();
+    let of = |k: &str| &meta[format!("gemma3n.{k}")];
+    let (_, types) = sliding_layers(meta, "gemma3n")?;
+    config["layer_types"] = types;
+    config["sliding_window"] = of("attention.sliding_window").clone();
+    config["rope_local_base_freq"] = of("rope.freq_base_swa").as_f64().unwrap_or(10000.0).into();
+    config["final_logit_softcapping"] = 30.0.into();
+    config["intermediate_size"] = of("feed_forward_length").clone();
+    config["num_kv_shared_layers"] = of("attention.shared_kv_layers").clone();
+    config["hidden_size_per_layer_input"] = of("embedding_length_per_layer_input").clone();
+    config["altup_num_inputs"] = of("altup.num_inputs").clone();
+    config["altup_active_idx"] = of("altup.active_idx").clone();
+    // The share of a layer's activations below the cut, which the file has in
+    // standard deviations: minus infinity (null here) where nothing is cut.
+    config["activation_sparsity_pattern"] = (of("activation_sparsity_scale").as_array())
+        .map(|a| a.iter().map(|v| v.as_f64().map_or(0.0, normal_share)))
+        .map_or(Value::Null, |shares| shares.collect::<Vec<_>>().into());
+    let rows = |name: &str| -> Result<Value, WeightError> {
+        Ok(weights.tensor_info(name)?.shape.first().copied().into())
+    };
+    config["laurel_rank"] = rows("model.layers.0.laurel.linear_left.weight")?;
+    config["vocab_size_per_layer_input"] = rows("model.embed_tokens_per_layer.weight")?;
+    Ok(())
+}
+
 /// What Gemma 4 has beside the other families: two kinds of layers, each
 /// with its own heads and rotary embedding, layers that read others' keys
 /// and values, per-layer inputs, and experts beside the feed-forward.
 fn gemma4_config(weights: &GgufWeights, config: &mut Value) -> Result<(), WeightError> {
     let meta = weights.metadata();
     let of = |k: &str| &meta[format!("gemma4.{k}")];
-    let sliding: Vec<bool> = of("attention.sliding_window_pattern")
-        .as_array()
-        .and_then(|a| a.iter().map(Value::as_bool).collect())
-        .ok_or_else(|| malformed("no gemma4.attention.sliding_window_pattern, one a layer"))?;
+    let (sliding, types) = sliding_layers(meta, "gemma4")?;
     // A value a layer: the sliding layers' and the full ones' (else null).
     let split = |v: &Value| -> (Value, Value) {
         let at = |kind| sliding.iter().position(|&s| s == kind);
@@ -858,14 +952,7 @@ fn gemma4_config(weights: &GgufWeights, config: &mut Value) -> Result<(), Weight
     config["global_head_dim"] = of("attention.key_length").clone();
     config["sliding_window"] = of("attention.sliding_window").clone();
     config["final_logit_softcapping"] = of("final_logit_softcapping").clone();
-    let kind = |&s: &bool| {
-        if s {
-            "sliding_attention"
-        } else {
-            "full_attention"
-        }
-    };
-    config["layer_types"] = sliding.iter().map(kind).collect::<Vec<_>>().into();
+    config["layer_types"] = types;
     config["num_kv_shared_layers"] = of("attention.shared_kv_layers").clone();
     config["hidden_size_per_layer_input"] = of("embedding_length_per_layer_input").clone();
     // The layers that share keys and values may have wider feed-forwards.
@@ -1242,6 +1329,18 @@ mod tests {
             vec![0, 1, 2, 3, 4, 5, 6, 7]
         );
         assert!(unpermute(&gguf, &[8, 1], 3).is_err());
+    }
+
+    #[test]
+    fn a_normal_distribution_s_shares_are_the_tables() {
+        for (x, share) in [
+            (0.0, 0.5),
+            (1.644_853_6, 0.95),
+            (-1.0, 0.158_655),
+            (3.0, 0.998_65),
+        ] {
+            assert_eq!(normal_share(x), share, "{x}");
+        }
     }
 
     #[test]

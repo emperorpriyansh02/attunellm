@@ -8,6 +8,8 @@ their sliding windows.
                        attention scores soft-capped at 2 and logits at 3 (so
                        that the caps bite), query_pre_attn_scalar 20 on heads
                        of 32
+  tiny_vaultgemma/     VaultGemma: Gemma 2's caps and windows with two norms a
+                       layer
   tiny_gemma3_long/    Gemma 3: a window of 8, five of six layers slide
   tiny_gemma3_scaled/  Gemma 3 with linear RoPE scaling (factor 8) in its
                        global layers, as gemma-3-4b and up; its config.json
@@ -29,7 +31,7 @@ import transformers
 from safetensors.numpy import save_file
 from transformers import (Gemma2Config, Gemma2ForCausalLM, Gemma3Config, Gemma3ForCausalLM,
                           Gemma3ForConditionalGeneration, Gemma3TextConfig, GemmaConfig,
-                          GemmaForCausalLM, SiglipVisionConfig)
+                          GemmaForCausalLM, SiglipVisionConfig, VaultGemmaConfig, VaultGemmaForCausalLM)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 torch.set_grad_enabled(False)
@@ -69,6 +71,9 @@ models = {
         rope_parameters={"full_attention": {"rope_type": "linear", "factor": 8.0, "rope_theta": 1_000_000.0},
                          "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0}})), 5),
 }
+models["tiny_vaultgemma"] = init(VaultGemmaForCausalLM(VaultGemmaConfig(
+    **common, num_hidden_layers=4, num_key_value_heads=2, hidden_activation="gelu_pytorch_tanh",
+    query_pre_attn_scalar=20, sliding_window=8, attn_logit_softcapping=2.0, final_logit_softcapping=3.0)), 6)
 text = Gemma3TextConfig(**common, num_hidden_layers=2, num_key_value_heads=1, query_pre_attn_scalar=32,
                         sliding_window=8, hidden_activation="gelu_pytorch_tanh",
                         final_logit_softcapping=None, attn_logit_softcapping=None)

@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use attunellm_core::{Dtype, Precision, SeqChunk, generate_batch, load_f32};
 use attunellm_cpu::CpuBackend;
-use attunellm_loader::WeightFile;
-use attunellm_model::{Architecture, KvLayout, Llama, LlamaConfig, LlamaWeights};
+use attunellm_loader::{GgufWeights, WeightFile, hf_files};
+use attunellm_model::{Architecture, KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
 
 const TOLERANCE: f32 = 1e-4;
@@ -58,6 +58,47 @@ fn reads_gemma3n_s_config() {
     assert_eq!((c.per_layer_input, c.ple_vocab), (Some(16), Some(90)));
     assert!(c.v_norm && !c.layer_scalars && !c.zero_centered_norms);
     assert_eq!((c.attn_scale, c.final_softcap), (Some(1.0), Some(3.0)));
+}
+
+/// llama.cpp's own converter wrote the file (make_gemma_format_fixtures.py).
+#[test]
+fn a_gguf_gives_the_model_it_was_made_from() {
+    let file = GgufWeights::open(fixture("tiny_gemma_formats/gemma3n.gguf")).unwrap();
+    let said = hf_files(&file).unwrap().config;
+    let mut c = LlamaConfig::from_json(&said.to_string()).unwrap();
+    let of = config();
+    assert_eq!(c.activation_sparsity, of.activation_sparsity);
+    assert_eq!(c.layer_intermediate, of.layer_intermediate);
+    assert_eq!(c.kv_shared_from, of.kv_shared_from);
+    assert_eq!(c.sliding_layers, of.sliding_layers);
+    assert_eq!((c.theta(0), c.theta(2)), (of.theta(0), of.theta(2)));
+    assert_eq!((c.laurel_rank, c.altup), (of.laurel_rank, of.altup));
+    // The published models' cap, which the files do not say.
+    assert_eq!(c.final_softcap, Some(30.0));
+    c.final_softcap = of.final_softcap;
+
+    let registry = DequantRegistry::with_defaults();
+    let weights = LazyLlamaWeights::new(&file, &registry, &c);
+    let layout = KvLayout::for_batch(1, 64, 16);
+    let mut m =
+        Llama::with_precision(CpuBackend, c, &weights, layout, Precision::all(Dtype::F32)).unwrap();
+    let json = std::fs::read_to_string(fixture("tiny_gemma3n_ref.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let prompts: Vec<Vec<u32>> = serde_json::from_value(json["prompts"].clone()).unwrap();
+    let refs = WeightFile::open(fixture("tiny_gemma3n_ref.safetensors")).unwrap();
+    let want = load_f32(&refs, &registry, "logits_1").unwrap();
+    // The converter gives ids past the per-layer table rows of zeros, and
+    // transformers its first row; only pictures and sound have such ids.
+    let text = prompts[1].iter().take_while(|&&t| t < 90);
+    let mut read = 0;
+    for (k, &token) in text.enumerate() {
+        let got = m.forward(token, k).unwrap();
+        let pairs = got.iter().zip(&want[k * VOCAB..]);
+        let off = pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(off < TOLERANCE, "position {k}: {off}");
+        read += 1;
+    }
+    assert!(read > 8, "{read} tokens, and a window of 8");
 }
 
 #[test]
