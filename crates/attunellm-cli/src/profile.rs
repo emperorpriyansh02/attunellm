@@ -15,7 +15,7 @@ use attunellm_core::{
     AttentionPlan, Dtype, PagePool, Precision, SeqChunk, SeqPages, TuneSpec, tune_attention,
 };
 use attunellm_cuda::{CudaBackend, OpTime};
-use attunellm_model::{LazyLlamaWeights, Llama, LlamaConfig, ModelError};
+use attunellm_model::{LazyLlamaWeights, Llama, ModelError};
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
 
