@@ -1701,6 +1701,26 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn mean_rows(
+        &self,
+        x: &CudaBuffer,
+        row_len: usize,
+        group: usize,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "mean_rows";
+        check_rows(op, rows * group, row_len, &[x.len()])?;
+        check_rows(op, rows, row_len, &[out.len()])?;
+        f32s(op, &[x, out])?;
+        let (len, of, n) = (int(op, row_len)?, int(op, group)?, int(op, rows)?);
+        let bytes = rows * (group + 1) * row_len * 4;
+        // SAFETY: `x` holds `group` rows for each of `out`'s (checked above).
+        self.timed(op, [rows, row_len, group], bytes, || {
+            check(unsafe { ffi::atl_mean_rows(x.as_ptr(), len, of, n, out.as_mut_ptr()) })
+        })
+    }
+
     fn scatter_rows(
         &self,
         src: &CudaBuffer,

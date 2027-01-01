@@ -124,6 +124,7 @@ fn media(file: &WeightFile, key: &str) -> Media {
         frames: FRAMES,
         bins: MELS,
         pieces: Vec::new(),
+        whole_prompt: false,
     }
 }
 
@@ -283,6 +284,23 @@ fn im2col_2d_and_scatter_match_the_cpu() {
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
+fn mean_rows_matches_the_cpu() {
+    let g = gpu();
+    // Gemma 3's patches, Gemma 4's, and small shapes.
+    for (d, group, rows) in [(1152, 16, 256), (768, 9, 280), (5, 1, 3), (3, 4, 1)] {
+        let x = data(rows * group * d, 3);
+        let (mut want, mut got) = (vec![0.0; rows * d], vec![0.0; rows * d]);
+        CpuBackend.mean_rows(&x, d, group, rows, &mut want).unwrap();
+        let mut out = g.upload(&vec![f32::NAN; rows * d]).unwrap();
+        g.mean_rows(&g.upload(&x).unwrap(), d, group, rows, &mut out)
+            .unwrap();
+        g.download(&out, &mut got).unwrap();
+        assert!(largest_difference(&got, &want) < 1e-6, "{d} {group} {rows}");
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
 fn tiny_qwen3_asr_on_the_gpu_matches_transformers() {
     use attunellm_model::{
         AudioTowerWeights, KvLayout, LlamaWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,
@@ -308,6 +326,7 @@ fn tiny_qwen3_asr_on_the_gpu_matches_transformers() {
             frames,
             bins: MELS,
             pieces: Vec::new(),
+            whole_prompt: false,
         }
     };
     let build = |precision: Precision| {

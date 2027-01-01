@@ -1611,6 +1611,23 @@ pub trait Backend {
         })
     }
 
+    /// Row `r` of `out` = the mean of rows `r · group` to `(r + 1) · group` of
+    /// `x`, for the first `rows` rows of `out`: patches of a picture that
+    /// become one token.
+    fn mean_rows(
+        &self,
+        _x: &Self::Buffer,
+        _row_len: usize,
+        _group: usize,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "mean_rows",
+            detail: "this backend has no mean_rows".to_string(),
+        })
+    }
+
     /// Row `rows[i]` of `out` = row `i` of `src`, for every index in use: the
     /// inverse of `gather_rows` (rows put in place of some tokens' embeddings).
     fn scatter_rows(

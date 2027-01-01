@@ -593,6 +593,27 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn mean_rows(
+        &self,
+        x: &Vec<f32>,
+        row_len: usize,
+        group: usize,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_rows("mean_rows", rows * group, row_len, &[x.len()])?;
+        check_rows("mean_rows", rows, row_len, &[out.len()])?;
+        let squares = x.chunks_exact((group * row_len).max(1));
+        for (square, mean) in squares.zip(out.chunks_exact_mut(row_len.max(1))).take(rows) {
+            mean.fill(0.0);
+            for row in square.chunks_exact(row_len) {
+                mean.iter_mut().zip(row).for_each(|(m, v)| *m += v);
+            }
+            mean.iter_mut().for_each(|m| *m /= group as f32);
+        }
+        Ok(())
+    }
+
     fn scatter_rows(
         &self,
         src: &Vec<f32>,

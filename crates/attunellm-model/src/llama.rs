@@ -33,8 +33,8 @@ use attunellm_core::{
     AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, BlockIndex, DeltaNet,
     DeviceBuffer, DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError,
     HeadAsk, KernelCheck, LanguageModel, NearLayout, PageMove, PagedAttention, Pooling, Precision,
-    QkvLayout, QkvPrep, RankPlan, Ranked, RowMix, SPAN, SeqChunk, TENSOR_PREFILL_ROWS,
-    WeightSource, attention_tiles, int8_cache_fits, pool, worst_head,
+    QkvLayout, QkvPrep, RankPlan, Ranked, RowMix, SPAN, ScoreRules, SeqChunk, TENSOR_PREFILL_ROWS,
+    WeightSource, attention_tiles, int8_cache_fits, is_media_token, pool, worst_head,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -44,6 +44,7 @@ use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
+use crate::media::Tower;
 use crate::ngram::NgramTable;
 use head::{DeviceHead, HeadRoom};
 
@@ -356,6 +357,8 @@ pub(crate) struct HostSteps {
     /// The same for the layers that slide, in a step with ranges
     /// (`ScoreRules::ranged`), and where each row's begins.
     near_lens: Vec<u32>,
+    /// The step's rows that come from a tower.
+    from_tower: Vec<u32>,
     starts: Vec<u32>,
     last_rows: Vec<u32>,
     pub(crate) tiles: Vec<u32>,
@@ -405,6 +408,8 @@ impl<B: Backend> Copy for Injection<'_, B> {}
 
 pub struct Llama<B: Backend> {
     backend: B,
+    /// What reads the pictures and sound in a prompt, if anything does.
+    tower: Option<Tower<B>>,
     config: LlamaConfig,
     precision: Precision,
     weights: DeviceWeights<B::Buffer>,
@@ -1462,6 +1467,7 @@ impl<B: Backend> Llama<B> {
                 len: 0,
             },
             expert_slots: None,
+            tower: None,
             max_batch: slots,
             state_places: places,
             max_tokens: rows,
@@ -1577,15 +1583,27 @@ impl<B: Backend> Llama<B> {
         let decode = !prefill && short == chunks.len();
         self.width = table_width(chunks.iter().map(|c| c.pages.len()), self.max_pages);
         let longest = self.width * self.cache.page_size();
-        let attn = self.fit_kernel(self.plan.kernel_for(rows, decode, longest), rows)?;
-        let (both_ways, reach) = (
-            self.config.both_ways,
-            self.config.sliding_window.unwrap_or(0) / 2,
-        );
+        let both_ways = self.config.both_ways;
+        let window = self.config.sliding_window.unwrap_or(0);
+        let tower = self.tower.as_ref();
+        // Layers that slide see a range of tokens, not the last so many, in
+        // a step with a picture whose tokens see later ones.
+        let whole = |c: &SeqChunk<'_>| {
+            let to = c.pos + c.tokens.len();
+            c.media.is_some_and(|m| {
+                let mut pieces = m.pieces.iter().filter(|p| p.meets(c.pos, to));
+                m.whole_prompt || pieces.any(|p| tower.is_some_and(|t| t.sees_whole(p.kind)))
+            })
+        };
+        let slides = self.config.sliding_layers.contains(&true);
+        let ranged = both_ways || (slides && chunks.iter().any(whole));
+        let wanted = self.plan.kernel_for(rows, decode, longest);
+        let attn = self.fit_kernel(wanted, rows, ranged)?;
         self.alone = if both_ways {
             None // its rows' ranges are the whole step's
         } else if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&short) {
-            let own = self.fit_kernel(self.plan.kernel_for(leading, true, longest), leading)?;
+            let wanted = self.plan.kernel_for(leading, true, longest);
+            let own = self.fit_kernel(wanted, leading, false)?;
             (!own.kernel.takes_tiles()).then_some(own)
         } else {
             None
@@ -1603,6 +1621,7 @@ impl<B: Backend> Llama<B> {
         h.near_table.clear();
         h.lens.clear();
         h.near_lens.clear();
+        h.from_tower.clear();
         h.starts.clear();
         h.last_rows.clear();
         h.spans.clear();
@@ -1671,24 +1690,65 @@ impl<B: Backend> Llama<B> {
                         .map(|pos| h.near_table[first + pos / ps] * ps as u32 + (pos % ps) as u32),
                 );
             }
+            let mut pieces = c.media.map_or(&[][..], |m| &m.pieces).iter().peekable();
+            let prompt = match c.media {
+                Some(m) if m.whole_prompt => c.prompt_len,
+                _ => 0,
+            };
+            if prompt > end {
+                return Err(ModelError::Batch(format!(
+                    "{end} tokens of a prompt of {prompt} that is read whole"
+                )));
+            }
             for (i, &token) in c.tokens.iter().enumerate() {
-                if token as usize >= vocab {
-                    return Err(ModelError::TokenOutOfRange { token, vocab });
-                }
                 let pos = c.pos + i;
-                h.ids.push(token);
+                // The tokens it sees: those before it and itself, or all of
+                // its picture's too.
+                let mut sees = prompt.max(pos + 1);
+                if is_media_token(token) {
+                    while pieces.next_if(|p| p.end() <= pos).is_some() {}
+                    let piece = pieces.peek().filter(|p| p.at <= pos && p.end() <= end);
+                    let (Some(piece), Some(tower)) = (piece, tower) else {
+                        return Err(ModelError::Batch(
+                            match tower {
+                                Some(_) => "part of a picture or clip, or one without its media",
+                                None => "a picture or clip for a model that reads text",
+                            }
+                            .to_string(),
+                        ));
+                    };
+                    if tower.sees_whole(piece.kind) {
+                        sees = sees.max(piece.end());
+                    }
+                    h.from_tower.push(h.ids.len() as u32);
+                    h.ids.push(0); // its row's embedding is the tower's
+                } else if token as usize >= vocab {
+                    return Err(ModelError::TokenOutOfRange { token, vocab });
+                } else {
+                    h.ids.push(token);
+                }
                 h.positions.push(pos as u32);
                 h.slots
                     .push(c.pages[pos / ps] * ps as u32 + (pos % ps) as u32);
                 h.table.extend_from_slice(c.pages);
                 h.table.resize(h.table.len() + width - c.pages.len(), 0);
-                if !both_ways {
-                    h.lens.push(pos as u32 + 1);
+                if both_ways {
+                    h.lens.push(end as u32);
+                    h.near_lens.push(end.min(pos + window / 2 + 1) as u32);
+                    h.starts.push(pos.saturating_sub(window / 2) as u32);
                     continue;
                 }
-                h.lens.push(end as u32);
-                h.near_lens.push(end.min(pos + reach + 1) as u32);
-                h.starts.push(pos.saturating_sub(reach) as u32);
+                h.lens.push(sees as u32);
+                if ranged {
+                    h.near_lens.push(sees as u32);
+                    // No window within a prompt that is read whole.
+                    let from = if pos < prompt {
+                        0
+                    } else {
+                        (pos + 1).saturating_sub(window)
+                    };
+                    h.starts.push(from as u32);
+                }
             }
             if c.outs == 0 || c.outs > c.tokens.len() {
                 return Err(ModelError::Batch(format!(
@@ -1712,7 +1772,7 @@ impl<B: Backend> Llama<B> {
         }
         let max_len = (width * ps) as u32;
         b.write_indices(&h.lens, max_len + 1, &mut self.lens)?;
-        if both_ways {
+        if ranged {
             h.near_lens.append(&mut h.starts);
             b.write_indices(&h.near_lens, max_len + 1, &mut self.ranges)?;
         }
@@ -1785,6 +1845,16 @@ impl<B: Backend> Llama<B> {
         inject: Option<Injection<'_, B>>,
     ) -> Result<usize, ModelError> {
         let (rows, attn) = self.prepare(chunks, false)?;
+        if !self.host.from_tower.is_empty() {
+            // The tower's own while the decoder runs.
+            let mut tower = self.tower.take();
+            let ran = match &mut tower {
+                Some(t) => self.run_with_tower(t, chunks, rows, &attn),
+                None => Err(ModelError::Batch("no tower".to_string())),
+            };
+            self.tower = tower;
+            return ran;
+        }
         if let Some(head) = &mut self.head {
             head.stepped(rows);
         }
@@ -1798,6 +1868,27 @@ impl<B: Backend> Llama<B> {
             return Ok(outs);
         }
         self.compute(rows, outs, &attn, inject)?;
+        Ok(outs)
+    }
+
+    /// The rest of `run` for a step with pictures or sound in it.
+    fn run_with_tower(
+        &mut self,
+        tower: &mut Tower<B>,
+        chunks: &[SeqChunk<'_>],
+        rows: usize,
+        attn: &PagedAttention,
+    ) -> Result<usize, ModelError> {
+        tower.encode(&self.backend, chunks, &self.host.from_tower, rows)?;
+        if let Some(head) = &mut self.head {
+            head.stepped(rows);
+        }
+        let outs = self.host.last_rows.len();
+        let inject = Injection {
+            rows: tower.rows(),
+            at: tower.at(),
+        };
+        self.compute(rows, outs, attn, Some(inject))?;
         Ok(outs)
     }
 
@@ -2462,6 +2553,20 @@ impl<B: Backend> Llama<B> {
         Ok(&self.host.hidden)
     }
 
+    /// Has `tower` read the pictures and sound in prompts from now on.
+    pub fn set_tower(&mut self, tower: Tower<B>) -> Result<(), ModelError> {
+        if self.ranges.capacity() < 2 * self.max_tokens {
+            self.ranges = self.backend.alloc_indices(2 * self.max_tokens)?;
+        }
+        self.tower = Some(tower);
+        Ok(())
+    }
+
+    /// What reads the pictures and sound in prompts.
+    pub fn tower(&self) -> Option<&Tower<B>> {
+        self.tower.as_ref()
+    }
+
     /// How `embed` pools and scales its vectors (last token, unit length by
     /// default).
     pub fn set_embed_spec(&mut self, spec: EmbedSpec) {
@@ -2503,7 +2608,7 @@ impl<B: Backend> Llama<B> {
         }
         let mut step = Vec::with_capacity(kernels.len());
         for &kernel in kernels {
-            let p = self.fit_kernel(kernel, rows)?;
+            let p = self.fit_kernel(kernel, rows, self.config.both_ways)?;
             let mut tiles = Vec::new();
             attention_tiles(
                 chunks.iter().map(|c| c.tokens.len()),
@@ -2543,18 +2648,29 @@ impl<B: Backend> Llama<B> {
             .max()
     }
 
-    /// The attention for a step of `rows` rows: the planned kernel if it can
+    /// The attention for a step of `rows` rows (`ranged`: of which some see
+    /// later ones within a window): the planned kernel if it can
     /// run this shape within the scratch, else the first of `FALLBACKS` that
     /// can.
     fn fit_kernel(
         &self,
         wanted: AttentionKernel,
         rows: usize,
+        ranged: bool,
     ) -> Result<PagedAttention, ModelError> {
         let room = self.scores.len();
+        let ranges = |rules| ScoreRules {
+            window: 0,
+            ranged: true,
+            ..rules
+        };
         std::iter::once(wanted)
             .chain(FALLBACKS)
             .map(|k| self.attention(k))
+            .map(|p| PagedAttention {
+                rules: if ranged { ranges(p.rules) } else { p.rules },
+                ..p
+            })
             .find(|p| p.supported() && p.scratch(rows).is_some_and(|need| need <= room))
             .ok_or_else(|| {
                 ModelError::Batch(format!(
@@ -2927,10 +3043,14 @@ fn fit_layer(
     rows: usize,
     room: usize,
 ) -> Result<PagedAttention, ModelError> {
+    let mut rules = c.layer_rules(l);
+    if step.rules.ranged && rules.window > 0 {
+        (rules.window, rules.ranged) = (0, true); // the step's ranges hold it
+    }
     let shape = |kernel| PagedAttention {
         n_kv_heads: c.kv_heads_of(l),
         head_dim: c.head_dim_of(l),
-        rules: c.layer_rules(l),
+        rules,
         kernel,
         ..*step
     };
