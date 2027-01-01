@@ -17,8 +17,10 @@ pub mod fastconformer;
 pub mod hima;
 pub mod llama;
 pub mod matrix;
+pub mod media;
 pub mod ngram;
 pub mod qwen3_asr;
+pub mod siglip;
 mod stacked;
 mod stored;
 mod streams;
@@ -39,10 +41,12 @@ pub use fastconformer::{FastConformer, FastConformerConfig, FastConformerWeights
 pub use hima::{HIMA_LANGUAGES, HimaConfig, HimaWeights};
 pub use llama::{Injection, Llama, PLE_ON_HOST, SCRATCH_ROWS, TABLE_ON_HOST};
 pub use matrix::{CheckpointQuant, Matrix, load_matrix, load_stack, table_dtype, upload_matrix};
+pub use media::{MediaTower, Tower};
 pub use ngram::{NgramConfig, NgramTable};
 pub use qwen3_asr::{
     AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,
 };
+pub use siglip::{Siglip, SiglipConfig, SiglipWeights, VisionProjector};
 pub use transducer::{Transducer, TransducerConfig, TransducerWeights};
 pub use voxtral::{Voxtral, VoxtralConfig, VoxtralWeights};
 pub use wav2vec2::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, normalize_samples};

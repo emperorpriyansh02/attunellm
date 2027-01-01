@@ -47,6 +47,19 @@ __global__ void scatter_rows_kernel(const float* src, int row_len, const unsigne
     }
 }
 
+// Row r of `out` = the mean of `group` rows of `x` from r * group. One thread
+// per value.
+__global__ void mean_rows_kernel(const float* x, int row_len, int group, int rows, float* out) {
+    size_t n = static_cast<size_t>(rows) * row_len;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const float* first = x + i / row_len * group * row_len + i % row_len;
+        float sum = 0.0f;
+        for (int g = 0; g < group; ++g) sum += first[static_cast<size_t>(g) * row_len];
+        out[i] = sum / group;
+    }
+}
+
 // RMSNorm: one block per row.
 __global__ void rms_norm_kernel(const float* x, const float* weight, float eps, float* out,
                                 int n) {
@@ -533,6 +546,13 @@ int atl_scatter_rows(const float* src, int row_len, const unsigned int* rows, in
     size_t n = static_cast<size_t>(count) * row_len;
     if (n == 0) return 0;
     scatter_rows_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(src, row_len, rows, count, out);
+    return launch_status();
+}
+
+int atl_mean_rows(const float* x, int row_len, int group, int rows, float* out) {
+    size_t n = static_cast<size_t>(rows) * row_len;
+    if (n == 0) return 0;
+    mean_rows_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(x, row_len, group, rows, out);
     return launch_status();
 }
 

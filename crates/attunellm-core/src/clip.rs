@@ -172,6 +172,7 @@ mod tests {
                 frames,
                 bins: 1,
                 pieces: Vec::new(),
+                whole_prompt: false,
             })),
         }
     }

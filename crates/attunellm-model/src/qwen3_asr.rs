@@ -714,7 +714,7 @@ impl<B: Backend> Qwen3Asr<B> {
         b.gather_rows(&s.conv_rows, d, &s.valid, &mut l.h)?;
         let (n, attn) = l.set_windows(b, &h.windows, self.plan)?;
         debug_assert_eq!(n, rows);
-        l.run(b, &t.layers, &t.ln_post, rows, &attn, 1e-5)?;
+        l.run(b, &t.layers, &t.ln_post, rows, &attn, 1e-5, false)?;
         // The projector: linear, GELU, linear, and its LayerNorm if any.
         let hidden = t.l1.1.len();
         b.matmul(&t.l1.0, &l.xb, rows, d, &mut s.mid)?;

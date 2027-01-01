@@ -487,8 +487,13 @@ impl LlamaConfig {
         let quant = CheckpointQuant::from_config(&json)?;
         // A model with a vision tower keeps its text model's numbers apart.
         let tie_on_top = json["tie_word_embeddings"].as_bool();
+        let pali = json["model_type"] == "paligemma";
         if let Some(text_config) = json.get_mut("text_config").map(serde_json::Value::take) {
             json = text_config;
+        }
+        if pali && json["use_bidirectional_attention"] == true {
+            // Its prompts alone, which their media says (`whole_prompt`).
+            json["use_bidirectional_attention"] = false.into();
         }
         let mut raw: RawConfig = serde_json::from_value(json).map_err(config)?;
         if let Some(tie) = tie_on_top {
