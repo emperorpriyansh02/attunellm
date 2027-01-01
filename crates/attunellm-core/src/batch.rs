@@ -147,6 +147,8 @@ pub struct HeadAsk<'a> {
     pub pos: usize,
     /// The sequence's pages, with room for the guesses but the last.
     pub pages: &'a [u32],
+    /// Its near pages, as in `SeqChunk`.
+    pub near: Option<&'a [u32]>,
     /// 0 to read alone.
     pub guesses: usize,
 }

@@ -32,8 +32,8 @@ use attunellm_core::{
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
 use attunellm_model::{
-    Fit, HeadConfig, HeadWeights, KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeightSet,
-    ModelError, TowerWeights, WithHead,
+    Drafter, Fit, KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeightSet, ModelError,
+    TowerWeights, WithHead,
 };
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
@@ -746,7 +746,8 @@ pub(crate) fn read(path: &Path) -> Result<String, EngineError> {
     })
 }
 
-/// The EAGLE-3 head in the folder `dir`, beside the weights of its `model`.
+/// What drafts for a model (an EAGLE-3 head, or a Gemma 4's assistant), in the
+/// folder `dir`, beside the weights of its `model`.
 fn read_head<'a>(
     dir: &Path,
     registry: &DequantRegistry,
@@ -754,7 +755,6 @@ fn read_head<'a>(
     model: &'a dyn LlamaWeightSet,
 ) -> Result<WithHead<'a>, EngineError> {
     let text = read(&dir.join("config.json"))?;
-    let head = HeadConfig::from_json(&text, config.n_layers, config.hidden_size)?;
     if !dir.join("model.safetensors").exists() && dir.join("pytorch_model.bin").exists() {
         return Err(EngineError::Model(ModelError::Unsupported(format!(
             "{}: a pytorch_model.bin (tools/convert_head.py makes a model.safetensors of it)",
@@ -762,11 +762,8 @@ fn read_head<'a>(
         ))));
     }
     let file = open_model_weights(dir)?;
-    Ok(WithHead {
-        model,
-        weights: HeadWeights::load(file.as_ref(), registry, &head)?,
-        config: head,
-    })
+    let head = Drafter::load(file.as_ref(), registry, &text, config)?;
+    Ok(WithHead { model, head })
 }
 
 impl Engine {
@@ -781,8 +778,9 @@ impl Engine {
         Self::open_with_head(dir, None, limits, device)
     }
 
-    /// `open`, with an EAGLE-3 head for the model from the folder `head`
-    /// (`config.json` and `model.safetensors`).
+    /// `open`, with what drafts for the model from the folder `head`: an
+    /// EAGLE-3 head or a Gemma 4's assistant (`config.json` and
+    /// `model.safetensors`).
     pub fn open_with_head(
         dir: impl AsRef<Path>,
         head: Option<&Path>,
@@ -1155,7 +1153,7 @@ impl Engine {
             },
             self.attention_plan().describe(),
             match (self.model.has_head(), self.limits.drafts) {
-                (true, Some(_)) => ", drafts from an EAGLE-3 head and from the text",
+                (true, Some(_)) => ", drafts from a model of its own and from the text",
                 (false, Some(_)) => ", drafts from the text",
                 (_, None) => "",
             },

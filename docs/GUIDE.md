@@ -73,7 +73,7 @@ The `model` a client sends is the name you served; `--served-model-name` changes
 | Fewer users, longer chats | `--max-batch 8`: the most requests in one step (default 256) |
 | Twice the chats in the same memory | `--kv-cache int8` |
 | Faster code edits and quotes | `--draft-tokens 16` |
-| Faster answers of every kind, for few users | `--draft-model` with an EAGLE-3 model trained for yours. It guesses from the text too; [how it compares](SPEED.md) |
+| Faster answers of every kind, for few users | `--draft-model` with an EAGLE-3 model trained for yours, or for a Gemma 4 its assistant: `attunellm serve google/gemma-4-31B-it --draft-model google/gemma-4-31B-it-assistant`. It guesses from the text too; [how it compares](SPEED.md) |
 | A model too large for the GPU | [a quantized version of it](FORMATS.md) |
 | Steps no longer than 20 ms | `--max-batch auto --target-ms 20` |
 

@@ -24,6 +24,7 @@
 //!   valid; only the indices change between steps, and they are written to
 //!   the same device buffers before the replay.
 
+mod assistant;
 mod head;
 
 use std::collections::HashMap;
@@ -42,11 +43,12 @@ use attunellm_quant::DequantRegistry;
 use crate::cache::{Fit, KvLayout, PagedKvCache};
 use crate::config::LayerKind;
 use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
-use crate::eagle::{HeadConfig, HeadWeights};
+use crate::drafter::Drafter;
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
 use crate::media::{Sees, Tower};
 use crate::ngram::NgramTable;
+use assistant::DeviceAssistant;
 use head::{DeviceHead, HeadRoom};
 
 use crate::stacked::Stacked;
@@ -527,7 +529,7 @@ pub struct Llama<B: Backend> {
     /// How `embed` turns hidden states into a vector.
     embed_spec: EmbedSpec,
     /// The EAGLE-3 head that drafts for it, if one was loaded.
-    head: Option<DeviceHead<B>>,
+    head: Option<Drafting<B>>,
     graphs: HashMap<GraphKey, Recording<B::Graph>>,
 }
 
@@ -547,7 +549,39 @@ struct Shape {
     n_linear: usize,
     /// What a mixture's experts will take.
     expert_bytes: usize,
-    head: Option<(HeadConfig, HeadWeights)>,
+    head: Option<Drafter>,
+    /// The KV cache layer of each layer that has or reads one.
+    cache_of: Vec<usize>,
+}
+
+/// What drafts for the model, on the device.
+enum Drafting<B: Backend> {
+    Eagle(Box<DeviceHead<B>>),
+    Assistant(Box<DeviceAssistant<B>>),
+}
+
+impl<B: Backend> Drafting<B> {
+    /// `DeviceHead::read_state`: an assistant reads none on the way.
+    fn read_state(
+        &mut self,
+        b: &B,
+        layer: usize,
+        x: &B::Buffer,
+        rows: usize,
+        scratch: &mut B::Buffer,
+    ) -> Result<(), ModelError> {
+        match self {
+            Self::Eagle(head) => head.read_state(b, layer, x, rows, scratch),
+            Self::Assistant(_) => Ok(()),
+        }
+    }
+
+    /// The last step had so many rows.
+    fn stepped(&mut self, rows: usize) {
+        if let Self::Eagle(head) = self {
+            head.stepped(rows);
+        }
+    }
 }
 
 /// `slots`, `table` and `alone_table` for the layers whose pages are apart.
@@ -976,6 +1010,7 @@ impl<B: Backend> Llama<B> {
             n_linear,
             expert_bytes,
             head,
+            cache_of,
         };
         let fit = layout.fit;
         let layouts = fit.map(|fit| layouts_to_fit(b, c, &shape, layout, precision, fit));
@@ -1080,7 +1115,7 @@ impl<B: Backend> Llama<B> {
         let (n, rows) = (layout.max_batch, layout.max_tokens);
         // An EAGLE-3 head's keys and values are one more layer.
         let head = shape.head.as_ref();
-        if head.is_some()
+        if matches!(head, Some(Drafter::Eagle(..)))
             && (c.recurrent()
                 || c.hyper.is_some()
                 || c.altup.is_some()
@@ -1091,16 +1126,23 @@ impl<B: Backend> Llama<B> {
                 "an EAGLE-3 head for this family of models".to_string(),
             ));
         }
-        let head_room = head.map(|(c, _)| HeadRoom::of(c));
-        if let Some(room) = &head_room {
-            kv_heads.push(room.kv_heads);
+        let head_room = head.map(HeadRoom::of);
+        if let Some(heads) = head_room.as_ref().and_then(|room| room.kv_heads) {
+            kv_heads.push(heads);
             windows.push(None);
         }
-        let head = match head {
-            Some((h, w)) => {
+        let drafting = match head {
+            Some(Drafter::Eagle(h, w)) => {
                 let stored = (wd, precision.kv_cache);
                 let layer = kv_heads.len() - 1;
-                Some(DeviceHead::new(b, h.clone(), w, layer, rows, stored)?)
+                let head = DeviceHead::new(b, h.clone(), w, layer, rows, stored)?;
+                Some(Drafting::Eagle(Box::new(head)))
+            }
+            Some(Drafter::Assistant(both)) => {
+                let (config, w) = both.as_ref();
+                let of = &shape.cache_of;
+                let assistant = DeviceAssistant::new(b, config.clone(), w, n, wd, of)?;
+                Some(Drafting::Assistant(Box::new(assistant)))
             }
             None => None,
         };
@@ -1199,10 +1241,7 @@ impl<B: Backend> Llama<B> {
             kv_dtype: precision.kv_cache,
         };
         let scores = attention_scratch(config, room);
-        let scores = scores.max(
-            head.as_ref()
-                .map_or(0, |h| HeadRoom::scratch(&h.config, room)),
-        );
+        let scores = scores.max(head.map_or(0, |h| HeadRoom::scratch(h, room)));
         let scores = scores.max(match &c.index {
             // Its scores of the blocks, and attention to those it picks.
             Some(i) => {
@@ -1530,7 +1569,7 @@ impl<B: Backend> Llama<B> {
                 pooling: Pooling::LastToken,
                 normalize: true,
             },
-            head,
+            head: drafting,
             graphs: HashMap::new(),
             precision,
             config,
@@ -2011,6 +2050,9 @@ impl<B: Backend> Llama<B> {
         } else {
             b.gather_rows(&self.x, d, &self.last_rows, &mut self.last)?;
             b.rms_norm(&self.last, norm, eps, outs, &mut self.last_normed)?;
+        }
+        if let Some(Drafting::Assistant(a)) = &mut self.head {
+            a.read_states(b, &self.last_normed, outs)?;
         }
         let output = self.weights.output.as_ref().unwrap_or(&self.weights.embed);
         b.matmul(output, &self.last_normed, outs, d, &mut self.logits)?;
@@ -2959,7 +3001,7 @@ fn layouts_to_fit<B: Backend>(
         ..layout
     };
     let mut all = vec![(layout, precision)];
-    let head = shape.head.iter().map(|(h, _)| HeadRoom::of(h).kv_heads);
+    let head = (shape.head.iter()).filter_map(|h| HeadRoom::of(h).kv_heads);
     let codes = fit.cache
         && precision.kv_cache == Dtype::F16
         && b.dtypes().contains(&Dtype::I8)

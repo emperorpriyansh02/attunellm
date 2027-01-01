@@ -39,7 +39,7 @@ You need Linux on x86-64, Python 3.10 or newer, and an NVIDIA GPU from Turing (T
 
 - **Tunes itself:** at start-up it checks and times its attention kernels on your GPU with your model, and takes the fastest that agree with the reference.
 - **Many users at once:** continuous batching, a prefix cache that reuses what prompts share, and paged keys and values in f16, int8 or int4.
-- **Speculative decoding:** guesses from the text itself (`--draft-tokens 16`), or from the text and an EAGLE-3 model together (`--draft-model NAME`). It times its own steps and guesses only where that pays.
+- **Speculative decoding:** guesses from the text itself (`--draft-tokens 16`), or from the text and a small model made for yours together (`--draft-model NAME`): an EAGLE-3 model, or Google's assistant for a Gemma 4. It times its own steps and guesses only where that pays.
 - **As long a chat as your GPU can hold:** `--max-context auto` finds it.
 - **Thinking levels:** off, low, medium, high or a number of tokens, for any model that thinks.
 - **Tools and structured output:** tool calls, JSON schemas, regular expressions and grammars.

@@ -14,7 +14,10 @@ use attunellm_core::{
     attention_tiles, int8_cache_fits,
 };
 
-use super::{FusedMlp, LAYER_FALLBACKS, Llama, ScratchRoom, scratch_of, table_width, tiles_for};
+use super::{
+    Drafting, FusedMlp, LAYER_FALLBACKS, Llama, ScratchRoom, scratch_of, table_width, tiles_for,
+};
+use crate::drafter::Drafter;
 use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{table_dtype, upload_values};
@@ -191,11 +194,16 @@ pub(super) struct HeadRoom {
     pub qkv: usize,
     pub q: usize,
     pub ff: usize,
-    pub kv_heads: (usize, usize),
+    /// The heads of the layer of the KV cache it writes, if it has one.
+    pub kv_heads: Option<(usize, usize)>,
 }
 
 impl HeadRoom {
-    pub fn of(c: &HeadConfig) -> Self {
+    pub fn of(drafter: &Drafter) -> Self {
+        let c = match drafter {
+            Drafter::Eagle(c, _) => c,
+            Drafter::Assistant(both) => return Self::of_assistant(&both.0),
+        };
         Self {
             qkv: (c.n_heads + 2 * c.n_kv_heads) * c.head_dim,
             q: c.n_heads * c.head_dim,
@@ -204,18 +212,22 @@ impl HeadRoom {
             ff: c
                 .intermediate_size
                 .max((c.n_heads + 2 * c.n_kv_heads) * c.head_dim),
-            kv_heads: (c.n_kv_heads, c.head_dim),
+            kv_heads: Some((c.n_kv_heads, c.head_dim)),
         }
     }
 
-    pub fn scratch(c: &HeadConfig, room: ScratchRoom) -> usize {
+    pub fn scratch(drafter: &Drafter, room: ScratchRoom) -> usize {
+        let c = match drafter {
+            Drafter::Eagle(c, _) => c,
+            Drafter::Assistant(both) => return Self::scratch_of_assistant(&both.0, room),
+        };
         let heads = [(c.n_kv_heads, c.head_dim)];
         scratch_of(c.n_heads, &heads, room)
     }
 }
 
 impl<B: Backend> Llama<B> {
-    /// Whether an EAGLE-3 head was loaded with the model.
+    /// Whether something that drafts for the model was loaded with it.
     pub fn has_head(&self) -> bool {
         self.head.is_some()
     }
@@ -230,8 +242,15 @@ impl<B: Backend> Llama<B> {
         }
         let ps = self.cache.page_size();
         let (max_pages, max_batch) = (self.max_pages, self.max_batch);
-        let head = (self.head.as_mut())
-            .ok_or_else(|| ModelError::Batch("a model without an EAGLE-3 head".to_string()))?;
+        let head = match &mut self.head {
+            Some(Drafting::Eagle(head)) => head,
+            Some(Drafting::Assistant(_)) => return self.draft_assisted(asks, out),
+            None => {
+                return Err(ModelError::Batch(
+                    "a model without anything that drafts for it".to_string(),
+                ));
+            }
+        };
         let h = &mut head.host;
         if asks.len() > max_batch {
             return Err(ModelError::Batch(format!(
@@ -297,7 +316,7 @@ impl<B: Backend> Llama<B> {
     fn head_rows(&mut self, asks: &[HeadAsk<'_>], round: usize) -> Result<(), ModelError> {
         let ps = self.cache.page_size();
         let kv = self.precision.kv_cache;
-        let Some(head) = self.head.as_mut() else {
+        let Some(Drafting::Eagle(head)) = self.head.as_mut() else {
             return Ok(());
         };
         let rows = head.host.ids.len();
@@ -419,7 +438,7 @@ impl<B: Backend> Llama<B> {
         out: &mut [u32],
     ) -> Result<(), ModelError> {
         let b = &self.backend;
-        let Some(head) = self.head.as_mut() else {
+        let Some(Drafting::Eagle(head)) = self.head.as_mut() else {
             return Ok(());
         };
         let h = &mut head.host;
