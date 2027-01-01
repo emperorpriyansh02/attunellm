@@ -16,8 +16,8 @@ use attunellm_loader::{
     GgufWeights, MmprojWeights, find_mmproj, hf_files, is_mmproj, open_model_weights,
 };
 use attunellm_model::{
-    LazyLlamaWeights, LlamaConfig, LlamaWeightSet, LoadedLayer, Matrix, Mixer, Mlp, ModelError,
-    TowerWeights,
+    AssistantConfig, Drafter, LazyLlamaWeights, LlamaConfig, LlamaWeightSet, LoadedLayer, Matrix,
+    Mixer, Mlp, ModelError, TowerWeights,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -108,7 +108,41 @@ fn kept(layer: LoadedLayer, forms: &mut BTreeMap<String, usize>) {
 /// The most values of a layer's experts worth reading as f32 here: 5 GB.
 const MOST: usize = 1_300_000_000;
 
+/// An assistant, for the model in the folder of its name without that.
+fn check_assistant(dir: &Path) -> Result<String, ModelError> {
+    let config = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let model = dir.to_str().unwrap().replace("-assistant", "");
+    let model = std::fs::read_to_string(Path::new(&model).join("config.json")).unwrap();
+    let model = LlamaConfig::from_json(&model)?;
+    let source = Noting {
+        of: open_model_weights(dir)?,
+        read: RefCell::default(),
+    };
+    let registry = DequantRegistry::with_defaults();
+    let Drafter::Assistant(both) = Drafter::load(&source, &registry, &config, &model)? else {
+        panic!("another kind of drafter")
+    };
+    let read = source.read.borrow();
+    let names = source.tensors().iter().map(|t| t.name.as_str());
+    // The clusters' tokens are integers, which are not noted; the output layer
+    // is the table.
+    let left: Vec<_> = names
+        .filter(|n| !read.contains(*n) && !n.ends_with("token_ordering") && *n != "lm_head.weight")
+        .collect();
+    assert!(left.is_empty(), "not used: {left:?}");
+    Ok(format!(
+        "an assistant of {} layers, reading layers {:?}, clusters {:?}",
+        both.1.layers.len(),
+        both.0.text.kv_shared_from,
+        both.0.clusters
+    ))
+}
+
 fn check(dir: &Path) -> Result<String, ModelError> {
+    let text = std::fs::read_to_string(dir.join("config.json")).unwrap_or_default();
+    if AssistantConfig::is_one(&text) {
+        return check_assistant(dir);
+    }
     let (c, config, source) = open(dir)?;
     let registry = DequantRegistry::with_defaults();
     let weights = LazyLlamaWeights::new(&source, &registry, &c);

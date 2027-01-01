@@ -46,7 +46,7 @@ def safetensors(url, path):
     # The constants of a model's hashing and the like: small, and beside each
     # other in the file, so that one request brings many.
     small = sorted(t["data_offsets"] for t in json.loads(head[8:]).values()
-                   if t.get("dtype") in ("I64", "I32") and t["data_offsets"][1] - t["data_offsets"][0] < 1024)
+                   if t.get("dtype") in ("I64", "I32") and t["data_offsets"][1] - t["data_offsets"][0] < 4 << 20)
     runs = []
     for at, end in small:
         if runs and at - runs[-1][1] < 65536:

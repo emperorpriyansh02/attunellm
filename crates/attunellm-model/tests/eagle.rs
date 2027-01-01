@@ -11,7 +11,8 @@ use attunellm_core::{
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
 use attunellm_model::{
-    HeadConfig, HeadWeights, KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError, WithHead,
+    Drafter, HeadConfig, HeadWeights, KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError,
+    WithHead,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -32,9 +33,11 @@ fn tiny(norm_before_residual: bool, precision: Precision) -> Llama<CpuBackend> {
     head.norm_before_residual = norm_before_residual;
     let file = WeightFile::open(fixture("tiny_eagle/model.safetensors")).unwrap();
     let with = WithHead {
-        weights: HeadWeights::load(&file, &registry, &head).unwrap(),
         model: &weights,
-        config: head,
+        head: Drafter::Eagle(
+            head.clone(),
+            Box::new(HeadWeights::load(&file, &registry, &head).unwrap()),
+        ),
     };
     let layout = KvLayout::for_batch(4, 32, 4);
     Llama::with_precision(CpuBackend, config, &with, layout, precision).unwrap()
@@ -72,6 +75,7 @@ fn ask<'a>(text: &'a [u32], row: usize, from: usize, to: usize, slot: usize) -> 
         next: &text[from + 1..to + 1],
         pos: from,
         pages: PAGES[slot],
+        near: None,
         guesses: 4,
     }
 }

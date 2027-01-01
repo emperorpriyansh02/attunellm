@@ -83,8 +83,9 @@ options:
                          them there in one step, as many as are likely to be worth it
                          (default 0: off). Answers stay as they are; not for models with
                          recurrent layers
-  --draft-model DIR      an EAGLE-3 head trained for the model, which drafts new text where
-                         none is repeated; turns speculative decoding on by itself
+  --draft-model DIR      what drafts new text for the model where none is repeated: an
+                         EAGLE-3 head trained for it, or a Gemma 4's assistant; turns
+                         speculative decoding on by itself
   --draft-match N        how many last tokens must have stood in the text (default 2)
   --draft-own-text       draft from each request's own text alone, not from earlier answers
   --policy lpm|fcfs      waiting requests join longest cached prefix first (lpm,
@@ -167,7 +168,7 @@ struct Args {
     kv_pages: Option<usize>,
     prefix_cache: bool,
     drafts: Option<Drafts>,
-    /// The folder of an EAGLE-3 head.
+    /// The folder of an EAGLE-3 head or an assistant.
     draft_model: Option<String>,
     policy: Policy,
     shared_prefix: String,
