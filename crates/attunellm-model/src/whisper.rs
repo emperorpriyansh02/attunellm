@@ -850,13 +850,8 @@ impl<B: Backend> Whisper<B> {
         let max_pages = max_context.div_ceil(l.page_size);
         let (rows, n) = (l.max_tokens, l.max_batch);
         let hd = c.decoder_head_dim();
-        let dec_scratch = scratch(c.decoder_heads, hd, l.page_size, max_pages, rows).max(scratch(
-            c.decoder_heads,
-            hd,
-            PAGE,
-            enc_pages,
-            rows,
-        ));
+        let dec_scratch = scratch([c.decoder_heads; 2], hd, l.page_size, max_pages, rows)
+            .max(scratch([c.decoder_heads; 2], hd, PAGE, enc_pages, rows));
         let x = b.alloc(rows * d)?;
         let xb = b.alloc(rows * d)?;
         let qkv = b.alloc(rows * 3 * d)?;

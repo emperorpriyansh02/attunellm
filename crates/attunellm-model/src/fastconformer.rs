@@ -194,7 +194,7 @@ impl FastConformerConfig {
                     channels: if k == 0 { 1 } else { self.channels },
                     kernel: 3,
                     stride: 2,
-                    pad: 1,
+                    pad: [[1, 1]; 2],
                 };
                 (rows, cols) = (Self::halve(rows), Self::halve(cols));
                 conv

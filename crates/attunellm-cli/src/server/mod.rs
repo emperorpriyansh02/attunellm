@@ -33,8 +33,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use attunellm_core::{
-    Command, DraftStats, Event, GenerateError, LiveIo, Media, PieceKind, Request, SamplingParams,
-    StepCosts, TextTokenizer, TokenLogprobs, is_media_token,
+    Command, DraftStats, Event, GenerateError, LiveIo, Media, Request, SamplingParams, StepCosts,
+    TextTokenizer, TokenLogprobs, is_media_token,
 };
 use attunellm_grammar::{Before, Form};
 use axum::extract::rejection::JsonRejection;
@@ -49,7 +49,7 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::sight::{self, Medium, Shown, Sight};
+use crate::sight::{self, Shown, Sight};
 use chat::{ChatTemplate, Message};
 use openai::{
     BadRequest, ChatBody, CompletionBody, Defaults, Generation, KeepLast, Kind, Prompt, ToolChoice,
@@ -1105,13 +1105,7 @@ async fn tokenize(
             let (prompt, ..) = chat_prompt(&st, &chat, &mut spec)?;
             let (mut ids, media) = st.served.tokens(&prompt)?;
             if let (Some(sight), Some(media)) = (&st.served.sight, media) {
-                for p in &media.pieces {
-                    let kind = match p.kind {
-                        PieceKind::Picture { .. } => Medium::Picture,
-                        PieceKind::Sound => Medium::Sound,
-                    };
-                    ids[p.at..p.end()].fill(sight.soft(kind));
-                }
+                sight.name_tokens(&media, &mut ids);
             }
             ids
         }

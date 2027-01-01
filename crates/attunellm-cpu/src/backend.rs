@@ -6,12 +6,12 @@
 
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_bounds, check_channel_norm, check_conv1d, check_copy,
-    check_copy_within, check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d,
-    check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
-    check_indices, check_int8_cache, check_layer_norm, check_lstm_cell, check_matmul,
-    check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention, check_rope,
-    check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_spans, check_swiglu,
-    check_write_kv, int4_is_a_cache,
+    check_copy_within, check_cumulative_norm, check_delta_rule, check_depthwise_conv1d,
+    check_depthwise_conv2d, check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col,
+    check_im2col_2d, check_indices, check_int8_cache, check_layer_norm, check_lstm_cell,
+    check_matmul, check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention,
+    check_rope, check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_spans,
+    check_swiglu, check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_keys, check_pick_blocks};
 use attunellm_core::moe::{
@@ -792,6 +792,20 @@ impl Backend for CpuBackend {
             bounds.values(),
             &mut out[..rows * channels],
         );
+        Ok(())
+    }
+
+    fn cumulative_norm(
+        &self,
+        x: &mut Vec<f32>,
+        w: &Vec<f32>,
+        rows: usize,
+        row_len: usize,
+        eps: f32,
+        stats: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_cumulative_norm(x.len(), w.len(), rows, row_len, stats.len())?;
+        conformer::cumulative_norm(&mut x[..rows * row_len], w, row_len, eps);
         Ok(())
     }
 

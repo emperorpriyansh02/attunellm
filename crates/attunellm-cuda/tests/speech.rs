@@ -240,15 +240,22 @@ fn im2col_2d_and_scatter_match_the_cpu() {
         (25, 32, 480, 8),
         (7, 5, 3, 3),
     ];
-    for (rows, cols, channels, batch) in shapes {
-        let conv = Conv2d {
-            rows,
-            cols,
-            channels,
-            kernel: 3,
-            stride: 2,
-            pad: 1,
-        };
+    // Gemma 3n's eye, and its ears: zeros after the last position only.
+    let uneven = |rows, cols, channels, pad| Conv2d {
+        rows,
+        cols,
+        channels,
+        kernel: 3,
+        stride: 2,
+        pad,
+    };
+    let more = [
+        (uneven(96, 96, 64, [[0; 2]; 2]).same(), 1),
+        (uneven(41, 64, 128, [[0, 2], [1, 1]]), 1),
+    ];
+    let even = shapes.map(|(r, c, n, batch)| (uneven(r, c, n, [[1, 1]; 2]), batch));
+    for (conv, batch) in even.into_iter().chain(more) {
+        let (rows, cols, channels) = (conv.rows, conv.cols, conv.channels);
         let x = data(batch * rows * cols * channels, rows as u64 + 7);
         let (r, q) = conv.out_shape().unwrap();
         let n = batch * r * q * conv.width();
@@ -280,6 +287,29 @@ fn im2col_2d_and_scatter_match_the_cpu() {
     let mut got = vec![0.0; 9 * 1024];
     g.download(&out, &mut got).unwrap();
     assert_eq!(got, want);
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn a_cumulative_norm_matches_the_cpu() {
+    let g = gpu();
+    // Both of Gemma 3n's over 30 s of sound, and small shapes.
+    for (rows, row_len, last) in [(1499, 8192, 128), (750, 1024, 32), (3, 6, 2), (1, 1, 1)] {
+        let (x, w) = (data(rows * row_len, 3), data(last, 4));
+        let mut want = x.clone();
+        let mut stats = vec![0.0; 2 * rows];
+        CpuBackend
+            .cumulative_norm(&mut want, &w, rows, row_len, 1e-3, &mut stats)
+            .unwrap();
+        let (mut xg, mut sg) = (g.upload(&x).unwrap(), g.upload(&stats).unwrap());
+        let wg = g.upload(&w).unwrap();
+        g.cumulative_norm(&mut xg, &wg, rows, row_len, 1e-3, &mut sg)
+            .unwrap();
+        let mut got = vec![0.0; x.len()];
+        g.download(&xg, &mut got).unwrap();
+        let off = largest_difference(&got, &want);
+        assert!(off < 1e-4, "{rows} × {row_len}: {off}");
+    }
 }
 
 #[test]
