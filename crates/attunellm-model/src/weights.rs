@@ -728,7 +728,11 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
             Some(norm("post_feedforward_layernorm")?),
         )
     } else {
-        (None, norm("post_attention_layernorm")?, None)
+        let before_mlp = match c.architecture {
+            Architecture::VaultGemma => "pre_feedforward_layernorm",
+            _ => "post_attention_layernorm",
+        };
+        (None, norm(before_mlp)?, None)
     };
     Ok(LayerWeights {
         attn_norm: match before_mixer {
