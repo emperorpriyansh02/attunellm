@@ -16,8 +16,8 @@ use super::answer::{self, NDJSON, Writer, chat_body, json_body};
 use super::openai::{BadRequest, CompletionBody, Defaults, KeepLast, Kind};
 use super::tools::{Part, Thinking, ToolFormat};
 use super::{
-    ApiError, AppState, Before, CallIds, Ended, Finish, Jobs, chat::strftime, now, start,
-    start_chat,
+    ApiError, AppState, Before, CallIds, Ended, Finish, Jobs, begin_chat, chat::strftime, now,
+    start,
 };
 
 /// What Ollama takes where neither the request nor the model says. Its
@@ -111,11 +111,31 @@ fn chat_of(b: &Value, messages: Vec<Value>) -> Result<Value, BadRequest> {
     Ok(chat.into())
 }
 
-fn message(m: &Value) -> Result<Value, BadRequest> {
-    if m["images"].as_array().is_some_and(|i| !i.is_empty()) {
-        return refuse("this model reads no images");
+/// A content with Ollama's `images` (files in base64) before its text.
+fn with_images(text: &Value, images: &Value) -> Result<Value, BadRequest> {
+    let images = match images {
+        Value::Null => return Ok(text.clone()),
+        Value::Array(images) if images.is_empty() => return Ok(text.clone()),
+        Value::Array(images) => images,
+        _ => return refuse("images must be a list of files in base64"),
+    };
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    for image in images {
+        let Some(data) = image.as_str() else {
+            return refuse("images must be a list of files in base64");
+        };
+        let url = match data.starts_with("data:") {
+            true => data.to_string(),
+            false => format!("data:;base64,{data}"),
+        };
+        parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
     }
-    let mut out = json!({"role": m["role"], "content": m["content"]});
+    parts.push(json!({"type": "text", "text": text.as_str().unwrap_or_default()}));
+    Ok(parts.into())
+}
+
+fn message(m: &Value) -> Result<Value, BadRequest> {
+    let mut out = json!({"role": m["role"], "content": with_images(&m["content"], &m["images"])?});
     for (from, to) in [
         ("thinking", "reasoning_content"),
         ("tool_name", "name"),
@@ -325,7 +345,7 @@ async fn answer_chat(
 ) -> Result<Response, ApiError> {
     let mut body = chat_body(chat_of(&b, messages)?)?;
     body.common.fill(&defaults(&st));
-    let jobs = start_chat(&st, body, true)?;
+    let jobs = begin_chat(&st, body, true).await?;
     respond(st, &b, jobs, chat).await
 }
 
@@ -350,7 +370,7 @@ pub(super) async fn generate(
     let answer = async {
         let b = json_body(&bytes)?;
         serves(&st, &b)?;
-        for name in ["suffix", "template", "context", "images"] {
+        for name in ["suffix", "template", "context"] {
             let v = &b[name];
             let empty = v.is_null() || *v == "" || v.as_array().is_some_and(Vec::is_empty);
             if !empty {
@@ -362,11 +382,15 @@ pub(super) async fn generate(
             return Ok(loaded(&st, false));
         }
         if b["raw"] != true {
-            let user = json!({"role": "user", "content": prompt});
+            let content = with_images(&b["prompt"], &b["images"])?;
+            let user = json!({"role": "user", "content": content});
             let system = b["system"].as_str().filter(|s| !s.is_empty());
             let system = system.map(|s| json!({"role": "system", "content": s}));
             let messages = system.into_iter().chain([user]).collect();
             return answer_chat(st, b, messages, false).await;
+        }
+        if b["images"].as_array().is_some_and(|i| !i.is_empty()) {
+            return Err(ApiError::bad("`images` with `raw` is not supported"));
         }
         // The prompt as it is, without the model's chat template.
         let mut raw = Map::new();
@@ -406,6 +430,7 @@ pub(super) async fn show(State(st): State<Arc<AppState>>, bytes: Bytes) -> AxumR
         let mut can = vec!["completion"];
         can.extend(ToolFormat::of_template(source).map(|_| "tools"));
         can.extend(Thinking::of_template(source).map(|_| "thinking"));
+        can.extend(st.served.sight.as_ref().map(|_| "vision"));
         Ok(Json(json!({
             "template": source, "capabilities": can,
             "details": {"format": "", "family": "", "families": [], "parameter_size": "",

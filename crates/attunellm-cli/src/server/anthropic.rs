@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use super::answer::{self, SSE, Writer, chat_body, event, json_body};
 use super::openai::{BadRequest, ChatBody, Kind};
 use super::tools::Part;
-use super::{ApiError, AppState, CallIds, Ended, Finish, chat_prompt, start_chat};
+use super::{ApiError, AppState, CallIds, Ended, Finish, begin_chat, chat_prompt};
 
 /// Fields that change nothing in an answer here.
 const HARMLESS: [&str; 4] = [
@@ -49,6 +49,19 @@ fn texts(v: &Value, what: &str) -> Result<String, BadRequest> {
     Ok(all.join("\n"))
 }
 
+/// An image's source as an `image_url` part.
+fn image(source: &Value) -> Result<Value, BadRequest> {
+    let url = match (source["type"].as_str(), &source["data"], &source["url"]) {
+        (Some("base64"), Value::String(data), _) => {
+            let kind = source["media_type"].as_str().unwrap_or_default();
+            format!("data:{kind};base64,{data}")
+        }
+        (Some("url"), _, Value::String(url)) => url.clone(),
+        _ => return refuse("an image needs a source of type base64 or url"),
+    };
+    Ok(json!({"type": "image_url", "image_url": {"url": url}}))
+}
+
 /// One of Anthropic's messages as OpenAI's: the results of tools first, each
 /// a message of its own.
 fn message(m: &Value, out: &mut Vec<Value>) -> Result<(), BadRequest> {
@@ -66,7 +79,8 @@ fn message(m: &Value, out: &mut Vec<Value>) -> Result<(), BadRequest> {
     let (mut said, mut thought, mut calls) = (Vec::new(), Vec::new(), Vec::new());
     for b in blocks {
         match b["type"].as_str().unwrap_or("?") {
-            "text" => said.push(b["text"].as_str().unwrap_or_default()),
+            "text" => said.push(json!({"type": "text", "text": b["text"]})),
+            "image" => said.push(image(&b["source"])?),
             "thinking" => thought.push(b["thinking"].as_str().unwrap_or_default()),
             "redacted_thinking" => {}
             "tool_use" => calls.push(json!({"id": b["id"], "type": "function",
@@ -79,7 +93,23 @@ fn message(m: &Value, out: &mut Vec<Value>) -> Result<(), BadRequest> {
     if said.is_empty() && thought.is_empty() && calls.is_empty() {
         return Ok(()); // results only
     }
-    let mut message = json!({"role": role, "content": said.join("\n")});
+    // Blocks of text are lines of one.
+    let mut content: Vec<Value> = Vec::with_capacity(said.len());
+    for part in said {
+        match content.last_mut() {
+            Some(last) if last["type"] == "text" && part["type"] == "text" => {
+                let both = [&last["text"], &part["text"]].map(|t| t.as_str().unwrap_or_default());
+                last["text"] = both.join("\n").into();
+            }
+            _ => content.push(part),
+        }
+    }
+    let content = match &content[..] {
+        [] => "".into(),
+        [only] if only["type"] == "text" => only["text"].clone(),
+        _ => content.into(),
+    };
+    let mut message = json!({"role": role, "content": content});
     if !thought.is_empty() {
         message["reasoning_content"] = thought.join("\n").into();
     }
@@ -329,7 +359,7 @@ async fn answer_to(st: Arc<AppState>, bytes: &Bytes) -> Result<Response, ApiErro
     }
     let streamed = chat.common.stream.then_some(SSE);
     // Its clients ask for far more tokens than small models have room for.
-    let mut jobs = start_chat(&st, chat, true)?;
+    let mut jobs = begin_chat(&st, chat, true).await?;
     let job = jobs.jobs.remove(0);
     let writer = Message {
         id: job.id,
@@ -356,8 +386,7 @@ pub(super) async fn count_tokens(
         let chat = read(&st, &bytes)?;
         let mut spec = chat.common.check(Kind::Chat)?;
         let (prompt, ..) = chat_prompt(&st, &chat, &mut spec)?;
-        let ids = st.served.tokenizer.encode_rendered(&prompt);
-        let ids = ids.map_err(|e| ApiError::bad(e.to_string()))?;
+        let (ids, _) = st.served.tokens(&prompt)?;
         Ok(Json(json!({"input_tokens": ids.len()})).into_response())
     };
     answer::or_error(count(), error)

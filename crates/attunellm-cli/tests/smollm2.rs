@@ -130,6 +130,7 @@ fn check_server(device: Device) {
         separate_reasoning: false,
         thinking: server::tools::Effort::Free,
         defaults: Default::default(),
+        sight: None,
     };
     let router = server::router(served, &engine);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

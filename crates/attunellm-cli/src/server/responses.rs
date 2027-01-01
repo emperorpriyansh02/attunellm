@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::answer::{self, SSE, Writer, chat_body, event, json_body};
 use super::openai::BadRequest;
 use super::tools::Part;
-use super::{ApiError, AppState, CallIds, Ended, Finish, now, start_chat};
+use super::{ApiError, AppState, CallIds, Ended, Finish, begin_chat, now};
 
 /// How many chats are kept to go on with.
 const MOST_KEPT: usize = 1000;
@@ -77,6 +77,22 @@ fn texts(v: &Value) -> Result<String, BadRequest> {
     }
 }
 
+/// What a user said: a text, or a list of parts if there are pictures in it.
+fn content(v: &Value) -> Result<Value, BadRequest> {
+    let parts = v.as_array().map_or(&[][..], Vec::as_slice);
+    if !parts.iter().any(|p| p["type"] == "input_image") {
+        return Ok(texts(v)?.into());
+    }
+    let parts = parts.iter().map(|p| match p["type"].as_str() {
+        Some("input_image") => match p["image_url"].as_str() {
+            Some(url) => Ok(json!({"type": "image_url", "image_url": {"url": url}})),
+            None => refuse("an input_image needs an image_url: files are not kept here"),
+        },
+        _ => Ok(json!({"type": "text", "text": texts(&json!([p]))?})),
+    });
+    Ok(parts.collect::<Result<Vec<_>, _>>()?.into())
+}
+
 /// Adds an item to the messages. An assistant's thought, text and calls are
 /// items of their own here, and one message there.
 fn item(i: &Value, messages: &mut Vec<Value>) -> Result<(), BadRequest> {
@@ -91,12 +107,12 @@ fn item(i: &Value, messages: &mut Vec<Value>) -> Result<(), BadRequest> {
     };
     match i["type"].as_str().unwrap_or("message") {
         "message" => {
-            let text = texts(&i["content"])?;
             if i["role"] == "assistant" {
+                let text = texts(&i["content"])?;
                 let at = assistant(messages, "content");
                 messages[at]["content"] = text.into();
             } else {
-                messages.push(json!({"role": i["role"], "content": text}));
+                messages.push(json!({"role": i["role"], "content": content(&i["content"])?}));
             }
         }
         "reasoning" => {
@@ -454,7 +470,7 @@ async fn answer_to(st: Arc<AppState>, bytes: &Bytes) -> Result<Response, ApiErro
     let messages = messages_of(&b, &earlier)?;
     let chat = chat_body(chat_of(&b, &messages)?)?;
     let streamed = chat.common.stream.then_some(SSE);
-    let mut jobs = start_chat(&st, chat, true)?;
+    let mut jobs = begin_chat(&st, chat, true).await?;
     let job = jobs.jobs.remove(0);
     let created = now();
     let writer = Items {

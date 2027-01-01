@@ -1,0 +1,254 @@
+//! Model folders that see, served over HTTP: pictures sent as files in each
+//! API's own way, and answers that are transformers' (attunellm-model's
+//! `fixtures/make_gemma_vision_fixtures.py`).
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use attunellm_cli::server::{self, EngineThread, LiveEngine, Served};
+use attunellm_cli::sight::Sight;
+use attunellm_cli::{Device, Engine, Limits};
+use attunellm_core::TextTokenizer;
+use attunellm_tokenizer::HfTokenizer;
+use serde_json::{Value, json};
+
+fn crate_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(name)
+}
+
+fn model(name: &str) -> PathBuf {
+    crate_dir("attunellm-model/tests/fixtures").join(name)
+}
+
+/// Bytes in base64.
+fn base64(bytes: &[u8]) -> String {
+    const ALL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for three in bytes.chunks(3) {
+        let mut all = [0; 3];
+        all[..three.len()].copy_from_slice(three);
+        let bits = u32::from_be_bytes([0, all[0], all[1], all[2]]);
+        for i in 0..4 {
+            let code = ALL[(bits >> (18 - 6 * i)) as usize & 63] as char;
+            out.push(if i > three.len() { '=' } else { code });
+        }
+    }
+    out
+}
+
+fn scene() -> String {
+    let file = crate_dir("attunellm-image/tests/fixtures").join("scene.png");
+    base64(&std::fs::read(file).unwrap())
+}
+
+struct Running {
+    port: u16,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.stop.take().map(|s| s.send(()));
+        let _ = self.thread.take().map(|t| t.join());
+    }
+}
+
+fn serve(name: &str, pictures: bool) -> Running {
+    let dir = model(name);
+    let limits = Limits {
+        max_batch: 4,
+        max_context: 128,
+        max_tokens: 96,
+        page_size: 8,
+        pictures,
+        ..Limits::default()
+    };
+    let d = dir.clone();
+    let engine = EngineThread::start(move || {
+        Engine::open(&d, limits, Device::Cpu)
+            .map(|e| Box::new(e) as Box<dyn LiveEngine>)
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert_eq!(engine.facts.sees, pictures);
+    let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+    let sight = Sight::open(&dir, |t| tokenizer.encode(t).ok()).unwrap();
+    let served = Served {
+        name: "m".into(),
+        tokenizer: Arc::new(tokenizer),
+        chat: server::chat::ChatTemplate::from_dir(&dir).unwrap(),
+        stop: Vec::new(),
+        separate_reasoning: false,
+        thinking: server::tools::Effort::Free,
+        defaults: Default::default(),
+        sight: sight.filter(|_| pictures),
+    };
+    let router = server::router(served, &engine);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let end = async {
+                let _ = stopped.await;
+            };
+            server::run(listener, router, end).await.unwrap();
+        });
+        engine.stop();
+    });
+    Running {
+        port,
+        stop: Some(stop),
+        thread: Some(thread),
+    }
+}
+
+fn post(s: &Running, path: &str, body: &Value) -> (u16, Value) {
+    let body = body.to_string();
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    write!(
+        c,
+        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    c.read_to_string(&mut raw).unwrap();
+    let status = raw[9..12].parse().unwrap();
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    let from = body.find('{').unwrap_or(0);
+    let to = body.rfind('}').map_or(body.len(), |i| i + 1);
+    let json = serde_json::from_str(&body[from..to]);
+    (status, json.unwrap_or_else(|e| panic!("{e}: {raw}")))
+}
+
+fn reference(name: &str) -> Value {
+    let text = std::fs::read_to_string(model(&format!("{name}_ref.json"))).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["chat"].clone()
+}
+
+#[test]
+fn a_chat_with_pictures_is_answered_as_by_transformers_in_every_api() {
+    let s = serve("tiny_gemma3_vision", true);
+    let want = reference("tiny_gemma3_vision");
+    let (text, n) = (&want["text"], want["ids"].as_array().unwrap().len());
+    let data = scene();
+    let url = format!("data:image/png;base64,{data}");
+
+    let image = json!({"type": "image_url", "image_url": {"url": url}});
+    let said = |t: &str| json!({"type": "text", "text": t});
+    let messages = json!([
+        {"role": "user", "content": [image, said("look at this")]},
+        {"role": "assistant", "content": "that is w40"},
+        {"role": "user", "content": [said("and "), image, said("w41")]},
+    ]);
+    let chat = json!({"messages": messages, "max_tokens": 8, "temperature": 0});
+    for round in 0..2 {
+        let (status, got) = post(&s, "/v1/chat/completions", &chat);
+        assert_eq!(status, 200, "{got}");
+        assert_eq!(got["choices"][0]["message"]["content"], *text);
+        assert_eq!(got["usage"]["prompt_tokens"], n);
+        let cached = got["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64();
+        assert_eq!(cached.unwrap_or(0) > 40, round == 1, "{got}");
+    }
+    let (_, tokens) = post(&s, "/tokenize", &json!({"messages": messages}));
+    assert_eq!(tokens["tokens"], want["ids"]);
+
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png",
+        "data": data}});
+    let body = json!({"model": "m", "max_tokens": 8, "temperature": 0, "messages": [
+        {"role": "user", "content": [image, said("look at this")]},
+        {"role": "assistant", "content": "that is w40"},
+        {"role": "user", "content": [said("and "), image, said("w41")]}]});
+    let (status, got) = post(&s, "/v1/messages", &body);
+    assert_eq!((status, &got["content"][0]["text"]), (200, text), "{got}");
+    let (_, count) = post(&s, "/v1/messages/count_tokens", &body);
+    assert_eq!(count["input_tokens"], n);
+
+    let image = json!({"type": "input_image", "image_url": url});
+    let said = |t: &str| json!({"type": "input_text", "text": t});
+    let (status, got) = post(
+        &s,
+        "/v1/responses",
+        &json!({"max_output_tokens": 8, "temperature": 0, "input": [
+            {"role": "user", "content": [image, said("look at this")]},
+            {"role": "assistant", "content": [{"type": "output_text", "text": "that is w40"}]},
+            {"role": "user", "content": [said("and "), image, said("w41")]}]}),
+    );
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["output"][0]["content"][0]["text"], *text);
+
+    // Ollama's pictures come before the text.
+    let ollama = json!({"model": "m", "stream": false, "options": {"temperature": 0, "num_predict": 8},
+        "messages": [{"role": "user", "content": "look at this", "images": [data]}]});
+    let (status, chat) = post(&s, "/api/chat", &ollama);
+    assert_eq!(status, 200, "{chat}");
+    let same = json!({"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": url}, {"type": "text", "text": "look at this"}]}],
+        "max_tokens": 8, "temperature": 0});
+    let (_, want) = post(&s, "/v1/chat/completions", &same);
+    assert_eq!(
+        chat["message"]["content"],
+        want["choices"][0]["message"]["content"]
+    );
+    let generate = json!({"model": "m", "stream": false, "prompt": "look at this", "images": [data],
+        "options": {"temperature": 0, "num_predict": 8}});
+    let (_, got) = post(&s, "/api/generate", &generate);
+    assert_eq!(got["response"], chat["message"]["content"]);
+    let (_, about) = post(&s, "/api/show", &json!({"model": "m"}));
+    let can = about["capabilities"].as_array().unwrap();
+    assert!(can.contains(&json!("vision")));
+}
+
+#[test]
+fn paligemma_reads_its_pictures_and_the_text_after_them() {
+    let s = serve("tiny_paligemma", true);
+    let want = reference("tiny_paligemma");
+    let url = format!("data:image/png;base64,{}", scene());
+    let messages = json!([{"role": "user", "content": [
+        {"type": "text", "text": "what is here"}, {"type": "image_url", "image_url": {"url": url}}]}]);
+    let (_, tokens) = post(&s, "/tokenize", &json!({"messages": messages}));
+    assert_eq!(tokens["tokens"], want["ids"]);
+    let chat = json!({"messages": messages, "max_tokens": 8, "temperature": 0});
+    let (status, got) = post(&s, "/v1/chat/completions", &chat);
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["choices"][0]["message"]["content"], want["text"]);
+}
+
+#[test]
+fn what_is_no_picture_is_refused() {
+    let s = serve("tiny_gemma3_vision", true);
+    let ask = |s: &Running, url: &str, text: &str| {
+        let content = json!([{"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": text}]);
+        let body = json!({"messages": [{"role": "user", "content": content}], "max_tokens": 2});
+        let (status, got) = post(s, "/v1/chat/completions", &body);
+        (status, got["error"]["message"].to_string())
+    };
+    let good = format!("data:image/png;base64,{}", scene());
+    assert_eq!(ask(&s, &good, "look").0, 200);
+    for (url, why) in [
+        ("data:image/png;base64,AAAA", "not a picture"),
+        ("data:image/png;base64,!", "base64 is broken"),
+        ("http://localhost/x.png", "--fetch-pictures"),
+        ("/etc/passwd", "data: or http"),
+    ] {
+        let (status, message) = ask(&s, url, "look");
+        assert!(status == 400 && message.contains(why), "{url}: {message}");
+    }
+    // A client cannot write a picture's sign into the text.
+    let (status, message) = ask(&s, &good, "look <start_of_image>");
+    assert!(
+        status == 400 && message.contains("places for 2"),
+        "{message}"
+    );
+    // The same model without its tower.
+    let s = serve("tiny_gemma3_vision", false);
+    let (status, message) = ask(&s, &good, "look");
+    assert!(status == 400 && message.contains("no pictures"));
+}

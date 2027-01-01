@@ -16,14 +16,21 @@ NAMEs:
   paligemma       the tower without a mean, the first Gemma behind it
   paligemma2      the same before Gemma 2, whose windows are shorter than the
                   prompt
+
+The folders of gemma3_vision and paligemma also hold what a whole model's do
+(a tokenizer of a few words, the picture settings, a chat template), and
+NAME_chat in their ref.json is what transformers' processor and model make of
+a file of `attunellm-image`'s fixtures: the prompt's ids and the answer.
 """
 
 import json
 import pathlib
 import shutil
 
+import tokenizers
 import torch
 import transformers
+from PIL import Image
 from safetensors.torch import save_file
 
 HERE = pathlib.Path(__file__).parent
@@ -48,6 +55,42 @@ def text(layers, **more):
     return dict(vocab_size=96, hidden_size=48, intermediate_size=64, num_hidden_layers=layers, num_attention_heads=2,
                 num_key_value_heads=1, head_dim=32, max_position_embeddings=128, rms_norm_eps=1e-6,
                 hidden_activation="gelu_pytorch_tanh", bos_token_id=2, eos_token_id=1, pad_token_id=0, **more)
+
+
+PICTURES = HERE.parents[2] / "attunellm-image" / "tests" / "fixtures"
+TEMPLATE = (
+    "{{ bos_token }}{% for m in messages %}{{ '<start_of_turn>' + ('model' if m.role == 'assistant' else m.role) + '\n' }}"
+    "{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}"
+    "{% if p.type == 'image' %}<start_of_image>{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% endif %}"
+    "{{ '<end_of_turn>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}")
+
+
+def tokenizer(soft):
+    """A word a token, and runs of line ends, as Gemma's has them."""
+    special = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, soft: IMAGE, "<start_of_image>": 91,
+               "<end_of_image>": 92, "<start_of_turn>": 93, "<end_of_turn>": 94}
+    words = ["\n", "\n\n", "\n\n\n", " ", "user", "model", "look", "at", "this", "and", "that", "what", "is", "here"]
+    words += [f"w{i}" for i in range(4 + len(words), 96)]
+    vocab = special | {w: i for i, w in enumerate(words, 4) if i not in special.values()}
+    t = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="<unk>"))
+    t.pre_tokenizer = tokenizers.pre_tokenizers.Split(tokenizers.Regex("\n+| "), "isolated")
+    t.decoder = tokenizers.decoders.Fuse()
+    t.add_special_tokens(list(special))
+    more = dict(image_token=soft, boi_token="<start_of_image>", eoi_token="<end_of_image>")
+    return transformers.PreTrainedTokenizerFast(
+        tokenizer_object=t, pad_token="<pad>", eos_token="<eos>", bos_token="<bos>", unk_token="<unk>",
+        extra_special_tokens=more)
+
+
+def chat(name, model, processor, inputs):
+    processor.save_pretrained(HERE / f"tiny_{name}")
+    ids = inputs["input_ids"]
+    new = model.generate(**inputs, max_new_tokens=8, do_sample=False, eos_token_id=None)[0, ids.shape[1]:]
+    path = HERE / f"tiny_{name}_ref.json"
+    ref = json.loads(path.read_text())
+    ref["chat"] = {"ids": ids[0].tolist(), "answer": new.tolist(), "text": processor.tokenizer.decode(new)}
+    path.write_text(json.dumps(ref, indent=1))
+    print(name, ref["chat"]["ids"], ref["chat"]["text"].encode())
 
 
 def init(model, seed):
@@ -98,6 +141,16 @@ def main():
         ([2, 91, *sixteen, 92, 12, 13, 91, *sixteen, 92, 14, 15, 16, 17, 18, 19, 20, 21, 22], [1, 2]),
         ([2, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40], []),
     ], lambda ids: (ids == IMAGE).long())
+    size, half = dict(height=SIDE, width=SIDE), dict(image_mean=[0.5] * 3, image_std=[0.5] * 3)
+    processor = transformers.Gemma3Processor(
+        transformers.Gemma3ImageProcessor(size=size, **half), tokenizer("<image_soft_token>"), chat_template=TEMPLATE,
+        image_seq_length=16)
+    scene = Image.open(PICTURES / "scene.png").convert("RGB")
+    turns = [dict(role="user", content=[dict(type="image"), dict(type="text", text="look at this")]),
+             dict(role="assistant", content="that is w40"),
+             dict(role="user", content=[dict(type="text", text="and "), dict(type="image"), dict(type="text", text="w41")])]
+    written = processor.apply_chat_template(turns, add_generation_prompt=True)
+    chat("gemma3_vision", gemma, processor, processor(images=[[scene, scene]], text=[written], return_tensors="pt"))
 
     prompts = [([*[IMAGE] * 64, 2, 7, 8, 9, 10], [0]), ([*[IMAGE] * 64, 2, 20, 21, 22, 23, 24, 25, 26, 27], [1])]
     for name, family, more in [("paligemma", "gemma", {}),
@@ -107,6 +160,11 @@ def main():
             image_token_index=IMAGE, projection_dim=48, hidden_size=48, **eager)
         pali = init(transformers.PaliGemmaForConditionalGeneration(config), 2)
         save(name, pali, prompts, torch.zeros_like)
+        if name == "paligemma":
+            images = transformers.SiglipImageProcessor(size=size, resample=3, **half)
+            images.image_seq_length = 64
+            processor = transformers.PaliGemmaProcessor(images, tokenizer("<image>"))
+            chat(name, pali, processor, processor(images=scene, text="<image>what is here", return_tensors="pt"))
 
 
 main()
