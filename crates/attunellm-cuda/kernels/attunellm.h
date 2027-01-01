@@ -246,6 +246,8 @@ int atl_im2col(const float* x, int batch, int rows, int channels, int kernel, in
 // values, taps row-major (zeros outside the image).
 int atl_im2col_2d(const float* x, int batch, int rows, int cols, int channels, int kernel,
                   int stride, int pad, int out_rows, int out_cols, float* out);
+// Row r of out = the mean of rows r * group to (r + 1) * group of x.
+int atl_mean_rows(const float* x, int row_len, int group, int rows, float* out);
 // out[rows[i]] = src[i] for count rows of row_len values (the inverse of gather).
 int atl_scatter_rows(const float* src, int row_len, const unsigned int* rows, int count,
                      float* out);

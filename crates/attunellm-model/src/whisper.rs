@@ -382,14 +382,14 @@ impl WhisperEncoderWeights {
 }
 
 /// Reads tensors under a prefix.
-struct Reader<'a> {
-    source: &'a dyn WeightSource,
-    registry: &'a DequantRegistry,
-    prefix: &'static str,
+pub(crate) struct Reader<'a> {
+    pub source: &'a dyn WeightSource,
+    pub registry: &'a DequantRegistry,
+    pub prefix: &'a str,
 }
 
 impl Reader<'_> {
-    fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, ModelError> {
+    pub fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, ModelError> {
         let full = format!("{}{name}", self.prefix);
         let info = self.source.tensor_info(&full)?;
         if info.shape != shape {
@@ -415,14 +415,14 @@ impl Reader<'_> {
         }
     }
 
-    fn ln(&self, name: &str, d: usize) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+    pub fn ln(&self, name: &str, d: usize) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
         Ok((
             self.get(&format!("{name}.weight"), &[d])?,
             self.get(&format!("{name}.bias"), &[d])?,
         ))
     }
 
-    fn linear(
+    pub fn linear(
         &self,
         name: &str,
         out: usize,
@@ -435,7 +435,7 @@ impl Reader<'_> {
     }
 
     /// Query, key and value of an attention block, stacked.
-    fn qkv(&self, base: &str, d: usize) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
+    pub fn qkv(&self, base: &str, d: usize) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
         let (wq, bq) = self.linear(&format!("{base}.q_proj"), d, d)?;
         let (wk, bk) = self.linear(&format!("{base}.k_proj"), d, d)?;
         let (wv, bv) = self.linear(&format!("{base}.v_proj"), d, d)?;
@@ -656,7 +656,7 @@ impl<B: Backend> WhisperEncoder<B> {
         b.bias_add(&mut l.h, &self.conv2.1, rows)?;
         b.gelu(&mut l.h, rows * d, false)?;
         b.bias_add(&mut l.h, &self.positions, m)?;
-        l.run(b, &self.layers, &self.ln, rows, &attn, c.eps)?;
+        l.run(b, &self.layers, &self.ln, rows, &attn, c.eps, false)?;
         Ok(rows)
     }
 }

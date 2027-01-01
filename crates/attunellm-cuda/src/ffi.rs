@@ -367,6 +367,7 @@ unsafe extern "C" {
         out_cols: i32,
         out: *mut f32,
     ) -> i32;
+    pub fn atl_mean_rows(x: *const f32, row_len: i32, group: i32, rows: i32, out: *mut f32) -> i32;
     pub fn atl_scatter_rows(
         src: *const f32,
         row_len: i32,

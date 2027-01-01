@@ -417,7 +417,7 @@ impl Sequence {
     /// Whether its keys and values depend on more than its tokens: on media
     /// for the whole prompt, which the prefix cache's keys do not tell.
     fn private(&self) -> bool {
-        self.media.as_ref().is_some_and(|m| m.pieces.is_empty())
+        self.media.as_ref().is_some_and(|m| m.private())
     }
 
     /// The media that its next `n` tokens need.
@@ -933,7 +933,8 @@ impl Scheduler {
         }
         if let Some(m) = &r.media {
             // Chats that answer take a token each of every step.
-            let (longest, room) = match m.pieces.iter().map(|p| p.tokens).max() {
+            let longest_piece = m.pieces.iter().map(|p| p.tokens).max();
+            let (longest, room) = match longest_piece.filter(|_| !m.private()) {
                 Some(tokens) => (tokens, c.max_tokens.saturating_sub(c.max_batch - 1)),
                 None => (r.prompt.len(), c.max_tokens),
             };
@@ -941,7 +942,7 @@ impl Scheduler {
                 return Err(GenerateError::Model(format!(
                     "request {}: {} is read in one step, and {longest} tokens do not fit in {room}",
                     r.id,
-                    match m.pieces.is_empty() {
+                    match m.private() {
                         true => "a prompt with media",
                         false => "a picture or clip",
                     },
@@ -2474,6 +2475,7 @@ mod tests {
                 frames,
                 bins: 2,
                 pieces: Vec::new(),
+                whole_prompt: false,
             })),
             ..request(id, prompt, max_new)
         }

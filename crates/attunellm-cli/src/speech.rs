@@ -641,6 +641,7 @@ impl SpeechFront {
                                     frames,
                                     bins: 1,
                                     pieces: Vec::new(),
+                                    whole_prompt: false,
                                 })),
                             }
                         })
@@ -670,6 +671,7 @@ impl SpeechFront {
                             frames,
                             bins: features.n_mels,
                             pieces: Vec::new(),
+                            whole_prompt: false,
                         })),
                     }
                 })
@@ -723,6 +725,7 @@ impl SpeechFront {
                             frames,
                             bins: self.mel.n_mels,
                             pieces: Vec::new(),
+                            whole_prompt: false,
                         })),
                     });
                 }
@@ -747,6 +750,7 @@ impl SpeechFront {
                             frames: self.mel.frames(),
                             bins: self.mel.n_mels,
                             pieces: Vec::new(),
+                            whole_prompt: false,
                         })),
                     })
                     .collect())
@@ -791,6 +795,7 @@ impl SpeechFront {
                                 frames,
                                 bins: self.mel.n_mels,
                                 pieces: Vec::new(),
+                                whole_prompt: false,
                             })),
                         }
                     })
@@ -829,6 +834,7 @@ impl SpeechFront {
                                 frames,
                                 bins: self.mel.n_mels,
                                 pieces: Vec::new(),
+                                whole_prompt: false,
                             })),
                         })
                     })

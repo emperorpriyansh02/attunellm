@@ -1,0 +1,106 @@
+//! Pictures and sound inside a chat: what stands between a decoder and the
+//! towers that read them. A prompt has a run of tokens for each picture or
+//! clip (`attunellm_core::media_token`); in the step that holds the run, the
+//! tower encodes the piece, and its rows take the places of the tokens'
+//! embeddings. The decoder does the rest as for text, so that everything it
+//! can do (cached prefixes, drafts, graphs) it does for such chats too.
+
+use attunellm_core::{Backend, Piece, PieceKind, SeqChunk};
+
+use crate::error::ModelError;
+
+/// Encodes pictures, clips or both for a decoder.
+pub trait MediaTower<B: Backend> {
+    /// `piece`'s rows, one of the decoder's width for each of its tokens,
+    /// at the start of the buffer. `features` are the piece's own.
+    fn encode(&mut self, b: &B, piece: &Piece, features: &[f32]) -> Result<&B::Buffer, ModelError>;
+
+    /// Whether every token of such a piece sees all of it, not only those
+    /// before.
+    fn sees_whole(&self, kind: PieceKind) -> bool;
+
+    /// What it is, for the engine's description.
+    fn name(&self) -> String;
+}
+
+/// A decoder's tower, and the rows of a step that come from it.
+pub struct Tower<B: Backend> {
+    maker: Box<dyn MediaTower<B>>,
+    rows: B::Buffer,
+    at: B::Indices,
+    width: usize,
+}
+
+impl<B: Backend> Tower<B> {
+    /// With room for steps of up to `tokens` tokens of `width` values.
+    pub fn new(
+        b: &B,
+        maker: Box<dyn MediaTower<B>>,
+        tokens: usize,
+        width: usize,
+    ) -> Result<Self, ModelError> {
+        Ok(Self {
+            maker,
+            rows: b.alloc(tokens * width)?,
+            at: b.alloc_indices(tokens)?,
+            width,
+        })
+    }
+
+    pub fn sees_whole(&self, kind: PieceKind) -> bool {
+        self.maker.sees_whole(kind)
+    }
+
+    pub fn name(&self) -> String {
+        self.maker.name()
+    }
+
+    pub(crate) fn rows(&self) -> &B::Buffer {
+        &self.rows
+    }
+
+    pub(crate) fn at(&self) -> &B::Indices {
+        &self.at
+    }
+
+    /// Encodes the pieces that `chunks` hold tokens of. Their rows (of each,
+    /// those of its tokens in the chunk) go to the step's rows `at`, of
+    /// `step` in all.
+    pub(crate) fn encode(
+        &mut self,
+        b: &B,
+        chunks: &[SeqChunk<'_>],
+        at: &[u32],
+        step: usize,
+    ) -> Result<(), ModelError> {
+        let d = self.width;
+        let mut made = 0;
+        for c in chunks {
+            let Some(m) = c.media else { continue };
+            let to = c.pos + c.tokens.len();
+            for piece in m.pieces.iter().filter(|p| p.meets(c.pos, to)) {
+                let features = m
+                    .features
+                    .get(piece.from..piece.from + piece.rows * piece.width)
+                    .ok_or_else(|| ModelError::Batch("a piece without features".to_string()))?;
+                // Those before the chunk are in the cache.
+                let skip = c.pos.saturating_sub(piece.at);
+                let n = piece.tokens - skip;
+                if made + n > at.len() {
+                    break; // the check below says so
+                }
+                let rows = self.maker.encode(b, piece, features)?;
+                b.copy(rows, skip * d, &mut self.rows, made * d, n * d)?;
+                made += n;
+            }
+        }
+        if made != at.len() {
+            return Err(ModelError::Batch(format!(
+                "{made} rows or more of pictures and sound for {} tokens",
+                at.len()
+            )));
+        }
+        b.write_indices(at, step as u32, &mut self.at)?;
+        Ok(())
+    }
+}

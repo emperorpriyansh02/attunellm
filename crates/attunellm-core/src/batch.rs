@@ -27,6 +27,9 @@ pub struct Media {
     /// another in `features`. None: one clip for the whole prompt, which is
     /// then read in one step.
     pub pieces: Vec<Piece>,
+    /// Every token of the prompt sees all of it, text too (PaliGemma): it is
+    /// read in one step, and no other prompt can use its pages.
+    pub whole_prompt: bool,
 }
 
 /// What a piece of media is.
@@ -64,6 +67,11 @@ impl Piece {
 }
 
 impl Media {
+    /// Whether the whole prompt is read in one step and kept to itself.
+    pub fn private(&self) -> bool {
+        self.whole_prompt || self.pieces.is_empty()
+    }
+
     /// The most of `n` tokens from position `from` that split no piece: 0 if
     /// the one there is longer.
     pub fn unsplit(&self, from: usize, n: usize) -> usize {

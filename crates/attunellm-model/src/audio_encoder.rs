@@ -1,4 +1,5 @@
-//! What the audio encoders share (Whisper's, Qwen3-ASR's audio tower):
+//! What the encoders of sound and pictures share (Whisper's, Qwen3-ASR's
+//! audio tower, SigLIP's vision tower):
 //! pre-norm Transformer layers over windows of rows, where every row of a
 //! window attends to every row of it and to no other. The attention is the
 //! decoders' paged attention, each window on pages of its own in a cache that
@@ -286,7 +287,8 @@ impl<B: Backend> LayerBuffers<B> {
     }
 
     /// Every layer over `rows` rows of `h`, then `last` (the final
-    /// LayerNorm) into `xb`.
+    /// LayerNorm) into `xb`. `tanh`: GELU by its tanh approximation.
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
         b: &B,
@@ -295,6 +297,7 @@ impl<B: Backend> LayerBuffers<B> {
         rows: usize,
         attn: &PagedAttention,
         eps: f32,
+        tanh: bool,
     ) -> Result<(), ModelError> {
         let (d, ffn) = (self.d, self.ffn);
         let layout = QkvLayout {
@@ -344,7 +347,7 @@ impl<B: Backend> LayerBuffers<B> {
             b.layer_norm(&self.h, &w.ln2.0, &w.ln2.1, eps, rows, &mut self.xb)?;
             b.matmul(&w.fc1, &self.xb, rows, d, &mut self.up)?;
             b.bias_add(&mut self.up, &w.b1, rows)?;
-            b.gelu(&mut self.up, rows * ffn, false)?;
+            b.gelu(&mut self.up, rows * ffn, tanh)?;
             b.matmul(&w.fc2, &self.up, rows, ffn, &mut self.proj)?;
             b.bias_add(&mut self.proj, &w.b2, rows)?;
             b.add_in_place(&mut self.h, &self.proj, rows * d)?;
