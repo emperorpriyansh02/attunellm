@@ -151,7 +151,7 @@ pub fn to_json(messages: &[Message]) -> Result<Json, String> {
                 let fields = part.as_object_mut().into_iter();
                 fields.for_each(|fields| fields.extend(more.clone()));
             }
-        } else if !sight::has_pictures(&of.content) {
+        } else if !sight::has_marks(&of.content) {
             continue;
         }
         m["content"] = parts.into();

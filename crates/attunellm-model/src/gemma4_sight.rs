@@ -9,7 +9,7 @@
 //! token. E2B and E4B also hear, with a conformer (`gemma_audio`).
 
 use attunellm_core::{
-    AttentionKernel, Backend, DeviceBuffer, Piece, PieceKind, Precision, ScoreRules, WeightSource,
+    AttentionKernel, Backend, DeviceBuffer, Piece, PieceKind, Precision, WeightSource,
 };
 use attunellm_quant::DequantRegistry;
 use serde_json::Value;
@@ -585,14 +585,10 @@ impl<B: Backend> Gemma4Sight<B> {
                 },
             ) => {
                 let (d, dim) = (e.hidden_size, e.head_dim);
-                let heads = e.heads * dim;
+                let (heads, root) = (e.heads * dim, (dim as f32).sqrt());
                 let (kernel, kv) = encoder_attention(b, e.heads, dim, rows, precision);
-                let mut buffers =
+                let buffers =
                     LayerBuffers::apart(b, rows, d, [e.heads, dim], e.intermediate_size, kv)?;
-                buffers.set_rules(ScoreRules {
-                    scale: 1.0,
-                    ..ScoreRules::default()
-                });
                 let layer = |l: &EyeLayer<Vec<f32>>| {
                     let matrix = |m| upload_bounded(b, m, precision);
                     let [n0, n1, n2, n3] = &l.norms;
@@ -602,7 +598,9 @@ impl<B: Backend> Gemma4Sight<B> {
                         k: matrix(&l.k)?,
                         v: matrix(&l.v)?,
                         o: matrix(&l.o)?,
-                        q_norm: b.upload(&l.q_norm)?,
+                        // The kernels divide scores by √dim, this tower does
+                        // not: its queries come longer.
+                        q_norm: b.upload(&l.q_norm.iter().map(|w| w * root).collect::<Vec<_>>())?,
                         k_norm: b.upload(&l.k_norm)?,
                         gate: matrix(&l.gate)?,
                         up: matrix(&l.up)?,

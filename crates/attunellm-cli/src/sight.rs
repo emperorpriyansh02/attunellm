@@ -1,11 +1,11 @@
-//! Pictures in a chat, on the host's side: from what a client sends (a file
-//! in base64, or a link where the server may follow it) to the tokens of the
-//! prompt and the patches the model's tower reads.
+//! Pictures and sound in a chat, on the host's side: from what a client sends
+//! (a file in base64, or a link where the server may follow it) to the tokens
+//! of the prompt and the rows the model's towers read.
 //!
-//! Inside the server a picture stands in its message's text as a mark of
-//! characters no text has (`mark`). The chat template gets it as a part of
-//! type `image` and writes the model's own sign for it, which `prompt` turns
-//! into what the model was trained to read around a picture.
+//! Inside the server a picture or clip stands in its message's text as a mark
+//! of characters no text has (`mark`). The chat template gets it as a part of
+//! type `image` or `audio` and writes the model's own sign for it, which
+//! `prompt` turns into what the model was trained to read around one.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -14,24 +14,44 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use attunellm_audio::UsmMel;
 use attunellm_core::{Media, Piece, PieceKind, media_token};
-use attunellm_image::PictureReader;
-use attunellm_model::SiglipConfig;
+use attunellm_image::{Filter, PictureReader, Size};
+use attunellm_model::gemma4_sight::{Hearing, MOST_SOUND};
+use attunellm_model::{Gemma4SightConfig, SiglipConfig};
 use serde_json::{Value, json};
 
-/// Around the number of a picture in a text: private characters, which are
-/// taken out of what clients write.
+/// Around the kind and number of a picture or clip in a text: private
+/// characters, which are taken out of what clients write.
 const OPEN: char = '\u{F4A01}';
 const CLOSE: char = '\u{F4A02}';
 
-/// The most bytes of a picture's file.
+/// The most bytes of a file.
 const MOST_BYTES: u64 = 64 << 20;
 /// How long a server may take to send one.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// The place of picture `k` of a request in a message's text.
-pub fn mark(k: usize) -> String {
-    format!("{OPEN}{k}{CLOSE}")
+/// What a file is sent as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Medium {
+    Picture,
+    Sound,
+}
+
+/// A picture or clip a client sent: the link to its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub medium: Medium,
+    pub url: String,
+}
+
+/// The place of file `k` of a request in a message's text.
+pub fn mark(kind: Medium, k: usize) -> String {
+    let kind = match kind {
+        Medium::Picture => 'p',
+        Medium::Sound => 's',
+    };
+    format!("{OPEN}{kind}{k}{CLOSE}")
 }
 
 /// A client's text, without characters that would be a mark.
@@ -39,34 +59,38 @@ pub fn unmarked(text: &str) -> String {
     text.replace([OPEN, CLOSE], "")
 }
 
-/// The pictures marked in `text`, in order.
+/// The files marked in `text`, in order.
 pub fn marked(text: &str) -> Vec<usize> {
     let after = text.split(OPEN).skip(1);
     after
-        .filter_map(|t| t.split_once(CLOSE)?.0.parse().ok())
+        .filter_map(|t| t.split_once(CLOSE)?.0.get(1..)?.parse().ok())
         .collect()
 }
 
-/// Whether any picture is marked in `text`.
-pub fn has_pictures(text: &str) -> bool {
+/// Whether any picture or clip is marked in `text`.
+pub fn has_marks(text: &str) -> bool {
     text.contains(OPEN)
 }
 
-/// A message's content as the parts a chat template reads: its texts and its
-/// pictures.
+/// A message's content as the parts a chat template reads: its texts, its
+/// pictures and its sound.
 pub fn parts(text: &str) -> Vec<Value> {
     let said = |t: &str| (!t.is_empty()).then(|| json!({"type": "text", "text": t}));
     let mut pieces = text.split(OPEN);
     let mut parts: Vec<Value> = pieces.next().and_then(said).into_iter().collect();
     for piece in pieces {
-        parts.push(json!({"type": "image"}));
+        let kind = match piece.starts_with('s') {
+            true => "audio",
+            false => "image",
+        };
+        parts.push(json!({"type": kind}));
         parts.extend(piece.split_once(CLOSE).and_then(|(_, after)| said(after)));
     }
     parts
 }
 
-/// A picture ready for the model: its patches, and a number its content is
-/// known by while the server runs.
+/// A picture or clip ready for the model: the rows its tower reads, and a
+/// number its content is known by while the server runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
     pub kind: PieceKind,
@@ -77,21 +101,51 @@ pub struct Shown {
     key: u64,
 }
 
-/// How a model wants pictures: how to cut them, and what stands around their
-/// tokens in a prompt.
+/// What stands for a picture or clip in a prompt.
+#[derive(Clone, Debug)]
+struct Place {
+    /// What the chat template writes for one.
+    sign: &'static str,
+    /// What a prompt holds instead, with one `soft` for all of its tokens.
+    written: &'static str,
+    soft: u32,
+}
+
+/// How a model wants pictures: how to cut them, and the patches on each side
+/// of the square that is a token.
+#[derive(Clone, Debug)]
+struct Pictures {
+    reader: PictureReader,
+    pool: usize,
+    place: Place,
+}
+
+/// How a model wants sound.
+#[derive(Clone, Debug)]
+struct Sounds {
+    form: SoundForm,
+    place: Place,
+}
+
+#[derive(Clone, Debug)]
+enum SoundForm {
+    /// So many samples a token.
+    Samples(usize),
+    /// Log-mel frames, four to a token.
+    Mel(Arc<UsmMel>),
+}
+
+/// Samples a second of sound that is read as it is.
+const RATE: u32 = 16_000;
+
+/// How a model wants pictures and sound, whichever it takes.
 #[derive(Clone, Debug)]
 pub struct Sight {
-    reader: PictureReader,
-    /// Patches on each side of the square that is a token.
-    pool: usize,
-    /// What the chat template writes for a picture.
-    sign: String,
-    /// What a prompt holds instead, with one `soft` for all of its tokens.
-    written: String,
-    soft: u32,
+    pictures: Option<Pictures>,
+    sounds: Option<Sounds>,
     /// `Media::whole_prompt`.
     whole_prompt: bool,
-    /// Whether to fetch pictures from `http` links.
+    /// Whether to fetch files from `http` links.
     fetches: bool,
 }
 
@@ -123,21 +177,21 @@ pub fn from_base64(text: &str) -> Option<Vec<u8>> {
     (held < 6).then_some(out)
 }
 
-/// The file behind an `image_url`.
+/// The file behind a link.
 fn file(url: &str, fetches: bool) -> Result<Vec<u8>, String> {
     if let Some(data) = url.strip_prefix("data:") {
         let (kind, data) = data.split_once(',').unwrap_or(("", data));
         if !kind.is_empty() && !kind.ends_with(";base64") {
             return Err("a data: link must hold base64".to_string());
         }
-        return from_base64(data).ok_or_else(|| "the picture's base64 is broken".to_string());
+        return from_base64(data).ok_or_else(|| "the base64 of a file is broken".to_string());
     }
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("a picture must be a data: or http(s): link".to_string());
+        return Err("a picture or sound must be a data: or http(s): link".to_string());
     }
     if !fetches {
         return Err(
-            "this server fetches no pictures: send them as data: links, or start it with --fetch-pictures"
+            "this server fetches no files: send them as data: links, or start it with --fetch-media"
                 .to_string(),
         );
     }
@@ -145,134 +199,219 @@ fn file(url: &str, fetches: bool) -> Result<Vec<u8>, String> {
         .timeout_global(Some(PATIENCE))
         .build()
         .new_agent();
-    let mut answer = (agent.get(url).call()).map_err(|e| format!("fetching the picture: {e}"))?;
+    let mut answer = (agent.get(url).call()).map_err(|e| format!("fetching a file: {e}"))?;
     let mut bytes = Vec::new();
     let mut body = answer.body_mut().as_reader().take(MOST_BYTES + 1);
-    (body.read_to_end(&mut bytes)).map_err(|e| format!("fetching the picture: {e}"))?;
+    (body.read_to_end(&mut bytes)).map_err(|e| format!("fetching a file: {e}"))?;
     if bytes.len() as u64 > MOST_BYTES {
-        return Err(format!("a picture of more than {} MB", MOST_BYTES >> 20));
+        return Err(format!("a file of more than {} MB", MOST_BYTES >> 20));
     }
     Ok(bytes)
 }
 
+/// The signs of a family's pictures and sound: what its template writes, what
+/// a prompt holds, and the token for each row.
+struct Signs([&'static str; 3]);
+
+const GEMMA3: Signs = Signs([
+    "<start_of_image>",
+    "\n\n<start_of_image><image_soft_token><end_of_image>\n\n",
+    "<image_soft_token>",
+]);
+const PALIGEMMA: Signs = Signs(["<image>", "<image>", "<image>"]);
+const GEMMA4: Signs = Signs(["<|image|>", "<|image><|image|><image|>", "<|image|>"]);
+const GEMMA4_SOUND: Signs = Signs(["<|audio|>", "<|audio><|audio|><audio|>", "<|audio|>"]);
+
+impl Signs {
+    fn place(&self, encode: &impl Fn(&str) -> Option<Vec<u32>>) -> Result<Place, String> {
+        let Signs([sign, written, soft]) = *self;
+        match encode(soft).as_deref() {
+            Some([soft]) => Ok(Place {
+                sign,
+                written,
+                soft: *soft,
+            }),
+            _ => Err(format!("the tokenizer has no `{soft}`")),
+        }
+    }
+}
+
 impl Sight {
-    /// How the model in `dir` wants pictures; None for one that reads text
-    /// alone.
+    /// How the model in `dir` wants pictures and sound; None for one that
+    /// reads text alone.
     pub fn open(
         dir: &Path,
         encode: impl Fn(&str) -> Option<Vec<u32>>,
     ) -> Result<Option<Self>, String> {
-        let read = |name: &str| std::fs::read_to_string(dir.join(name));
         let config = crate::sight_config(dir).map_err(|e| e.to_string())?;
-        let Some(eye) = SiglipConfig::from_json(&config).map_err(|e| e.to_string())? else {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        let settings = read("preprocessor_config.json").or_else(|| read("processor_config.json"));
+        let wrong = |e: attunellm_image::PictureError| format!("the picture settings: {e}");
+        if let Some(eye) = SiglipConfig::from_json(&config).map_err(|e| e.to_string())? {
+            let side = json!({"height": eye.image_size, "width": eye.image_size});
+            // Or what the family's processors do by themselves.
+            let filter = if eye.normed { 2 } else { 3 };
+            let settings =
+                settings.unwrap_or_else(|| json!({"size": side, "resample": filter}).to_string());
+            let reader = PictureReader::from_json(&settings, eye.patch_size).map_err(wrong)?;
+            if reader.size != Size::Square(eye.image_size) {
+                return Err(format!(
+                    "pictures of {:?} for a tower of {} pixels a side",
+                    reader.size, eye.image_size
+                ));
+            }
+            let signs = if eye.normed { GEMMA3 } else { PALIGEMMA };
+            return Ok(Some(Self {
+                pictures: Some(Pictures {
+                    reader,
+                    pool: eye.pool,
+                    place: signs.place(&encode)?,
+                }),
+                sounds: None,
+                whole_prompt: eye.whole_prompt,
+                fetches: false,
+            }));
+        }
+        let Some(c) = Gemma4SightConfig::from_json(&config).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let settings = read("preprocessor_config.json").or_else(|_| read("processor_config.json"));
-        let side = json!({"height": eye.image_size, "width": eye.image_size});
-        let settings = match settings {
-            Ok(text) => text,
-            // What the family's processors do by themselves.
-            Err(_) => json!({"size": side, "resample": if eye.normed { 2 } else { 3 }}).to_string(),
+        let (patch, pool) = c.patch();
+        let mut reader = PictureReader {
+            size: Size::Patches {
+                most: c.most * pool * pool,
+                pool,
+            },
+            patch,
+            filter: Filter::Bicubic,
+            mean: [0.5; 3],
+            std: [0.5; 3],
         };
-        let reader = PictureReader::from_json(&settings, eye.patch_size);
-        let reader = reader.map_err(|e| format!("the picture settings: {e}"))?;
-        if reader.size != attunellm_image::Size::Square(eye.image_size) {
-            return Err(format!(
-                "pictures of {:?} for a tower of {} pixels a side",
-                reader.size, eye.image_size
-            ));
+        if pool == 1 {
+            // Read as they are, without a tower.
+            (reader.mean, reader.std) = ([0.0; 3], [1.0; 3]);
         }
-        let (sign, written, soft) = if eye.normed {
-            (
-                "<start_of_image>",
-                "\n\n<start_of_image><image_soft_token><end_of_image>\n\n",
-                "<image_soft_token>",
-            )
-        } else {
-            ("<image>", "<image>", "<image>")
-        };
-        let soft = match encode(soft).as_deref() {
-            Some([one]) => *one,
-            _ => return Err(format!("the tokenizer has no `{soft}`")),
+        let sounds = match &c.ear {
+            Some(ear) => Some(Sounds {
+                form: match ear {
+                    Hearing::Samples(n) => SoundForm::Samples(*n),
+                    Hearing::Tower(_) => {
+                        let mel = UsmMel::from_json(settings.as_deref().unwrap_or("{}"));
+                        SoundForm::Mel(Arc::new(mel.map_err(|e| e.to_string())?))
+                    }
+                },
+                place: GEMMA4_SOUND.place(&encode)?,
+            }),
+            None => None,
         };
         Ok(Some(Self {
-            reader,
-            pool: eye.pool,
-            sign: sign.to_string(),
-            written: written.to_string(),
-            soft,
-            whole_prompt: eye.whole_prompt,
+            pictures: Some(Pictures {
+                reader,
+                pool,
+                place: GEMMA4.place(&encode)?,
+            }),
+            sounds,
+            whole_prompt: false,
             fetches: false,
         }))
     }
 
-    /// The same, which fetches pictures from `http` links if so told.
+    /// The same, which fetches files from `http` links if so told.
     pub fn fetching(self, fetches: bool) -> Self {
         Self { fetches, ..self }
     }
 
-    /// The token that stands for a picture's in a vocabulary.
-    pub fn soft(&self) -> u32 {
-        self.soft
+    /// Whether the model takes files of this kind.
+    pub fn takes(&self, kind: Medium) -> bool {
+        match kind {
+            Medium::Picture => self.pictures.is_some(),
+            Medium::Sound => self.sounds.is_some(),
+        }
     }
 
-    /// The picture behind an `image_url`, cut for the model.
-    pub fn show(&self, url: &str) -> Result<Shown, String> {
-        self.read(&file(url, self.fetches)?)
+    /// The token that stands for such a piece's in a vocabulary.
+    pub fn soft(&self, kind: Medium) -> u32 {
+        let place = match kind {
+            Medium::Picture => self.pictures.as_ref().map(|p| &p.place),
+            Medium::Sound => self.sounds.as_ref().map(|s| &s.place),
+        };
+        place.map_or(0, |p| p.soft)
     }
 
-    /// The picture in a file, cut for the model.
-    pub fn read(&self, file: &[u8]) -> Result<Shown, String> {
+    /// The picture or clip behind a link, cut for the model.
+    pub fn show(&self, link: &Link) -> Result<Shown, String> {
+        self.read(link.medium, &file(&link.url, self.fetches)?)
+    }
+
+    /// The picture or clip in a file, cut for the model.
+    pub fn read(&self, kind: Medium, file: &[u8]) -> Result<Shown, String> {
         // Keyed afresh in every process, so that no client can make a picture
         // that takes another's place in the prefix cache.
         static KEY: OnceLock<RandomState> = OnceLock::new();
-        let patches = self.reader.read(file).map_err(|e| e.to_string())?;
-        let rows = patches.wide * patches.high;
-        Ok(Shown {
-            kind: PieceKind::Picture {
-                wide: patches.wide,
-                high: patches.high,
-            },
-            rows,
-            width: patches.values.len() / rows.max(1),
-            tokens: rows / (self.pool * self.pool),
-            features: patches.values,
-            key: KEY.get_or_init(RandomState::new).hash_one(file),
-        })
+        let key = KEY.get_or_init(RandomState::new).hash_one(file);
+        match (kind, &self.pictures, &self.sounds) {
+            (Medium::Picture, Some(p), _) => {
+                let patches = p.reader.read(file).map_err(|e| e.to_string())?;
+                let rows = patches.wide * patches.high;
+                Ok(Shown {
+                    kind: PieceKind::Picture {
+                        wide: patches.wide,
+                        high: patches.high,
+                    },
+                    rows,
+                    width: patches.values.len() / rows.max(1),
+                    tokens: rows / (p.pool * p.pool),
+                    features: patches.values,
+                    key,
+                })
+            }
+            (Medium::Sound, _, Some(s)) => hear(s, file, key),
+            (Medium::Picture, ..) => Err("this model reads no pictures".to_string()),
+            (Medium::Sound, ..) => Err("this model reads no sound".to_string()),
+        }
     }
 
     /// The tokens of a prompt whose text has the template's sign for each of
-    /// `pictures`, and the media they stand for.
+    /// `shown`, and the media they stand for.
     pub fn prompt<E: std::fmt::Display>(
         &self,
         text: &str,
-        pictures: &[Arc<Shown>],
+        shown: &[Arc<Shown>],
         encode: impl Fn(&str) -> Result<Vec<u32>, E>,
     ) -> Result<(Vec<u32>, Option<Media>), String> {
         let encode = |text: &str| encode(text).map_err(|e| e.to_string());
-        if pictures.is_empty() {
+        if shown.is_empty() {
             return Ok((encode(text)?, None));
         }
-        let ids = encode(&text.replace(&self.sign, &self.written))?;
-        let places = ids.iter().filter(|&&t| t == self.soft).count();
-        if places != pictures.len() {
+        let pictures = self.pictures.iter().map(|p| &p.place);
+        let sounds = self.sounds.iter().map(|s| &s.place);
+        let written = pictures.chain(sounds);
+        let text = written.fold(text.to_string(), |text, p| text.replace(p.sign, p.written));
+        let ids = encode(&text)?;
+        let [picture, sound] =
+            [Medium::Picture, Medium::Sound].map(|k| (self.takes(k), self.soft(k)));
+        let stands = |id: u32| (picture.0 && id == picture.1) || (sound.0 && id == sound.1);
+        let places = ids.iter().filter(|&&t| stands(t)).count();
+        if places != shown.len() {
             return Err(format!(
-                "{} pictures, and the prompt has places for {places}",
-                pictures.len()
+                "{} pictures and clips, and the prompt has places for {places}",
+                shown.len()
             ));
         }
-        let more: usize = pictures.iter().map(|p| p.tokens).sum();
+        let more: usize = shown.iter().map(|p| p.tokens).sum();
         let mut all = Vec::with_capacity(ids.len() + more);
         let mut media = Media {
             whole_prompt: self.whole_prompt,
             ..Media::default()
         };
-        let mut next = pictures.iter();
+        let mut next = shown.iter();
         for id in ids {
-            let Some(p) = (id == self.soft).then(|| next.next()).flatten() else {
+            let Some(p) = stands(id).then(|| next.next()).flatten() else {
                 all.push(id);
                 continue;
             };
+            if (p.kind == PieceKind::Sound) != (sound.0 && id == sound.1) {
+                return Err("the template puts sound in a picture's place".to_string());
+            }
             media.pieces.push(Piece {
                 kind: p.kind,
                 from: media.features.len(),
@@ -288,21 +427,62 @@ impl Sight {
     }
 }
 
+/// The clip in a file, as the rows the model reads.
+fn hear(s: &Sounds, file: &[u8], key: u64) -> Result<Shown, String> {
+    let clip = attunellm_audio::decode(file).map_err(|e| e.to_string())?;
+    let rate = match &s.form {
+        SoundForm::Samples(_) => RATE,
+        SoundForm::Mel(mel) => mel.rate,
+    };
+    let seconds = clip.seconds();
+    let samples = attunellm_audio::resample(&clip.samples, clip.rate, rate);
+    let (features, rows, width, tokens) = match &s.form {
+        SoundForm::Samples(n) => {
+            let rows = samples.len().div_ceil(*n);
+            let mut all = samples;
+            all.resize(rows * n, 0.0);
+            (all, rows, *n, rows)
+        }
+        SoundForm::Mel(mel) => {
+            let rows = mel.frames(samples.len());
+            let tokens = rows.div_ceil(2).div_ceil(2);
+            (mel.features(&samples), rows, mel.n_mels, tokens)
+        }
+    };
+    if tokens == 0 {
+        return Err("a clip too short to hear".to_string());
+    }
+    if tokens > MOST_SOUND {
+        return Err(format!(
+            "a clip of {seconds:.1} s: this model hears at most 30 s at a time"
+        ));
+    }
+    Ok(Shown {
+        kind: PieceKind::Sound,
+        features,
+        rows,
+        width,
+        tokens,
+        key,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_picture_keeps_its_place_in_a_text() {
-        let said = format!("look {} and {}", mark(0), mark(12));
+        let (a, b) = (mark(Medium::Picture, 0), mark(Medium::Sound, 12));
+        let said = format!("look {a} and {b}");
         assert_eq!(marked(&said), [0, 12]);
         assert_eq!(
             json!(parts(&said)),
             json!([{"type": "text", "text": "look "}, {"type": "image"},
-                   {"type": "text", "text": " and "}, {"type": "image"}])
+                   {"type": "text", "text": " and "}, {"type": "audio"}])
         );
-        assert!(has_pictures(&said) && !has_pictures("plain"));
-        assert_eq!(unmarked(&said), "look 0 and 12");
+        assert!(has_marks(&said) && !has_marks("plain"));
+        assert_eq!(unmarked(&said), "look p0 and s12");
         assert!(marked("none").is_empty());
     }
 
@@ -323,6 +503,6 @@ mod tests {
         assert!(file("data:image/svg+xml,<svg/>", false).is_err());
         assert!(file("file:///etc/passwd", true).is_err());
         let refused = file("http://localhost/a.png", false).unwrap_err();
-        assert!(refused.contains("--fetch-pictures"), "{refused}");
+        assert!(refused.contains("--fetch-media"), "{refused}");
     }
 }

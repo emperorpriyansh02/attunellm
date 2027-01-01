@@ -2,6 +2,7 @@
 //! the models. One model is served, the one this server was started with, so
 //! there is nothing to pull, make or unload.
 
+use crate::sight::Medium;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -430,7 +431,11 @@ pub(super) async fn show(State(st): State<Arc<AppState>>, bytes: Bytes) -> AxumR
         let mut can = vec!["completion"];
         can.extend(ToolFormat::of_template(source).map(|_| "tools"));
         can.extend(Thinking::of_template(source).map(|_| "thinking"));
-        can.extend(st.served.sight.as_ref().map(|_| "vision"));
+        if let Some(sight) = &st.served.sight {
+            let senses = [(Medium::Picture, "vision"), (Medium::Sound, "audio")];
+            let has = senses.into_iter().filter(|(k, _)| sight.takes(*k));
+            can.extend(has.map(|(_, name)| name));
+        }
         Ok(Json(json!({
             "template": source, "capabilities": can,
             "details": {"format": "", "family": "", "families": [], "parameter_size": "",

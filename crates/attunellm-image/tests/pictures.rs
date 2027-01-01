@@ -68,7 +68,7 @@ fn files_decode_as_pillow_does() {
 }
 
 #[test]
-fn sizes_are_pillow_s() {
+fn sizes_are_pillow_s_but_for_rounding() {
     let refs = Refs::open();
     let scene = refs.picture("scene.png");
     for (kind, filter) in [
@@ -79,30 +79,25 @@ fn sizes_are_pillow_s() {
         for (wide, high) in [(16, 16), (100, 20), (61, 90), (7, 37)] {
             let want = refs.picture(&format!("{kind} {wide} {high}"));
             let (most, mean) = apart(&scene.resized(wide, high, filter), &want);
-            // Pillow 13 takes the height first where that is less work;
-            // torchvision, which prepares a model's pictures, never does.
+            // A step here and there: torch's weights have fewer bits. Pillow
+            // 13 also takes the height first where that is less work, which
+            // torchvision never does.
             let other_way = (wide, high) == (100, 20);
             assert!(
-                (most == 0 || other_way) && mean < 0.3,
+                (most <= 2 || other_way) && mean < 0.3,
                 "{kind} {wide} × {high}: {most}, {mean} on average"
             );
         }
     }
 }
 
-/// Whether patches are transformers': its resizing (torch's) has weights of
-/// fewer bits, which moves a few values by a step, or two where a picture
-/// grows forty times.
+/// Whether patches are transformers', to the bit (the values to compare with
+/// are kept as f16, up to 0.06 of a step off).
 fn same(name: &str, got: &[f32], want: &[f32]) {
     assert_eq!(got.len(), want.len());
     let off = got.iter().zip(want).map(|(a, b)| (a - b).abs() * 127.5);
-    let (most, sum) = (off.clone().fold(0.0, f32::max), off.sum::<f32>());
-    let mean = sum / got.len() as f32;
-    // The values to compare with are kept as f16, 0.06 of a step off.
-    assert!(
-        most < 2.1 && mean < 0.1,
-        "{name}: {most}, {mean} on average"
-    );
+    let most = off.fold(0.0, f32::max);
+    assert!(most < 0.1, "{name}: {most} steps");
 }
 
 #[test]

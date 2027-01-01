@@ -33,8 +33,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use attunellm_core::{
-    Command, DraftStats, Event, GenerateError, LiveIo, Media, Request, SamplingParams, StepCosts,
-    TextTokenizer, TokenLogprobs, is_media_token,
+    Command, DraftStats, Event, GenerateError, LiveIo, Media, PieceKind, Request, SamplingParams,
+    StepCosts, TextTokenizer, TokenLogprobs, is_media_token,
 };
 use attunellm_grammar::{Before, Form};
 use axum::extract::rejection::JsonRejection;
@@ -49,7 +49,7 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::sight::{self, Shown, Sight};
+use crate::sight::{self, Medium, Shown, Sight};
 use chat::{ChatTemplate, Message};
 use openai::{
     BadRequest, ChatBody, CompletionBody, Defaults, Generation, KeepLast, Kind, Prompt, ToolChoice,
@@ -925,7 +925,7 @@ fn chat_prompt(
     let (mut messages, links) = b.messages()?;
     let pictures = match (&served.sight, links.is_empty()) {
         (_, true) => Vec::new(),
-        (None, _) => return Err(ApiError::bad("this model reads no pictures")),
+        (None, _) => return Err(ApiError::bad("this model reads no pictures and no sound")),
         (Some(sight), _) => (links.iter())
             .map(|link| sight.show(link).map(Arc::new).map_err(ApiError::bad))
             .collect::<Result<_, _>>()?,
@@ -1068,7 +1068,7 @@ fn start_chat(st: &AppState, mut b: ChatBody, up_to: bool) -> Result<Jobs, ApiEr
 /// `start_chat`; away from the threads that answer clients if it has
 /// pictures, which take a while to fetch, decode and cut.
 async fn begin_chat(st: &Arc<AppState>, b: ChatBody, up_to: bool) -> Result<Jobs, ApiError> {
-    if !b.has_pictures() {
+    if !b.has_media() {
         return start_chat(st, b, up_to);
     }
     let st = st.clone();
@@ -1103,10 +1103,15 @@ async fn tokenize(
             let chat = answer::chat_body(b)?;
             let mut spec = chat.common.check(Kind::Chat)?;
             let (prompt, ..) = chat_prompt(&st, &chat, &mut spec)?;
-            let (mut ids, _) = st.served.tokens(&prompt)?;
-            let soft = st.served.sight.as_ref().map_or(0, Sight::soft);
-            for t in ids.iter_mut().filter(|t| is_media_token(**t)) {
-                *t = soft;
+            let (mut ids, media) = st.served.tokens(&prompt)?;
+            if let (Some(sight), Some(media)) = (&st.served.sight, media) {
+                for p in &media.pieces {
+                    let kind = match p.kind {
+                        PieceKind::Picture { .. } => Medium::Picture,
+                        PieceKind::Sound => Medium::Sound,
+                    };
+                    ids[p.at..p.end()].fill(sight.soft(kind));
+                }
             }
             ids
         }

@@ -1,8 +1,8 @@
 //! Pictures for models that see: a PNG, JPEG, WebP, GIF or BMP file to the
 //! rows a vision tower reads, each a square patch's pixels. Sizes, filters
 //! and values are those of the model's `preprocessor_config.json`, and every
-//! pixel is what Pillow (and torchvision after it) makes of it: a model
-//! should see pictures as it did in training.
+//! pixel is what torchvision (after Pillow) makes of it: a model should see
+//! pictures as it does elsewhere.
 
 mod resize;
 

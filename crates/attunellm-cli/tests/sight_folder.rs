@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use attunellm_cli::server::{self, EngineThread, LiveEngine, Served};
-use attunellm_cli::sight::Sight;
+use attunellm_cli::sight::{Link, Medium, Sight};
 use attunellm_cli::{Device, Engine, Limits, gguf_folder};
 use attunellm_core::TextTokenizer;
 use attunellm_tokenizer::HfTokenizer;
@@ -206,6 +206,42 @@ fn a_chat_with_pictures_is_answered_as_by_transformers_in_every_api() {
 }
 
 #[test]
+fn gemma_4_hears_and_sees_files_as_transformers_does() {
+    let speech = crate_dir("attunellm-audio/tests/fixtures").join("speech.wav");
+    let speech = base64(&std::fs::read(speech).unwrap());
+    let picture = json!({"type": "image_url", "image_url": {
+        "url": format!("data:image/png;base64,{}", scene())}});
+    let sounds = [
+        json!({"type": "input_audio", "input_audio": {"data": speech, "format": "wav"}}),
+        json!({"type": "audio_url", "audio_url": {"url": format!("data:audio/wav;base64,{speech}")}}),
+    ];
+    for name in ["tiny_gemma4_small", "tiny_gemma4_unified"] {
+        let s = serve(name, true);
+        let text = std::fs::read_to_string(model(&format!("{name}_ref.json"))).unwrap();
+        let want: Value = serde_json::from_str(&text).unwrap();
+        let parts = [
+            ("picture", &picture),
+            ("sound", &sounds[0]),
+            ("sound", &sounds[1]),
+        ];
+        for (key, part) in parts {
+            let content = json!([part, {"type": "text", "text": "what is this"}]);
+            let messages = json!([{"role": "user", "content": content}]);
+            let (_, tokens) = post(&s, "/tokenize", &json!({"messages": messages}));
+            assert_eq!(tokens["tokens"], want[key]["ids"], "{name}, {key}");
+            let chat = json!({"messages": messages, "max_tokens": 8, "temperature": 0});
+            let (status, got) = post(&s, "/v1/chat/completions", &chat);
+            assert_eq!(status, 200, "{got}");
+            let said = &got["choices"][0]["message"]["content"];
+            assert_eq!(*said, want[key]["text"], "{name}, {key}");
+        }
+        let (_, about) = post(&s, "/api/show", &json!({"model": "m"}));
+        let can = about["capabilities"].as_array().unwrap();
+        assert!(can.contains(&json!("vision")) && can.contains(&json!("audio")));
+    }
+}
+
+#[test]
 fn paligemma_reads_its_pictures_and_the_text_after_them() {
     let s = serve("tiny_paligemma", true);
     let want = reference("tiny_paligemma");
@@ -267,9 +303,13 @@ fn a_linked_picture_is_fetched_where_allowed() {
             c.write_all(&sent).unwrap();
         }
     });
-    let shown = sight.show(&format!("http://127.0.0.1:{port}/scene.png"));
-    assert_eq!(shown.unwrap(), sight.read(&file).unwrap());
-    let missing = sight.show(&format!("http://127.0.0.1:{port}/other.png"));
+    let link = |name: &str| Link {
+        medium: Medium::Picture,
+        url: format!("http://127.0.0.1:{port}/{name}"),
+    };
+    let shown = sight.show(&link("scene.png"));
+    assert_eq!(shown.unwrap(), sight.read(Medium::Picture, &file).unwrap());
+    let missing = sight.show(&link("other.png"));
     assert!(missing.unwrap_err().contains("404"));
     site.join().unwrap();
 }
@@ -288,8 +328,8 @@ fn what_is_no_picture_is_refused() {
     assert_eq!(ask(&s, &good, "look").0, 200);
     for (url, why) in [
         ("data:image/png;base64,AAAA", "not a picture"),
-        ("data:image/png;base64,!", "base64 is broken"),
-        ("http://localhost/x.png", "--fetch-pictures"),
+        ("data:image/png;base64,!", "is broken"),
+        ("http://localhost/x.png", "--fetch-media"),
         ("/etc/passwd", "data: or http"),
     ] {
         let (status, message) = ask(&s, url, "look");
