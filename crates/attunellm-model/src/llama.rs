@@ -44,7 +44,7 @@ use crate::config::{LlamaConfig, MlpActivation, MoeConfig};
 use crate::eagle::{HeadConfig, HeadWeights};
 use crate::error::ModelError;
 use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_values};
-use crate::media::Tower;
+use crate::media::{Sees, Tower};
 use crate::ngram::NgramTable;
 use head::{DeviceHead, HeadRoom};
 
@@ -1592,7 +1592,8 @@ impl<B: Backend> Llama<B> {
             let to = c.pos + c.tokens.len();
             c.media.is_some_and(|m| {
                 let mut pieces = m.pieces.iter().filter(|p| p.meets(c.pos, to));
-                m.whole_prompt || pieces.any(|p| tower.is_some_and(|t| t.sees_whole(p.kind)))
+                m.whole_prompt
+                    || pieces.any(|p| tower.is_some_and(|t| t.sees(p.kind) != Sees::Before))
             })
         };
         let slides = self.config.sliding_layers.contains(&true);
@@ -1705,6 +1706,7 @@ impl<B: Backend> Llama<B> {
                 // The tokens it sees: those before it and itself, or all of
                 // its picture's too.
                 let mut sees = prompt.max(pos + 1);
+                let mut near = sees;
                 if is_media_token(token) {
                     while pieces.next_if(|p| p.end() <= pos).is_some() {}
                     let piece = pieces.peek().filter(|p| p.at <= pos && p.end() <= end);
@@ -1717,8 +1719,13 @@ impl<B: Backend> Llama<B> {
                             .to_string(),
                         ));
                     };
-                    if tower.sees_whole(piece.kind) {
-                        sees = sees.max(piece.end());
+                    match tower.sees(piece.kind) {
+                        Sees::Before => {}
+                        Sees::Whole => {
+                            sees = sees.max(piece.end());
+                            near = near.max(piece.end());
+                        }
+                        Sees::WholeWhereItSlides => near = near.max(piece.end()),
                     }
                     h.from_tower.push(h.ids.len() as u32);
                     h.ids.push(0); // its row's embedding is the tower's
@@ -1740,7 +1747,7 @@ impl<B: Backend> Llama<B> {
                 }
                 h.lens.push(sees as u32);
                 if ranged {
-                    h.near_lens.push(sees as u32);
+                    h.near_lens.push(near as u32);
                     // No window within a prompt that is read whole.
                     let from = if pos < prompt {
                         0

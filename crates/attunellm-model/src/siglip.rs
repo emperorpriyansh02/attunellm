@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::audio_encoder::{EncoderLayer, LayerBuffers, PAGE, upload_layer};
 use crate::error::ModelError;
-use crate::media::MediaTower;
+use crate::media::{MediaTower, Sees};
 use crate::whisper::Reader;
 
 /// The colours of a pixel.
@@ -414,8 +414,8 @@ impl<B: Backend> MediaTower<B> for Siglip<B> {
         Ok(&self.out)
     }
 
-    fn sees_whole(&self, _: PieceKind) -> bool {
-        true
+    fn sees(&self, _: PieceKind) -> Sees {
+        Sees::Whole
     }
 
     fn name(&self) -> String {

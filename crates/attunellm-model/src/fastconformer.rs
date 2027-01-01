@@ -739,6 +739,7 @@ impl<B: Backend> FastConformer<B> {
             heads: c.heads,
             head_dim: c.head_dim(),
             positions,
+            cap: 0.0,
         };
         for l in &self.layers {
             // Half a feed-forward (the half is in linear2).

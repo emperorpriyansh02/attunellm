@@ -692,13 +692,16 @@ pub enum Activation {
 }
 
 /// The shape of a relative-position attention call (FastConformer's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RelPosAttention {
     pub rows: usize,
     pub heads: usize,
     pub head_dim: usize,
     /// Rows of the position table: `2 c + 1`, row `c − r` for distance r.
     pub positions: usize,
+    /// A score `s` becomes `cap · tanh(s / cap)` (Gemma's audio tower); 0 for
+    /// none.
+    pub cap: f32,
 }
 
 impl RelPosAttention {
@@ -1435,6 +1438,35 @@ pub trait Backend {
         })
     }
 
+    /// Values `cols` of each of the first `rows` rows (of `row_len`) of `x`, at
+    /// least `range[0]` and at most `range[1]`.
+    fn clamp(
+        &self,
+        _x: &mut Self::Buffer,
+        _rows: usize,
+        _row_len: usize,
+        _cols: std::ops::Range<usize>,
+        _range: [f32; 2],
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "clamp",
+            detail: "this backend has no clamp".to_string(),
+        })
+    }
+
+    /// `x[r][c] *= w[c]` for the first `rows` rows, each `w.len()` long.
+    fn scale_columns(
+        &self,
+        _x: &mut Self::Buffer,
+        _w: &Self::Buffer,
+        _rows: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "scale_columns",
+            detail: "this backend has no column scales".to_string(),
+        })
+    }
+
     /// The first `n` values through `act`.
     fn activate(
         &self,
@@ -1553,7 +1585,8 @@ pub trait Backend {
 
     /// Attention with Transformer-XL's relative positions (FastConformer):
     /// row i, head h, attends to every row j of its window (`bounds`) with
-    /// score `((q_i + u_h)·k_j + (q_i + v_h)·p[centre − (i − j)]) / √head_dim`.
+    /// score `((q_i + u_h)·k_j + (q_i + v_h)·p[centre − (i − j)]) / √head_dim`,
+    /// capped if the shape says so.
     /// `qkv` holds each row's queries, keys and values, `p` the projected
     /// position table, `u` and `v` a row each; `out` gets each row's heads.
     #[allow(clippy::too_many_arguments)]
@@ -3056,6 +3089,7 @@ mod tests {
             heads: 2,
             head_dim: 3,
             positions: 7,
+            cap: 0.0,
         };
         assert_eq!((a.width(), a.centre()), (6, 3));
         assert!(check_rel_pos_attention(72, 42, 6, 6, a, 24).is_ok());

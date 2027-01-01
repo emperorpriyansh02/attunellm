@@ -9,7 +9,20 @@ use attunellm_core::{Backend, Piece, PieceKind, Precision, SeqChunk, WeightSourc
 use attunellm_quant::DequantRegistry;
 
 use crate::error::ModelError;
+use crate::gemma4_sight::{Gemma4Sight, Gemma4SightConfig, Gemma4SightWeights};
 use crate::siglip::{Siglip, SiglipConfig, SiglipWeights};
+
+/// Which tokens a token of a picture or clip sees in the decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sees {
+    /// Those before it, as text does.
+    Before,
+    /// All of its picture besides.
+    Whole,
+    /// All of it in the layers whose attention slides, those before it in the
+    /// others (the larger Gemma 4s).
+    WholeWhereItSlides,
+}
 
 /// Encodes pictures, clips or both for a decoder.
 pub trait MediaTower<B: Backend> {
@@ -17,9 +30,8 @@ pub trait MediaTower<B: Backend> {
     /// at the start of the buffer. `features` are the piece's own.
     fn encode(&mut self, b: &B, piece: &Piece, features: &[f32]) -> Result<&B::Buffer, ModelError>;
 
-    /// Whether every token of such a piece sees all of it, not only those
-    /// before.
-    fn sees_whole(&self, kind: PieceKind) -> bool;
+    /// What every token of such a piece sees.
+    fn sees(&self, kind: PieceKind) -> Sees;
 
     /// What it is, for the engine's description.
     fn name(&self) -> String;
@@ -49,12 +61,23 @@ impl<B: Backend> Tower<B> {
         })
     }
 
-    pub fn sees_whole(&self, kind: PieceKind) -> bool {
-        self.maker.sees_whole(kind)
+    pub fn sees(&self, kind: PieceKind) -> Sees {
+        self.maker.sees(kind)
     }
 
     pub fn name(&self) -> String {
         self.maker.name()
+    }
+
+    /// What the tower makes of `piece`: a row for each of its tokens, at the
+    /// start of the buffer.
+    pub fn make(
+        &mut self,
+        b: &B,
+        piece: &Piece,
+        features: &[f32],
+    ) -> Result<&B::Buffer, ModelError> {
+        self.maker.encode(b, piece, features)
     }
 
     pub(crate) fn rows(&self) -> &B::Buffer {
@@ -110,6 +133,7 @@ impl<B: Backend> Tower<B> {
 /// The weights of a model's tower, whichever kind it has.
 pub enum TowerWeights {
     Siglip(SiglipConfig, SiglipWeights),
+    Gemma4(Gemma4SightConfig, Gemma4SightWeights),
 }
 
 impl TowerWeights {
@@ -120,21 +144,27 @@ impl TowerWeights {
         registry: &DequantRegistry,
         config: &str,
     ) -> Result<Option<Self>, ModelError> {
-        let Some(c) = SiglipConfig::from_json(config)? else {
-            return Ok(None);
-        };
         // A text-only copy of a model keeps its config.
-        if !SiglipWeights::there(source) {
-            return Ok(None);
+        if let Some(c) = SiglipConfig::from_json(config)?
+            && SiglipWeights::there(source)
+        {
+            let weights = SiglipWeights::load(source, registry, &c)?;
+            return Ok(Some(Self::Siglip(c, weights)));
         }
-        let weights = SiglipWeights::load(source, registry, &c)?;
-        Ok(Some(Self::Siglip(c, weights)))
+        if let Some(c) = Gemma4SightConfig::from_json(config)?
+            && Gemma4SightWeights::there(source)
+        {
+            let weights = Gemma4SightWeights::load(source, registry, &c)?;
+            return Ok(Some(Self::Gemma4(c, weights)));
+        }
+        Ok(None)
     }
 
     /// How many values it has.
     pub fn values(&self) -> usize {
         match self {
             Self::Siglip(_, w) => w.values(),
+            Self::Gemma4(_, w) => w.values(),
         }
     }
 
@@ -149,6 +179,10 @@ impl TowerWeights {
             Self::Siglip(c, w) => {
                 let eye = Siglip::new(b, c.clone(), w, precision)?;
                 Tower::new(b, Box::new(eye), tokens, c.out)
+            }
+            Self::Gemma4(c, w) => {
+                let sight = Gemma4Sight::new(b, c.clone(), w, precision)?;
+                Tower::new(b, Box::new(sight), tokens, c.out)
             }
         }
     }

@@ -1,4 +1,4 @@
-//! The tiny models that see (attunellm-model's make_gemma_vision_fixtures.py)
+//! The tiny models that see and hear (attunellm-model's tests/sight/mod.rs)
 //! on the GPU: transformers' logits after prompts with pictures, in f32 with
 //! every attention kernel that can run them, and in f16, and its answers.
 //!
@@ -27,7 +27,7 @@ fn prompts_with_pictures_give_transformers_logits_on_the_gpu() {
                 for i in 0..t.prompts() {
                     let all = t.values(&format!("logits_{i}"));
                     let want = &all[all.len() - 96..];
-                    let splits = if t.sight.whole_prompt { 1 } else { 2 };
+                    let splits = if t.whole_prompt { 1 } else { 2 };
                     for split in [0, 2].into_iter().take(splits) {
                         let off = largest_difference(&t.logits(i, split), want);
                         assert!(

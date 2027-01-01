@@ -367,6 +367,16 @@ unsafe extern "C" {
         out_cols: i32,
         out: *mut f32,
     ) -> i32;
+    pub fn atl_clamp(
+        x: *mut f32,
+        rows: i32,
+        row_len: i32,
+        from: i32,
+        to: i32,
+        low: f32,
+        high: f32,
+    ) -> i32;
+    pub fn atl_scale_columns(x: *mut f32, w: *const f32, rows: i32, row_len: i32) -> i32;
     pub fn atl_mean_rows(x: *const f32, row_len: i32, group: i32, rows: i32, out: *mut f32) -> i32;
     pub fn atl_scatter_rows(
         src: *const f32,
@@ -453,6 +463,7 @@ unsafe extern "C" {
         head_dim: i32,
         centre: i32,
         max_window: i32,
+        cap: f32,
         out: *mut f32,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]

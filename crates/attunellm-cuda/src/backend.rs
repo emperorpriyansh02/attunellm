@@ -1701,6 +1701,43 @@ impl Backend for CudaBackend {
         })
     }
 
+    fn clamp(
+        &self,
+        x: &mut CudaBuffer,
+        rows: usize,
+        row_len: usize,
+        cols: std::ops::Range<usize>,
+        [low, high]: [f32; 2],
+    ) -> Result<(), BackendError> {
+        let op = "clamp";
+        check_rows(op, rows, row_len.max(cols.end), &[x.len()])?;
+        f32s(op, &[x])?;
+        let (n, len) = (int(op, rows)?, int(op, row_len)?);
+        let (from, to) = (int(op, cols.start.min(cols.end))?, int(op, cols.end)?);
+        let bytes = rows * cols.len() * 8;
+        // SAFETY: `x` holds the rows, and the columns are within each
+        // (checked above).
+        self.timed(op, [rows, row_len, 0], bytes, || {
+            check(unsafe { ffi::atl_clamp(x.as_mut_ptr(), n, len, from, to, low, high) })
+        })
+    }
+
+    fn scale_columns(
+        &self,
+        x: &mut CudaBuffer,
+        w: &CudaBuffer,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let op = "scale_columns";
+        check_rows(op, rows, w.len(), &[x.len()])?;
+        f32s(op, &[x, w])?;
+        let (n, len) = (int(op, rows)?, int(op, w.len())?);
+        // SAFETY: `x` holds `rows` rows as long as `w` (checked above).
+        self.timed(op, [rows, w.len(), 0], rows * w.len() * 8, || {
+            check(unsafe { ffi::atl_scale_columns(x.as_mut_ptr(), w.as_ptr(), n, len) })
+        })
+    }
+
     fn mean_rows(
         &self,
         x: &CudaBuffer,
@@ -2142,6 +2179,7 @@ impl Backend for CudaBackend {
                     dim,
                     centre,
                     window,
+                    a.cap,
                     out.as_mut_ptr(),
                 )
             })
