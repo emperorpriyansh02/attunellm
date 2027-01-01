@@ -9,13 +9,15 @@
 use std::path::PathBuf;
 
 use attunellm_core::{
-    Backend, Dtype, EmbedSpec, Pooling, Precision, cosine, embed_all, load_f32, pool,
+    Backend, Dense, DenseActivation, Dtype, EmbedSpec, Pooling, Precision, Projected, cosine,
+    embed_all, load_f32, normalize, pool,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer};
 use attunellm_loader::WeightFile;
 use attunellm_model::{
     Encoder, EncoderConfig, EncoderWeights, KvLayout, Llama, LlamaConfig, LlamaWeights,
+    embedding_projection,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -230,20 +232,28 @@ fn a_decoder_embeds_on_the_gpu() {
 /// texts shorter and longer than its window.
 #[test]
 #[ignore = "needs a CUDA GPU"]
-fn a_tiny_embeddinggemma_embeds_on_the_gpu() {
-    let json = std::fs::read_to_string(fixture("tiny_embeddinggemma_ref.json")).unwrap();
+fn tiny_embeddinggemmas_embed_on_the_gpu() {
+    for name in ["tiny_embeddinggemma", "tiny_embeddinggemma2"] {
+        embeds_both_ways(name);
+    }
+}
+
+fn embeds_both_ways(name: &str) {
+    let json = std::fs::read_to_string(fixture(&format!("{name}_ref.json"))).unwrap();
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     let inputs: Vec<Vec<u32>> = serde_json::from_value(json["inputs"].clone()).unwrap();
-    let dir = fixture("tiny_embeddinggemma");
+    let dir = fixture(name);
     let config =
         LlamaConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     let registry = DequantRegistry::with_defaults();
     let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
     let weights = LlamaWeights::load(&file, &registry, &config).unwrap();
-    let refs = WeightFile::open(fixture("tiny_embeddinggemma_ref.safetensors")).unwrap();
+    let refs = WeightFile::open(fixture(&format!("{name}_ref.safetensors"))).unwrap();
+    let projection = embedding_projection(&file, &registry, &config).unwrap();
+    let layer = projection.and_then(|w| Dense::new(w, None, D, DenseActivation::Identity));
     let spec = EmbedSpec {
         pooling: Pooling::Mean,
-        normalize: true,
+        normalize: false,
     };
     for (dtype, tolerance) in [(Dtype::F32, TOLERANCE), (Dtype::F16, 2e-2)] {
         let layout = KvLayout::for_batch(4, 64, 4);
@@ -256,12 +266,20 @@ fn a_tiny_embeddinggemma_embeds_on_the_gpu() {
         )
         .unwrap();
         model.set_embed_spec(spec);
+        let layers = layer.iter().cloned().collect();
+        let mut model = Projected::new(Box::new(model), layers, true).unwrap();
         let got = embed_all(&mut model, &inputs).unwrap();
         for (i, v) in got.iter().enumerate() {
-            let mut want = vec![0.0; D];
             let hidden = load_f32(&refs, &registry, &format!("hidden_{i}")).unwrap();
-            pool(&hidden, D, spec, &mut want);
-            assert_close(&format!("{dtype:?}, input {i}"), v, &want, tolerance);
+            let mut want = vec![0.0; v.len()];
+            pool(&hidden, v.len(), spec, &mut want);
+            normalize(&mut want);
+            assert_close(
+                &format!("{name}, {dtype:?}, input {i}"),
+                v,
+                &want,
+                tolerance,
+            );
         }
     }
 }

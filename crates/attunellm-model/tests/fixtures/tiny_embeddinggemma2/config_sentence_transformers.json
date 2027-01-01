@@ -1,0 +1,7 @@
+{
+ "default_prompt_name": null,
+ "prompts": {
+  "query": "the cat ran : ",
+  "document": "a good food : "
+ }
+}

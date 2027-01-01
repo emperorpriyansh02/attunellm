@@ -355,8 +355,8 @@ pub struct PleWeights<T = Vec<f32>> {
     pub projection: T,
     /// The RMSNorm over each layer's `dim` values.
     pub norm: T,
-    /// The token tables, as stored.
-    pub tables: Arc<PleTables>,
+    /// The token tables, as stored, if the model has them.
+    pub tables: Option<Arc<PleTables>>,
 }
 
 /// Gemma 4's per-layer token tables: for each layer, `vocab` rows of `dim`
@@ -762,11 +762,17 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
         },
         post_mlp_norm,
         ple: match c.per_layer_input {
-            Some(dim) => Some(LayerPle {
-                gate: r.matrix(&format!("{p}.per_layer_input_gate"), [dim, d])?,
-                proj: r.matrix(&format!("{p}.per_layer_projection"), [d, dim])?,
-                norm: r.norm(&format!("{p}.post_per_layer_input_norm.weight"), d)?,
-            }),
+            Some(dim) => {
+                let name = |t: &str| match c.per_layer_tables {
+                    true => format!("{p}.{t}"),
+                    false => format!("{p}.ple_block.{t}"),
+                };
+                Some(LayerPle {
+                    gate: r.matrix(&name("per_layer_input_gate"), [dim, d])?,
+                    proj: r.matrix(&name("per_layer_projection"), [d, dim])?,
+                    norm: r.norm(&name("post_per_layer_input_norm.weight"), d)?,
+                })
+            }
             None => None,
         },
         scalar: optional(c.layer_scalars, || {
@@ -1032,18 +1038,38 @@ fn load_ple(r: &Reader<'_>, c: &LlamaConfig) -> Result<Option<PleWeights>, Model
         return Ok(None);
     };
     let d = c.hidden_size;
+    let name = |t: &str| match c.per_layer_tables {
+        true => t.to_string(),
+        false => format!("ple.{t}"),
+    };
+    let tables = optional(c.per_layer_tables, || {
+        let table = format!("{}embed_tokens_per_layer.weight", r.prefix);
+        let vocab = c.ple_vocab.unwrap_or(c.vocab_size);
+        PleTables::read(r.source, r.registry, &table, vocab, c.n_layers, dim)
+    })?;
     Ok(Some(PleWeights {
-        projection: r.get("per_layer_model_projection.weight", &[c.n_layers * dim, d])?,
-        norm: r.norm("per_layer_projection_norm.weight", dim)?,
-        tables: Arc::new(PleTables::read(
-            r.source,
-            r.registry,
-            &format!("{}embed_tokens_per_layer.weight", r.prefix),
-            c.ple_vocab.unwrap_or(c.vocab_size),
-            c.n_layers,
-            dim,
-        )?),
+        projection: r.get(
+            &name("per_layer_model_projection.weight"),
+            &[c.n_layers * dim, d],
+        )?,
+        norm: r.norm(&name("per_layer_projection_norm.weight"), dim)?,
+        tables: tables.map(Arc::new),
     }))
+}
+
+/// The matrix that makes an embedder's vectors from its last hidden states,
+/// `c.embedding_dim` rows of `c.hidden_size` (`None` for a model without).
+pub fn embedding_projection(
+    source: &dyn WeightSource,
+    registry: &DequantRegistry,
+    c: &LlamaConfig,
+) -> Result<Option<Vec<f32>>, ModelError> {
+    let Some(dim) = c.embedding_dim else {
+        return Ok(None);
+    };
+    let r = reader(source, registry, c);
+    let weight = r.get("embedding_projection.weight", &[dim, c.hidden_size])?;
+    Ok(Some(weight))
 }
 
 /// Gemma 3n's projections into its AltUp streams 1 to k - 1 and back.
@@ -1499,7 +1525,10 @@ impl LlamaWeights {
         })
         .unwrap_or_else(|()| unreachable!());
         total
-            + self.ple.as_ref().map_or(0, |p| p.tables.values())
+            + self
+                .ple
+                .as_ref()
+                .map_or(0, |p| p.tables.as_ref().map_or(0, |t| t.values()))
             + self.ngrams.iter().map(|t| t.values()).sum::<usize>()
     }
 }
@@ -1672,7 +1701,7 @@ impl<T> LlamaWeights<T> {
             Some(p) => Some(PleWeights {
                 projection: f(&p.projection, Matrix)?,
                 norm: f(&p.norm, Norm)?,
-                tables: Arc::clone(&p.tables),
+                tables: p.tables.clone(),
             }),
             None => None,
         };

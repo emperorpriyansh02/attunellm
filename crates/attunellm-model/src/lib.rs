@@ -49,7 +49,7 @@ pub use wav2vec2::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, normalize_samples}
 pub use weights::{
     AttentionWeights, Held, HyperWeights, IndexWeights, LayerWeights, LazyLlamaWeights,
     LinearWeights, LlamaWeightSet, LlamaWeights, LoadedLayer, Mixer, Mlp, MoeNorms, MoeWeights,
-    NgramWeights, TensorKind, WithHead,
+    NgramWeights, TensorKind, WithHead, embedding_projection,
 };
 pub use whisper::{
     EncoderShape, Task, Whisper, WhisperConfig, WhisperEncoderWeights, WhisperGeneration,

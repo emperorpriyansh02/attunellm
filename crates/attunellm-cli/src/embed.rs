@@ -1,7 +1,7 @@
 //! Embedding models behind one door: `Embedder::open` reads a model folder
 //! and builds an encoder (BERT, XLM-RoBERTa, NomicBERT) or a decoder that
 //! embeds with its hidden states (Qwen3-Embedding, gte-Qwen2, and
-//! EmbeddingGemma, whose tokens see later ones too), with the pooling, the
+//! EmbeddingGemma 1 and 2, whose tokens see later ones too), with the pooling, the
 //! layers after it and the normalization sentence-transformers records beside
 //! the weights:
 //!
@@ -26,6 +26,7 @@ use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
 use attunellm_model::{
     Encoder, EncoderConfig, EncoderWeights, KvLayout, Llama, LlamaConfig, LlamaWeights, ModelError,
+    embedding_projection,
 };
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
@@ -278,8 +279,20 @@ impl Embedder {
             },
         )?;
         // Layers of its own come between a model's pooling and normalizing.
+        // EmbeddingGemma 2 has its one among its weights, as if for each
+        // token, which is the same after a mean.
+        let mut layers = Vec::new();
+        if !encoder {
+            let config = LlamaConfig::from_json(&text)?;
+            let weight = embedding_projection(file.as_ref(), &registry, &config)?;
+            let identity = DenseActivation::Identity;
+            layers.extend(weight.and_then(|w| Dense::new(w, None, config.hidden_size, identity)));
+        }
+        for (dir, activation) in &st.dense {
+            layers.push(dense(dir, *activation)?);
+        }
         let pooled = EmbedSpec {
-            normalize: st.spec.normalize && st.dense.is_empty(),
+            normalize: st.spec.normalize && layers.is_empty(),
             ..st.spec
         };
         let (model, note, kind, max_context) = if encoder {
@@ -336,12 +349,9 @@ impl Embedder {
             (model, note, kind, max_context)
         };
         let spec = st.spec;
-        let model = if st.dense.is_empty() {
+        let model = if layers.is_empty() {
             model
         } else {
-            let layers = (st.dense.iter())
-                .map(|(dir, activation)| dense(dir, *activation))
-                .collect::<Result<Vec<_>, _>>()?;
             let projected = Projected::new(model, layers, spec.normalize).ok_or_else(|| {
                 let what = "a layer after the pooling takes vectors of another length";
                 EngineError::Model(ModelError::Config(what.to_string()))
