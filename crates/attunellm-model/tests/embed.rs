@@ -13,6 +13,7 @@ use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
 use attunellm_model::{
     Encoder, EncoderConfig, EncoderWeights, KvLayout, Llama, LlamaConfig, LlamaWeights,
+    embedding_projection,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -180,19 +181,28 @@ fn a_decoder_embeds_with_its_last_token() {
 
 #[test]
 fn an_embeddinggemma_s_tokens_see_both_ways() {
-    let json = std::fs::read_to_string(fixture("tiny_embeddinggemma_ref.json")).unwrap();
+    for name in ["tiny_embeddinggemma", "tiny_embeddinggemma2"] {
+        sees_both_ways(name);
+    }
+}
+
+fn sees_both_ways(name: &str) {
+    let json = std::fs::read_to_string(fixture(&format!("{name}_ref.json"))).unwrap();
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     let inputs: Vec<Vec<u32>> = serde_json::from_value(json["inputs"].clone()).unwrap();
-    let dir = fixture("tiny_embeddinggemma");
+    let dir = fixture(name);
     let config =
         LlamaConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     assert!(config.both_ways && config.layer_rules(0).ranged && !config.layer_rules(5).ranged);
     let registry = DequantRegistry::with_defaults();
     let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
     let weights = LlamaWeights::load(&file, &registry, &config).unwrap();
+    // EmbeddingGemma 2's vectors are as many sums of its hidden states.
+    let projection = embedding_projection(&file, &registry, &config).unwrap();
+    assert_eq!(projection.is_some(), name.ends_with('2'));
     let layout = KvLayout::for_batch(4, 64, 4);
     let mut model = Llama::new(CpuBackend, config, &weights, layout).unwrap();
-    let refs = WeightFile::open(fixture("tiny_embeddinggemma_ref.safetensors")).unwrap();
+    let refs = WeightFile::open(fixture(&format!("{name}_ref.safetensors"))).unwrap();
     // The first's last token alone saw the whole text in a causal model too.
     for pooling in [Pooling::Mean, Pooling::Cls] {
         let spec = EmbedSpec {
@@ -202,11 +212,17 @@ fn an_embeddinggemma_s_tokens_see_both_ways() {
         model.set_embed_spec(spec);
         let got = embed_all(&mut model, &inputs).unwrap();
         for (i, v) in got.iter().enumerate() {
-            let mut want = vec![0.0; D];
             let hidden = load_f32(&refs, &registry, &format!("hidden_{i}")).unwrap();
-            pool(&hidden, D, spec, &mut want);
-            let diff = max_difference(v, &want);
-            assert!(diff < TOLERANCE, "{pooling:?}, input {i}: {diff}");
+            let v = match &projection {
+                None => v.clone(),
+                Some(p) => (p.chunks_exact(D))
+                    .map(|row| row.iter().zip(v).map(|(w, x)| w * x).sum())
+                    .collect(),
+            };
+            let mut want = vec![0.0; v.len()];
+            pool(&hidden, v.len(), spec, &mut want);
+            let diff = max_difference(&v, &want);
+            assert!(diff < TOLERANCE, "{name}, {pooling:?}, input {i}: {diff}");
         }
     }
     // It reads a text whole or not at all.

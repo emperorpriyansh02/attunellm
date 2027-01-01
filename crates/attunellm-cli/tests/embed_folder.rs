@@ -79,24 +79,30 @@ fn a_sentence_transformers_folder_gives_its_own_vectors() {
 
 #[test]
 fn an_embeddinggemma_folder_gives_its_own_vectors_with_and_without_a_prompt() {
-    let json = std::fs::read_to_string(fixture("tiny_embeddinggemma_ref.json")).unwrap();
+    for (name, dim) in [("tiny_embeddinggemma", 64), ("tiny_embeddinggemma2", 48)] {
+        gives_its_own_vectors(name, dim);
+    }
+}
+
+fn gives_its_own_vectors(model: &str, dim: usize) {
+    let json = std::fs::read_to_string(fixture(&format!("{model}_ref.json"))).unwrap();
     let json: serde_json::Value = serde_json::from_str(&json).unwrap();
     let texts: Vec<String> = serde_json::from_value(json["texts"].clone()).unwrap();
-    let file = WeightFile::open(fixture("tiny_embeddinggemma_ref.safetensors")).unwrap();
-    let dir = fixture("tiny_embeddinggemma");
+    let file = WeightFile::open(fixture(&format!("{model}_ref.safetensors"))).unwrap();
+    let dir = fixture(model);
     let mut e = Embedder::open(dir, Device::Cpu, PrecisionChoice::Auto, 4, 64).unwrap();
     println!("{}", e.description);
-    assert_eq!(e.dim(), 64);
+    assert_eq!(e.dim(), dim);
     for (name, prompt) in [("plain", None), ("query", Some("query"))] {
         let want = load_f32(&file, &DequantRegistry::with_defaults(), name).unwrap();
         let before = e.prompts.get(prompt).unwrap().to_string();
         let asked: Vec<String> = texts.iter().map(|t| format!("{before}{t}")).collect();
         let got = e.embed_texts(&asked).unwrap();
-        assert_eq!(got.len() * 64, want.len());
-        for (v, w) in got.iter().zip(want.chunks_exact(64)) {
+        assert_eq!(got.len() * dim, want.len());
+        for (v, w) in got.iter().zip(want.chunks_exact(dim)) {
             let pairs = v.iter().zip(w).map(|(a, b)| (a - b).abs());
             let off = pairs.fold(0.0f32, f32::max);
-            assert!(off < 1e-5, "{name}: {off}");
+            assert!(off < 1e-5, "{model}, {name}: {off}");
         }
     }
 }

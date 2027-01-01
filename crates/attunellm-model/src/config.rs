@@ -19,6 +19,7 @@
 //! | `gemma2` | Gemma 2 (2B, 9B) | Gemma 1's, plus a norm after attention and after the feed-forward as well as before each; every other layer attends within a sliding window; attention scores and the final logits soft-capped (`cap · tanh(x / cap)`); queries scaled by `query_pre_attn_scalar^-1/2` |
 //! | `vaultgemma` | VaultGemma (1B) | Gemma 2's, with Gemma 1's two norms a layer |
 //! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer; 4B's language model) | Gemma 2's norms, plus QK-norm; five of every six layers slide, with their own RoPE theta; no soft-capping |
+//! | `embedding_gemma2_text` | EmbeddingGemma 2 (its language model) | Gemma 4's layers with attention both ways, per-layer inputs without token tables, and a projection of the vectors |
 //! | `gemma3n_text` | Gemma 3n E2B and E4B (their language model) | Gemma 4's plain norms, value norm, unscaled q·k, KV sharing and per-layer inputs (from a table that may have fewer rows than the vocabulary: other ids read row 0), plus AltUp (four streams of the hidden state, predicted and corrected around each layer, the per-layer inputs added to streams 1-3), LAuReL (a low-rank residual beside attention), activation sparsity in the first layers' feed-forwards, and feed-forward widths per layer; heads of one size, plain rotary |
 //! | `gemma4_text` | Gemma 4 (its language model): E2B, E4B, 12B (`gemma4_unified_text`), 31B and the 26B-A4B mixture | Gemma 3's layout with plain RMSNorm weights (`x̂ · w`); the full-attention layers have heads of their own size (512) and proportional rotary (a quarter of the pairs turn, at frequencies over the whole head); an RMSNorm without weights on each value head; `q · k` unscaled; the last layers reuse the keys and values of the last earlier layer of their type, with feed-forwards twice as wide (E2B); per-layer inputs (a token table and a projection of the embeddings, added to each layer's output through a gate); each layer's output multiplied by a scalar; final soft-capping. The larger ones have fewer key heads in the full-attention layers, whose values are their keys; 26B-A4B adds experts beside each feed-forward, chosen from the layer's own norm of the residual, each side normed before they join |
 //!
@@ -288,6 +289,12 @@ pub struct LlamaConfig {
     pub per_layer_input: Option<usize>,
     /// Each layer's output multiplied by a scalar of its own (Gemma 4).
     pub layer_scalars: bool,
+    /// Whether the per-layer inputs also have a table of their own for the
+    /// tokens (not EmbeddingGemma 2's).
+    pub per_layer_tables: bool,
+    /// The length of an embedder's vectors, if a matrix of the model's own
+    /// makes them from the last hidden states.
+    pub embedding_dim: Option<usize>,
     /// Gemma 3n's AltUp streams.
     pub altup: Option<AltUp>,
     /// Gemma 3n's LAuReL: the rank of its low-rank residual.
@@ -373,6 +380,7 @@ struct RawConfig {
     #[serde(default)]
     use_double_wide_mlp: bool,
     hidden_size_per_layer_input: Option<usize>,
+    embedding_dim: Option<usize>,
     vocab_size_per_layer_input: Option<usize>,
     #[serde(default)]
     attention_k_eq_v: bool,
@@ -503,7 +511,7 @@ impl LlamaConfig {
             "gemma3_text" => Architecture::Gemma3,
             "mistral" | "ministral" | "mixtral" => Architecture::Mistral,
             "ministral3" => Architecture::Ministral3,
-            "gemma4_text" | "gemma4_unified_text" => Architecture::Gemma4,
+            "gemma4_text" | "gemma4_unified_text" | "embedding_gemma2_text" => Architecture::Gemma4,
             "gemma3n_text" => Architecture::Gemma3n,
             other => {
                 return Err(ModelError::Unsupported(format!("model_type `{other}`")));
@@ -521,6 +529,7 @@ impl LlamaConfig {
         let gemma3 = architecture == Architecture::Gemma3;
         let gemma3n = architecture == Architecture::Gemma3n;
         let gemma4 = architecture == Architecture::Gemma4;
+        let embedder = raw.model_type == "embedding_gemma2_text";
         // What Gemma 3n shares with Gemma 4: plain norms, the value norm,
         // unscaled q·k, KV sharing, per-layer inputs.
         let gemma_late = gemma3n || gemma4;
@@ -589,9 +598,10 @@ impl LlamaConfig {
         };
         // An embedder's tokens see later ones too; with "vision" only those of
         // a picture do.
-        let both_ways = (raw.use_bidirectional_attention.as_ref())
-            .is_some_and(|v| !v.is_null() && v != "vision" && v != false);
-        if both_ways && !gemma3 {
+        let both_ways = embedder
+            || (raw.use_bidirectional_attention.as_ref())
+                .is_some_and(|v| !v.is_null() && v != "vision" && v != false);
+        if both_ways && !gemma3 && !embedder {
             return Err(ModelError::Unsupported(format!(
                 "attention to later tokens in `{}`",
                 raw.model_type
@@ -719,9 +729,11 @@ impl LlamaConfig {
                 .collect::<Result<Vec<_>, _>>()?,
         };
         let sliding_window = if sliding_layers.contains(&true) {
-            Some(raw.sliding_window.ok_or_else(|| {
+            let window = raw.sliding_window.ok_or_else(|| {
                 ModelError::Config("sliding layers without `sliding_window`".to_string())
-            })?)
+            })?;
+            // EmbeddingGemma 2 says how many tokens on each side.
+            Some(if embedder { 2 * window } else { window })
         } else {
             None
         };
@@ -822,11 +834,13 @@ impl LlamaConfig {
                     global_rotary_factor = Some(full.partial_rotary_factor.unwrap_or(1.0));
                     (theta_of(&full)?, 1.0, local)
                 } else {
-                    (
-                        theta_of(&full)?,
-                        full.partial_rotary_factor.unwrap_or(1.0),
-                        local,
-                    )
+                    let share = full.partial_rotary_factor.unwrap_or(1.0);
+                    // Their heads may be larger than the sliding layers',
+                    // and turn whole too (EmbeddingGemma 2's).
+                    if gemma4 && share == 1.0 {
+                        global_rotary_factor = Some(1.0);
+                    }
+                    (theta_of(&full)?, share, local)
                 }
             }
             // Qwen3.5's mrope sections matter for images only: text has
@@ -987,6 +1001,8 @@ impl LlamaConfig {
                 None
             },
             layer_scalars: gemma4,
+            per_layer_tables: !embedder,
+            embedding_dim: raw.embedding_dim.filter(|_| embedder),
             altup,
             laurel_rank: raw.laurel_rank.filter(|&r| gemma3n && r > 0),
             activation_sparsity,
