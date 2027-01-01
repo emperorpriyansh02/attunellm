@@ -2811,7 +2811,7 @@ impl Backend for CudaBackend {
         scores: &mut CudaBuffer,
         out: &mut CudaBuffer,
     ) -> Result<(), BackendError> {
-        let batch = seq_lens.count();
+        let batch = p.rows(seq_lens.count())?;
         let (kv_type, scales_at) = caches_are("paged_attention", p.kv_dtype, k_cache, v_cache)?;
         cache_heads_are("paged_attention", k_cache, p.head_dim)?;
         f32s("paged_attention", &[q, scores, out])?;
@@ -2862,7 +2862,11 @@ impl Backend for CudaBackend {
         };
         let (splits, tile_rows) = (int(op, splits)?, int(op, p.tile_rows())?);
         let n_tiles = int(op, tiles.count() / 2)?;
-        let window = int(op, p.rules.window)?;
+        // The kernels take ranges for a window below 0.
+        let window = match p.rules.ranged {
+            true => -1,
+            false => int(op, p.rules.window)?,
+        };
         self.captured(|| {
             let numbers = [
                 ("heads", heads),
@@ -2899,7 +2903,8 @@ impl Backend for CudaBackend {
         })?;
         // SAFETY: check_paged_attention proved every buffer is large enough
         // for this shape and kernel (including the split-KV scratch), every
-        // page id names a page inside both caches, no sequence is longer than
+        // page id names a page inside both caches, with ranges the starts
+        // stand after the lengths (`rows`), no sequence is longer than
         // its row of the page table, the heads group evenly, and the kernel
         // supports the shape. The tiled kernel clamps every tile to the rows
         // and to `tile_rows`, so tile values cannot reach past a buffer.

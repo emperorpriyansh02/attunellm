@@ -60,7 +60,8 @@ pub fn write_kv(
 }
 
 /// Attention for every row, over its own pages: row `b` attends to positions
-/// `0..seq_lens[b]` (with a window `w`, the last `w` of them); position `t`
+/// `0..seq_lens[b]` (with a window `w`, the last `w` of them, and with
+/// `starts` from `starts[b]` on); position `t`
 /// lives in cache slot
 /// `page_table[b * max_pages + t / page_size] * page_size + t % page_size`.
 /// The reference for every attention kernel; `scores` holds one score per
@@ -73,6 +74,7 @@ pub fn paged_attention(
     p: &PagedAttention,
     page_table: &[u32],
     seq_lens: &[u32],
+    starts: Option<&[u32]>,
     scores: &mut [f32],
     out: &mut [f32],
 ) {
@@ -92,8 +94,10 @@ pub fn paged_attention(
     let scale = rules.scale_for(head_dim);
     for (b, &len) in seq_lens.iter().enumerate() {
         let len = len as usize;
-        // A sliding window: only the last `window` positions.
-        let first = rules.first(len);
+        let first = match starts {
+            Some(starts) => (starts[b] as usize).min(len),
+            None => rules.first(len),
+        };
         let pages = &page_table[b * max_pages..(b + 1) * max_pages];
         let slot = |t: usize| pages[t / page_size] as usize * page_size + t % page_size;
         for h in 0..n_heads {
@@ -156,7 +160,9 @@ mod tests {
             vc[..6].copy_from_slice(&v);
             let mut out = vec![0.0; 2];
             let mut scores = vec![0.0; 4];
-            paged_attention(&[1.0, 0.0], &kc, &vc, &p, &[0], &[3], &mut scores, &mut out);
+            let (q, lens) = ([1.0, 0.0], [3]);
+            let starts = rules.ranged.then_some(&[1][..]);
+            paged_attention(&q, &kc, &vc, &p, &[0], &lens, starts, &mut scores, &mut out);
             out[0]
         };
         let plain = run(ScoreRules::default());
@@ -167,6 +173,12 @@ mod tests {
             }),
             3.0
         );
+        // From position 1: between the two newest values.
+        let two = run(ScoreRules {
+            ranged: true,
+            ..Default::default()
+        });
+        assert!(two > 2.0 && two < 3.0 && two > plain, "{two}");
         let wide_cap = run(ScoreRules {
             softcap: 1e6,
             ..Default::default()
@@ -264,6 +276,7 @@ mod tests {
             &p,
             &pages,
             &[len as u32],
+            None,
             &mut scores,
             &mut out,
         );
@@ -299,6 +312,7 @@ mod tests {
             &windowed,
             &pages,
             &[len as u32],
+            None,
             &mut scores,
             &mut out,
         );
@@ -318,6 +332,7 @@ mod tests {
                 &p,
                 &pages,
                 &[len as u32],
+                None,
                 &mut scores,
                 &mut out,
             );

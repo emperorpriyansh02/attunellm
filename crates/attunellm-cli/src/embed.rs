@@ -1,22 +1,26 @@
 //! Embedding models behind one door: `Embedder::open` reads a model folder
 //! and builds an encoder (BERT, XLM-RoBERTa, NomicBERT) or a decoder that
-//! embeds with its hidden states (Qwen3-Embedding, gte-Qwen2), with the
-//! pooling and normalization sentence-transformers records beside the
-//! weights:
+//! embeds with its hidden states (Qwen3-Embedding, gte-Qwen2, and
+//! EmbeddingGemma, whose tokens see later ones too), with the pooling, the
+//! layers after it and the normalization sentence-transformers records beside
+//! the weights:
 //!
 //! - `modules.json`: the module list; a `Normalize` module scales vectors to
-//!   unit length, a `Dense` one (a projection AttuneLLM does not run) is
-//!   refused;
+//!   unit length, a `Dense` one has weights and a `config.json` of its own;
 //! - the Pooling module's `config.json`: CLS, mean or last token;
-//! - `sentence_bert_config.json`: `max_seq_length`, where inputs are cut.
+//! - `sentence_bert_config.json`: `max_seq_length`, where inputs are cut;
+//! - `config_sentence_transformers.json`: what to put before a text for a
+//!   task (`prompts`), which a request asks for by name.
 //!
 //! Without those files an encoder takes CLS and a decoder its last token,
 //! both normalized.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use attunellm_core::{
-    Backend, Dtype, EmbedSpec, EmbeddingModel, Pooling, Precision, TextTokenizer, embed_all,
+    Backend, Dense, DenseActivation, Dtype, EmbedSpec, EmbeddingModel, Pooling, Precision,
+    Projected, TextTokenizer, embed_all, load_f32,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
@@ -33,11 +37,65 @@ use crate::{Device, EngineError, PrecisionChoice, read};
 const MAX_SEQ: usize = 8192;
 
 /// What sentence-transformers' files say about a model folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SentenceConfig {
     pub spec: EmbedSpec,
     /// `max_seq_length`, if given.
     pub max_seq_length: Option<usize>,
+    /// The folders of the layers after the pooling, in order.
+    pub dense: Vec<(PathBuf, DenseActivation)>,
+    pub prompts: Prompts,
+}
+
+/// What a model's texts begin with, by the name of the task.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prompts {
+    named: BTreeMap<String, String>,
+    /// The name for a text that comes without one.
+    default: Option<String>,
+}
+
+impl Prompts {
+    fn read(dir: &Path) -> Self {
+        let config = json(dir, "config_sentence_transformers.json").unwrap_or_default();
+        let named = config["prompts"].as_object().into_iter().flatten();
+        Self {
+            named: named
+                .filter_map(|(name, p)| Some((name.clone(), p.as_str()?.to_string())))
+                .collect(),
+            default: config["default_prompt_name"].as_str().map(str::to_string),
+        }
+    }
+
+    /// The text to put before an input for `name`, or why there is none.
+    pub fn get(&self, name: Option<&str>) -> Result<&str, String> {
+        let Some(name) = name.or(self.default.as_deref()) else {
+            return Ok("");
+        };
+        self.named.get(name).map(String::as_str).ok_or_else(|| {
+            let names: Vec<&str> = self.named.keys().map(String::as_str).collect();
+            match names.is_empty() {
+                true => format!("prompt_name `{name}`: this model names no prompts"),
+                false => format!("prompt_name `{name}`: use one of {}", names.join(", ")),
+            }
+        })
+    }
+}
+
+/// The weights of the `Dense` layer in `dir`.
+fn dense(dir: &Path, activation: DenseActivation) -> Result<Dense, EngineError> {
+    let file = open_model_weights(dir)?;
+    let registry = DequantRegistry::with_defaults();
+    let weight = load_f32(file.as_ref(), &registry, "linear.weight")?;
+    let ins = file.tensor_info("linear.weight")?.shape.last().copied();
+    let bias = match file.tensor_info("linear.bias") {
+        Ok(_) => Some(load_f32(file.as_ref(), &registry, "linear.bias")?),
+        Err(_) => None,
+    };
+    Dense::new(weight, bias, ins.unwrap_or(0), activation).ok_or_else(|| {
+        let what = format!("the layer in {} has no whole rows", dir.display());
+        EngineError::Model(ModelError::Config(what))
+    })
 }
 
 fn json(dir: &Path, name: &str) -> Option<Value> {
@@ -59,11 +117,14 @@ pub fn sentence_config(dir: &Path, default: Pooling) -> Result<SentenceConfig, E
                 normalize: true,
             },
             max_seq_length,
+            dense: Vec::new(),
+            prompts: Prompts::read(dir),
         });
     };
     let unsupported = |what: String| Err(EngineError::Model(ModelError::Unsupported(what)));
     let mut pooling = None;
     let mut normalize = false;
+    let mut dense = Vec::new();
     for m in modules.as_array().into_iter().flatten() {
         let kind = m["type"].as_str().unwrap_or_default();
         let path = m["path"].as_str().unwrap_or_default();
@@ -82,19 +143,35 @@ pub fn sentence_config(dir: &Path, default: Pooling) -> Result<SentenceConfig, E
                         return unsupported(format!("sentence-transformers pooling `{key}`"));
                     }
                 }
+                // sentence-transformers 6 names the one; before it, each had
+                // a switch.
                 let chosen: Vec<Pooling> = [
-                    ("pooling_mode_cls_token", Pooling::Cls),
-                    ("pooling_mode_mean_tokens", Pooling::Mean),
-                    ("pooling_mode_lasttoken", Pooling::LastToken),
+                    ("pooling_mode_cls_token", "cls", Pooling::Cls),
+                    ("pooling_mode_mean_tokens", "mean", Pooling::Mean),
+                    ("pooling_mode_lasttoken", "lasttoken", Pooling::LastToken),
                 ]
                 .into_iter()
-                .filter(|(key, _)| on(key))
-                .map(|(_, p)| p)
+                .filter(|(key, name, _)| on(key) || c["pooling_mode"] == *name)
+                .map(|(_, _, p)| p)
                 .collect();
                 match chosen.as_slice() {
                     [one] => pooling = Some(*one),
-                    _ => return unsupported(format!("pooling {chosen:?} in {path}")),
+                    _ => return unsupported(format!("the pooling in {path}")),
                 }
+            }
+            "Dense" if normalize => {
+                return unsupported("a layer after the vectors are normalized".to_string());
+            }
+            "Dense" => {
+                let c = json(dir, &format!("{path}/config.json")).unwrap_or_default();
+                let name = c["activation_function"].as_str().unwrap_or("Identity");
+                let activation = match name.rsplit('.').next().unwrap_or_default() {
+                    "Identity" => DenseActivation::Identity,
+                    "Tanh" => DenseActivation::Tanh,
+                    "ReLU" => DenseActivation::Relu,
+                    other => return unsupported(format!("activation `{other}` in {path}")),
+                };
+                dense.push((dir.join(path), activation));
             }
             other => return unsupported(format!("sentence-transformers module `{other}`")),
         }
@@ -105,6 +182,8 @@ pub fn sentence_config(dir: &Path, default: Pooling) -> Result<SentenceConfig, E
             normalize,
         },
         max_seq_length,
+        dense,
+        prompts: Prompts::read(dir),
     })
 }
 
@@ -121,6 +200,7 @@ pub struct Embedder {
     model: Box<dyn EmbeddingModel>,
     tokenizer: HfTokenizer,
     pub spec: EmbedSpec,
+    pub prompts: Prompts,
     /// One line for the log.
     pub description: String,
 }
@@ -189,9 +269,21 @@ impl Embedder {
         if device == Device::Cuda && !cfg!(feature = "cuda") {
             return Err(EngineError::NoCuda);
         }
-        let (model, note, kind, spec, max_context) = if EncoderConfig::is_encoder(&text) {
+        let encoder = EncoderConfig::is_encoder(&text);
+        let st = sentence_config(
+            dir,
+            match encoder {
+                true => Pooling::Cls,
+                false => Pooling::LastToken,
+            },
+        )?;
+        // Layers of its own come between a model's pooling and normalizing.
+        let pooled = EmbedSpec {
+            normalize: st.spec.normalize && st.dense.is_empty(),
+            ..st.spec
+        };
+        let (model, note, kind, max_context) = if encoder {
             let config = EncoderConfig::from_json(&text)?;
-            let st = sentence_config(dir, Pooling::Cls)?;
             let max_context = st
                 .max_seq_length
                 .unwrap_or(config.max_positions)
@@ -205,7 +297,7 @@ impl Embedder {
                     CpuBackend,
                     config,
                     &weights,
-                    st.spec,
+                    pooled,
                     precision,
                     max_batch,
                     tokens,
@@ -214,17 +306,16 @@ impl Embedder {
                 Device::Cuda => cuda_encoder(
                     config,
                     &weights,
-                    st.spec,
+                    pooled,
                     precision,
                     max_batch,
                     tokens,
                     max_context,
                 )?,
             };
-            (model, note, kind, st.spec, max_context)
+            (model, note, kind, max_context)
         } else {
             let config = LlamaConfig::from_json(&text)?;
-            let st = sentence_config(dir, Pooling::LastToken)?;
             let max_context = st
                 .max_seq_length
                 .unwrap_or(config.max_position_embeddings)
@@ -238,11 +329,24 @@ impl Embedder {
             let kind = format!("{} decoder", config.architecture.name());
             let (model, note) = match device {
                 Device::Cpu => {
-                    build_decoder(CpuBackend, config, &weights, st.spec, precision, layout)?
+                    build_decoder(CpuBackend, config, &weights, pooled, precision, layout)?
                 }
-                Device::Cuda => cuda_decoder(config, &weights, st.spec, precision, layout)?,
+                Device::Cuda => cuda_decoder(config, &weights, pooled, precision, layout)?,
             };
-            (model, note, kind, st.spec, max_context)
+            (model, note, kind, max_context)
+        };
+        let spec = st.spec;
+        let model = if st.dense.is_empty() {
+            model
+        } else {
+            let layers = (st.dense.iter())
+                .map(|(dir, activation)| dense(dir, *activation))
+                .collect::<Result<Vec<_>, _>>()?;
+            let projected = Projected::new(model, layers, spec.normalize).ok_or_else(|| {
+                let what = "a layer after the pooling takes vectors of another length";
+                EngineError::Model(ModelError::Config(what.to_string()))
+            })?;
+            Box::new(projected)
         };
         let description = format!(
             "{kind} on {note}, {}, {} pooling{}, {} dims, up to {} inputs and {} tokens a call, {} tokens an input",
@@ -258,6 +362,7 @@ impl Embedder {
             model,
             tokenizer,
             spec,
+            prompts: st.prompts,
             description,
         })
     }
@@ -435,23 +540,72 @@ mod tests {
     }
 
     #[test]
-    fn a_dense_module_or_max_pooling_is_refused() {
-        let dense = MODULES.replace("Normalize", "Dense");
+    fn layers_after_the_pooling_and_prompts_are_read() {
+        // google/embeddinggemma-300m's list.
+        let modules = MODULES.replace(
+            r#"{"idx": 2, "name": "2", "path": "2_Normalize""#,
+            r#"{"idx": 2, "path": "2_Dense", "type": "sentence_transformers.models.Dense"},
+               {"idx": 3, "path": "3_Dense", "type": "sentence_transformers.models.Dense"},
+               {"idx": 4, "path": "4_Normalize""#,
+        );
+        let identity = r#"{"activation_function": "torch.nn.modules.linear.Identity"}"#;
+        let tanh = r#"{"activation_function": "torch.nn.modules.activation.Tanh"}"#;
+        let named = r#"{"prompts": {"query": "task: search result | query: ", "document": "title: none | text: "},
+            "default_prompt_name": null}"#;
+        let files = [
+            ("modules.json", modules.as_str()),
+            ("1_Pooling/config.json", r#"{"pooling_mode": "mean"}"#),
+            ("2_Dense/config.json", identity),
+            ("3_Dense/config.json", tanh),
+            ("config_sentence_transformers.json", named),
+        ];
+        let d = dir(&files);
+        let c = sentence_config(d.path(), Pooling::Cls).unwrap();
+        assert_eq!((c.spec.pooling, c.spec.normalize), (Pooling::Mean, true));
+        let of = |name: &str| d.path().join(name);
+        assert_eq!(
+            c.dense,
+            [
+                (of("2_Dense"), DenseActivation::Identity),
+                (of("3_Dense"), DenseActivation::Tanh)
+            ]
+        );
+        assert_eq!(c.prompts.get(None), Ok(""));
+        assert_eq!(c.prompts.get(Some("document")), Ok("title: none | text: "));
+        let why = c.prompts.get(Some("code")).unwrap_err();
+        assert!(why.ends_with("use one of document, query"), "{why}");
+
+        let by_default = named.replace("null", r#""query""#);
         let d = dir(&[
-            ("modules.json", &dense),
-            (
-                "1_Pooling/config.json",
-                r#"{"pooling_mode_cls_token": true}"#,
-            ),
+            files[0],
+            files[1],
+            files[2],
+            files[3],
+            (files[4].0, &by_default),
         ]);
-        assert!(sentence_config(d.path(), Pooling::Cls).is_err());
-        let d = dir(&[
-            ("modules.json", MODULES),
-            (
-                "1_Pooling/config.json",
-                r#"{"pooling_mode_max_tokens": true}"#,
-            ),
-        ]);
-        assert!(sentence_config(d.path(), Pooling::Cls).is_err());
+        let c = sentence_config(d.path(), Pooling::Cls).unwrap();
+        assert!(c.prompts.get(None).unwrap().starts_with("task: search"));
+    }
+
+    #[test]
+    fn what_no_layer_here_does_is_refused() {
+        let refused = |modules: &str, pooling: &str| {
+            let d = dir(&[
+                ("modules.json", modules),
+                ("1_Pooling/config.json", pooling),
+            ]);
+            sentence_config(d.path(), Pooling::Cls).is_err()
+        };
+        let cls = r#"{"pooling_mode_cls_token": true}"#;
+        assert!(!refused(MODULES, cls));
+        assert!(refused(MODULES, r#"{"pooling_mode_max_tokens": true}"#));
+        assert!(refused(MODULES, r#"{"pooling_mode": "max"}"#));
+        assert!(refused(&MODULES.replace("Normalize", "LSTM"), cls));
+        // A layer after the normalizing.
+        let late = MODULES.replace(
+            "]",
+            r#", {"idx": 3, "path": "3_Dense", "type": "sentence_transformers.models.Dense"}]"#,
+        );
+        assert!(refused(&late, cls));
     }
 }

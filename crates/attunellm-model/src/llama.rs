@@ -351,6 +351,10 @@ pub(crate) struct HostSteps {
     near_slots: Vec<u32>,
     near_table: Vec<u32>,
     lens: Vec<u32>,
+    /// The same for the layers that slide, in a step with ranges
+    /// (`ScoreRules::ranged`), and where each row's begins.
+    near_lens: Vec<u32>,
+    starts: Vec<u32>,
     last_rows: Vec<u32>,
     pub(crate) tiles: Vec<u32>,
     spans: Vec<u32>,
@@ -467,6 +471,8 @@ pub struct Llama<B: Backend> {
     slots: B::Indices,
     table: B::Indices,
     lens: B::Indices,
+    /// `near_lens` and then `starts`, for a step with ranges.
+    ranges: B::Indices,
     last_rows: B::Indices,
     /// (first row, rows) pairs for the tiled attention kernels.
     tiles: B::Indices,
@@ -1361,6 +1367,7 @@ impl<B: Backend> Llama<B> {
         let positions = b.alloc_indices(rows)?;
         let table = b.alloc_indices(rows * max_pages)?;
         let lens = b.alloc_indices(rows)?;
+        let ranges = b.alloc_indices(if config.both_ways { 2 * rows } else { 0 })?;
         let last_rows = b.alloc_indices(n)?;
         let tiles = b.alloc_indices(2 * rows)?;
         let alone_table = b.alloc_indices(n * max_pages)?;
@@ -1426,6 +1433,7 @@ impl<B: Backend> Llama<B> {
             slots: slots_of_rows,
             table,
             lens,
+            ranges,
             last_rows,
             tiles,
             alone: None,
@@ -1568,7 +1576,13 @@ impl<B: Backend> Llama<B> {
         self.width = table_width(chunks.iter().map(|c| c.pages.len()), self.max_pages);
         let longest = self.width * self.cache.page_size();
         let attn = self.fit_kernel(self.plan.kernel_for(rows, decode, longest), rows)?;
-        self.alone = if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&short) {
+        let (both_ways, reach) = (
+            self.config.both_ways,
+            self.config.sliding_window.unwrap_or(0) / 2,
+        );
+        self.alone = if both_ways {
+            None // its rows' ranges are the whole step's
+        } else if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&short) {
             let own = self.fit_kernel(self.plan.kernel_for(leading, true, longest), leading)?;
             (!own.kernel.takes_tiles()).then_some(own)
         } else {
@@ -1586,6 +1600,8 @@ impl<B: Backend> Llama<B> {
         h.near_slots.clear();
         h.near_table.clear();
         h.lens.clear();
+        h.near_lens.clear();
+        h.starts.clear();
         h.last_rows.clear();
         h.spans.clear();
         h.slot_used.fill(false);
@@ -1609,6 +1625,11 @@ impl<B: Backend> Llama<B> {
                 u32::from(c.pos == 0),
             ]);
             let end = c.pos + c.tokens.len();
+            if both_ways && c.pos > 0 {
+                return Err(ModelError::Batch(
+                    "a model that sees later tokens reads each text whole".to_string(),
+                ));
+            }
             if end > self.max_context {
                 return Err(ModelError::ContextFull {
                     max: self.max_context,
@@ -1659,7 +1680,13 @@ impl<B: Backend> Llama<B> {
                     .push(c.pages[pos / ps] * ps as u32 + (pos % ps) as u32);
                 h.table.extend_from_slice(c.pages);
                 h.table.resize(h.table.len() + width - c.pages.len(), 0);
-                h.lens.push(pos as u32 + 1);
+                if !both_ways {
+                    h.lens.push(pos as u32 + 1);
+                    continue;
+                }
+                h.lens.push(end as u32);
+                h.near_lens.push(end.min(pos + reach + 1) as u32);
+                h.starts.push(pos.saturating_sub(reach) as u32);
             }
             if c.outs == 0 || c.outs > c.tokens.len() {
                 return Err(ModelError::Batch(format!(
@@ -1683,6 +1710,10 @@ impl<B: Backend> Llama<B> {
         }
         let max_len = (width * ps) as u32;
         b.write_indices(&h.lens, max_len + 1, &mut self.lens)?;
+        if both_ways {
+            h.near_lens.append(&mut h.starts);
+            b.write_indices(&h.near_lens, max_len + 1, &mut self.ranges)?;
+        }
         b.write_indices(&h.last_rows, rows as u32, &mut self.last_rows)?;
         attention_tiles(
             chunks.iter().map(|c| c.tokens.len()),
@@ -2068,6 +2099,10 @@ impl<B: Backend> Llama<B> {
                         )?;
                     }
                     let layer_attn = fit_layer(c, attn, l, n, max_room)?;
+                    let lens = match layer_attn.rules.ranged {
+                        true => &self.ranges,
+                        false => &self.lens,
+                    };
                     if let Some(own) = self
                         .alone
                         .filter(|_| !picked && layer_attn.kernel.takes_tiles())
@@ -2092,7 +2127,7 @@ impl<B: Backend> Llama<B> {
                             v_cache,
                             &layer_attn,
                             table,
-                            &self.lens,
+                            lens,
                             &self.tiles,
                             &mut self.scores,
                             &mut self.att,
@@ -2115,7 +2150,7 @@ impl<B: Backend> Llama<B> {
                                 v_cache,
                                 &p,
                                 table,
-                                &self.lens,
+                                lens,
                                 tiles,
                                 &mut self.scores,
                                 &mut cmp.out,

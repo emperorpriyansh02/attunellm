@@ -108,6 +108,168 @@ pub trait EmbeddingModel {
     fn embed(&mut self, inputs: &[&[u32]]) -> Result<&[f32], GenerateError>;
 }
 
+/// What a `Dense` layer does to its sums.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DenseActivation {
+    #[default]
+    Identity,
+    Tanh,
+    Relu,
+}
+
+/// A layer that some embedders put their pooled vectors through
+/// (sentence-transformers' `Dense`): `activation(weight · x + bias)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dense {
+    /// `outs` rows of `ins` values.
+    weight: Vec<f32>,
+    bias: Option<Vec<f32>>,
+    ins: usize,
+    activation: DenseActivation,
+}
+
+impl Dense {
+    /// A layer from `ins` values to as many as `weight` has rows of them;
+    /// `None` if it has no whole rows, or `bias` another length.
+    pub fn new(
+        weight: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        ins: usize,
+        activation: DenseActivation,
+    ) -> Option<Self> {
+        let whole = ins > 0 && !weight.is_empty() && weight.len().is_multiple_of(ins);
+        let outs = weight.len() / ins.max(1);
+        (whole && bias.as_ref().is_none_or(|b| b.len() == outs)).then_some(Self {
+            weight,
+            bias,
+            ins,
+            activation,
+        })
+    }
+
+    pub fn outs(&self) -> usize {
+        self.weight.len() / self.ins
+    }
+
+    pub fn ins(&self) -> usize {
+        self.ins
+    }
+
+    fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let mut out: Vec<f32> = (self.weight.chunks_exact(self.ins))
+            .map(|row| row.iter().zip(x).map(|(w, x)| w * x).sum())
+            .collect();
+        for (o, b) in out.iter_mut().zip(self.bias.iter().flatten()) {
+            *o += b;
+        }
+        match self.activation {
+            DenseActivation::Identity => {}
+            DenseActivation::Tanh => out.iter_mut().for_each(|o| *o = o.tanh()),
+            DenseActivation::Relu => out.iter_mut().for_each(|o| *o = o.max(0.0)),
+        }
+        out
+    }
+
+    /// `self` and then `next` as one layer, which two without an activation
+    /// between them are (EmbeddingGemma's go by way of four times the values).
+    fn then(&self, next: &Dense) -> Option<Dense> {
+        if self.activation != DenseActivation::Identity {
+            return None;
+        }
+        let mut weight = vec![0.0; next.outs() * self.ins];
+        for (out, by) in (weight.chunks_exact_mut(self.ins)).zip(next.weight.chunks_exact(next.ins))
+        {
+            for (&w, row) in by.iter().zip(self.weight.chunks_exact(self.ins)) {
+                out.iter_mut().zip(row).for_each(|(o, v)| *o += w * v);
+            }
+        }
+        let bias = match (&self.bias, &next.bias) {
+            (None, bias) => bias.clone(),
+            (Some(first), _) => {
+                let mut sums: Vec<f32> = (next.weight.chunks_exact(next.ins))
+                    .map(|row| row.iter().zip(first).map(|(w, b)| w * b).sum())
+                    .collect();
+                let more = next.bias.iter().flatten();
+                sums.iter_mut().zip(more).for_each(|(s, b)| *s += b);
+                Some(sums)
+            }
+        };
+        Dense::new(weight, bias, self.ins, next.activation)
+    }
+}
+
+/// An embedding model whose vectors go through layers of their own.
+pub struct Projected {
+    model: Box<dyn EmbeddingModel>,
+    layers: Vec<Dense>,
+    normalize: bool,
+    out: Vec<f32>,
+}
+
+impl Projected {
+    /// `layers` after `model`, which gives its vectors unscaled; the results
+    /// are scaled to unit length if `normalize`. `None` if a layer does not
+    /// take what comes before it.
+    pub fn new(
+        model: Box<dyn EmbeddingModel>,
+        layers: Vec<Dense>,
+        normalize: bool,
+    ) -> Option<Self> {
+        let mut dim = model.dim();
+        let mut joined: Vec<Dense> = Vec::new();
+        for layer in layers {
+            if layer.ins != dim {
+                return None;
+            }
+            dim = layer.outs();
+            match joined.last().and_then(|last| last.then(&layer)) {
+                Some(both) => *joined.last_mut()? = both,
+                None => joined.push(layer),
+            }
+        }
+        Some(Self {
+            model,
+            layers: joined,
+            normalize,
+            out: Vec::new(),
+        })
+    }
+}
+
+impl EmbeddingModel for Projected {
+    fn dim(&self) -> usize {
+        self.layers.last().map_or(self.model.dim(), Dense::outs)
+    }
+
+    fn max_batch(&self) -> usize {
+        self.model.max_batch()
+    }
+
+    fn max_tokens(&self) -> usize {
+        self.model.max_tokens()
+    }
+
+    fn max_context(&self) -> usize {
+        self.model.max_context()
+    }
+
+    fn embed(&mut self, inputs: &[&[u32]]) -> Result<&[f32], GenerateError> {
+        let dim = self.model.dim();
+        self.out.clear();
+        for pooled in self.model.embed(inputs)?.chunks_exact(dim) {
+            let mut v = pooled.to_vec();
+            for layer in &self.layers {
+                v = layer.apply(&v);
+            }
+            if self.normalize {
+                normalize(&mut v);
+            }
+            self.out.extend(v);
+        }
+        Ok(&self.out)
+    }
+}
+
 /// `ids` cut to at most `max` tokens, keeping the last one (the `[SEP]` or
 /// end-of-sequence a tokenizer adds), as a tokenizer's own truncation does.
 pub fn truncate(ids: &[u32], max: usize) -> Vec<u32> {
@@ -209,6 +371,53 @@ mod tests {
                 .collect();
             Ok(&self.out)
         }
+    }
+
+    #[test]
+    fn layers_after_the_pooling_are_applied_in_order_and_joined_where_they_can_be() {
+        let plain = |w: &[f32], b: Option<&[f32]>, ins| {
+            Dense::new(
+                w.to_vec(),
+                b.map(<[f32]>::to_vec),
+                ins,
+                DenseActivation::Identity,
+            )
+            .unwrap()
+        };
+        // 2 values to 3, and those to 2.
+        let wide = plain(&[1.0, 0.0, 0.0, 2.0, 1.0, 1.0], Some(&[0.5, 0.0, -1.0]), 2);
+        let back = plain(&[1.0, 1.0, 0.0, 0.0, 0.0, 3.0], Some(&[0.0, 10.0]), 3);
+        let squashed = Dense {
+            activation: DenseActivation::Tanh,
+            ..wide.clone()
+        };
+        let model = || {
+            Box::new(Lengths {
+                calls: Vec::new(),
+                out: Vec::new(),
+            })
+        };
+        let run = |layers: Vec<Dense>, normalize| {
+            let mut m = Projected::new(model(), layers, normalize).unwrap();
+            let out = m.embed(&[&[7, 7], &[3]]).unwrap().to_vec();
+            (m.layers.len(), m.dim(), out)
+        };
+        // (2, 7): (2.5, 14, 8), then (16.5, 34); (1, 3): (1.5, 6, 3), (7.5, 19).
+        let (layers, dim, out) = run(vec![wide.clone(), back.clone()], false);
+        assert_eq!(
+            (layers, dim, &out[..]),
+            (1, 2, &[16.5, 34.0, 7.5, 19.0][..])
+        );
+        let (layers, _, out) = run(vec![squashed, back.clone()], false);
+        let want = 2.5f32.tanh() + 14f32.tanh();
+        assert!(layers == 2 && (out[0] - want).abs() < 1e-6, "{out:?}");
+        let (_, _, out) = run(vec![wide, back.clone()], true);
+        assert!(
+            (out[0] - 16.5 / 16.5f32.hypot(34.0)).abs() < 1e-6,
+            "{out:?}"
+        );
+        assert!(Projected::new(model(), vec![back], false).is_none());
+        assert!(Dense::new(vec![0.0; 5], None, 2, DenseActivation::Identity).is_none());
     }
 
     #[test]
