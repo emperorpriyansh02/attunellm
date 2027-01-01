@@ -14,6 +14,7 @@
 //! and render what they hold as it is: here they are `{% if true %}` and
 //! `{% endif %}`, with the same whitespace control.
 
+use crate::sight;
 use std::path::Path;
 
 use minijinja::value::{Kwargs, ValueKind};
@@ -122,6 +123,10 @@ pub struct Message {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// What else each part of the content says, for a template that reads it
+    /// (TranslateGemma's languages).
+    #[serde(skip)]
+    pub more: Vec<serde_json::Map<String, Json>>,
 }
 
 impl Message {
@@ -135,13 +140,21 @@ impl Message {
     }
 }
 
-/// Messages as a template reads them: a content with pictures is a list of
-/// its parts.
+/// Messages as a template reads them: a content with pictures, or whose parts
+/// say more than their text, is a list of its parts.
 pub fn to_json(messages: &[Message]) -> Result<Json, String> {
     let mut all = serde_json::to_value(messages).map_err(|e| e.to_string())?;
-    for m in all.as_array_mut().into_iter().flatten() {
-        let content = crate::sight::content(m["content"].as_str().unwrap_or_default());
-        m["content"] = content;
+    for (m, of) in all.as_array_mut().into_iter().flatten().zip(messages) {
+        let mut parts = sight::parts(&of.content);
+        if parts.len() == of.more.len() {
+            for (part, more) in parts.iter_mut().zip(&of.more) {
+                let fields = part.as_object_mut().into_iter();
+                fields.for_each(|fields| fields.extend(more.clone()));
+            }
+        } else if !sight::has_pictures(&of.content) {
+            continue;
+        }
+        m["content"] = parts.into();
     }
     Ok(all)
 }
@@ -219,7 +232,8 @@ impl ChatTemplate {
         &self.source
     }
 
-    /// The model folder's template: `chat_template.jinja`, else
+    /// The model folder's template: `chat_template.jinja` (or the older
+    /// `chat_template.json` of models that see), else
     /// `tokenizer_config.json`'s `chat_template` (a string, or a list whose
     /// "default" entry is used), else ChatML.
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
@@ -235,8 +249,14 @@ impl ChatTemplate {
             }
         };
         let (bos, eos) = (token("bos_token"), token("eos_token"));
+        let in_json = || {
+            let text = std::fs::read_to_string(dir.join("chat_template.json")).ok()?;
+            let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+            json["chat_template"].as_str().map(String::from)
+        };
         let own = std::fs::read_to_string(dir.join("chat_template.jinja"))
             .ok()
+            .or_else(in_json)
             .or_else(|| match &config["chat_template"] {
                 serde_json::Value::String(s) => Some(s.clone()),
                 serde_json::Value::Array(list) => list

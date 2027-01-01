@@ -22,11 +22,12 @@ use attunellm_cli::{
     PrecisionChoice,
 };
 use std::path::Path;
+use std::sync::Arc;
 
 use attunellm_cli::server::tools::Effort;
 use attunellm_cli::sight::Sight;
 use attunellm_core::{
-    Drafts, Dtype, KernelCheck, Percentiles, Policy, SamplingParams, TextTokenizer,
+    Drafts, Dtype, KernelCheck, Media, Percentiles, Policy, SamplingParams, TextTokenizer,
 };
 use attunellm_model::{Fit, Task, WhisperLayout};
 
@@ -98,6 +99,8 @@ options:
                          2.5 times f16's tokens; default: as --precision has it)
   --no-pictures          leave out what reads pictures, and the memory it takes, for a
                          model that could see
+  --image FILE           generate: a picture before each prompt (repeatable), which then is a
+                         user's message in the model's chat template
   --fetch-pictures       serve: fetch pictures that a chat links to (http and https); without
                          it they come as data: links only, and no client can have the server
                          call other machines
@@ -197,6 +200,7 @@ struct Args {
     separate_reasoning: bool,
     thinking: Effort,
     audio: Vec<String>,
+    images: Vec<String>,
     language: Option<String>,
     task: Task,
     max_media: usize,
@@ -274,6 +278,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         separate_reasoning: false,
         thinking: Effort::Free,
         audio: Vec::new(),
+        images: Vec::new(),
         language: None,
         task: Task::Transcribe,
         max_media: 4,
@@ -387,6 +392,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--kv-ram-gb" => a.kv_ram_gb = real(&arg, args.next())?,
             "--no-cuda-graphs" => a.graphs = false,
             "--no-pictures" => a.pictures = false,
+            "--image" => a.images.push(args.next().ok_or("--image needs a file")?),
             "--fetch-pictures" => a.fetch_pictures = true,
             "--prefill" => a.prefill = true,
             "--after" => a.after = number(&arg, args.next())?,
@@ -584,9 +590,56 @@ fn options(a: &Args) -> GenOptions {
     }
 }
 
+/// Each of `texts` after the pictures of `--image`, as a user's message in the
+/// model's chat template.
+#[allow(clippy::type_complexity)]
+fn seen(
+    a: &Args,
+    engine: &Engine,
+    texts: &[String],
+) -> Result<Vec<(Vec<u32>, Option<Arc<Media>>)>, EngineError> {
+    use attunellm_cli::server::chat::{ChatTemplate, Message};
+    let fail = |e: String| EngineError::Server(e);
+    let dir = Path::new(a.dir.as_deref().unwrap_or_default());
+    let sight = match engine.sees() {
+        true => Sight::open(dir, |t| engine.encode(t).ok()).map_err(fail)?,
+        false => None,
+    };
+    let sight = sight.ok_or_else(|| fail("this model reads no pictures".to_string()))?;
+    let chat = ChatTemplate::from_dir(dir).map_err(fail)?;
+    let mut pictures = Vec::with_capacity(a.images.len());
+    for path in &a.images {
+        let file = std::fs::read(path).map_err(|source| EngineError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        let shown = sight
+            .read(&file)
+            .map_err(|e| fail(format!("{path}: {e}")))?;
+        pictures.push(Arc::new(shown));
+    }
+    let marks: String = (0..pictures.len())
+        .map(attunellm_cli::sight::mark)
+        .collect();
+    let prompt = |text: &String| {
+        let said = Message::text("user", format!("{marks}{text}"));
+        let text = chat.render(&[said]).map_err(fail)?;
+        let encode = |text: &str| engine.encode_rendered(text);
+        let (ids, media) = sight.prompt(&text, &pictures, encode).map_err(fail)?;
+        Ok((ids, media.map(Arc::new)))
+    };
+    texts.iter().map(prompt).collect()
+}
+
 fn generate(a: &Args) -> Result<(), EngineError> {
     let requests = requests(&prompts(a), a.users.unwrap_or(a.prompts.len()));
     let mut engine = open(a, requests.len())?;
+    if !a.images.is_empty() {
+        let prompts = seen(a, &engine, &requests)?;
+        let done = engine.complete_seen(&prompts, &options(a))?;
+        report(a, &engine, &requests, &done);
+        return Ok(());
+    }
     let done = engine.complete_batch(&requests, &options(a))?;
     report(a, &engine, &requests, &done);
     Ok(())

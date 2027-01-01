@@ -122,6 +122,10 @@ class Package(unittest.TestCase):
         self.assertEqual(hub.pick_gguf("r", files, ""), "m-Q4_K_M.gguf")
         self.assertEqual(hub.pick_gguf("r", files, "q8_0"), "m-Q8_0.gguf")
         self.assertEqual(hub.pick_gguf("r", ["only.gguf"], ""), "only.gguf")
+        towers = ["mmproj-BF16.gguf", "mmproj-F16.gguf", "mmproj-F32.gguf"]
+        self.assertEqual(hub.pick_mmproj([*files, *towers]), "mmproj-F16.gguf")
+        self.assertEqual(hub.pick_mmproj(["m-mmproj-f32.gguf", "m-Q8_0.gguf"]), "m-mmproj-f32.gguf")
+        self.assertIsNone(hub.pick_mmproj(["m-Q4_K_M.gguf"]))
         with self.assertRaisesRegex(hub.ModelNotFound, "Q8_0"):
             hub.pick_gguf("r", files, "Q2_K")
         # As ggml-org's and unsloth's repositories of Qwen3.6 27B are.

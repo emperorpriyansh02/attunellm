@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use attunellm_cli::server::{self, EngineThread, LiveEngine, Served};
 use attunellm_cli::sight::Sight;
-use attunellm_cli::{Device, Engine, Limits};
+use attunellm_cli::{Device, Engine, Limits, gguf_folder};
 use attunellm_core::TextTokenizer;
 use attunellm_tokenizer::HfTokenizer;
 use serde_json::{Value, json};
@@ -56,7 +56,7 @@ impl Drop for Running {
 }
 
 fn serve(name: &str, pictures: bool) -> Running {
-    let dir = model(name);
+    let dir = gguf_folder(&model(name)).unwrap();
     let limits = Limits {
         max_batch: 4,
         max_context: 128,
@@ -218,6 +218,60 @@ fn paligemma_reads_its_pictures_and_the_text_after_them() {
     let (status, got) = post(&s, "/v1/chat/completions", &chat);
     assert_eq!(status, 200, "{got}");
     assert_eq!(got["choices"][0]["message"]["content"], want["text"]);
+}
+
+#[test]
+fn a_gguf_model_sees_through_the_mmproj_file_beside_it() {
+    let s = serve("tiny_gemma3_vision_gguf", true);
+    let want = reference("tiny_gemma3_vision");
+    let image = json!({"type": "image_url", "image_url": {
+        "url": format!("data:image/png;base64,{}", scene())}});
+    let said = |t: &str| json!({"type": "text", "text": t});
+    let messages = json!([
+        {"role": "user", "content": [image, said("look at this")]},
+        {"role": "assistant", "content": "that is w40"},
+        {"role": "user", "content": [said("and "), image, said("w41")]},
+    ]);
+    let chat = json!({"messages": messages, "max_tokens": 8, "temperature": 0});
+    let (status, got) = post(&s, "/v1/chat/completions", &chat);
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["choices"][0]["message"]["content"], want["text"]);
+    // A file of its own, given by name, finds the tower too.
+    let file = model("tiny_gemma3_vision_gguf").join("gemma3-F16.gguf");
+    assert!(gguf_folder(&file).unwrap().join("mmproj.gguf").exists());
+}
+
+#[test]
+fn a_linked_picture_is_fetched_where_allowed() {
+    let dir = model("tiny_gemma3_vision");
+    let tokenizer = HfTokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+    let sight = Sight::open(&dir, |t| tokenizer.encode(t).ok()).unwrap();
+    let sight = sight.unwrap().fetching(true);
+    let file = crate_dir("attunellm-image/tests/fixtures").join("scene.png");
+    let file = std::fs::read(file).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sent = file.clone();
+    let site = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut asked = [0; 1024];
+            let n = c.read(&mut asked).unwrap();
+            let found = asked[..n].starts_with(b"GET /scene.png ");
+            let status = if found { "200 OK" } else { "404 Not Found" };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                sent.len()
+            );
+            c.write_all(head.as_bytes()).unwrap();
+            c.write_all(&sent).unwrap();
+        }
+    });
+    let shown = sight.show(&format!("http://127.0.0.1:{port}/scene.png"));
+    assert_eq!(shown.unwrap(), sight.read(&file).unwrap());
+    let missing = sight.show(&format!("http://127.0.0.1:{port}/other.png"));
+    assert!(missing.unwrap_err().contains("404"));
+    site.join().unwrap();
 }
 
 #[test]

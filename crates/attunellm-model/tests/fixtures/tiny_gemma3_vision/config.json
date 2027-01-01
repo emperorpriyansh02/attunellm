@@ -25,7 +25,7 @@
     "layer_types": [
       "sliding_attention",
       "sliding_attention",
-      "full_attention",
+      "sliding_attention",
       "sliding_attention",
       "sliding_attention",
       "full_attention"
