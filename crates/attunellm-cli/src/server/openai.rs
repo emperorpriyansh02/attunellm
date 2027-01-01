@@ -178,6 +178,9 @@ pub struct ToolUse {
     pub parallel: bool,
 }
 
+/// The fields of a part that the server itself reads.
+const PART_FIELDS: [&str; 4] = ["type", "text", "image_url", "cache_control"];
+
 /// A message's content: text, or a list of parts, of which text and pictures
 /// are read.
 #[derive(Clone, Debug, Deserialize)]
@@ -788,6 +791,7 @@ impl ChatBody {
             .messages
             .iter()
             .map(|m| {
+                let mut more = Vec::new();
                 let content = match &m.content {
                     None => String::new(),
                     Some(Content::Text(t)) => unmarked(t),
@@ -813,6 +817,12 @@ impl ChatBody {
                                     ));
                                 }
                             }
+                            let mut fields = p.as_object().cloned().unwrap_or_default();
+                            fields.retain(|k, _| !PART_FIELDS.contains(&k.as_str()));
+                            more.push(fields);
+                        }
+                        if more.iter().all(Map::is_empty) {
+                            more.clear();
                         }
                         text
                     }
@@ -825,6 +835,7 @@ impl ChatBody {
                     tool_call_id: m.tool_call_id.clone(),
                     name: m.name.clone(),
                     reasoning_content: m.reasoning_content.clone(),
+                    more,
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -1146,6 +1157,15 @@ mod tests {
         )
         .unwrap();
         assert!(image.messages().is_err()); // no link
+        // What a part says besides is the template's to read.
+        let translate = json!({"messages": [{"role": "user", "content": [{"type": "text",
+            "text": "Hallo", "source_lang_code": "de", "target_lang_code": "en"}]}]});
+        let (messages, _) = chat(translate).messages().unwrap();
+        let read = super::super::chat::to_json(&messages).unwrap();
+        assert_eq!(
+            read[0]["content"],
+            json!([{"type": "text", "text": "Hallo", "source_lang_code": "de", "target_lang_code": "en"}])
+        );
         let empty: ChatBody = serde_json::from_str(r#"{"messages": []}"#).unwrap();
         assert!(empty.messages().is_err());
     }

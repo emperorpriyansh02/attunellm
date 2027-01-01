@@ -133,7 +133,7 @@ def main():
     sixteen = [IMAGE] * 16
     config = transformers.Gemma3Config(
         text_config=text(6, sliding_window=8, query_pre_attn_scalar=32,
-                         layer_types=["sliding_attention", "sliding_attention", "full_attention"] * 2),
+                         layer_types=["sliding_attention"] * 5 + ["full_attention"]),
         vision_config=vision(), mm_tokens_per_image=16, image_token_id=IMAGE, boi_token_id=91, eoi_token_id=92, **eager)
     gemma = init(transformers.Gemma3ForConditionalGeneration(config), 1)
     save("gemma3_vision", gemma, [

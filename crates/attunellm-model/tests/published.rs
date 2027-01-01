@@ -15,6 +15,7 @@ use attunellm_core::{RawTensor, SharedBytes, TensorInfo, WeightError, WeightSour
 use attunellm_loader::{GgufWeights, hf_files, open_model_weights};
 use attunellm_model::{
     LazyLlamaWeights, LlamaConfig, LlamaWeightSet, LoadedLayer, Matrix, Mixer, Mlp, ModelError,
+    TowerWeights,
 };
 use attunellm_quant::DequantRegistry;
 
@@ -56,7 +57,7 @@ impl WeightSource for Noting {
 
 /// A model's settings and tensors: a folder of Hugging Face's, or of a GGUF
 /// file's parts.
-fn open(dir: &Path) -> Result<(LlamaConfig, Noting), ModelError> {
+fn open(dir: &Path) -> Result<(LlamaConfig, String, Noting), ModelError> {
     let mut files: Vec<_> = (std::fs::read_dir(dir).unwrap())
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
@@ -73,7 +74,11 @@ fn open(dir: &Path) -> Result<(LlamaConfig, Noting), ModelError> {
         ),
     };
     let read = RefCell::default();
-    Ok((LlamaConfig::from_json(&config)?, Noting { of, read }))
+    Ok((
+        LlamaConfig::from_json(&config)?,
+        config,
+        Noting { of, read },
+    ))
 }
 
 /// How a layer's matrices are kept: by code, or as values.
@@ -101,7 +106,7 @@ fn kept(layer: LoadedLayer, forms: &mut BTreeMap<String, usize>) {
 const MOST: usize = 1_300_000_000;
 
 fn check(dir: &Path) -> Result<String, ModelError> {
-    let (c, source) = open(dir)?;
+    let (c, config, source) = open(dir)?;
     let registry = DequantRegistry::with_defaults();
     let weights = LazyLlamaWeights::new(&source, &registry, &c);
     // The first layer of each kind, those with n-grams, and the last.
@@ -143,6 +148,10 @@ fn check(dir: &Path) -> Result<String, ModelError> {
         assert!(out[n.row_dim()..].iter().all(|&v| v == 0.0));
         table = format!(", n-gram table of {:.1} GB", t.bytes() as f64 / 1e9);
     }
+    let tower = TowerWeights::load(&source, &registry, &config)?;
+    let sees = (tower.as_ref()).map_or(String::new(), |t| {
+        format!(", a tower of {:.2} billion values", t.values() as f64 / 1e9)
+    });
     let read = source.read.borrow();
     let known = |name: &str| {
         let layer = name
@@ -150,6 +159,11 @@ fn check(dir: &Path) -> Result<String, ModelError> {
             .nth(1)
             .and_then(|r| r.split('.').next()?.parse().ok());
         let own = layer.is_some_and(|l: usize| layers.contains(&l));
+        // A tower is read whole, but for SigLIP's head, which Gemma leaves out.
+        let eye = name.contains("vision_tower") || name.contains("multi_modal_projector");
+        if tower.is_some() && eye {
+            return read.contains(name) || name.contains("vision_model.head.");
+        }
         let ours = !["visual", "mtp.", "vision"]
             .iter()
             .any(|t| name.contains(t));
@@ -178,7 +192,7 @@ fn check(dir: &Path) -> Result<String, ModelError> {
         ", experts not read (too large)"
     };
     Ok(format!(
-        "{} layers, {}: {}{table}{skipped}",
+        "{} layers, {}: {}{table}{sees}{skipped}",
         c.n_layers,
         c.quant.name(),
         forms.join(", ")

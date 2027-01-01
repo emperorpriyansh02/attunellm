@@ -478,6 +478,29 @@ impl RopeParameters {
     }
 }
 
+/// What transformers' Gemma and Gemma 2 configs say by themselves, where
+/// PaliGemma's `text_config` does not.
+fn fill_gemma(text: &mut serde_json::Value) {
+    let mut all = serde_json::json!({
+        "rms_norm_eps": 1e-6, "max_position_embeddings": 8192, "head_dim": 256,
+        "rope_theta": 10000.0, "hidden_activation": "gelu_pytorch_tanh",
+    });
+    if text["model_type"] == "gemma2" {
+        let more = serde_json::json!({
+            "query_pre_attn_scalar": 256, "sliding_window": 4096,
+            "attn_logit_softcapping": 50.0, "final_logit_softcapping": 30.0,
+        });
+        if let (Some(all), serde_json::Value::Object(more)) = (all.as_object_mut(), more) {
+            all.extend(more);
+        }
+    }
+    if let (Some(text), serde_json::Value::Object(all)) = (text.as_object_mut(), all) {
+        for (key, value) in all {
+            text.entry(key).or_insert(value);
+        }
+    }
+}
+
 impl LlamaConfig {
     /// Parses and checks a `config.json`.
     pub fn from_json(text: &str) -> Result<Self, ModelError> {
@@ -491,9 +514,11 @@ impl LlamaConfig {
         if let Some(text_config) = json.get_mut("text_config").map(serde_json::Value::take) {
             json = text_config;
         }
-        if pali && json["use_bidirectional_attention"] == true {
-            // Its prompts alone, which their media says (`whole_prompt`).
+        if pali {
+            // To later tokens in its prompts alone, as their media says
+            // (`whole_prompt`).
             json["use_bidirectional_attention"] = false.into();
+            fill_gemma(&mut json);
         }
         let mut raw: RawConfig = serde_json::from_value(json).map_err(config)?;
         if let Some(tie) = tie_on_top {
@@ -1777,6 +1802,20 @@ mod tests {
         );
         assert_eq!(every_other.theta(0), 10_000.0);
         assert_eq!(every_other.theta(1), 1_000_000.0);
+    }
+
+    #[test]
+    fn paligemma_leaves_out_what_gemma_s_config_says_by_itself() {
+        let c = LlamaConfig::from_json(
+            r#"{"model_type": "paligemma", "image_token_index": 257152, "projection_dim": 2048,
+            "text_config": {"hidden_size": 2048, "intermediate_size": 16384, "model_type": "gemma",
+            "num_attention_heads": 8, "num_hidden_layers": 18, "num_key_value_heads": 1,
+            "vocab_size": 257216}, "vision_config": {"hidden_size": 1152}}"#,
+        )
+        .unwrap();
+        assert_eq!((c.head_dim, c.max_position_embeddings), (256, 8192));
+        assert_eq!((c.rms_norm_eps, c.rope_theta), (1e-6, 10000.0));
+        assert!(c.tie_word_embeddings && !c.both_ways);
     }
 
     #[test]
