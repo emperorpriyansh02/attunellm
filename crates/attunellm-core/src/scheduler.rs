@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
-use crate::batch::{BatchLanguageModel, HeadAsk, Media, NearLayout, SeqChunk};
+use crate::batch::{BatchLanguageModel, HeadAsk, Media, NearLayout, SeqChunk, is_media_token};
 use crate::constraint::{drop_tokens, keep_allowed};
 use crate::draft::{Reading, Store, SuffixAutomaton};
 use crate::generate::{GenerateError, argmax};
@@ -401,12 +401,33 @@ impl Sequence {
         &self.tokens[..self.tokens.len() - self.ahead]
     }
 
-    /// How many of `n` tokens to feed now: none past the next snapshot.
+    /// How many of `n` tokens to feed now: none past the next snapshot,
+    /// and no piece of its media in part.
     fn until_stop(&self, n: usize) -> usize {
-        match self.stops.last() {
+        let n = match self.stops.last() {
             Some(&stop) => n.min(stop - self.computed),
             None => n,
+        };
+        match &self.media {
+            Some(m) => m.unsplit(self.computed, n),
+            None => n,
         }
+    }
+
+    /// Whether its keys and values depend on more than its tokens: on media
+    /// for the whole prompt, which the prefix cache's keys do not tell.
+    fn private(&self) -> bool {
+        self.media.as_ref().is_some_and(|m| m.pieces.is_empty())
+    }
+
+    /// The media that its next `n` tokens need.
+    fn media_for(&self, n: usize) -> Option<&Media> {
+        let (m, from) = (self.media.as_deref()?, self.computed);
+        let needed = match m.pieces.is_empty() {
+            true => from == 0,
+            false => m.pieces.iter().any(|p| p.meets(from, from + n)),
+        };
+        needed.then_some(m)
     }
 
     fn generated(&self) -> &[u32] {
@@ -576,6 +597,11 @@ impl Sequence {
                 self.tokens.extend_from_slice(after);
             }
             None => {}
+        }
+        // A picture's tokens stand in the prompt alone.
+        let drafted = &self.tokens[end..];
+        if let Some(at) = drafted.iter().position(|&t| is_media_token(t)) {
+            self.tokens.truncate(end + at);
         }
         self.fit_draft(end);
     }
@@ -905,13 +931,22 @@ impl Scheduler {
                 r.id
             )));
         }
-        if r.media.is_some() && r.prompt.len() > c.max_tokens {
-            return Err(GenerateError::Model(format!(
-                "request {}: a prompt with media is read in one step, and {} tokens do not fit in {}",
-                r.id,
-                r.prompt.len(),
-                c.max_tokens
-            )));
+        if let Some(m) = &r.media {
+            // Chats that answer take a token each of every step.
+            let (longest, room) = match m.pieces.iter().map(|p| p.tokens).max() {
+                Some(tokens) => (tokens, c.max_tokens.saturating_sub(c.max_batch - 1)),
+                None => (r.prompt.len(), c.max_tokens),
+            };
+            if longest > room {
+                return Err(GenerateError::Model(format!(
+                    "request {}: {} is read in one step, and {longest} tokens do not fit in {room}",
+                    r.id,
+                    match m.pieces.is_empty() {
+                        true => "a prompt with media",
+                        false => "a picture or clip",
+                    },
+                )));
+            }
         }
         let longest = r.prompt.len() + r.max_new;
         if longest > c.max_context {
@@ -1059,7 +1094,7 @@ impl Scheduler {
             let Some(k) = self.next_waiting() else {
                 break;
             };
-            if self.waiting[k].media.is_some() {
+            if self.waiting[k].private() {
                 if media >= c.max_media {
                     break;
                 }
@@ -1079,8 +1114,9 @@ impl Scheduler {
             }
             let n = s.until_stop(s.remaining().min(budget));
             // The model puts the media's rows in place of prompt tokens, so a
-            // sequence with media starts with its whole prompt or waits.
-            let whole = s.media.is_none() || n >= s.prompt_len.min(s.remaining());
+            // sequence with media starts with its whole prompt, or with all
+            // of its first picture, or waits.
+            let whole = n > 0 && (!s.private() || n >= s.prompt_len.min(s.remaining()));
             if !whole || !self.has_room_for(&s) || !s.reserve(n, c.page_size, &mut self.cache) {
                 s.release(&mut self.cache, &mut self.free_slots);
                 self.waiting.insert(k, s);
@@ -1353,7 +1389,7 @@ impl Scheduler {
     /// wait and take them from the cache. Gives that sequence's index and
     /// how many tokens the two start with in common.
     fn start_is_being_computed(&self, s: &Sequence) -> Option<(usize, usize)> {
-        if !self.config.prefix_cache || s.media.is_some() {
+        if !self.config.prefix_cache || s.private() {
             return None;
         }
         let worth = self
@@ -1363,7 +1399,7 @@ impl Scheduler {
         self.running
             .iter()
             .enumerate()
-            .filter(|(_, o)| o.media.is_none() && o.remaining() > 1)
+            .filter(|(_, o)| !o.private() && o.remaining() > 1)
             .find_map(|(i, o)| {
                 let common = s
                     .tokens
@@ -1444,11 +1480,12 @@ impl Scheduler {
     /// Starts a joining sequence from the longest run of cached pages its
     /// tokens begin with. At least one token is left to compute: the model
     /// must see a token to give the next one.
-    /// A sequence with media takes nothing: its keys and values depend on
-    /// the media, which the cache's token keys do not hold.
+    /// A sequence with media for its whole prompt takes nothing: its keys
+    /// and values depend on the media, which the cache's token keys do not
+    /// hold.
     fn attach_prefix(&mut self, s: &mut Sequence) {
         let ps = self.config.page_size;
-        let whole = if s.media.is_some() {
+        let whole = if s.private() {
             0
         } else {
             (s.tokens.len() - 1) / ps * ps
@@ -1465,7 +1502,7 @@ impl Scheduler {
         // Then part of a page: the cached page after these whose tokens
         // start as the next ones do, copied to a page of its own (a shared
         // system prompt seldom ends on a page boundary).
-        if self.config.page_copies && s.media.is_none() {
+        if self.config.page_copies && !s.private() {
             let rest = &s.tokens[s.computed..s.tokens.len() - 1];
             let after = s.pages.pages().last().copied();
             if let Some((from, k)) = self.cache.lookup_partial(after, rest) {
@@ -1504,7 +1541,7 @@ impl Scheduler {
     fn cache_full_pages(&mut self, i: usize) {
         let ps = self.config.page_size;
         let s = &mut self.running[i];
-        if s.media.is_some() {
+        if s.private() {
             return; // its pages depend on its media (see attach_prefix)
         }
         while (s.cached + 1) * ps <= s.computed {
@@ -1639,11 +1676,7 @@ impl Scheduler {
                     pages: s.pages.pages(),
                     near: apart.then_some(s.near.pages()),
                     slot: s.slot.expect("a running sequence holds a slot"),
-                    media: if s.computed == 0 {
-                        s.media.as_deref()
-                    } else {
-                        None
-                    },
+                    media: s.media_for(n),
                     prompt_len: s.prompt_len,
                     outs: 1 + s.ahead,
                 }
@@ -1808,6 +1841,7 @@ impl Scheduler {
 mod tests {
     use super::*;
     use crate::batch::tests::Counter;
+    use crate::batch::{Piece, PieceKind, media_token};
 
     fn request(id: usize, prompt: Vec<u32>, max_new: usize) -> Request {
         Request {
@@ -2439,6 +2473,7 @@ mod tests {
                 features: vec![0.5; frames * 2],
                 frames,
                 bins: 2,
+                pieces: Vec::new(),
             })),
             ..request(id, prompt, max_new)
         }
@@ -2486,6 +2521,101 @@ mod tests {
         assert!(m.media_steps.iter().all(|step| step.len() <= 1));
         // A prompt longer than any step is refused at once.
         assert!(s.submit(with_media(2, vec![1; 9], 2, 3)).is_err());
+    }
+
+    /// A prompt of text around pictures, each `(key, tokens)`.
+    fn with_pictures(id: usize, parts: &[Result<u32, (u64, usize)>]) -> Request {
+        let (mut prompt, mut pieces) = (Vec::new(), Vec::new());
+        for part in parts {
+            match *part {
+                Ok(token) => prompt.push(token),
+                Err((key, tokens)) => {
+                    pieces.push(Piece {
+                        kind: PieceKind::Picture { wide: 1, high: 1 },
+                        from: pieces.len(),
+                        rows: 1,
+                        width: 1,
+                        at: prompt.len(),
+                        tokens,
+                    });
+                    prompt.extend((0..tokens).map(|i| media_token(key, i)));
+                }
+            }
+        }
+        let media = Media {
+            features: vec![0.5; pieces.len()],
+            pieces,
+            ..Media::default()
+        };
+        Request {
+            media: Some(Arc::new(media)),
+            ..request(id, prompt, 2)
+        }
+    }
+
+    #[test]
+    fn a_picture_is_read_in_one_step_with_its_media() {
+        // Steps of 8 tokens, of which a chat that answers takes one: 3 tokens
+        // and then not the picture's 6, the picture, the rest.
+        let mut m = Counter::new(2, 64);
+        m.max_tokens = 8;
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        s.submit(with_pictures(
+            0,
+            &[Ok(1), Ok(2), Ok(3), Err((7, 6)), Ok(4), Ok(5)],
+        ))
+        .unwrap();
+        let out = run_all_cached(&mut s, &mut m, 1);
+        assert_eq!(out[0].0, [6, 7]);
+        let with: Vec<usize> = m.media_steps.iter().map(Vec::len).collect();
+        assert_eq!(with, [0, 1, 0]);
+        assert_eq!(m.media_steps[1], [(3, 11, 0)]);
+        // No step has room for a longer one beside another chat.
+        assert!(s.submit(with_pictures(1, &[Err((7, 8)), Ok(1)])).is_err());
+    }
+
+    #[test]
+    fn the_same_picture_is_cached_and_another_is_not() {
+        let mut m = Counter::new(2, 64);
+        m.max_tokens = 32;
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        let ps = BatchLanguageModel::page_size(&m);
+        let parts = |key| [Ok(1), Ok(2), Err((key, 2 * ps)), Ok(3), Ok(4)];
+        let mut cached = Vec::new();
+        for (key, more) in [(7, 0), (7, 0), (8, 0), (7, 1)] {
+            let mut r = with_pictures(0, &parts(key));
+            r.prompt.extend((0..more).map(|i| 50 + i));
+            m.media_steps.clear();
+            s.submit(r).unwrap();
+            let out = run_all_cached(&mut s, &mut m, 1);
+            let with = m.media_steps.iter().flatten().count();
+            cached.push((out[0].2, with));
+        }
+        // The same prompt again reads the last page's tokens, two of them the
+        // picture's, for which the model needs its media; a longer one finds
+        // every page with the picture, and needs none.
+        assert_eq!(cached, [(0, 1), (2 * ps, 1), (0, 1), (3 * ps, 0)]);
+    }
+
+    #[test]
+    fn no_draft_holds_a_picture_s_tokens() {
+        let mut m = Counter::new(1, 64);
+        m.max_tokens = 64;
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        s.submit(with_pictures(
+            0,
+            &[Ok(1), Ok(2), Ok(3), Err((7, 4)), Ok(1), Ok(2), Ok(3)],
+        ))
+        .unwrap();
+        s.step(&mut m).unwrap();
+        let q = &mut s.running[0];
+        q.tokens.truncate(q.prompt_len);
+        let d = Drafts {
+            min_match: 2,
+            ..Drafts::default()
+        };
+        q.draft(&d, &Store::default(), 4);
+        assert_eq!(q.ahead, 0);
     }
 
     #[test]

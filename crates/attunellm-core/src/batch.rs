@@ -17,11 +17,81 @@ use crate::tune::{AttentionPlan, KernelCheck};
 
 /// Input a model reads besides its tokens, such as an audio clip's
 /// features: `frames` rows of `bins` values, frame-major.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Media {
     pub features: Vec<f32>,
     pub frames: usize,
     pub bins: usize,
+    /// The pictures and clips of a chat, each in place of tokens of its own
+    /// (`media_token`s), in the prompt's order; their features follow one
+    /// another in `features`. None: one clip for the whole prompt, which is
+    /// then read in one step.
+    pub pieces: Vec<Piece>,
+}
+
+/// What a piece of media is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceKind {
+    /// Patches of a picture, `wide` of them across and `high` down.
+    Picture { wide: usize, high: usize },
+    /// Frames of sound.
+    Sound,
+}
+
+/// A picture or clip whose rows take the places of `tokens` tokens from
+/// position `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub kind: PieceKind,
+    /// Its features: `rows` rows of `width` values from `from`.
+    pub from: usize,
+    pub rows: usize,
+    pub width: usize,
+    pub at: usize,
+    pub tokens: usize,
+}
+
+impl Piece {
+    /// The position after its last token.
+    pub fn end(&self) -> usize {
+        self.at + self.tokens
+    }
+
+    /// Whether any of its tokens is at a position from `from` to before `to`.
+    pub fn meets(&self, from: usize, to: usize) -> bool {
+        self.at < to && from < self.end()
+    }
+}
+
+impl Media {
+    /// The most of `n` tokens from position `from` that split no piece: 0 if
+    /// the one there is longer.
+    pub fn unsplit(&self, from: usize, n: usize) -> usize {
+        let to = from + n;
+        match self.pieces.iter().find(|p| p.at < to && to < p.end()) {
+            Some(p) => p.at.max(from) - from,
+            None => n,
+        }
+    }
+}
+
+/// The bit that sets a piece's tokens apart from the vocabulary's.
+const MEDIA_BIT: u32 = 1 << 31;
+
+/// Token `i` of a piece whose content is known by `key`: no token of any
+/// vocabulary, the same for the same content only, so that the prefix cache
+/// holds its pages like those of text.
+pub fn media_token(key: u64, i: usize) -> u32 {
+    // SplitMix64's mixing of the key and the place.
+    let mut z = key.wrapping_add((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z >> 33) as u32 | MEDIA_BIT
+}
+
+/// Whether `token` stands for part of a piece of media.
+pub fn is_media_token(token: u32) -> bool {
+    token & MEDIA_BIT != 0
 }
 
 /// One sequence's part in a step: `tokens` at positions `pos, pos + 1, …`.
@@ -43,8 +113,10 @@ pub struct SeqChunk<'a> {
     /// and no other running sequence's. A chunk at position 0 starts the
     /// state afresh.
     pub slot: usize,
-    /// The sequence's media (an encoder-decoder model's input), given with
-    /// its chunk at position 0 only.
+    /// The sequence's media: one without pieces (an encoder-decoder model's
+    /// input) with its chunk at position 0 only, one with pieces with every
+    /// chunk that holds tokens of any. A chunk holds a piece's last tokens
+    /// with any of its tokens: all of them, or those after cached ones.
     pub media: Option<&'a Media>,
     /// How many of the sequence's first tokens are its prompt: the row at
     /// position `prompt_len - 1` gives the first generated token (Whisper
