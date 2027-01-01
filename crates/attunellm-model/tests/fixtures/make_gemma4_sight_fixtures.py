@@ -6,8 +6,8 @@ written).
 
   gemma4_vision   as 31B: a tower whose rows are standardized, and a picture's
                   tokens that see each other in the layers that slide
-  gemma4_small    as E2B: matrices with bounds, per-layer inputs, every token
-                  sees those before it
+  gemma4_small    as E2B: matrices with bounds, per-layer inputs, an audio
+                  tower, every token sees those before it
   gemma4_unified  as 12B: no tower; patches of 12 x 12 pixels and frames of 10
                   samples, each through a matrix
 """
@@ -73,6 +73,11 @@ def pictures(side, pool):
     return made
 
 
+def audio():
+    return dict(hidden_size=32, num_hidden_layers=2, num_attention_heads=2, subsampling_conv_channels=[128, 8],
+                conv_kernel_size=5, attention_chunk_size=4, attention_context_left=5, output_proj_dims=24)
+
+
 def see(name, model, side, pool, sounds=(), centred=True, **how):
     pieces = []
     for wide, high, x, places in pictures(side, pool):
@@ -117,9 +122,11 @@ def main():
     see("gemma4_vision", init(transformers.Gemma4ForConditionalGeneration(large), 1), PATCH, POOL)
     small = transformers.Gemma4Config(
         text_config=text(vocab_size_per_layer_input=96, hidden_size_per_layer_input=16),
-        vision_config=vision(use_clipped_linears=True), audio_config=None, vision_soft_tokens_per_image=MOST,
+        vision_config=vision(use_clipped_linears=True), audio_config=audio(), vision_soft_tokens_per_image=MOST,
         **ids, **eager)
-    see("gemma4_small", init(transformers.Gemma4ForConditionalGeneration(small), 2), PATCH, POOL)
+    torch.manual_seed(7)
+    frames = [torch.randn(n, 128) for n in (26, 41, 151)]
+    see("gemma4_small", init(transformers.Gemma4ForConditionalGeneration(small), 2), PATCH, POOL, frames)
 
     unified = transformers.Gemma4UnifiedConfig(
         text_config=text(use_bidirectional_attention="vision"),
