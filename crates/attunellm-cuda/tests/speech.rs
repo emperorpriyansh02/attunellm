@@ -301,6 +301,28 @@ fn mean_rows_matches_the_cpu() {
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
+fn clamps_and_column_scales_match_the_cpu() {
+    let g = gpu();
+    for (rows, d) in [(2520, 768), (3, 5), (1, 1)] {
+        let (x, w) = (data(rows * d, 8), data(d, 9));
+        let mut want = x.clone();
+        CpuBackend
+            .clamp(&mut want, rows, d, d / 2..d, [-0.5, 1.25])
+            .unwrap();
+        CpuBackend.scale_columns(&mut want, &w, rows).unwrap();
+        let mut on_gpu = g.upload(&x).unwrap();
+        g.clamp(&mut on_gpu, rows, d, d / 2..d, [-0.5, 1.25])
+            .unwrap();
+        g.scale_columns(&mut on_gpu, &g.upload(&w).unwrap(), rows)
+            .unwrap();
+        let mut got = vec![0.0; rows * d];
+        g.download(&on_gpu, &mut got).unwrap();
+        assert_eq!(got, want, "{rows} × {d}");
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
 fn tiny_qwen3_asr_on_the_gpu_matches_transformers() {
     use attunellm_model::{
         AudioTowerWeights, KvLayout, LlamaWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,

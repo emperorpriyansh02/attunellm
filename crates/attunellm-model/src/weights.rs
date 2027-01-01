@@ -917,7 +917,7 @@ fn has_matrix(r: &Reader<'_>, name: &str) -> bool {
 }
 
 /// Whether `source` has the tensor `name`, of values or of another type.
-fn has_tensor(source: &dyn WeightSource, name: &str) -> bool {
+pub(crate) fn has_tensor(source: &dyn WeightSource, name: &str) -> bool {
     source.tensor_info(name).is_ok() || source.raw_tensor(name).is_ok()
 }
 

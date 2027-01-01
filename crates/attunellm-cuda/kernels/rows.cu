@@ -47,6 +47,26 @@ __global__ void scatter_rows_kernel(const float* src, int row_len, const unsigne
     }
 }
 
+// Values `from` to `to` (not itself) of each row, kept between two bounds.
+__global__ void clamp_kernel(float* x, int rows, int row_len, int from, int to, float low,
+                             float high) {
+    int cols = to - from;
+    size_t n = static_cast<size_t>(rows) * cols;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        float* v = x + i / cols * row_len + from + i % cols;
+        *v = fminf(fmaxf(*v, low), high);
+    }
+}
+
+// x[r][c] *= w[c].
+__global__ void scale_columns_kernel(float* x, const float* w, int rows, int row_len) {
+    size_t n = static_cast<size_t>(rows) * row_len;
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x)
+        x[i] *= w[i % row_len];
+}
+
 // Row r of `out` = the mean of `group` rows of `x` from r * group. One thread
 // per value.
 __global__ void mean_rows_kernel(const float* x, int row_len, int group, int rows, float* out) {
@@ -546,6 +566,20 @@ int atl_scatter_rows(const float* src, int row_len, const unsigned int* rows, in
     size_t n = static_cast<size_t>(count) * row_len;
     if (n == 0) return 0;
     scatter_rows_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(src, row_len, rows, count, out);
+    return launch_status();
+}
+
+int atl_clamp(float* x, int rows, int row_len, int from, int to, float low, float high) {
+    size_t n = static_cast<size_t>(rows) * (to - from);
+    if (n == 0) return 0;
+    clamp_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(x, rows, row_len, from, to, low, high);
+    return launch_status();
+}
+
+int atl_scale_columns(float* x, const float* w, int rows, int row_len) {
+    size_t n = static_cast<size_t>(rows) * row_len;
+    if (n == 0) return 0;
+    scale_columns_kernel<<<blocks_for(n), BLOCK, 0, g_stream>>>(x, w, rows, row_len);
     return launch_status();
 }
 

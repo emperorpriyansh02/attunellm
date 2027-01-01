@@ -1,0 +1,88 @@
+{
+  "architectures": [
+    "Gemma4UnifiedForConditionalGeneration"
+  ],
+  "audio_config": {
+    "audio_embed_dim": 10,
+    "initializer_range": 0.02,
+    "model_type": "gemma4_unified_audio",
+    "rms_norm_eps": 1e-06
+  },
+  "audio_token_id": 95,
+  "boa_token_id": 256000,
+  "boi_token_id": 91,
+  "dtype": "float32",
+  "eoa_token_index": 258883,
+  "eoi_token_id": 92,
+  "image_token_id": 90,
+  "initializer_range": 0.02,
+  "model_type": "gemma4_unified",
+  "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attention_k_eq_v": false,
+    "bos_token_id": 2,
+    "eos_token_id": 1,
+    "final_logit_softcapping": null,
+    "head_dim": 32,
+    "hidden_activation": "gelu_pytorch_tanh",
+    "hidden_size": 48,
+    "initializer_range": 0.02,
+    "intermediate_size": 64,
+    "layer_types": [
+      "sliding_attention",
+      "sliding_attention",
+      "full_attention",
+      "sliding_attention",
+      "sliding_attention",
+      "full_attention"
+    ],
+    "max_position_embeddings": 128,
+    "model_type": "gemma4_unified_text",
+    "num_attention_heads": 2,
+    "num_hidden_layers": 6,
+    "num_key_value_heads": 1,
+    "num_kv_shared_layers": 0,
+    "pad_token_id": 0,
+    "per_layer_config": {
+      "2": {
+        "head_dim": 64
+      },
+      "5": {
+        "head_dim": 64
+      }
+    },
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+      "full_attention": {
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 1000000.0,
+        "rope_type": "proportional"
+      },
+      "sliding_attention": {
+        "rope_theta": 10000.0,
+        "rope_type": "default"
+      }
+    },
+    "sliding_window": 8,
+    "tie_word_embeddings": true,
+    "use_bidirectional_attention": "vision",
+    "use_cache": true,
+    "use_double_wide_mlp": false,
+    "vocab_size": 96
+  },
+  "tie_word_embeddings": true,
+  "transformers_version": "5.27.1",
+  "video_token_id": 89,
+  "vision_config": {
+    "initializer_range": 0.02,
+    "mm_embed_dim": 40,
+    "mm_posemb_size": 16,
+    "model_type": "gemma4_unified_vision",
+    "num_soft_tokens": 12,
+    "output_proj_dims": 40,
+    "patch_size": 4,
+    "pooling_kernel_size": 3,
+    "rms_norm_eps": 1e-06
+  }
+}

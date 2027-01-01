@@ -5,10 +5,7 @@ pictures and prompts, for `tests/gemma_vision.rs`.
 
 Written, for each NAME:
   tiny_NAME/                 config.json and model.safetensors
-  tiny_NAME_ref.safetensors  the pictures' patches (a row each, a pixel's
-                             colours together), what the tower makes of them,
-                             every position's logits
-  tiny_NAME_ref.json         the prompts, their pictures, greedy answers
+  tiny_NAME_ref.safetensors and .json   see sight_common.py
 
 NAMEs:
   gemma3_vision   a SigLIP tower over 8 x 8 patches, the mean of 2 x 2 of them
@@ -25,25 +22,17 @@ a file of `attunellm-image`'s fixtures: the prompt's ids and the answer.
 
 import json
 import pathlib
-import shutil
 
 import tokenizers
 import torch
 import transformers
 from PIL import Image
-from safetensors.torch import save_file
+from sight_common import patches, save
 
 HERE = pathlib.Path(__file__).parent
 SIDE, PATCH = 32, 4
 IMAGE = 90
 torch.set_grad_enabled(False)
-
-
-def patches(pixels):
-    """[n, 3, h, w] as rows of a patch each."""
-    n, c, h, w = pixels.shape
-    x = pixels.reshape(n, c, h // PATCH, PATCH, w // PATCH, PATCH)
-    return x.permute(0, 2, 4, 3, 5, 1).reshape(n, -1, PATCH * PATCH * c)
 
 
 def vision(**more):
@@ -103,29 +92,22 @@ def init(model, seed):
     return model.float().eval()
 
 
-def save(name, model, prompts, types):
-    """`prompts`: ids with IMAGE for a picture's tokens, and which pictures."""
-    out = HERE / f"tiny_{name}"
-    shutil.rmtree(out, ignore_errors=True)
-    model.save_pretrained(out)
-    (out / "generation_config.json").unlink(missing_ok=True)
+def pictures():
     torch.manual_seed(5)
-    pixels = torch.rand(3, 3, SIDE, SIDE) * 2 - 1
-    made = {"patches": patches(pixels), "features": model.model.get_image_features(pixels).pooler_output}
-    answers = []
-    for i, (ids, pictures) in enumerate(prompts):
-        ids = torch.tensor([ids])
-        inputs = dict(input_ids=ids, token_type_ids=types(ids), attention_mask=torch.ones_like(ids))
-        if pictures:
-            inputs["pixel_values"] = pixels[pictures]
-        made[f"logits_{i}"] = model(**inputs).logits[0]
-        new = model.generate(**inputs, max_new_tokens=8, do_sample=False, eos_token_id=None)
-        answers.append(new[0, ids.shape[1]:].tolist())
-    save_file({k: v.float().contiguous().clone() for k, v in made.items()}, HERE / f"tiny_{name}_ref.safetensors")
-    with open(HERE / f"tiny_{name}_ref.json", "w") as f:
-        json.dump({"versions": {m.__name__: m.__version__ for m in (torch, transformers)}, "image_token": IMAGE,
-                   "prompts": [{"ids": ids, "pictures": p} for ids, p in prompts], "answers": answers}, f, indent=1)
-    print(name, [f"{f.name} {f.stat().st_size}" for f in sorted(out.iterdir())], answers)
+    return torch.rand(3, 3, SIDE, SIDE) * 2 - 1
+
+
+def see(model, name, pixels, prompts, types):
+    """`types`: what the model's masks are made from, by the ids."""
+    side = SIDE // PATCH
+    features = model.model.get_image_features(pixels).pooler_output
+    pieces = [dict(picture=[side, side], features=patches(x, PATCH), rows=r) for x, r in zip(pixels, features)]
+
+    def inputs(ids, of):
+        more = dict(pixel_values=pixels[of]) if of else {}
+        return dict(token_type_ids=types(ids), **more)
+
+    save(HERE, name, model, dict(image=IMAGE), pieces, prompts, inputs)
 
 
 def main():
@@ -136,7 +118,8 @@ def main():
                          layer_types=["sliding_attention"] * 5 + ["full_attention"]),
         vision_config=vision(), mm_tokens_per_image=16, image_token_id=IMAGE, boi_token_id=91, eoi_token_id=92, **eager)
     gemma = init(transformers.Gemma3ForConditionalGeneration(config), 1)
-    save("gemma3_vision", gemma, [
+    pixels = pictures()
+    see(gemma, "gemma3_vision", pixels, [
         ([2, 7, 8, 91, *sixteen, 92, 9, 10, 11], [0]),
         ([2, 91, *sixteen, 92, 12, 13, 91, *sixteen, 92, 14, 15, 16, 17, 18, 19, 20, 21, 22], [1, 2]),
         ([2, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40], []),
@@ -159,7 +142,7 @@ def main():
             text_config=dict(text(4, **more), model_type=family), vision_config=dict(vision(), projection_dim=48),
             image_token_index=IMAGE, projection_dim=48, hidden_size=48, **eager)
         pali = init(transformers.PaliGemmaForConditionalGeneration(config), 2)
-        save(name, pali, prompts, torch.zeros_like)
+        see(pali, name, pixels, prompts, torch.zeros_like)
         if name == "paligemma":
             images = transformers.SiglipImageProcessor(size=size, resample=3, **half)
             images.image_seq_length = 64
