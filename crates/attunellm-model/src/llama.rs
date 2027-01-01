@@ -137,6 +137,8 @@ enum PleStore<T> {
     /// E4B's tables (5.6 GB in f16) and the rest do not fit a 16 GB GPU
     /// together.
     Host(Arc<PleTables>),
+    /// The model has none: its per-layer inputs are of the embeddings alone.
+    None,
 }
 
 /// A layer's token mixer on the device.
@@ -1913,6 +1915,10 @@ impl<B: Backend> Llama<B> {
                     b.gather_rows(&tables[l], dim, ids, input)?;
                 }
                 b.matmul(&ple.projections[l], &self.x, n, d, tmp)?;
+                if let PleStore::None = ple.tables {
+                    b.rms_norm(tmp, &ple.norm, eps, n, input)?;
+                    continue;
+                }
                 b.rms_norm(tmp, &ple.norm, eps, n, normed)?;
                 b.add_in_place(input, normed, n * dim)?;
             }
@@ -3037,12 +3043,19 @@ fn upload_ple<B: Backend>(
             b.upload_as(&scaled, wd)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let Some(all) = &p.tables else {
+        return Ok(DevicePle {
+            projections,
+            norm: b.upload(&p.norm)?,
+            tables: PleStore::None,
+        });
+    };
     let half = std::f32::consts::FRAC_1_SQRT_2;
     let norm: Vec<f32> = p.norm.iter().map(|v| v * half).collect();
     let table_scale = (dim as f32).sqrt() * half;
     // Looked up a row at a time: f32, or f16 with f16 or int8 weights.
     let td = table_dtype(wd);
-    let bytes = p.tables.values() * td.bytes();
+    let bytes = all.values() * td.bytes();
     let fits = match std::env::var(PLE_ON_HOST).as_deref() {
         Ok("1") => false,
         Ok("0") => true,
@@ -3051,15 +3064,10 @@ fn upload_ple<B: Backend>(
             .is_none_or(|free| bytes + PLE_MARGIN <= free),
     };
     let tables = if fits {
-        PleStore::Device(
-            p.tables
-                .layers
-                .iter()
-                .map(|t| b.upload_as(&t.to_f32(table_scale), td))
-                .collect::<Result<Vec<_>, _>>()?,
-        )
+        let uploaded = (all.layers.iter()).map(|t| b.upload_as(&t.to_f32(table_scale), td));
+        PleStore::Device(uploaded.collect::<Result<Vec<_>, _>>()?)
     } else {
-        PleStore::Host(Arc::clone(&p.tables))
+        PleStore::Host(Arc::clone(all))
     };
     Ok(DevicePle {
         projections,
