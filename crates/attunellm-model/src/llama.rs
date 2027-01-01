@@ -25,13 +25,14 @@
 //!   the same device buffers before the replay.
 
 mod assistant;
+mod blocks;
 mod head;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, BlockIndex, DeltaNet,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, BlockAsk, BlockIndex, DeltaNet,
     DeviceBuffer, DeviceIndices, Dtype, EmbedSpec, EmbeddingModel, ExpertPicks, GenerateError,
     HeadAsk, KernelCheck, LanguageModel, NearLayout, PageMove, PagedAttention, Pooling, Precision,
     QkvLayout, QkvPrep, RankPlan, Ranked, RgLruWeights, RowMix, SPAN, ScoreRules, SeqChunk,
@@ -49,6 +50,7 @@ use crate::matrix::{Matrix, table_dtype, upload_expert, upload_matrix, upload_va
 use crate::media::{Sees, Tower};
 use crate::ngram::NgramTable;
 use assistant::DeviceAssistant;
+use blocks::{BlockRoom, Blocks, DeviceConditioning};
 use head::{DeviceHead, HeadRoom};
 
 use crate::stacked::Stacked;
@@ -242,6 +244,8 @@ struct DeviceWeights<T> {
     /// `final_norm`; and the n-gram embeddings' tables, in their file.
     mixer: Option<DeviceHyper<T>>,
     ngrams: Vec<Arc<NgramTable>>,
+    /// DiffusionGemma's.
+    conditioning: Option<DeviceConditioning<T>>,
 }
 
 /// Gemma 3n's AltUp scratch: the streams, their predictions, the router's
@@ -435,6 +439,10 @@ pub struct Llama<B: Backend> {
     cache: PagedKvCache<B>,
     /// The fewest experts a mixture's layer keeps on the device.
     expert_slots: Option<usize>,
+    /// For a model that writes blocks: what those take (`blocks` is away
+    /// while it writes some).
+    block_room: Option<BlockRoom>,
+    blocks: Option<Blocks<B>>,
     max_batch: usize,
     /// Places for snapshots after the slots of `conv_states` and `rec_states`.
     state_places: usize,
@@ -541,6 +549,18 @@ struct Loaded<B: Backend> {
 }
 
 /// What of the weights the rest of a model goes by.
+/// What the chunks of a step are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reads {
+    /// Any part of any text.
+    Text,
+    /// Whole texts, for their hidden states.
+    Prompt,
+    /// Blocks on their way to becoming text, which are read with all they
+    /// follow (`blocks.rs`).
+    Block,
+}
+
 struct Shape {
     /// Each KV cache layer's heads and values a head, without the head's.
     kv_heads: Vec<(usize, usize)>,
@@ -913,8 +933,9 @@ impl<B: Backend> Llama<B> {
         let lm_head = weights.lm_head()?;
         let tied = lm_head.is_none();
         let small = |m: &B::Buffer| m.bytes() < c.vocab_size * hidden * 3 / 2;
+        // (One that writes blocks takes means of the table's rows too.)
         let quantized = match weights.quantized_table()? {
-            Some(table) if wd != Dtype::F32 => {
+            Some(table) if wd != Dtype::F32 && c.diffusion.is_none() => {
                 let m = upload_matrix(b, &[&table], wd, hidden)?;
                 Some(m).filter(|m| small(m) && (tied || b.looks_up(m)))
             }
@@ -954,7 +975,9 @@ impl<B: Backend> Llama<B> {
                 let bytes = table.len() * table_dtype(wd).bytes();
                 if shared {
                     b.upload_matrix(table, hidden, table_dtype(wd))?
-                } else if crowded || table_on_host(bytes, b.free_memory()) {
+                } else if c.diffusion.is_none()
+                    && (crowded || table_on_host(bytes, b.free_memory()))
+                {
                     b.upload_host_table(table, table_dtype(wd))?
                 } else {
                     b.upload_as(table, table_dtype(wd))?
@@ -989,6 +1012,10 @@ impl<B: Backend> Llama<B> {
                 None => None,
             },
             ngrams: weights.ngram_tables()?,
+            conditioning: match weights.conditioning()? {
+                Some(w) => Some(DeviceConditioning::upload(b, &w, wd)?),
+                None => None,
+            },
             embed,
             embed_scale: c.embed_scale.filter(|_| scales_rows),
             altup_in: altup_in
@@ -1113,6 +1140,16 @@ impl<B: Backend> Llama<B> {
             layout.max_tokens = layout.max_tokens.min(SCRATCH_ROWS);
         }
         let (n, rows) = (layout.max_batch, layout.max_tokens);
+        // A model that writes blocks reads one past the end of its text, and
+        // has logits for more of its rows.
+        let blocks = match c.diffusion {
+            Some(d) => Some(BlockRoom::new(d, [n, rows], layout.page_size)?),
+            None => None,
+        };
+        let (block, spare) = blocks.map_or((0, 0), |b| (b.shape.block, b.spare));
+        let max_pages = (max_context + block).div_ceil(layout.page_size);
+        layout.pages += spare;
+        let results = blocks.map_or(n, |b| b.rows.max(n));
         // An EAGLE-3 head's keys and values are one more layer.
         let head = shape.head.as_ref();
         if matches!(head, Some(Drafter::Eagle(..)))
@@ -1289,9 +1326,9 @@ impl<B: Backend> Llama<B> {
         } else {
             None
         };
-        let last = b.alloc(n * c.hidden_size)?;
-        let last_normed = b.alloc(n * c.hidden_size)?;
-        let logits = b.alloc(n * c.vocab_size)?;
+        let last = b.alloc(results * c.hidden_size)?;
+        let last_normed = b.alloc(results * c.hidden_size)?;
+        let logits = b.alloc(results * c.vocab_size)?;
         let inv_freq = match &c.yarn {
             Some(y) => Some(b.upload(&y.inv_freq(c.rope_theta, c.rotary_dim))?),
             None => None,
@@ -1316,6 +1353,8 @@ impl<B: Backend> Llama<B> {
             Dtype::I8 | Dtype::I4 => 2 * rows * c.max_kv_dim(),
             _ => 0,
         };
+        // (And the shares of the tokens in a block.)
+        let inputs = inputs.max(blocks.map_or(0, |b| b.rows * c.vocab_size));
         let halves = wd != Dtype::F32;
         b.reserve_scratch(if halves { inputs } else { 0 }, cached)?;
         let kept = match layout.fit {
@@ -1409,8 +1448,8 @@ impl<B: Backend> Llama<B> {
                 .filter(|_| layout.host_bytes == 0)
                 .and_then(|window| {
                     let shape = NearLayout { pages: 0, window };
-                    let need = shape.for_batch(n, rows, layout.page_size);
-                    let least = shape.for_batch(1, rows, layout.page_size);
+                    let need = spare + shape.for_batch(n, rows, layout.page_size);
+                    let least = spare + shape.for_batch(1, rows, layout.page_size);
                     let room = free.map(|free| free.saturating_sub(kept(free)));
                     let [pages, near] = match layout.near_pages {
                         Some(near) => [layout.pages, near.max(least)],
@@ -1434,7 +1473,7 @@ impl<B: Backend> Llama<B> {
             Some((pages, _)) => pages,
             None => pages_that_fit(layout.pages, page_bytes + entries, free, kept),
         };
-        if pages == 0 {
+        if pages <= spare {
             return Err(ModelError::Batch(format!(
                 "no room on the device for even one KV page of {page_bytes} bytes"
             )));
@@ -1458,14 +1497,15 @@ impl<B: Backend> Llama<B> {
         };
         debug_assert!(n_attention == kv_heads.len());
         // A smaller cache may hold fewer tokens than one sequence wanted.
-        let max_context = max_context.min(pages / at_once * layout.page_size);
-        let max_pages = max_context.div_ceil(layout.page_size);
+        let max_context = max_context.min((pages - spare) / at_once * layout.page_size);
+        let max_pages = (max_context + block).div_ceil(layout.page_size);
         let ids = b.alloc_indices(rows)?;
         let positions = b.alloc_indices(rows)?;
         let table = b.alloc_indices(rows * max_pages)?;
         let lens = b.alloc_indices(rows)?;
-        let ranges = b.alloc_indices(if config.both_ways { 2 * rows } else { 0 })?;
-        let last_rows = b.alloc_indices(n)?;
+        let ranged = config.both_ways || blocks.is_some();
+        let ranges = b.alloc_indices(if ranged { 2 * rows } else { 0 })?;
+        let last_rows = b.alloc_indices(results)?;
         let tiles = b.alloc_indices(2 * rows)?;
         let alone_table = b.alloc_indices(n * max_pages)?;
         let alone_lens = b.alloc_indices(n)?;
@@ -1483,6 +1523,14 @@ impl<B: Backend> Llama<B> {
                 table: b.alloc_indices(rows * max_pages)?,
                 alone_table: b.alloc_indices(n * max_pages)?,
             }),
+            None => None,
+        };
+        let block_room = blocks;
+        let blocks = match blocks {
+            Some(room) => {
+                let all = [pages, apart.map_or(0, |a| a.pages)];
+                Some(Blocks::new(b, room, c.hidden_size, all)?)
+            }
             None => None,
         };
         let slots_of_rows = b.alloc_indices(rows)?;
@@ -1558,6 +1606,8 @@ impl<B: Backend> Llama<B> {
             },
             expert_slots: None,
             tower: None,
+            block_room,
+            blocks,
             max_batch: slots,
             state_places: places,
             max_tokens: rows,
@@ -1631,14 +1681,14 @@ impl<B: Backend> Llama<B> {
     }
 
     /// Checks the chunks, chooses the step's attention kernel (the prefill
-    /// one if `prefill`, else by the step) and writes one row of indices per
+    /// one unless they are text, then by the step) and writes one row of indices per
     /// token, plus each chunk's last row and the kernel's tiles, to the
     /// backend. Returns the number of rows and the attention, and sets
     /// `alone`.
     fn prepare(
         &mut self,
         chunks: &[SeqChunk<'_>],
-        prefill: bool,
+        reads: Reads,
     ) -> Result<(usize, PagedAttention), ModelError> {
         if chunks.is_empty() || chunks.len() > self.max_batch {
             return Err(ModelError::Batch(format!(
@@ -1670,7 +1720,7 @@ impl<B: Backend> Llama<B> {
             }
             (short, leading) = (short + 1, end);
         }
-        let decode = !prefill && short == chunks.len();
+        let decode = reads == Reads::Text && short == chunks.len();
         self.width = table_width(chunks.iter().map(|c| c.pages.len()), self.max_pages);
         let longest = self.width * self.cache.page_size();
         let both_ways = self.config.both_ways;
@@ -1687,10 +1737,15 @@ impl<B: Backend> Llama<B> {
             })
         };
         let slides = self.config.sliding_layers.contains(&true);
-        let ranged = both_ways || (slides && chunks.iter().any(whole));
+        let block = reads == Reads::Block;
+        let longest_text = self.max_context
+            + (self.block_room)
+                .filter(|_| block)
+                .map_or(0, |room| room.shape.block);
+        let ranged = both_ways || block || (slides && chunks.iter().any(whole));
         let wanted = self.plan.kernel_for(rows, decode, longest);
         let attn = self.fit_kernel(wanted, rows, ranged)?;
-        self.alone = if both_ways {
+        self.alone = if both_ways || block {
             None // its rows' ranges are the whole step's
         } else if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&short) {
             let wanted = self.plan.kernel_for(leading, true, longest);
@@ -1742,10 +1797,8 @@ impl<B: Backend> Llama<B> {
                     "a model that sees later tokens reads each text whole".to_string(),
                 ));
             }
-            if end > self.max_context {
-                return Err(ModelError::ContextFull {
-                    max: self.max_context,
-                });
+            if end > longest_text {
+                return Err(ModelError::ContextFull { max: longest_text });
             }
             if c.pages.len() <= (end - 1) / ps || c.pages.len() > self.max_pages {
                 return Err(ModelError::Batch(format!(
@@ -1757,7 +1810,8 @@ impl<B: Backend> Llama<B> {
                 )));
             }
             if let Some(near) = &self.near {
-                let total = near.layout.pages as u32;
+                let spare = self.block_room.map_or(0, |room| room.spare);
+                let total = (near.layout.pages - spare) as u32;
                 if c.near
                     .is_some_and(|n| n.len() <= (end - 1) / ps || n.len() > self.max_pages)
                 {
@@ -1829,6 +1883,14 @@ impl<B: Backend> Llama<B> {
                     .push(c.pages[pos / ps] * ps as u32 + (pos % ps) as u32);
                 h.table.extend_from_slice(c.pages);
                 h.table.resize(h.table.len() + width - c.pages.len(), 0);
+                if block {
+                    // All of it, and as much of the text before as its first
+                    // token sees.
+                    h.lens.push(end as u32);
+                    h.near_lens.push(end as u32);
+                    h.starts.push((c.pos + 1).saturating_sub(window) as u32);
+                    continue;
+                }
                 if both_ways {
                     h.lens.push(end as u32);
                     h.near_lens.push(end.min(pos + window / 2 + 1) as u32);
@@ -1847,7 +1909,7 @@ impl<B: Backend> Llama<B> {
                     h.starts.push(from as u32);
                 }
             }
-            if c.outs == 0 || c.outs > c.tokens.len() {
+            if (c.outs == 0 && self.block_room.is_none()) || c.outs > c.tokens.len() {
                 return Err(ModelError::Batch(format!(
                     "{} results of a chunk of {} tokens",
                     c.outs,
@@ -1859,7 +1921,7 @@ impl<B: Backend> Llama<B> {
         }
         let b = &self.backend;
         b.write_indices(&h.ids, vocab as u32, &mut self.ids)?;
-        b.write_indices(&h.positions, self.max_context as u32, &mut self.positions)?;
+        b.write_indices(&h.positions, longest_text as u32, &mut self.positions)?;
         b.write_indices(&h.slots, self.cache.slots() as u32, &mut self.slots)?;
         b.write_indices(&h.table, self.cache.pages() as u32, &mut self.table)?;
         if let Some(near) = &mut self.near {
@@ -1941,7 +2003,7 @@ impl<B: Backend> Llama<B> {
         chunks: &[SeqChunk<'_>],
         inject: Option<Injection<'_, B>>,
     ) -> Result<usize, ModelError> {
-        let (rows, attn) = self.prepare(chunks, false)?;
+        let (rows, attn) = self.prepare(chunks, Reads::Text)?;
         if !self.host.from_tower.is_empty() {
             // The tower's own while the decoder runs.
             let mut tower = self.tower.take();
@@ -1956,7 +2018,8 @@ impl<B: Backend> Llama<B> {
             head.stepped(rows);
         }
         let outs = self.host.last_rows.len();
-        let decode = rows == chunks.len(); // every chunk is one token
+        // Every chunk is one token, with a result.
+        let decode = rows == chunks.len() && outs == rows;
         if decode
             && inject.is_none()
             && self.use_graphs
@@ -2038,7 +2101,17 @@ impl<B: Backend> Llama<B> {
         attn: &PagedAttention,
         inject: Option<Injection<'_, B>>,
     ) -> Result<(), ModelError> {
-        self.layers(n, attn, inject)?;
+        self.embed_rows(n, inject)?;
+        self.layers(n, attn)?;
+        if outs == 0 {
+            return Ok(());
+        }
+        self.results(outs)
+    }
+
+    /// From the rows of `x` that `last_rows` has, `outs` of them, to their
+    /// logits.
+    fn results(&mut self, outs: usize) -> Result<(), ModelError> {
         let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
         let b = &self.backend;
         let norm = &self.weights.final_norm;
@@ -2062,22 +2135,9 @@ impl<B: Backend> Llama<B> {
         Ok(())
     }
 
-    /// The embedding lookup and every layer over `n` prepared rows: the
-    /// residual stream ends in `x`, before the final norm.
-    fn layers(
-        &mut self,
-        n: usize,
-        attn: &PagedAttention,
-        inject: Option<Injection<'_, B>>,
-    ) -> Result<(), ModelError> {
-        let c = &self.config;
-        let d = c.hidden_size;
-        let eps = c.rms_norm_eps;
-        let kv_dtype = self.precision.kv_cache;
-        let net = (c.delta_net).map(|net| stored_as(net, self.precision.weights));
-
-        let b = &self.backend;
-        let layers = &self.weights.layers;
+    /// The embeddings of `n` prepared rows, into `x`.
+    fn embed_rows(&mut self, n: usize, inject: Option<Injection<'_, B>>) -> Result<(), ModelError> {
+        let (b, d) = (&self.backend, self.config.hidden_size);
         let into = match self.streams {
             Some(_) => &mut self.proj,
             None => &mut self.x,
@@ -2089,6 +2149,20 @@ impl<B: Backend> Llama<B> {
         if let Some(i) = inject {
             b.scatter_rows(i.rows, d, i.at, into)?;
         }
+        Ok(())
+    }
+
+    /// Every layer over `n` prepared rows, whose embeddings are in `x`: there
+    /// the residual stream ends, before the final norm.
+    fn layers(&mut self, n: usize, attn: &PagedAttention) -> Result<(), ModelError> {
+        let c = &self.config;
+        let d = c.hidden_size;
+        let eps = c.rms_norm_eps;
+        let kv_dtype = self.precision.kv_cache;
+        let net = (c.delta_net).map(|net| stored_as(net, self.precision.weights));
+
+        let b = &self.backend;
+        let layers = &self.weights.layers;
         if let Some(s) = &self.streams {
             // Every stream starts as the embedding.
             b.gather_rows(&self.proj, d, &s.repeat, &mut self.x)?;
@@ -2679,8 +2753,9 @@ impl<B: Backend> Llama<B> {
     /// Every token's hidden state after the final norm, for `chunks` (each a
     /// whole input from position 0): an embedding model's last hidden state.
     pub fn hidden_rows(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[f32], ModelError> {
-        let (rows, attn) = self.prepare(chunks, true)?;
-        self.layers(rows, &attn, None)?;
+        let (rows, attn) = self.prepare(chunks, Reads::Prompt)?;
+        self.embed_rows(rows, None)?;
+        self.layers(rows, &attn)?;
         let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
         let (b, norm) = (&self.backend, &self.weights.final_norm);
         match (&mut self.streams, &self.weights.mixer) {
@@ -2742,7 +2817,7 @@ impl<B: Backend> Llama<B> {
         chunks: &[SeqChunk<'_>],
         kernels: &[AttentionKernel],
     ) -> Result<Vec<KernelCheck>, ModelError> {
-        let (rows, attn) = self.prepare(chunks, false)?;
+        let (rows, attn) = self.prepare(chunks, Reads::Text)?;
         if attn.kernel != AttentionKernel::Reference {
             return Err(ModelError::Batch(format!(
                 "the reference attention has no room for {rows} rows"
@@ -2769,7 +2844,8 @@ impl<B: Backend> Llama<B> {
             want: Vec::new(),
             got: Vec::new(),
         });
-        self.layers(rows, &attn, None)?;
+        self.embed_rows(rows, None)?;
+        self.layers(rows, &attn)?;
         // A kernel no layer runs (each fell back to the reference) is right.
         Ok(self.comparing.take().map_or_else(Vec::new, |cmp| {
             cmp.checks
@@ -3610,7 +3686,8 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
     }
 
     fn total_pages(&self) -> usize {
-        self.cache.pages()
+        let pages = self.cache.pages();
+        self.blocks.as_ref().map_or(pages, |b| b.for_texts(false))
     }
 
     fn max_batch(&self) -> usize {
@@ -3716,7 +3793,20 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
     }
 
     fn near_pages(&self) -> Option<NearLayout> {
-        self.near.as_ref().map(|n| n.layout)
+        self.near_for_texts()
+    }
+
+    fn writes_blocks(&self) -> bool {
+        self.blocks.is_some()
+    }
+
+    fn step_blocks(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        asks: &[Option<BlockAsk>],
+        out: &mut Vec<Vec<u32>>,
+    ) -> Result<(), GenerateError> {
+        Ok(Llama::step_blocks(self, chunks, asks, out)?)
     }
 
     fn copy_near_pages(&mut self, pairs: &[(u32, u32)]) -> Result<(), GenerateError> {

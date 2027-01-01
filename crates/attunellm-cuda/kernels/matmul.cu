@@ -274,6 +274,41 @@ int half_activations(const Inputs& x, int rows, int cols, const __half** out) {
     return launch_status();
 }
 
+// Probabilities as halves: times 2^15, so that one of 1 still fits and those
+// down to 2e-12 are not lost; the product is divided by as much.
+constexpr float SHARE_SCALE = 32768.0f;
+
+__global__ void shares_to_half_kernel(const float* x, __half* out, size_t n) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x)
+        out[i] = __float2half_rn(x[i] * SHARE_SCALE);
+}
+
+// Row-major shares (rows x tokens) times a row-major table (tokens x row_len):
+// for column-major cuBLAS the table stands left, and neither is transposed.
+int atl_mix_table(const float* shares, const void* table, int half, int tokens, int row_len, int rows, float* out) {
+    if (rows == 0) return 0;
+    if (blas == nullptr) return ATL_CUBLAS_ERROR + CUBLAS_STATUS_NOT_INITIALIZED;
+    const float one = 1.0f, back = 1.0f / SHARE_SCALE, beta = 0.0f;
+    if (!half) {
+        const cublasStatus_t s = cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, row_len, rows, tokens, &one,
+                                             static_cast<const float*>(table), row_len, shares, tokens, &beta, out,
+                                             row_len);
+        return s == CUBLAS_STATUS_SUCCESS ? launch_status() : ATL_CUBLAS_ERROR + s;
+    }
+    const size_t n = static_cast<size_t>(rows) * tokens;
+    const int e = reserve_half_scratch(n);
+    if (e != 0) return e;
+    shares_to_half_kernel<<<blocks_for(rows * tokens), BLOCK, 0, g_stream>>>(shares, half_scratch, n);
+    const int launched = launch_status();
+    if (launched != 0) return launched;
+    const cublasStatus_t s =
+        cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, row_len, rows, tokens, &back, table, CUDA_R_16F, row_len,
+                     half_scratch, CUDA_R_16F, tokens, &beta, out, CUDA_R_32F, row_len, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT);
+    return s == CUBLAS_STATUS_SUCCESS ? launch_status() : ATL_CUBLAS_ERROR + s;
+}
+
 int atl_matmul_w16(const void* w, const void* x, int x_half, void* out, int out_half, int rows, int cols, int outs) {
     if (rows == 0 || outs == 0) return 0;
     const __half* wh = static_cast<const __half*>(w);

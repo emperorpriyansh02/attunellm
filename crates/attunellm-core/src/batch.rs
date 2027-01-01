@@ -171,6 +171,16 @@ impl NearLayout {
     }
 }
 
+/// How a block is to be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockAsk {
+    /// With the block's place in its text, what all its random numbers come
+    /// from.
+    pub seed: u64,
+    /// Take the likeliest tokens, not ones drawn.
+    pub greedy: bool,
+}
+
 /// A model that runs many sequences per step over a paged KV cache.
 pub trait BatchLanguageModel {
     fn vocab_size(&self) -> usize;
@@ -245,6 +255,25 @@ pub trait BatchLanguageModel {
     ) -> Result<(), GenerateError> {
         Err(GenerateError::Model(
             "this model has no head that drafts".to_string(),
+        ))
+    }
+
+    /// Whether the model writes its text a block of tokens at a time, not one
+    /// after another (DiffusionGemma): then its steps are `step_blocks`.
+    fn writes_blocks(&self) -> bool {
+        false
+    }
+
+    /// Feeds every chunk, and for each with an ask writes the block of tokens
+    /// that follows it: `out` gets one an ask, in the order of the chunks.
+    fn step_blocks(
+        &mut self,
+        _chunks: &[SeqChunk<'_>],
+        _asks: &[Option<BlockAsk>],
+        _out: &mut Vec<Vec<u32>>,
+    ) -> Result<(), GenerateError> {
+        Err(GenerateError::Model(
+            "this model writes no blocks".to_string(),
         ))
     }
 

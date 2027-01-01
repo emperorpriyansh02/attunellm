@@ -40,8 +40,8 @@ pub use backend::{
     cache_bytes, cache_code_bytes, cache_scale_bytes, check_mix_rows,
 };
 pub use batch::{
-    BatchLanguageModel, HeadAsk, Media, NearLayout, Piece, PieceKind, SeqChunk, generate_batch,
-    is_media_token, media_token,
+    BatchLanguageModel, BlockAsk, HeadAsk, Media, NearLayout, Piece, PieceKind, SeqChunk,
+    generate_batch, is_media_token, media_token,
 };
 pub use blocks::{BlockIndex, PICK_ROWS, TOUCH, best_blocks, touched_blocks};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};

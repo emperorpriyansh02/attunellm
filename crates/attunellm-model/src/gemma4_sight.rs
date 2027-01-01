@@ -32,8 +32,9 @@ pub struct Gemma4SightConfig {
     pub eye: Eye,
     /// The decoder's width (or, of EmbeddingGemma 2, its tower's too).
     pub out: usize,
-    /// A picture's tokens see all of it in the layers that slide.
-    pub both_ways: bool,
+    /// What a picture's tokens see of it: all in the layers that slide in the
+    /// larger Gemma 4s, and in every layer in DiffusionGemma.
+    pub sees: Sees,
     /// The most tokens of a picture.
     pub most: usize,
     pub ear: Option<Hearing>,
@@ -91,7 +92,10 @@ impl Gemma4SightConfig {
     pub fn from_json(text: &str) -> Result<Option<Self>, ModelError> {
         let v: Value = serde_json::from_str(text).map_err(|e| ModelError::Config(e.to_string()))?;
         let kind = v["model_type"].as_str().unwrap_or_default();
-        if !matches!(kind, "gemma4" | "gemma4_unified" | "embedding_gemma2") {
+        if !matches!(
+            kind,
+            "gemma4" | "gemma4_unified" | "embedding_gemma2" | "diffusion_gemma"
+        ) {
             return Ok(None);
         }
         let c = &v["vision_config"];
@@ -160,7 +164,11 @@ impl Gemma4SightConfig {
         Ok(Some(Self {
             eye,
             out: out as usize,
-            both_ways: text["use_bidirectional_attention"] == "vision",
+            sees: match text["use_bidirectional_attention"] == "vision" {
+                true if kind == "diffusion_gemma" => Sees::Whole,
+                true => Sees::WholeWhereItSlides,
+                false => Sees::Before,
+            },
             most,
             ear,
             eps: c["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
@@ -283,9 +291,9 @@ pub struct Gemma4SightWeights {
 }
 
 /// The part of `source` with a model's towers: `model.` in front of their
-/// names, or nothing (EmbeddingGemma 2).
+/// names (DiffusionGemma: `model.encoder.`), or nothing (EmbeddingGemma 2).
 fn prefix(source: &dyn WeightSource) -> Option<&'static str> {
-    ["model.", ""].into_iter().find(|p| {
+    ["model.", "model.encoder.", ""].into_iter().find(|p| {
         has_tensor(
             source,
             &format!("{p}embed_vision.embedding_projection.weight"),
@@ -871,8 +879,8 @@ impl<B: Backend> MediaTower<B> for Gemma4Sight<B> {
 
     fn sees(&self, kind: PieceKind) -> Sees {
         match kind {
-            PieceKind::Picture { .. } if self.config.both_ways => Sees::WholeWhereItSlides,
-            _ => Sees::Before,
+            PieceKind::Picture { .. } => self.config.sees,
+            PieceKind::Sound => Sees::Before,
         }
     }
 

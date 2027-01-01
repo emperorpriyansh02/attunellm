@@ -9,9 +9,10 @@ use attunellm_core::backend::{
     check_copy_within, check_cumulative_norm, check_delta_rule, check_depthwise_conv1d,
     check_depthwise_conv2d, check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col,
     check_im2col_2d, check_indices, check_int8_cache, check_layer_norm, check_lstm_cell,
-    check_matmul, check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention,
-    check_rg_lru, check_rope, check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul,
-    check_spans, check_swiglu, check_write_kv, int4_is_a_cache,
+    check_matmul, check_matmul_part, check_mix_table, check_paged_attention, check_rank,
+    check_rel_pos_attention, check_rg_lru, check_rope, check_rope_write_kv, check_rows,
+    check_scatter, check_sigmoid_mul, check_soften, check_spans, check_swiglu, check_write_kv,
+    int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_keys, check_pick_blocks};
 use attunellm_core::moe::{
@@ -39,6 +40,7 @@ use crate::griffin;
 use crate::moe;
 use crate::norm::{layer_norm, rms_norm};
 use crate::rope::{frequencies, query_scale, rope_table};
+use crate::soften;
 use crate::streams;
 use crate::{add_in_place, silu_mul};
 
@@ -793,6 +795,43 @@ impl Backend for CpuBackend {
             bounds.values(),
             &mut out[..rows * channels],
         );
+        Ok(())
+    }
+
+    fn soften(
+        &self,
+        x: &mut Vec<f32>,
+        vocab: usize,
+        rows: usize,
+        temperature: f32,
+        draws: &Vec<f32>,
+        picks: &mut HostIndices,
+        entropy: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let each = [draws.len(), entropy.len(), picks.capacity()];
+        check_soften(x.len(), vocab, rows, temperature, each)?;
+        let mut all = Vec::with_capacity(2 * rows);
+        for (r, row) in x.chunks_exact_mut(vocab).take(rows).enumerate() {
+            let (best, drawn, e) = soften::soften(row, temperature, draws[r]);
+            all.extend([best, drawn]);
+            entropy[r] = e;
+        }
+        self.write_indices(&all, vocab as u32, picks)
+    }
+
+    fn mix_table(
+        &self,
+        x: &Vec<f32>,
+        table: &Vec<f32>,
+        row_len: usize,
+        rows: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        let tokens = check_mix_table(x.len(), table.len(), row_len, rows, out.len())?;
+        let each = x.chunks_exact(tokens).zip(out.chunks_exact_mut(row_len));
+        for (x, out) in each.take(rows) {
+            soften::mix_table(x, table, out);
+        }
         Ok(())
     }
 

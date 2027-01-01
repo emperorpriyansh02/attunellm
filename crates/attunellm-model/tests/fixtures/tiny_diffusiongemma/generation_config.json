@@ -1,0 +1,17 @@
+{
+  "confidence_threshold": 2.5,
+  "eos_token_id": [
+    1
+  ],
+  "max_denoising_steps": 12,
+  "pad_token_id": 0,
+  "return_dict_in_generate": true,
+  "sampler_config": {
+    "_cls_name": "EntropyBoundSamplerConfig",
+    "entropy_bound": 30.0
+  },
+  "stability_threshold": 1,
+  "t_max": 0.3,
+  "t_min": 0.05,
+  "transformers_version": "5.27.1"
+}

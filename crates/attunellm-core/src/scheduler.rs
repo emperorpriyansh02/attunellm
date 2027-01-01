@@ -31,7 +31,9 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
-use crate::batch::{BatchLanguageModel, HeadAsk, Media, NearLayout, SeqChunk, is_media_token};
+use crate::batch::{
+    BatchLanguageModel, BlockAsk, HeadAsk, Media, NearLayout, SeqChunk, is_media_token,
+};
 use crate::constraint::{drop_tokens, keep_allowed};
 use crate::draft::{Reading, Store, SuffixAutomaton};
 use crate::generate::{GenerateError, argmax};
@@ -127,6 +129,8 @@ pub struct SchedulerConfig {
     /// Speculative decoding with drafts from the text itself, for a model
     /// that checks them. Off unless set.
     pub drafts: Option<Drafts>,
+    /// `BatchLanguageModel::writes_blocks`.
+    pub blocks: bool,
 }
 
 /// When a generating sequence feeds a draft of its next tokens too, for the
@@ -305,6 +309,7 @@ impl SchedulerConfig {
             near: model.near_pages(),
             room_to_grow: ROOM_TO_GROW,
             drafts: None,
+            blocks: model.writes_blocks(),
         }
     }
 }
@@ -348,6 +353,9 @@ struct Sequence {
     by_head: bool,
     /// How many tokens of its draft its chance says are right.
     expected: f32,
+    /// What follows its text in the last block its model wrote, if the model
+    /// writes blocks.
+    known: Vec<u32>,
     /// Steps since the head last guessed for it: see `HEAD_IDLE`.
     head_idle: usize,
     /// The length of the match its draft follows.
@@ -806,6 +814,9 @@ pub struct Scheduler {
     /// The last step's rows for the model's head, and its guesses.
     fresh: Vec<Fresh>,
     guesses: Vec<u32>,
+    /// For a model that writes blocks: what each chunk asks, and its answers.
+    asks: Vec<Option<BlockAsk>>,
+    blocks: Vec<Vec<u32>>,
     times: StepTimes,
     /// The time in seconds, from any start.
     clock: fn() -> f64,
@@ -850,6 +861,8 @@ impl Scheduler {
             drafting: Vec::with_capacity(config.max_batch),
             fresh: Vec::new(),
             guesses: Vec::new(),
+            asks: Vec::new(),
+            blocks: Vec::new(),
             times: StepTimes::new(Costs {
                 step: config.drafts.map_or(1.0, |d| d.step_cost as f32),
                 token: 1.0,
@@ -931,6 +944,13 @@ impl Scheduler {
                 r.id
             )));
         }
+        if c.blocks && (r.sampling.constraint.is_some() || r.sampling.logprobs.is_some()) {
+            return Err(GenerateError::Model(
+                "this model writes whole blocks of text: it can keep to no form, and tells no \
+                 probabilities of tokens"
+                    .to_string(),
+            ));
+        }
         if let Some(m) = &r.media {
             // Chats that answer take a token each of every step.
             let longest_piece = m.pieces.iter().map(|p| p.tokens).max();
@@ -972,6 +992,7 @@ impl Scheduler {
             by_head: false,
             expected: 0.0,
             head_idle: 0,
+            known: Vec::new(),
             matched: 0,
             max_new: r.max_new,
             stop: r.stop,
@@ -1031,7 +1052,10 @@ impl Scheduler {
                 "no request fits in the KV cache".to_string(),
             ));
         }
-        if let Some(d) = self.config.drafts.filter(|_| model.checks_drafts()) {
+        if self.config.blocks {
+            self.add_known();
+            self.run(model)?;
+        } else if let Some(d) = self.config.drafts.filter(|_| model.checks_drafts()) {
             // Prompts are read faster than as many single tokens.
             let running = &self.running;
             let steady = (self.plan.iter()).all(|&(i, _)| running[i].remaining() == 1);
@@ -1232,6 +1256,30 @@ impl Scheduler {
         // Short chunks first: a model may have a faster way for them.
         self.plan.sort_by_key(|p| p.1);
         Ok((reads, rounds))
+    }
+
+    /// Adds to each answering sequence's chunk what is left of its block, up
+    /// to a token that ends it.
+    fn add_known(&mut self) {
+        let c = self.config;
+        let rows = self.plan.iter().map(|p| p.1).sum::<usize>();
+        let mut room = c.max_tokens.saturating_sub(rows);
+        for (i, n) in &mut self.plan {
+            let s = &mut self.running[*i];
+            if s.remaining() != 1 {
+                continue;
+            }
+            let more = s.known.iter().take_while(|t| !s.stop.contains(t));
+            let more = more.count().min(room).min(s.draft_room());
+            s.tokens.extend_from_slice(&s.known[..more]);
+            s.ahead = more;
+            if more > 0 && !s.reserve(1 + more, c.page_size, &mut self.cache) {
+                s.cut_draft(0);
+            }
+            *n += s.ahead;
+            room -= s.ahead;
+        }
+        self.plan.sort_by_key(|p| p.1);
     }
 
     /// Lets the model's head read the last step's rows, and guess up to `most`
@@ -1667,6 +1715,17 @@ impl Scheduler {
             (s.ahead, s.form, s.thought) = (drafted, form, thought);
         }
         let running = &self.running;
+        // A block for each text that goes on after its last known token.
+        self.asks.clear();
+        let asks = self.plan.iter().map(|&(i, n)| {
+            let s = &running[i];
+            let ends = n == s.remaining() + s.ahead && s.known.len() == s.ahead;
+            ends.then_some(BlockAsk {
+                seed: s.sampling.seed,
+                greedy: s.sampling.temperature == 0.0,
+            })
+        });
+        self.asks.extend(asks);
         let apart = self.config.near.is_some();
         let chunks: Vec<SeqChunk<'_>> = self
             .plan
@@ -1687,6 +1746,40 @@ impl Scheduler {
             .collect();
         self.next.clear();
         self.next_logprobs.clear();
+        if self.config.blocks {
+            model.step_blocks(&chunks, &self.asks, &mut self.blocks)?;
+            let mut blocks = self.blocks.drain(..);
+            for (&(i, n), ask) in self.plan.iter().zip(&self.asks) {
+                let s = &mut self.running[i];
+                let (drafted, end) = (s.ahead, self.next.len() + s.ahead + 1);
+                if n < s.remaining() {
+                    self.next.push(0);
+                    continue;
+                }
+                if ask.is_some() {
+                    s.known.extend(blocks.next().unwrap_or_default());
+                }
+                if s.known.len() <= drafted {
+                    return Err(GenerateError::Model("a block is missing".to_string()));
+                }
+                for k in 0..=drafted {
+                    s.ahead = drafted - k;
+                    // A thought whose time is up ends as elsewhere, and what
+                    // would have followed it goes.
+                    let token = s.forced().unwrap_or(s.known[k]);
+                    self.next.push(token);
+                    s.follow(token);
+                    if token != s.known[k] {
+                        s.known.clear();
+                        break;
+                    }
+                }
+                s.ahead = drafted;
+                s.known.drain(..(drafted + 1).min(s.known.len()));
+                self.next.resize(end, 0);
+            }
+            return Ok(());
+        }
         if !logits {
             self.next.extend_from_slice(model.step(&chunks)?);
             let mut from = 0;
@@ -1792,7 +1885,7 @@ impl Scheduler {
                     s.computed += 1;
                     right += 1;
                 }
-                if drafted > 0 {
+                if drafted > 0 && !self.config.blocks {
                     let failed = right < drafted && !s.is_finished();
                     self.trust[usize::from(s.by_head)].add(s.expected, right);
                     let luck = s.luck_of_draft();
