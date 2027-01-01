@@ -3,7 +3,7 @@
     "Gemma4UnifiedForConditionalGeneration"
   ],
   "audio_config": {
-    "audio_embed_dim": 10,
+    "audio_embed_dim": 640,
     "initializer_range": 0.02,
     "model_type": "gemma4_unified_audio",
     "rms_norm_eps": 1e-06
@@ -77,9 +77,9 @@
   "vision_config": {
     "initializer_range": 0.02,
     "mm_embed_dim": 40,
-    "mm_posemb_size": 16,
+    "mm_posemb_size": 70,
     "model_type": "gemma4_unified_vision",
-    "num_soft_tokens": 12,
+    "num_soft_tokens": 70,
     "output_proj_dims": 40,
     "patch_size": 4,
     "pooling_kernel_size": 3,

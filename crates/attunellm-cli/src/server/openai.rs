@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 
 use super::Written;
 use super::chat::Message;
-use crate::sight::{mark, unmarked};
+use crate::sight::{Link, Medium, mark, unmarked};
 
 /// A request the server refuses, with OpenAI's error type.
 #[derive(Clone, Debug, PartialEq)]
@@ -179,7 +179,31 @@ pub struct ToolUse {
 }
 
 /// The fields of a part that the server itself reads.
-const PART_FIELDS: [&str; 4] = ["type", "text", "image_url", "cache_control"];
+const PART_FIELDS: [&str; 6] = [
+    "type",
+    "text",
+    "image_url",
+    "input_audio",
+    "audio_url",
+    "cache_control",
+];
+
+/// The link of a part with sound: OpenAI's `input_audio` (a file in base64),
+/// or vLLM's `audio_url`.
+fn sound(part: &Value) -> Result<Link, BadRequest> {
+    let link = |url: String| {
+        Ok(Link {
+            medium: Medium::Sound,
+            url,
+        })
+    };
+    let (file, url) = (&part["input_audio"], &part["audio_url"]);
+    match (file["data"].as_str(), url["url"].as_str().or(url.as_str())) {
+        (Some(data), _) => link(format!("data:;base64,{data}")),
+        (_, Some(url)) => link(url.to_string()),
+        _ => refuse("an input_audio needs `data`, an audio_url a `url`"),
+    }
+}
 
 /// A message's content: text, or a list of parts, of which text and pictures
 /// are read.
@@ -781,8 +805,8 @@ impl ChatBody {
     }
 
     /// The messages with their content as text, in which each picture has a
-    /// mark (`sight::mark`), and the pictures' links.
-    pub fn messages(&self) -> Result<(Vec<Message>, Vec<String>), BadRequest> {
+    /// mark (`sight::mark`) as sound has, and their links.
+    pub fn messages(&self) -> Result<(Vec<Message>, Vec<Link>), BadRequest> {
         if self.messages.is_empty() {
             return refuse("messages must not be empty");
         }
@@ -807,8 +831,15 @@ impl ChatBody {
                                     let Some(url) = url["url"].as_str().or(url.as_str()) else {
                                         return refuse("an image_url needs a `url`");
                                     };
-                                    text += &mark(links.len());
-                                    links.push(url.to_string());
+                                    text += &mark(Medium::Picture, links.len());
+                                    links.push(Link {
+                                        medium: Medium::Picture,
+                                        url: url.to_string(),
+                                    });
+                                }
+                                Some("input_audio" | "audio_url") => {
+                                    text += &mark(Medium::Sound, links.len());
+                                    links.push(sound(p)?);
                                 }
                                 other => {
                                     return refuse(format!(
@@ -842,13 +873,18 @@ impl ChatBody {
         Ok((messages, links))
     }
 
-    /// Whether any message has a picture.
-    pub fn has_pictures(&self) -> bool {
+    /// Whether any message has a picture or sound.
+    pub fn has_media(&self) -> bool {
         let parts = self.messages.iter().filter_map(|m| match &m.content {
             Some(Content::Parts(parts)) => Some(parts),
             _ => None,
         });
-        parts.flatten().any(|p| p["type"] == "image_url")
+        parts.flatten().any(|p| {
+            matches!(
+                p["type"].as_str(),
+                Some("image_url" | "input_audio" | "audio_url")
+            )
+        })
     }
 }
 

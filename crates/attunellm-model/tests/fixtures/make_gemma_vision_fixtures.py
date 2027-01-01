@@ -20,14 +20,12 @@ NAME_chat in their ref.json is what transformers' processor and model make of
 a file of `attunellm-image`'s fixtures: the prompt's ids and the answer.
 """
 
-import json
 import pathlib
 
-import tokenizers
 import torch
 import transformers
 from PIL import Image
-from sight_common import patches, save
+from sight_common import chat, patches, save, tokenizer
 
 HERE = pathlib.Path(__file__).parent
 SIDE, PATCH = 32, 4
@@ -54,32 +52,11 @@ TEMPLATE = (
     "{{ '<end_of_turn>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}")
 
 
-def tokenizer(soft):
-    """A word a token, and runs of line ends, as Gemma's has them."""
+def words(soft):
+    """A tokenizer whose pictures have the token `soft`."""
     special = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, soft: IMAGE, "<start_of_image>": 91,
                "<end_of_image>": 92, "<start_of_turn>": 93, "<end_of_turn>": 94}
-    words = ["\n", "\n\n", "\n\n\n", " ", "user", "model", "look", "at", "this", "and", "that", "what", "is", "here"]
-    words += [f"w{i}" for i in range(4 + len(words), 96)]
-    vocab = special | {w: i for i, w in enumerate(words, 4) if i not in special.values()}
-    t = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="<unk>"))
-    t.pre_tokenizer = tokenizers.pre_tokenizers.Split(tokenizers.Regex("\n+| "), "isolated")
-    t.decoder = tokenizers.decoders.Fuse()
-    t.add_special_tokens(list(special))
-    more = dict(image_token=soft, boi_token="<start_of_image>", eoi_token="<end_of_image>")
-    return transformers.PreTrainedTokenizerFast(
-        tokenizer_object=t, pad_token="<pad>", eos_token="<eos>", bos_token="<bos>", unk_token="<unk>",
-        extra_special_tokens=more)
-
-
-def chat(name, model, processor, inputs):
-    processor.save_pretrained(HERE / f"tiny_{name}")
-    ids = inputs["input_ids"]
-    new = model.generate(**inputs, max_new_tokens=8, do_sample=False, eos_token_id=None)[0, ids.shape[1]:]
-    path = HERE / f"tiny_{name}_ref.json"
-    ref = json.loads(path.read_text())
-    ref["chat"] = {"ids": ids[0].tolist(), "answer": new.tolist(), "text": processor.tokenizer.decode(new)}
-    path.write_text(json.dumps(ref, indent=1))
-    print(name, ref["chat"]["ids"], ref["chat"]["text"].encode())
+    return tokenizer(special, image_token=soft, boi_token="<start_of_image>", eoi_token="<end_of_image>")
 
 
 def init(model, seed):
@@ -126,14 +103,14 @@ def main():
     ], lambda ids: (ids == IMAGE).long())
     size, half = dict(height=SIDE, width=SIDE), dict(image_mean=[0.5] * 3, image_std=[0.5] * 3)
     processor = transformers.Gemma3Processor(
-        transformers.Gemma3ImageProcessor(size=size, **half), tokenizer("<image_soft_token>"), chat_template=TEMPLATE,
+        transformers.Gemma3ImageProcessor(size=size, **half), words("<image_soft_token>"), chat_template=TEMPLATE,
         image_seq_length=16)
     scene = Image.open(PICTURES / "scene.png").convert("RGB")
     turns = [dict(role="user", content=[dict(type="image"), dict(type="text", text="look at this")]),
              dict(role="assistant", content="that is w40"),
              dict(role="user", content=[dict(type="text", text="and "), dict(type="image"), dict(type="text", text="w41")])]
     written = processor.apply_chat_template(turns, add_generation_prompt=True)
-    chat("gemma3_vision", gemma, processor, processor(images=[[scene, scene]], text=[written], return_tensors="pt"))
+    chat(HERE, "gemma3_vision", gemma, processor, processor(images=[[scene, scene]], text=[written], return_tensors="pt"))
 
     prompts = [([*[IMAGE] * 64, 2, 7, 8, 9, 10], [0]), ([*[IMAGE] * 64, 2, 20, 21, 22, 23, 24, 25, 26, 27], [1])]
     for name, family, more in [("paligemma", "gemma", {}),
@@ -146,8 +123,8 @@ def main():
         if name == "paligemma":
             images = transformers.SiglipImageProcessor(size=size, resample=3, **half)
             images.image_seq_length = 64
-            processor = transformers.PaliGemmaProcessor(images, tokenizer("<image>"))
-            chat(name, pali, processor, processor(images=scene, text="<image>what is here", return_tensors="pt"))
+            processor = transformers.PaliGemmaProcessor(images, words("<image>"))
+            chat(HERE, name, pali, processor, processor(images=scene, text="<image>what is here", return_tensors="pt"))
 
 
 main()

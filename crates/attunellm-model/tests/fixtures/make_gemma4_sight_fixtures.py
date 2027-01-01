@@ -8,20 +8,54 @@ written).
                   tokens that see each other in the layers that slide
   gemma4_small    as E2B: matrices with bounds, per-layer inputs, an audio
                   tower, every token sees those before it
-  gemma4_unified  as 12B: no tower; patches of 12 x 12 pixels and frames of 10
-                  samples, each through a matrix
+  gemma4_unified  as 12B: no tower; patches of 12 x 12 pixels and frames of
+                  640 samples, each through a matrix
+
+The last two's folders also hold what a whole model's do, and `picture` and
+`sound` in their ref.json are what transformers' processor and model make of
+chats with a file of attunellm-image's and attunellm-audio's fixtures.
 """
 
 import pathlib
+import wave
 
+import numpy as np
 import torch
 import transformers
-from sight_common import patches, save
+from PIL import Image
+from sight_common import chat, patches, save, tokenizer
 
 HERE = pathlib.Path(__file__).parent
-PATCH, POOL, MOST = 4, 3, 12
+PATCH, POOL, MOST = 4, 3, 70
 IMAGE, SOUND = 90, 95
 torch.set_grad_enabled(False)
+
+
+CRATES = HERE.parents[2]
+TEMPLATE = (
+    "{{ bos_token }}{% for m in messages %}{{ '<|turn>' + ('model' if m.role == 'assistant' else m.role) + '\n' }}"
+    "{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}"
+    "{% if p.type == 'image' %}<|image|>{% elif p.type == 'audio' %}<|audio|>{% elif p.type == 'text' %}{{ p.text }}"
+    "{% endif %}{% endfor %}{% endif %}{{ '<turn|>\n' }}{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|turn>model\n' }}{% endif %}")
+
+
+def chats(name, model, processor, **how):
+    """A chat about a picture, and one about a clip."""
+    with wave.open(str(CRATES / "attunellm-audio/tests/fixtures/speech.wav")) as w:
+        clip = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
+    scene = Image.open(CRATES / "attunellm-image/tests/fixtures/scene.png").convert("RGB")
+    for key, part, given in [("picture", "image", dict(images=[[scene]])), ("sound", "audio", dict(audio=[clip]))]:
+        said = [dict(role="user", content=[dict(type=part), dict(type="text", text="what is this")])]
+        text = processor.apply_chat_template(said, add_generation_prompt=True)
+        chat(HERE, name, model, processor, processor(text=[text], return_tensors="pt", **given), key, **how)
+
+
+def words():
+    special = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "<|video|>": 89, "<|image|>": IMAGE, "<|image>": 91,
+               "<image|>": 92, "<|turn>": 93, "<turn|>": 94, "<|audio|>": SOUND, "<|audio>": 88, "<audio|>": 87}
+    return tokenizer(special, image_token="<|image|>", boi_token="<|image>", eoi_token="<image|>",
+                     audio_token="<|audio|>", boa_token="<|audio>", eoa_token="<audio|>")
 
 
 def text(**more):
@@ -35,7 +69,7 @@ def text(**more):
 def vision(**more):
     return dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
                 num_key_value_heads=4, head_dim=8, patch_size=PATCH, pooling_kernel_size=POOL,
-                position_embedding_size=40, default_output_length=MOST, **more)
+                position_embedding_size=210, default_output_length=MOST, **more)
 
 
 def init(model, seed):
@@ -126,20 +160,29 @@ def main():
         **ids, **eager)
     torch.manual_seed(7)
     frames = [torch.randn(n, 128) for n in (26, 41, 151)]
-    see("gemma4_small", init(transformers.Gemma4ForConditionalGeneration(small), 2), PATCH, POOL, frames)
+    model = init(transformers.Gemma4ForConditionalGeneration(small), 2)
+    see("gemma4_small", model, PATCH, POOL, frames)
+    cut = dict(max_soft_tokens=MOST, patch_size=PATCH, pooling_kernel_size=POOL)
+    chats("gemma4_small", model, transformers.Gemma4Processor(
+        transformers.Gemma4AudioFeatureExtractor(), transformers.Gemma4ImageProcessor(**cut), words(),
+        transformers.Gemma4VideoProcessor(**cut), chat_template=TEMPLATE, image_seq_length=MOST))
 
     unified = transformers.Gemma4UnifiedConfig(
         text_config=text(use_bidirectional_attention="vision"),
-        vision_config=dict(mm_embed_dim=40, mm_posemb_size=16, model_patch_size=PATCH * POOL, patch_size=PATCH,
+        vision_config=dict(mm_embed_dim=40, mm_posemb_size=70, model_patch_size=PATCH * POOL, patch_size=PATCH,
                            pooling_kernel_size=POOL, num_soft_tokens=MOST, output_proj_dims=40),
-        audio_config=dict(audio_embed_dim=10, hidden_size=10, output_proj_dims=10), **ids, **eager)
+        audio_config=dict(audio_embed_dim=640, hidden_size=640, output_proj_dims=640), **ids, **eager)
     torch.manual_seed(6)
-    sounds = [torch.randn(n, 10) * 0.1 for n in (7, 11)]
+    sounds = [torch.randn(n, 640) * 0.1 for n in (7, 11)]
     # transformers 5.27 has a function that masks the pictures of this model as
     # those of the other large ones (each other's tokens only where the layers
     # slide), as vLLM does, but calls it only for a cache that compiles.
-    see("gemma4_unified", init(transformers.Gemma4UnifiedForConditionalGeneration(unified), 3), PATCH * POOL, 1, sounds,
-        centred=False, cache_implementation="static", disable_compile=True)
+    how = dict(cache_implementation="static", disable_compile=True)
+    model = init(transformers.Gemma4UnifiedForConditionalGeneration(unified), 3)
+    see("gemma4_unified", model, PATCH * POOL, 1, sounds, centred=False, **how)
+    chats("gemma4_unified", model, transformers.Gemma4UnifiedProcessor(
+        transformers.Gemma4UnifiedAudioFeatureExtractor(), transformers.Gemma4UnifiedImageProcessor(**cut), words(),
+        transformers.Gemma4UnifiedVideoProcessor(**cut), chat_template=TEMPLATE, image_seq_length=MOST), **how)
 
 
 main()

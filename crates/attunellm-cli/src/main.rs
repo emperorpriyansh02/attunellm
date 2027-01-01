@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use attunellm_cli::server::tools::Effort;
-use attunellm_cli::sight::Sight;
+use attunellm_cli::sight::{Medium, Sight};
 use attunellm_core::{
     Drafts, Dtype, KernelCheck, Media, Percentiles, Policy, SamplingParams, TextTokenizer,
 };
@@ -101,7 +101,8 @@ options:
                          model that could see
   --image FILE           generate: a picture before each prompt (repeatable), which then is a
                          user's message in the model's chat template
-  --fetch-pictures       serve: fetch pictures that a chat links to (http and https); without
+  --sound FILE           generate: the same with a clip of sound (WAV, FLAC, MP3, Ogg Vorbis)
+  --fetch-media       serve: fetch files that a chat links to (http and https); without
                          it they come as data: links only, and no client can have the server
                          call other machines
   --no-cuda-graphs       launch every kernel of a decode step separately
@@ -176,7 +177,7 @@ struct Args {
     kv_ram_gb: f64,
     graphs: bool,
     pictures: bool,
-    fetch_pictures: bool,
+    fetch_media: bool,
     sampling: SamplingParams,
     ignore_eos: bool,
     json: bool,
@@ -201,6 +202,7 @@ struct Args {
     thinking: Effort,
     audio: Vec<String>,
     images: Vec<String>,
+    sounds: Vec<String>,
     language: Option<String>,
     task: Task,
     max_media: usize,
@@ -257,7 +259,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         kv_ram_gb: 0.0,
         graphs: true,
         pictures: true,
-        fetch_pictures: false,
+        fetch_media: false,
         sampling: SamplingParams::default(),
         ignore_eos: false,
         json: false,
@@ -279,6 +281,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         thinking: Effort::Free,
         audio: Vec::new(),
         images: Vec::new(),
+        sounds: Vec::new(),
         language: None,
         task: Task::Transcribe,
         max_media: 4,
@@ -393,7 +396,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--no-cuda-graphs" => a.graphs = false,
             "--no-pictures" => a.pictures = false,
             "--image" => a.images.push(args.next().ok_or("--image needs a file")?),
-            "--fetch-pictures" => a.fetch_pictures = true,
+            "--sound" => a.sounds.push(args.next().ok_or("--sound needs a file")?),
+            "--fetch-media" => a.fetch_media = true,
             "--prefill" => a.prefill = true,
             "--after" => a.after = number(&arg, args.next())?,
             "--text" => a.text = Some(args.next().ok_or("--text needs a file")?),
@@ -590,7 +594,7 @@ fn options(a: &Args) -> GenOptions {
     }
 }
 
-/// Each of `texts` after the pictures of `--image`, as a user's message in the
+/// Each of `texts` after the files of `--image` and `--sound`, as a user's message in the
 /// model's chat template.
 #[allow(clippy::type_complexity)]
 fn seen(
@@ -605,22 +609,26 @@ fn seen(
         true => Sight::open(dir, |t| engine.encode(t).ok()).map_err(fail)?,
         false => None,
     };
-    let sight = sight.ok_or_else(|| fail("this model reads no pictures".to_string()))?;
+    let sight =
+        sight.ok_or_else(|| fail("this model reads no pictures and no sound".to_string()))?;
     let chat = ChatTemplate::from_dir(dir).map_err(fail)?;
-    let mut pictures = Vec::with_capacity(a.images.len());
-    for path in &a.images {
+    let images = a.images.iter().map(|path| (Medium::Picture, path));
+    let sounds = a.sounds.iter().map(|path| (Medium::Sound, path));
+    let files: Vec<_> = images.chain(sounds).collect();
+    let mut pictures = Vec::with_capacity(files.len());
+    for &(medium, path) in &files {
         let file = std::fs::read(path).map_err(|source| EngineError::Read {
             path: path.clone(),
             source,
         })?;
         let shown = sight
-            .read(&file)
+            .read(medium, &file)
             .map_err(|e| fail(format!("{path}: {e}")))?;
         pictures.push(Arc::new(shown));
     }
-    let marks: String = (0..pictures.len())
-        .map(attunellm_cli::sight::mark)
-        .collect();
+    let marks = files.iter().enumerate();
+    let marks = marks.map(|(k, (medium, _))| attunellm_cli::sight::mark(*medium, k));
+    let marks: String = marks.collect();
     let prompt = |text: &String| {
         let said = Message::text("user", format!("{marks}{text}"));
         let text = chat.render(&[said]).map_err(fail)?;
@@ -634,7 +642,7 @@ fn seen(
 fn generate(a: &Args) -> Result<(), EngineError> {
     let requests = requests(&prompts(a), a.users.unwrap_or(a.prompts.len()));
     let mut engine = open(a, requests.len())?;
-    if !a.images.is_empty() {
+    if !a.images.is_empty() || !a.sounds.is_empty() {
         let prompts = seen(a, &engine, &requests)?;
         let done = engine.complete_seen(&prompts, &options(a))?;
         report(a, &engine, &requests, &done);
@@ -1217,7 +1225,7 @@ fn serve(a: &Args) -> Result<(), EngineError> {
         true => Sight::open(&dir, |t| tokenizer.encode(t).ok()).map_err(fail)?,
         false => None,
     };
-    let sight = sight.map(|s| s.fetching(a.fetch_pictures));
+    let sight = sight.map(|s| s.fetching(a.fetch_media));
     let name = a.served_name.clone().unwrap_or_else(|| {
         dir.file_name()
             .map_or("model".to_string(), |n| n.to_string_lossy().into_owned())

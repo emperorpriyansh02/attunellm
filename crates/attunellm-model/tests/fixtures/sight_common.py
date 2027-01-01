@@ -12,6 +12,7 @@ Written by `save`:
 import json
 import shutil
 
+import tokenizers
 import torch
 import transformers
 from safetensors.torch import save_file
@@ -51,3 +52,31 @@ def save(here, name, model, tokens, pieces, prompts, inputs, **how):
                    "pieces": shapes, "prompts": [{"ids": ids, "pieces": of} for ids, of in prompts],
                    "answers": answers}, f, indent=1)
     print(name, [f"{f.name} {f.stat().st_size}" for f in sorted(out.iterdir())], answers)
+
+
+def tokenizer(special, **more):
+    """A word a token, and runs of line ends, as Gemma's has them; `more`: what
+    its special tokens are for."""
+    words = ["\n", "\n\n", "\n\n\n", " ", "user", "model", "look", "at", "this", "and", "that", "what", "is", "here"]
+    words += [f"w{i}" for i in range(4 + len(words), 96)]
+    vocab = special | {w: i for i, w in enumerate(words, 4) if i not in special.values()}
+    t = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="<unk>"))
+    t.pre_tokenizer = tokenizers.pre_tokenizers.Split(tokenizers.Regex("\n+| "), "isolated")
+    t.decoder = tokenizers.decoders.Fuse()
+    t.add_special_tokens(list(special))
+    return transformers.PreTrainedTokenizerFast(
+        tokenizer_object=t, pad_token="<pad>", eos_token="<eos>", bos_token="<bos>", unk_token="<unk>",
+        extra_special_tokens=more)
+
+
+def chat(here, name, model, processor, inputs, key="chat", **how):
+    """Saves the processor with the model, and what the two make of `inputs`
+    in the model's ref.json under `key`."""
+    processor.save_pretrained(here / f"tiny_{name}")
+    ids = inputs["input_ids"]
+    new = model.generate(**inputs, max_new_tokens=8, do_sample=False, eos_token_id=None, **how)[0, ids.shape[1]:]
+    path = here / f"tiny_{name}_ref.json"
+    ref = json.loads(path.read_text())
+    ref[key] = {"ids": ids[0].tolist(), "answer": new.tolist(), "text": processor.tokenizer.decode(new, skip_special_tokens=True)}
+    path.write_text(json.dumps(ref, indent=1))
+    print(name, key, ref[key]["ids"], ref[key]["text"].encode())
