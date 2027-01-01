@@ -109,7 +109,7 @@ def pictures(side, pool):
 
 def audio():
     return dict(hidden_size=32, num_hidden_layers=2, num_attention_heads=2, subsampling_conv_channels=[128, 8],
-                conv_kernel_size=5, attention_chunk_size=4, attention_context_left=5, output_proj_dims=24)
+                conv_kernel_size=5, attention_chunk_size=12, attention_context_left=13, output_proj_dims=24)
 
 
 def see(name, model, side, pool, sounds=(), centred=True, **how):

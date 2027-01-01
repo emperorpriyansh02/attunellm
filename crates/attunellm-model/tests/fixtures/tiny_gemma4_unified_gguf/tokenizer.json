@@ -1,0 +1,271 @@
+{
+  "version": "1.0",
+  "truncation": null,
+  "padding": {
+    "strategy": "BatchLongest",
+    "direction": "Right",
+    "pad_to_multiple_of": null,
+    "pad_id": 0,
+    "pad_type_id": 0,
+    "pad_token": "<pad>"
+  },
+  "added_tokens": [
+    {
+      "id": 0,
+      "content": "<pad>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 1,
+      "content": "<eos>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 2,
+      "content": "<bos>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 3,
+      "content": "<unk>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 87,
+      "content": "<audio|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 88,
+      "content": "<|audio>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 89,
+      "content": "<|video|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 90,
+      "content": "<|image|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 91,
+      "content": "<|image>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 92,
+      "content": "<image|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 93,
+      "content": "<|turn>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 94,
+      "content": "<turn|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 95,
+      "content": "<|audio|>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    }
+  ],
+  "normalizer": null,
+  "pre_tokenizer": {
+    "type": "Split",
+    "pattern": {
+      "Regex": "\n+| "
+    },
+    "behavior": "Isolated",
+    "invert": false
+  },
+  "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+      {
+        "Sequence": {
+          "id": "A",
+          "type_id": 0
+        }
+      }
+    ],
+    "pair": [
+      {
+        "Sequence": {
+          "id": "A",
+          "type_id": 0
+        }
+      },
+      {
+        "Sequence": {
+          "id": "B",
+          "type_id": 1
+        }
+      }
+    ],
+    "special_tokens": {}
+  },
+  "decoder": {
+    "type": "Fuse"
+  },
+  "model": {
+    "type": "WordLevel",
+    "vocab": {
+      "<pad>": 0,
+      "<eos>": 1,
+      "<bos>": 2,
+      "<unk>": 3,
+      "\n": 4,
+      "\n\n": 5,
+      "\n\n\n": 6,
+      " ": 7,
+      "user": 8,
+      "model": 9,
+      "look": 10,
+      "at": 11,
+      "this": 12,
+      "and": 13,
+      "that": 14,
+      "what": 15,
+      "is": 16,
+      "here": 17,
+      "w18": 18,
+      "w19": 19,
+      "w20": 20,
+      "w21": 21,
+      "w22": 22,
+      "w23": 23,
+      "w24": 24,
+      "w25": 25,
+      "w26": 26,
+      "w27": 27,
+      "w28": 28,
+      "w29": 29,
+      "w30": 30,
+      "w31": 31,
+      "w32": 32,
+      "w33": 33,
+      "w34": 34,
+      "w35": 35,
+      "w36": 36,
+      "w37": 37,
+      "w38": 38,
+      "w39": 39,
+      "w40": 40,
+      "w41": 41,
+      "w42": 42,
+      "w43": 43,
+      "w44": 44,
+      "w45": 45,
+      "w46": 46,
+      "w47": 47,
+      "w48": 48,
+      "w49": 49,
+      "w50": 50,
+      "w51": 51,
+      "w52": 52,
+      "w53": 53,
+      "w54": 54,
+      "w55": 55,
+      "w56": 56,
+      "w57": 57,
+      "w58": 58,
+      "w59": 59,
+      "w60": 60,
+      "w61": 61,
+      "w62": 62,
+      "w63": 63,
+      "w64": 64,
+      "w65": 65,
+      "w66": 66,
+      "w67": 67,
+      "w68": 68,
+      "w69": 69,
+      "w70": 70,
+      "w71": 71,
+      "w72": 72,
+      "w73": 73,
+      "w74": 74,
+      "w75": 75,
+      "w76": 76,
+      "w77": 77,
+      "w78": 78,
+      "w79": 79,
+      "w80": 80,
+      "w81": 81,
+      "w82": 82,
+      "w83": 83,
+      "w84": 84,
+      "w85": 85,
+      "w86": 86,
+      "<audio|>": 87,
+      "<|audio>": 88,
+      "<|video|>": 89,
+      "<|image|>": 90,
+      "<|image>": 91,
+      "<image|>": 92,
+      "<|turn>": 93,
+      "<turn|>": 94,
+      "<|audio|>": 95
+    },
+    "unk_token": "<unk>"
+  }
+}

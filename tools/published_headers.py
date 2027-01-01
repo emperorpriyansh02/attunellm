@@ -14,6 +14,7 @@ the test then takes it for one it cannot read.
 import concurrent.futures
 import json
 import os
+import re
 import struct
 import sys
 import urllib.error
@@ -21,7 +22,7 @@ import urllib.request
 
 HUB = "https://huggingface.co"
 GGUF_HEAD = 26 << 20  # room for the metadata with its tokenizer
-GGUF_REST = 1 << 20  # and for that of a model's other files
+GGUF_REST = 1 << 20  # and for that of a model's other files, its towers' too
 
 
 def fetch(url, first=None, last=None):
@@ -66,8 +67,9 @@ def copy(folder, model):
     if files:
         tree = json.loads(fetch(f"{HUB}/api/models/{repo}/tree/main?recursive=true")[0])
         names = sorted(f["path"] for f in tree if files in f["path"] and f["path"].endswith(".gguf"))
-        for i, name in enumerate(names):
-            head, size = fetch(f"{base}/{name}", 0, (GGUF_REST if i else GGUF_HEAD) - 1)
+        for name in names:
+            part = re.search(r"-(?!00001)\d{5}-of-\d{5}\.gguf$|mmproj", name)
+            head, size = fetch(f"{base}/{name}", 0, (GGUF_REST if part else GGUF_HEAD) - 1)
             with_a_hole(os.path.join(out, os.path.basename(name)), head, size)
         return len(names)
     with open(os.path.join(out, "config.json"), "wb") as f:
