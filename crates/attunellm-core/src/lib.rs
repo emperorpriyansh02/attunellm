@@ -39,7 +39,10 @@ pub use backend::{
     RowMix, SPAN, ScoreRules, TENSOR_PREFILL_ROWS, attention_tiles, cache_bytes, cache_code_bytes,
     cache_scale_bytes, check_mix_rows,
 };
-pub use batch::{BatchLanguageModel, HeadAsk, Media, NearLayout, SeqChunk, generate_batch};
+pub use batch::{
+    BatchLanguageModel, HeadAsk, Media, NearLayout, Piece, PieceKind, SeqChunk, generate_batch,
+    is_media_token, media_token,
+};
 pub use blocks::{BlockIndex, PICK_ROWS, TOUCH, best_blocks, touched_blocks};
 pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use clip::{ClipModel, serve_clip_live, transcribe_all};

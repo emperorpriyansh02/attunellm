@@ -171,6 +171,7 @@ mod tests {
                 features: vec![id as f32; frames],
                 frames,
                 bins: 1,
+                pieces: Vec::new(),
             })),
         }
     }
