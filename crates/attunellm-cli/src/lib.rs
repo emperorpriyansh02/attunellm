@@ -675,8 +675,17 @@ pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
     if let Some(towers) = attunellm_loader::find_mmproj(beside_link) {
         match attunellm_loader::MmprojWeights::open(&towers) {
             Ok(w) => {
-                write(SIGHT_CONFIG, w.config())?;
-                write("preprocessor_config.json", w.preprocessor())?;
+                let mut config = w.config().clone();
+                // The Gemma 4s without per-layer inputs, the larger ones, have
+                // a picture's tokens see each other, which no GGUF file says.
+                let small = files.config["hidden_size_per_layer_input"].as_u64();
+                if config["model_type"] != "gemma3" && small.unwrap_or(0) == 0 {
+                    config["text_config"]["use_bidirectional_attention"] = "vision".into();
+                }
+                write(SIGHT_CONFIG, &config)?;
+                if !w.preprocessor().is_null() {
+                    write("preprocessor_config.json", w.preprocessor())?;
+                }
                 let link = temporary(MMPROJ);
                 let _ = std::fs::remove_file(&link);
                 std::os::unix::fs::symlink(real(&towers)?, &link).map_err(io(&link))?;

@@ -3,8 +3,8 @@
     "Gemma4ForConditionalGeneration"
   ],
   "audio_config": {
-    "attention_chunk_size": 4,
-    "attention_context_left": 5,
+    "attention_chunk_size": 12,
+    "attention_context_left": 13,
     "attention_context_right": 0,
     "attention_invalid_logits_value": -1000000000.0,
     "attention_logit_cap": 50.0,
