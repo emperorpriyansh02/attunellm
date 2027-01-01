@@ -18,15 +18,16 @@ pub mod sight;
 pub mod speech;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use attunellm_core::{
     Arrival, AttentionKernel, AttentionPlan, Backend, BackendError, BatchLanguageModel, Drafts,
-    Dtype, GenerateError, LanguageModel, LineFit, LiveIo, LoadReport, Policy, Precision,
+    Dtype, GenerateError, LanguageModel, LineFit, LiveIo, LoadReport, Media, Policy, Precision,
     PrecisionCheck, Request, RequestStats, SamplingParams, SchedulerConfig, StepModel, SystemClock,
-    TextTokenizer, TokenizerError, TuneReport, TuneSpec, WeightError, argmax, compare_logits,
-    fit_line, generate, logits_along, measure_steps, poisson_arrivals, serve, serve_live,
-    tune_attention,
+    TextTokenizer, TokenizerError, TuneReport, TuneSpec, WeightError, WeightSource, argmax,
+    compare_logits, fit_line, generate, logits_along, measure_steps, poisson_arrivals, serve,
+    serve_live, tune_attention,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
@@ -565,6 +566,7 @@ pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
             })?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+            .filter(|p| !attunellm_loader::is_mmproj(p))
             .collect();
         // One model: a file, or all the files of one.
         match ggufs.first().map(|one| attunellm_loader::gguf_parts(one)) {
@@ -579,6 +581,7 @@ pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
     // Face's cache has links of those names to files of others.
     let parts = attunellm_loader::gguf_parts(&file)?;
     let named = parts[0].clone();
+    let beside_link = &named.parent().unwrap_or(Path::new(".")).to_path_buf();
     let real = |file: &Path| {
         file.canonicalize().map_err(|source| EngineError::Read {
             path: file.display().to_string(),
@@ -622,7 +625,11 @@ pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
     let beside = file.parent().unwrap_or(Path::new("."));
     match (beside.join("tokenizer.json").exists(), &files.tokenizer) {
         (true, _) => {
-            for name in ["tokenizer.json", "tokenizer_config.json"] {
+            for name in [
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "chat_template.jinja",
+            ] {
                 if beside.join(name).exists() {
                     std::fs::copy(beside.join(name), temporary(name))
                         .map_err(io(&beside.join(name)))?;
@@ -662,7 +669,53 @@ pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
         std::os::unix::fs::symlink(part, &link).map_err(io(&link))?;
         std::fs::rename(&link, dir.join(&name)).map_err(io(&dir.join(&name)))?;
     }
+    // The towers' file beside it, if there is one (in Hugging Face's cache
+    // the links are together, the files are not).
+    let _ = std::fs::remove_file(dir.join(MMPROJ));
+    if let Some(towers) = attunellm_loader::find_mmproj(beside_link) {
+        match attunellm_loader::MmprojWeights::open(&towers) {
+            Ok(w) => {
+                write(SIGHT_CONFIG, w.config())?;
+                write("preprocessor_config.json", w.preprocessor())?;
+                let link = temporary(MMPROJ);
+                let _ = std::fs::remove_file(&link);
+                std::os::unix::fs::symlink(real(&towers)?, &link).map_err(io(&link))?;
+                std::fs::rename(&link, dir.join(MMPROJ)).map_err(io(&dir.join(MMPROJ)))?;
+            }
+            Err(e) => eprintln!("{}: {e}; the model reads text only", towers.display()),
+        }
+    }
     Ok(dir)
+}
+
+/// In the folder made for a GGUF model: its towers' file, and the
+/// `config.json` of those.
+const MMPROJ: &str = "mmproj.gguf";
+const SIGHT_CONFIG: &str = "mmproj.json";
+
+/// The `config.json` that describes what reads pictures for the model in
+/// `dir`: the model's own, or that of its `mmproj` file.
+pub fn sight_config(dir: &Path) -> Result<String, EngineError> {
+    match dir.join(MMPROJ).exists() {
+        true => read(&dir.join(SIGHT_CONFIG)),
+        false => read(&dir.join("config.json")),
+    }
+}
+
+/// What reads the pictures of the model in `dir`, whose weights are `file`'s.
+fn open_tower(
+    dir: &Path,
+    file: &dyn WeightSource,
+    registry: &DequantRegistry,
+) -> Result<Option<TowerWeights>, EngineError> {
+    let config = sight_config(dir)?;
+    Ok(match dir.join(MMPROJ).exists() {
+        true => {
+            let towers = attunellm_loader::MmprojWeights::open(dir.join(MMPROJ))?;
+            TowerWeights::load(&towers, registry, &config)?
+        }
+        false => TowerWeights::load(file, registry, &config)?,
+    })
 }
 
 /// The folder of a model's `tokenizer.json`, `tokenizer_config.json` and chat
@@ -750,7 +803,7 @@ impl Engine {
             None => &own,
         };
         let tower = match limits.pictures {
-            true => TowerWeights::load(file.as_ref(), &registry, &config_text)?,
+            true => open_tower(dir, file.as_ref(), &registry)?,
             false => None,
         };
         let layout = limits.layout();
@@ -929,6 +982,21 @@ impl Engine {
         self.serve_load(prompts, &load, options)
     }
 
+    /// `complete_batch` for prompts already tokenized, some with pictures.
+    pub fn complete_seen(
+        &mut self,
+        prompts: &[(Vec<u32>, Option<Arc<Media>>)],
+        options: &GenOptions,
+    ) -> Result<BatchCompletion, EngineError> {
+        let load = LoadSpec {
+            requests: prompts.len(),
+            rate: 0.0,
+            seed: 0,
+        };
+        let (ids, media): (Vec<_>, Vec<_>) = prompts.iter().cloned().unzip();
+        self.serve_all(&ids, &media, &load, options)
+    }
+
     /// `complete_batch` for prompts already tokenized.
     pub fn complete_batch_ids(
         &mut self,
@@ -965,6 +1033,17 @@ impl Engine {
         load: &LoadSpec,
         options: &GenOptions,
     ) -> Result<BatchCompletion, EngineError> {
+        self.serve_all(encoded, &[], load, options)
+    }
+
+    /// `serve_load_ids`, where prompt `i` has the media `media[i]`.
+    fn serve_all(
+        &mut self,
+        encoded: &[Vec<u32>],
+        media: &[Option<Arc<Media>>],
+        load: &LoadSpec,
+        options: &GenOptions,
+    ) -> Result<BatchCompletion, EngineError> {
         let stop = if options.ignore_eos {
             Vec::new()
         } else {
@@ -985,7 +1064,7 @@ impl Engine {
                         seed: options.sampling.seed.wrapping_add(id as u64),
                         ..options.sampling.clone()
                     },
-                    media: None,
+                    media: media.get(id % encoded.len()).cloned().flatten(),
                 },
             })
             .collect();

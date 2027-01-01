@@ -54,6 +54,9 @@ def _download(repo, quant):
     ggufs = sorted(f for f in files if f.endswith(".gguf"))
     if quant or (ggufs and "config.json" not in files):
         found = [hf_hub_download(repo, f) for f in gguf_parts(pick_gguf(repo, ggufs, quant))]
+        towers = pick_mmproj(ggufs)
+        if towers:
+            hf_hub_download(repo, towers)
         return found[0]
     return snapshot_download(repo, allow_patterns=WANTED, ignore_patterns=UNWANTED)
 
@@ -77,6 +80,13 @@ def gguf_parts(file):
     if not split:
         return [file]
     return [f"{split[1]}-{i:05}-of-{split[2]}.gguf" for i in range(1, int(split[2]) + 1)]
+
+
+def pick_mmproj(files):
+    """The file of a model's towers, for pictures and sound: the f16 one of
+    several, which are the same weights."""
+    files = [f for f in files if re.search("mmproj", f, re.IGNORECASE)]
+    return min(files, key=lambda f: ("F16" not in f.upper(), "BF16" in f.upper(), f), default=None)
 
 
 def pick_gguf(repo, files, quant):

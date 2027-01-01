@@ -672,11 +672,13 @@ fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
     // A model saved whole has `model.`; one inside a model with another
     // modality has `model.language_model.` (Qwen3.5, Qwen3-ASR),
     // `language_model.model.` (Voxtral, its output layer then
-    // `language_model.lm_head`) or `language_model.` (Hima, as
+    // `language_model.lm_head`; ShieldGemma 2 has a `model.` more in front of
+    // both) or `language_model.` (Hima, as
     // converted); a bare decoder (Qwen3Model, as sentence-transformers
     // saves Qwen3-Embedding) has none.
     [
         "model.",
+        "model.language_model.model.",
         "model.language_model.",
         "language_model.model.",
         "text_decoder.model.",

@@ -47,12 +47,14 @@ pub fn marked(text: &str) -> Vec<usize> {
         .collect()
 }
 
-/// A message's content as a chat template wants it: the text, or a list of
-/// its parts if it has pictures.
-pub fn content(text: &str) -> Value {
-    if !text.contains(OPEN) {
-        return text.into();
-    }
+/// Whether any picture is marked in `text`.
+pub fn has_pictures(text: &str) -> bool {
+    text.contains(OPEN)
+}
+
+/// A message's content as the parts a chat template reads: its texts and its
+/// pictures.
+pub fn parts(text: &str) -> Vec<Value> {
     let said = |t: &str| (!t.is_empty()).then(|| json!({"type": "text", "text": t}));
     let mut pieces = text.split(OPEN);
     let mut parts: Vec<Value> = pieces.next().and_then(said).into_iter().collect();
@@ -60,7 +62,7 @@ pub fn content(text: &str) -> Value {
         parts.push(json!({"type": "image"}));
         parts.extend(piece.split_once(CLOSE).and_then(|(_, after)| said(after)));
     }
-    parts.into()
+    parts
 }
 
 /// A picture ready for the model: its patches, and a number its content is
@@ -161,7 +163,7 @@ impl Sight {
         encode: impl Fn(&str) -> Option<Vec<u32>>,
     ) -> Result<Option<Self>, String> {
         let read = |name: &str| std::fs::read_to_string(dir.join(name));
-        let config = read("config.json").map_err(|e| format!("config.json: {e}"))?;
+        let config = crate::sight_config(dir).map_err(|e| e.to_string())?;
         let Some(eye) = SiglipConfig::from_json(&config).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
@@ -295,11 +297,11 @@ mod tests {
         let said = format!("look {} and {}", mark(0), mark(12));
         assert_eq!(marked(&said), [0, 12]);
         assert_eq!(
-            content(&said),
+            json!(parts(&said)),
             json!([{"type": "text", "text": "look "}, {"type": "image"},
                    {"type": "text", "text": " and "}, {"type": "image"}])
         );
-        assert_eq!(content("plain"), json!("plain"));
+        assert!(has_pictures(&said) && !has_pictures("plain"));
         assert_eq!(unmarked(&said), "look 0 and 12");
         assert!(marked("none").is_empty());
     }
