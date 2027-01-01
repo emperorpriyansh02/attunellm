@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use attunellm_core::{NumberFormat, TensorInfo, WeightError, WeightSource};
+use attunellm_core::{NumberFormat, TensorInfo, WeightError, WeightSource, load_f32};
+use attunellm_quant::DequantRegistry;
 use serde_json::{Value, json};
 
 use crate::WeightFile;
@@ -16,8 +17,8 @@ pub struct MmprojWeights {
     infos: Vec<TensorInfo>,
     /// Hugging Face's name → the file's.
     names: HashMap<String, String>,
-    /// Norms llama.cpp stores with 1 added, as they were.
-    offsets: HashMap<String, Vec<u8>>,
+    /// The f32 values of tensors llama.cpp's converter changed, as they were.
+    changed: HashMap<String, Vec<u8>>,
     config: Value,
     preprocessor: Value,
 }
@@ -53,6 +54,108 @@ pub fn is_mmproj(path: &Path) -> bool {
     name.contains("mmproj") && name.ends_with(".gguf")
 }
 
+/// Names of parts of SigLIP's and Gemma 4's layers: the file's, and Hugging
+/// Face's.
+const SIGLIP_PARTS: [(&str, &str); 8] = [
+    ("attn_q", "self_attn.q_proj"),
+    ("attn_k", "self_attn.k_proj"),
+    ("attn_v", "self_attn.v_proj"),
+    ("attn_out", "self_attn.out_proj"),
+    ("ln1", "layer_norm1"),
+    ("ln2", "layer_norm2"),
+    ("ffn_up", "mlp.fc1"),
+    ("ffn_down", "mlp.fc2"),
+];
+const GEMMA4_EYE: [(&str, &str); 13] = [
+    ("attn_q", "self_attn.q_proj.linear"),
+    ("attn_k", "self_attn.k_proj.linear"),
+    ("attn_v", "self_attn.v_proj.linear"),
+    ("attn_out", "self_attn.o_proj.linear"),
+    ("attn_q_norm", "self_attn.q_norm"),
+    ("attn_k_norm", "self_attn.k_norm"),
+    ("ffn_gate", "mlp.gate_proj.linear"),
+    ("ffn_up", "mlp.up_proj.linear"),
+    ("ffn_down", "mlp.down_proj.linear"),
+    ("ln1", "input_layernorm"),
+    ("attn_post_norm", "post_attention_layernorm"),
+    ("ln2", "pre_feedforward_layernorm"),
+    ("ffn_post_norm", "post_feedforward_layernorm"),
+];
+const GEMMA4_EAR: [(&str, &str); 22] = [
+    ("ffn_norm", "feed_forward1.pre_layer_norm"),
+    ("ffn_up", "feed_forward1.ffw_layer_1.linear"),
+    ("ffn_down", "feed_forward1.ffw_layer_2.linear"),
+    ("ffn_post_norm", "feed_forward1.post_layer_norm"),
+    ("ffn_norm_1", "feed_forward2.pre_layer_norm"),
+    ("ffn_up_1", "feed_forward2.ffw_layer_1.linear"),
+    ("ffn_down_1", "feed_forward2.ffw_layer_2.linear"),
+    ("ffn_post_norm_1", "feed_forward2.post_layer_norm"),
+    ("attn_pre_norm", "norm_pre_attn"),
+    ("attn_post_norm", "norm_post_attn"),
+    ("ln2", "norm_out"),
+    ("attn_q", "self_attn.q_proj.linear"),
+    ("attn_k", "self_attn.k_proj.linear"),
+    ("attn_v", "self_attn.v_proj.linear"),
+    ("attn_out", "self_attn.post.linear"),
+    ("attn_k_rel", "self_attn.relative_k_proj"),
+    ("per_dim_scale", "self_attn.per_dim_scale"),
+    ("norm_conv", "lconv1d.conv_norm"),
+    ("conv_norm", "lconv1d.pre_layer_norm"),
+    ("conv_pw1", "lconv1d.linear_start.linear"),
+    ("conv_pw2", "lconv1d.linear_end.linear"),
+    ("conv_dw", "lconv1d.depthwise_conv1d"),
+];
+/// What of Gemma 4's is in no layer.
+const GEMMA4_REST: [(&str, &str); 17] = [
+    ("mm.input_projection", "embed_vision.embedding_projection"),
+    ("mm.a.input_projection", "embed_audio.embedding_projection"),
+    ("v.patch_embd", "vision_tower.patch_embedder.input_proj"),
+    (
+        "v.position_embd",
+        "vision_tower.patch_embedder.position_embedding_table",
+    ),
+    ("v.std_bias", "vision_tower.std_bias"),
+    ("v.std_scale", "vision_tower.std_scale"),
+    (
+        "a.conv1d.0",
+        "audio_tower.subsample_conv_projection.layer0.conv",
+    ),
+    (
+        "a.conv1d.0.norm",
+        "audio_tower.subsample_conv_projection.layer0.norm",
+    ),
+    (
+        "a.conv1d.1",
+        "audio_tower.subsample_conv_projection.layer1.conv",
+    ),
+    (
+        "a.conv1d.1.norm",
+        "audio_tower.subsample_conv_projection.layer1.norm",
+    ),
+    (
+        "a.input_projection",
+        "audio_tower.subsample_conv_projection.input_proj_linear",
+    ),
+    ("a.pre_encode.out", "audio_tower.output_proj"),
+    // Without a tower.
+    ("uv.patch_embd", "vision_embedder.patch_dense"),
+    ("uv.position_embd", "vision_embedder.pos_embedding"),
+    ("uv.patch_norm.1", "vision_embedder.patch_ln1"),
+    ("uv.patch_norm.2", "vision_embedder.patch_ln2"),
+    ("uv.patch_norm.3", "vision_embedder.pos_norm"),
+];
+
+fn lookup(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
+    table.iter().find(|(n, _)| *n == name).map(|(_, to)| *to)
+}
+
+/// Layer and part of `{tower}.blk.3.attn_q`.
+fn in_layer<'a>(stem: &'a str, tower: &str) -> Option<(&'a str, &'a str)> {
+    stem.strip_prefix(tower)?
+        .strip_prefix(".blk.")?
+        .split_once('.')
+}
+
 /// SigLIP's tensor `name` of the file in Hugging Face's words; `up_first`:
 /// whether `ffn_up` is the feed-forward's first matrix, which in files made
 /// before llama.cpp settled it is `ffn_down`.
@@ -66,23 +169,116 @@ fn siglip_name(name: &str, up_first: bool) -> Option<String> {
         "v.position_embd" => format!("{tower}embeddings.position_embedding.{kind}"),
         "v.post_ln" => format!("{tower}post_layernorm.{kind}"),
         _ => {
-            let (layer, part) = stem.strip_prefix("v.blk.")?.split_once('.')?;
+            let (layer, part) = in_layer(stem, "v")?;
             let part = match part {
-                "attn_q" => "self_attn.q_proj",
-                "attn_k" => "self_attn.k_proj",
-                "attn_v" => "self_attn.v_proj",
-                "attn_out" => "self_attn.out_proj",
-                "ln1" => "layer_norm1",
-                "ln2" => "layer_norm2",
-                "ffn_up" if up_first => "mlp.fc1",
-                "ffn_down" if up_first => "mlp.fc2",
-                "ffn_up" => "mlp.fc2",
-                "ffn_down" => "mlp.fc1",
-                _ => return None,
+                "ffn_up" if !up_first => "ffn_down",
+                "ffn_down" if !up_first => "ffn_up",
+                part => part,
             };
+            let part = lookup(&SIGLIP_PARTS, part)?;
             format!("{tower}encoder.layers.{layer}.{part}.{kind}")
         }
     })
+}
+
+/// Gemma 4's tensor `name` in Hugging Face's words; `bare`: of the model
+/// without towers.
+fn gemma4_name(name: &str, bare: bool) -> Option<String> {
+    if let Some(name) = name.strip_prefix("v.std_") {
+        return Some(format!("model.vision_tower.std_{name}"));
+    }
+    let (stem, kind) = name.rsplit_once('.')?;
+    let part = if let Some((layer, part)) = in_layer(stem, "v") {
+        format!(
+            "vision_tower.encoder.layers.{layer}.{}",
+            lookup(&GEMMA4_EYE, part)?
+        )
+    } else if let Some((layer, part)) = in_layer(stem, "a") {
+        format!("audio_tower.layers.{layer}.{}", lookup(&GEMMA4_EAR, part)?)
+    } else {
+        let apart = format!("u{stem}");
+        let stem = if bare && stem.starts_with("v.") {
+            &apart
+        } else {
+            stem
+        };
+        lookup(&GEMMA4_REST, stem)?.to_string()
+    };
+    // A matrix's bounds are its own, not its `linear`'s; some tensors have no
+    // kind in their names.
+    let (whole, kind) = match kind {
+        "weight"
+            if part.ends_with("per_dim_scale") || part.ends_with("position_embedding_table") =>
+        {
+            (part.as_str(), None)
+        }
+        "weight" if part.ends_with("pos_embedding") => (part.as_str(), None),
+        "weight" | "bias" => (part.as_str(), Some(kind)),
+        bound => (part.strip_suffix(".linear")?, Some(bound)),
+    };
+    Some(match kind {
+        Some(kind) => format!("model.{whole}.{kind}"),
+        None => format!("model.{whole}"),
+    })
+}
+
+/// A tensor's values that are not as Hugging Face has them, and their shape
+/// there.
+struct Changed {
+    values: Vec<f32>,
+    shape: Vec<usize>,
+}
+
+/// Columns in the order red, green, blue of each pixel, from all red, all
+/// green, all blue (`turn`: each row of `w`).
+fn pixels_together(w: &[f32], values: usize) -> Vec<f32> {
+    let pixels = (values / 3).max(1);
+    let value = |row: &[f32], i: usize| row[i % 3 * pixels + i / 3];
+    w.chunks_exact(values.max(1))
+        .flat_map(|row| (0..row.len()).map(|i| value(row, i)).collect::<Vec<f32>>())
+        .collect()
+}
+
+/// What llama.cpp's converter changed in `name`'s values (`shape`: the file's),
+/// undone.
+fn undo(
+    name: &str,
+    shape: &[usize],
+    read: impl FnOnce() -> Result<Vec<f32>, WeightError>,
+) -> Result<Option<Changed>, WeightError> {
+    let values: usize = shape.iter().skip(1).product();
+    let changed = |values, shape| Ok(Some(Changed { values, shape }));
+    if name.ends_with("mm_soft_emb_norm.weight") {
+        return changed(read()?.iter().map(|v| v - 1.0).collect(), shape.to_vec());
+    }
+    if name.ends_with("per_dim_scale") {
+        // Through softplus already.
+        let inverse = |v: &f32| f64::from(*v).exp_m1().ln() as f32;
+        return changed(read()?.iter().map(inverse).collect(), shape.to_vec());
+    }
+    if name.ends_with("patch_embedder.input_proj.weight") {
+        return changed(pixels_together(&read()?, values), vec![shape[0], values]);
+    }
+    if name.ends_with("patch_dense.weight") {
+        return changed(pixels_together(&read()?, values), shape.to_vec());
+    }
+    if name.contains("patch_ln1.") {
+        return changed(pixels_together(&read()?, shape[0]), shape.to_vec());
+    }
+    if name.ends_with("pos_embedding")
+        && let [axes, rows, d] = *shape
+    {
+        let all = read()?;
+        let row = |i: usize| &all[(i % axes * rows + i / axes) * d..][..d];
+        let turned = (0..axes * rows).flat_map(row).copied().collect();
+        return changed(turned, vec![rows, axes, d]);
+    }
+    if name.ends_with("depthwise_conv1d.weight")
+        && let [d, taps] = *shape
+    {
+        return changed(read()?, vec![d, 1, taps]);
+    }
+    Ok(None)
 }
 
 impl MmprojWeights {
@@ -92,62 +288,48 @@ impl MmprojWeights {
             .gguf_metadata()
             .ok_or_else(|| wrong("not a GGUF file"))?
             .clone();
-        let kind = meta["clip.projector_type"]
+        let kind = meta["clip.vision.projector_type"]
             .as_str()
-            .or(meta["clip.vision.projector_type"].as_str())
-            .unwrap_or("?");
-        if kind != "gemma3" {
-            return Err(wrong(format!(
-                "an mmproj file for `{kind}` models, which are not read here"
-            )));
-        }
-        let number = |key: &str| {
-            let key = format!("clip.vision.{key}");
-            let n = meta[&key].as_u64();
-            n.ok_or_else(|| wrong(format!("no {key}")))
-        };
-        let (size, patch) = (number("image_size")?, number("patch_size")?.max(1));
-        let (d, out) = (number("embedding_length")?, number("projection_dim")?);
-        let pool = number("projector.scale_factor").unwrap_or(4).max(1);
-        let side = size / patch / pool;
-        let config = json!({
-            "model_type": "gemma3",
-            "mm_tokens_per_image": side * side,
-            "text_config": {"hidden_size": out},
-            "vision_config": {
-                "hidden_size": d, "image_size": size, "patch_size": patch,
-                "intermediate_size": number("feed_forward_length")?,
-                "num_attention_heads": number("attention.head_count")?,
-                "num_hidden_layers": number("block_count")?,
-                "layer_norm_eps": meta["clip.vision.attention.layer_norm_epsilon"],
-            },
-        });
-        let preprocessor = json!({
-            "size": {"height": size, "width": size}, "resample": 2, "do_normalize": true,
-            "image_mean": meta["clip.vision.image_mean"], "image_std": meta["clip.vision.image_std"],
-        });
-        let first = file.tensor_info("v.blk.0.ffn_up.weight")?;
-        let up_first = first.shape.last() == Some(&(d as usize));
-        let (mut infos, mut names) = (Vec::new(), HashMap::new());
-        let mut offsets = HashMap::new();
-        for info in file.tensors() {
-            let Some(name) = siglip_name(&info.name, up_first) else {
-                continue;
-            };
-            if name.ends_with("mm_soft_emb_norm.weight") {
-                if info.format != NumberFormat::F32 {
-                    return Err(wrong(format!("{} is not f32", info.name)));
-                }
-                let bytes = file.tensor_bytes(&info.name)?;
-                let less = bytes.chunks_exact(4).flat_map(|b| {
-                    let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                    (v - 1.0).to_le_bytes()
-                });
-                offsets.insert(name.clone(), less.collect());
+            .or(meta["clip.projector_type"].as_str())
+            .unwrap_or("?")
+            .to_string();
+        let (config, preprocessor) = match kind.as_str() {
+            "gemma3" => gemma3_config(&meta)?,
+            "gemma4v" | "gemma4uv" => (
+                gemma4_config(&meta, &file, kind == "gemma4uv")?,
+                Value::Null,
+            ),
+            _ => {
+                return Err(wrong(format!(
+                    "an mmproj file for `{kind}` models, which are not read here"
+                )));
             }
+        };
+        let width = config["vision_config"]["hidden_size"].as_u64();
+        let first = file.tensor_info("v.blk.0.ffn_up.weight");
+        let up_first = first.is_ok_and(|t| t.shape.last().map(|&d| d as u64) == width);
+        let registry = DequantRegistry::with_defaults();
+        let (mut infos, mut names) = (Vec::new(), HashMap::new());
+        let mut changed = HashMap::new();
+        for info in file.tensors() {
+            let name = match kind.as_str() {
+                "gemma3" => siglip_name(&info.name, up_first),
+                _ => gemma4_name(&info.name, kind == "gemma4uv"),
+            };
+            let Some(name) = name else { continue };
+            let read = || load_f32(&file, &registry, &info.name);
+            let (format, shape) = match undo(&name, &info.shape, read)? {
+                Some(c) => {
+                    let bytes = c.values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    changed.insert(name.clone(), bytes);
+                    (NumberFormat::F32, c.shape)
+                }
+                None => (info.format, info.shape.clone()),
+            };
             infos.push(TensorInfo {
                 name: name.clone(),
-                ..info.clone()
+                format,
+                shape,
             });
             names.insert(name, info.name.clone());
         }
@@ -155,7 +337,7 @@ impl MmprojWeights {
             file,
             infos,
             names,
-            offsets,
+            changed,
             config,
             preprocessor,
         })
@@ -167,10 +349,91 @@ impl MmprojWeights {
         &self.config
     }
 
-    /// Its `preprocessor_config.json`.
+    /// Its `preprocessor_config.json`; null where the model's own defaults
+    /// say it all.
     pub fn preprocessor(&self) -> &Value {
         &self.preprocessor
     }
+}
+
+fn number(meta: &Value, key: &str) -> Result<u64, WeightError> {
+    let n = meta[&format!("clip.{key}")].as_u64();
+    n.ok_or_else(|| wrong(format!("no clip.{key}")))
+}
+
+fn gemma3_config(meta: &Value) -> Result<(Value, Value), WeightError> {
+    let number = |key: &str| number(meta, &format!("vision.{key}"));
+    let (size, patch) = (number("image_size")?, number("patch_size")?.max(1));
+    let pool = number("projector.scale_factor").unwrap_or(4).max(1);
+    let side = size / patch / pool;
+    let config = json!({
+        "model_type": "gemma3",
+        "mm_tokens_per_image": side * side,
+        "text_config": {"hidden_size": number("projection_dim")?},
+        "vision_config": {
+            "hidden_size": number("embedding_length")?, "image_size": size, "patch_size": patch,
+            "intermediate_size": number("feed_forward_length")?,
+            "num_attention_heads": number("attention.head_count")?,
+            "num_hidden_layers": number("block_count")?,
+            "layer_norm_eps": meta["clip.vision.attention.layer_norm_epsilon"],
+        },
+    });
+    let preprocessor = json!({
+        "size": {"height": size, "width": size}, "resample": 2, "do_normalize": true,
+        "image_mean": meta["clip.vision.image_mean"], "image_std": meta["clip.vision.image_std"],
+    });
+    Ok((config, preprocessor))
+}
+
+/// What the file does not say is the same in every Gemma 4.
+fn gemma4_config(meta: &Value, file: &WeightFile, bare: bool) -> Result<Value, WeightError> {
+    let vision = |key: &str| number(meta, &format!("vision.{key}"));
+    let shape = |name: &str| file.tensor_info(name).ok().map(|t| t.shape.clone());
+    let first = |name: &str| shape(name).and_then(|s| s.first().copied());
+    let (d, patch) = (vision("embedding_length")?, vision("patch_size")?);
+    let pool = vision("projector.scale_factor").unwrap_or(3);
+    let eye = match bare {
+        true => json!({
+            "model_type": "gemma4_unified_vision", "mm_embed_dim": d, "patch_size": patch,
+            "pooling_kernel_size": pool, "model_patch_size": patch * pool,
+        }),
+        false => json!({
+            "model_type": "gemma4_vision", "hidden_size": d, "patch_size": patch,
+            "pooling_kernel_size": pool, "intermediate_size": vision("feed_forward_length")?,
+            "num_attention_heads": vision("attention.head_count")?,
+            "num_hidden_layers": vision("block_count")?,
+            "head_dim": first("v.blk.0.attn_q_norm.weight"),
+            "standardize": shape("v.std_bias").is_some(),
+            "use_clipped_linears": shape("v.blk.0.attn_q.input_max").is_some(),
+        }),
+    };
+    let audio = |key: &str| number(meta, &format!("audio.{key}"));
+    let ear = match (meta["clip.has_audio_encoder"] == true, bare) {
+        (false, _) => Value::Null,
+        (true, true) => json!({
+            "model_type": "gemma4_unified_audio", "audio_embed_dim": audio("embedding_length")?,
+        }),
+        (true, false) => json!({
+            "model_type": "gemma4_audio", "hidden_size": audio("embedding_length")?,
+            "num_hidden_layers": audio("block_count")?,
+            "num_attention_heads": audio("attention.head_count")?,
+            "subsampling_conv_channels":
+                [first("a.conv1d.0.weight"), first("a.conv1d.1.weight")],
+            "conv_kernel_size": shape("a.blk.0.conv_dw.weight").and_then(|s| s.last().copied()),
+            "output_proj_dims": first("a.pre_encode.out.bias"),
+            "use_clipped_linears": shape("a.blk.0.attn_q.input_max").is_some(),
+        }),
+    };
+    // No more than all in a row have places for.
+    let places = shape("v.position_embd.weight").and_then(|s| s.get(1).copied());
+    let side = if bare { 1 } else { pool.max(1) as usize };
+    let most = 280.min(places.unwrap_or(0) / side);
+    Ok(json!({
+        "model_type": if bare { "gemma4_unified" } else { "gemma4" },
+        "vision_soft_tokens_per_image": most,
+        "text_config": {"hidden_size": vision("projection_dim")?},
+        "vision_config": eye, "audio_config": ear,
+    }))
 }
 
 impl WeightSource for MmprojWeights {
@@ -179,7 +442,7 @@ impl WeightSource for MmprojWeights {
     }
 
     fn tensor_bytes(&self, name: &str) -> Result<&[u8], WeightError> {
-        if let Some(bytes) = self.offsets.get(name) {
+        if let Some(bytes) = self.changed.get(name) {
             return Ok(bytes);
         }
         let own = self.names.get(name);
@@ -217,5 +480,14 @@ mod tests {
         assert!(fc("v.blk.3.ffn_up.weight", true).ends_with("encoder.layers.3.mlp.fc1.weight"));
         assert!(fc("v.blk.3.ffn_up.bias", false).ends_with("encoder.layers.3.mlp.fc2.bias"));
         assert_eq!(siglip_name("v.class_embd", true), None);
+        let bound = gemma4_name("a.blk.2.conv_pw1.input_max", false).unwrap();
+        assert_eq!(
+            bound,
+            "model.audio_tower.layers.2.lconv1d.linear_start.input_max"
+        );
+        let mean = gemma4_name("v.std_bias", false).unwrap();
+        assert_eq!(mean, "model.vision_tower.std_bias");
+        let places = gemma4_name("v.position_embd.weight", true).unwrap();
+        assert_eq!(places, "model.vision_embedder.pos_embedding");
     }
 }

@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use attunellm_core::{RawTensor, SharedBytes, TensorInfo, WeightError, WeightSource};
-use attunellm_loader::{GgufWeights, hf_files, open_model_weights};
+use attunellm_loader::{
+    GgufWeights, MmprojWeights, find_mmproj, hf_files, is_mmproj, open_model_weights,
+};
 use attunellm_model::{
     LazyLlamaWeights, LlamaConfig, LlamaWeightSet, LoadedLayer, Matrix, Mixer, Mlp, ModelError,
     TowerWeights,
@@ -60,7 +62,7 @@ impl WeightSource for Noting {
 fn open(dir: &Path) -> Result<(LlamaConfig, String, Noting), ModelError> {
     let mut files: Vec<_> = (std::fs::read_dir(dir).unwrap())
         .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "gguf"))
+        .filter(|p| p.extension().is_some_and(|e| e == "gguf") && !is_mmproj(p))
         .collect();
     files.sort();
     let (config, of): (String, Box<dyn WeightSource>) = match files.first() {
@@ -148,7 +150,22 @@ fn check(dir: &Path) -> Result<String, ModelError> {
         assert!(out[n.row_dim()..].iter().all(|&v| v == 0.0));
         table = format!(", n-gram table of {:.1} GB", t.bytes() as f64 / 1e9);
     }
-    let tower = TowerWeights::load(&source, &registry, &config)?;
+    let tower = match find_mmproj(dir) {
+        Some(file) => {
+            let towers = Noting {
+                of: Box::new(MmprojWeights::open(file)?),
+                read: RefCell::default(),
+            };
+            let config = MmprojWeights::open(find_mmproj(dir).unwrap())?;
+            let tower = TowerWeights::load(&towers, &registry, &config.config().to_string())?;
+            let read = towers.read.borrow();
+            let names = towers.tensors().iter().map(|t| &t.name);
+            let left: Vec<_> = names.filter(|n| !read.contains(*n)).collect();
+            assert!(left.is_empty(), "not used: {left:?}");
+            tower
+        }
+        None => TowerWeights::load(&source, &registry, &config)?,
+    };
     let sees = (tower.as_ref()).map_or(String::new(), |t| {
         format!(", a tower of {:.2} billion values", t.values() as f64 / 1e9)
     });
@@ -159,12 +176,25 @@ fn check(dir: &Path) -> Result<String, ModelError> {
             .nth(1)
             .and_then(|r| r.split('.').next()?.parse().ok());
         let own = layer.is_some_and(|l: usize| layers.contains(&l));
+        // Keys and values of a layer that reads another's cache.
+        let shares = layer.is_some_and(|l| c.kv_shared_from.get(l).copied().flatten().is_some());
+        let mut keys = ["k_proj", "v_proj", "k_norm"].iter();
+        if shares && keys.any(|k| name.contains(k)) {
+            return true;
+        }
         // A tower is read whole, but for SigLIP's head, which Gemma leaves out.
-        let eye = name.contains("vision_tower") || name.contains("multi_modal_projector");
-        if tower.is_some() && eye {
+        let parts = [
+            "vision_tower",
+            "multi_modal_projector",
+            "vision_embedder",
+            "embed_vision",
+            "audio_tower",
+            "embed_audio",
+        ];
+        if tower.is_some() && parts.iter().any(|t| name.contains(t)) {
             return read.contains(name) || name.contains("vision_model.head.");
         }
-        let ours = !["visual", "mtp.", "vision"]
+        let ours = !["visual", "mtp.", "vision", "audio"]
             .iter()
             .any(|t| name.contains(t));
         let left_out = !read_experts && name.contains(".experts");

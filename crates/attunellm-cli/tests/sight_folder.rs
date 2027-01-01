@@ -215,8 +215,11 @@ fn gemma_4_hears_and_sees_files_as_transformers_does() {
         json!({"type": "input_audio", "input_audio": {"data": speech, "format": "wav"}}),
         json!({"type": "audio_url", "audio_url": {"url": format!("data:audio/wav;base64,{speech}")}}),
     ];
-    for name in ["tiny_gemma4_small", "tiny_gemma4_unified"] {
-        let s = serve(name, true);
+    // As safetensors, and as GGUF with the towers in a file beside.
+    let both = ["tiny_gemma4_small", "tiny_gemma4_unified"];
+    let both = both.iter().flat_map(|n| [(*n, ""), (*n, "_gguf")]);
+    for (name, form) in both {
+        let s = serve(&format!("{name}{form}"), true);
         let text = std::fs::read_to_string(model(&format!("{name}_ref.json"))).unwrap();
         let want: Value = serde_json::from_str(&text).unwrap();
         let parts = [
@@ -228,12 +231,12 @@ fn gemma_4_hears_and_sees_files_as_transformers_does() {
             let content = json!([part, {"type": "text", "text": "what is this"}]);
             let messages = json!([{"role": "user", "content": content}]);
             let (_, tokens) = post(&s, "/tokenize", &json!({"messages": messages}));
-            assert_eq!(tokens["tokens"], want[key]["ids"], "{name}, {key}");
+            assert_eq!(tokens["tokens"], want[key]["ids"], "{name}{form}, {key}");
             let chat = json!({"messages": messages, "max_tokens": 8, "temperature": 0});
             let (status, got) = post(&s, "/v1/chat/completions", &chat);
             assert_eq!(status, 200, "{got}");
             let said = &got["choices"][0]["message"]["content"];
-            assert_eq!(*said, want[key]["text"], "{name}, {key}");
+            assert_eq!(*said, want[key]["text"], "{name}{form}, {key}");
         }
         let (_, about) = post(&s, "/api/show", &json!({"model": "m"}));
         let can = about["capabilities"].as_array().unwrap();
@@ -273,7 +276,7 @@ fn a_gguf_model_sees_through_the_mmproj_file_beside_it() {
     assert_eq!(status, 200, "{got}");
     assert_eq!(got["choices"][0]["message"]["content"], want["text"]);
     // A file of its own, given by name, finds the tower too.
-    let file = model("tiny_gemma3_vision_gguf").join("gemma3-F16.gguf");
+    let file = model("tiny_gemma3_vision_gguf").join("model-F16.gguf");
     assert!(gguf_folder(&file).unwrap().join("mmproj.gguf").exists());
 }
 

@@ -1,12 +1,13 @@
-"""The tiny Gemma 3n of make_gemma3n_fixtures.py and the Gemma 3 that sees of
-make_gemma_vision_fixtures.py as llama.cpp's own converter writes them, for
+"""The tiny Gemma 3n of make_gemma3n_fixtures.py and the models that see of
+make_gemma_vision_fixtures.py and make_gemma4_sight_fixtures.py as llama.cpp's own converter writes them, for
 tests/gemma3n.rs and attunellm-cli's tests/sight_folder.rs.
 
     python make_gemma_format_fixtures.py <a checkout of llama.cpp>
 
 tiny_gemma_formats/gemma3n.gguf   in 32 bits; its tokenizer, which the tiny
                                   model has none of, is a list of 96 tokens
-tiny_gemma3_vision_gguf/          gemma3-F16.gguf, its tower mmproj-F16.gguf
+tiny_gemma3_vision_gguf/, tiny_gemma4_small_gguf/, tiny_gemma4_unified_gguf/
+                                  model-F16.gguf, its tower mmproj-F16.gguf
                                   and the tokenizer's files beside them
 
 Needs torch, transformers (5.27+) and what convert_hf_to_gguf.py needs.
@@ -19,7 +20,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "tiny_gemma_formats"
-SIGHT = HERE / "tiny_gemma3_vision_gguf"
+SIGHT = ("gemma3_vision", "gemma4_small", "gemma4_unified")
 
 
 def set_vocab(self):
@@ -33,25 +34,27 @@ def set_vocab(self):
 
 
 def sight(d, convert):
-    """The model in the names of the hub's files, which the converter reads."""
-    from conversion.gemma import Gemma3Model
+    """The models that see as a decoder's file and a tower's."""
+    from conversion.gemma import Gemma3Model, Gemma4Model
     from safetensors.torch import load_file, save_file
 
-    Gemma3Model.set_vocab = set_vocab
-    shutil.copytree(HERE / "tiny_gemma3_vision", d / "model")
-    tensors = {}
-    for name, t in load_file(d / "model" / "model.safetensors").items():
-        name = name.removeprefix("model.").replace("vision_tower.", "vision_tower.vision_model.", 1)
-        tensors[name] = t
-    save_file(tensors, d / "model" / "model.safetensors", metadata={"format": "pt"})
-    shutil.rmtree(SIGHT, ignore_errors=True)
-    SIGHT.mkdir()
-    for file, more in (("gemma3-F16.gguf", []), ("mmproj-F16.gguf", ["--mmproj"])):
-        sys.argv = ["convert", str(d / "model"), "--outtype", "f16", "--outfile", str(SIGHT / file),
-                    "--model-name", "tiny gemma 3", *more]
-        convert()
-    for file in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
-        shutil.copy(HERE / "tiny_gemma3_vision" / file, SIGHT)
+    Gemma3Model.set_vocab = Gemma4Model.set_vocab = set_vocab
+    for name in SIGHT:
+        model, out = d / name, HERE / f"tiny_{name}_gguf"
+        shutil.copytree(HERE / f"tiny_{name}", model)
+        if name == "gemma3_vision":  # in the names of the hub's files, which the converter reads
+            tensors = {}
+            for key, t in load_file(model / "model.safetensors").items():
+                tensors[key.removeprefix("model.").replace("vision_tower.", "vision_tower.vision_model.", 1)] = t
+            save_file(tensors, model / "model.safetensors", metadata={"format": "pt"})
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir()
+        for file, more in (("model-F16.gguf", []), ("mmproj-F16.gguf", ["--mmproj"])):
+            sys.argv = ["convert", str(model), "--outtype", "f16", "--outfile", str(out / file),
+                        "--model-name", f"tiny {name}", *more]
+            convert()
+        for file in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+            shutil.copy(model / file, out)
 
 
 if __name__ == "__main__":
@@ -69,4 +72,4 @@ if __name__ == "__main__":
         convert_hf_to_gguf.main()
         shutil.copy(f"{d}/gemma3n.gguf", OUT)
         sight(Path(d), convert_hf_to_gguf.main)
-    print([(f.name, f.stat().st_size) for o in (OUT, SIGHT) for f in sorted(o.iterdir())])
+    print([(f.name, f.stat().st_size) for o in (OUT, *(HERE / f"tiny_{n}_gguf" for n in SIGHT)) for f in sorted(o.glob("*.gguf"))])
