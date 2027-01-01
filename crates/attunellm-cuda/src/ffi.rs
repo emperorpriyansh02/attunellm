@@ -368,6 +368,24 @@ unsafe extern "C" {
         out_cols: i32,
         out: *mut f32,
     ) -> i32;
+    pub fn atl_soften(
+        logits: *mut f32,
+        vocab: i32,
+        rows: i32,
+        temperature: f32,
+        draws: *const f32,
+        picks: *mut u32,
+        entropy: *mut f32,
+    ) -> i32;
+    pub fn atl_mix_table(
+        shares: *const f32,
+        table: *const c_void,
+        half: i32,
+        tokens: i32,
+        row_len: i32,
+        rows: i32,
+        out: *mut f32,
+    ) -> i32;
     pub fn atl_cumulative_norm(
         x: *mut f32,
         w: *const f32,

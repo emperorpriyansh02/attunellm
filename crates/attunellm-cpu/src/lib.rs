@@ -20,6 +20,7 @@ pub mod matvec;
 pub mod moe;
 pub mod norm;
 pub mod rope;
+pub mod soften;
 pub mod streams;
 
 pub use activation::{silu_mul, softmax_in_place};

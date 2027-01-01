@@ -40,7 +40,7 @@ pub mod whisper;
 pub use assistant::{AssistantConfig, AssistantWeights};
 pub use cache::{DEFAULT_STEP_TOKENS, Fit, KvLayout, PagedKvCache};
 pub use config::{
-    Architecture, HyperConnections, LayerKind, LlamaConfig, MlpActivation, MoeConfig,
+    Architecture, Diffusion, HyperConnections, LayerKind, LlamaConfig, MlpActivation, MoeConfig,
 };
 pub use drafter::Drafter;
 pub use eagle::{HeadConfig, HeadWeights};
@@ -63,9 +63,9 @@ pub use transducer::{Transducer, TransducerConfig, TransducerWeights};
 pub use voxtral::{Voxtral, VoxtralConfig, VoxtralWeights};
 pub use wav2vec2::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, normalize_samples};
 pub use weights::{
-    AttentionWeights, Held, HyperWeights, IndexWeights, LayerWeights, LazyLlamaWeights,
-    LinearWeights, LlamaWeightSet, LlamaWeights, LoadedLayer, Mixer, Mlp, MoeNorms, MoeWeights,
-    NgramWeights, TensorKind, WithHead, embedding_projection,
+    AttentionWeights, Conditioning, Held, HyperWeights, IndexWeights, LayerWeights,
+    LazyLlamaWeights, LinearWeights, LlamaWeightSet, LlamaWeights, LoadedLayer, Mixer, Mlp,
+    MoeNorms, MoeWeights, NgramWeights, TensorKind, WithHead, embedding_projection,
 };
 pub use whisper::{
     EncoderShape, Task, Whisper, WhisperConfig, WhisperEncoderWeights, WhisperGeneration,

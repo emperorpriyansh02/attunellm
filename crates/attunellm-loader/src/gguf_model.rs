@@ -27,7 +27,7 @@ use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 14] = [
+const ARCHITECTURES: [(&str, &str, bool); 15] = [
     ("llama", "llama", true),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
@@ -42,7 +42,20 @@ const ARCHITECTURES: [(&str, &str, bool); 14] = [
     ("gemma3", "gemma3_text", false),
     ("gemma3n", "gemma3n_text", false),
     ("gemma4", "gemma4_text", false),
+    (DIFFUSION_GEMMA, "gemma4_text", false),
 ];
+
+/// Gemma 4's layers, for text written a block at a time.
+const DIFFUSION_GEMMA: &str = "diffusion-gemma";
+
+/// The architecture whose layers `arch` has, by its names and numbers.
+fn family(arch: &str) -> &str {
+    if arch == DIFFUSION_GEMMA {
+        "gemma4"
+    } else {
+        arch
+    }
+}
 
 fn malformed(what: impl Into<String>) -> WeightError {
     WeightError::Malformed(what.into())
@@ -60,6 +73,27 @@ const ROPE_FREQS: &str = "rope_freqs.weight";
 
 /// The Hugging Face name of a GGUF tensor in an `arch` model.
 fn hf_name(arch: &str, name: &str) -> Option<String> {
+    if arch == DIFFUSION_GEMMA {
+        let beside = match name {
+            "self_cond_pre_norm.weight" => Some("pre_norm"),
+            "self_cond_gate.weight" => Some("gate_proj"),
+            "self_cond_up.weight" => Some("up_proj"),
+            "self_cond_down.weight" => Some("down_proj"),
+            _ => None,
+        };
+        if let Some(part) = beside {
+            return Some(format!("model.self_conditioning.{part}.weight"));
+        }
+        // The same scale for text as for blocks, a second time.
+        let layer = (name.strip_prefix("blk."))
+            .and_then(|n| n.strip_suffix(".enc_layer_output_scale.weight"));
+        if let Some(layer) = layer {
+            return Some(format!(
+                "model.encoder.language_model.layers.{layer}.layer_scalar"
+            ));
+        }
+    }
+    let arch = family(arch);
     let gemma = arch.starts_with("gemma");
     let (gemma4, gemma3n) = (arch == "gemma4", arch == "gemma3n");
     let late = gemma4 || gemma3n;
@@ -310,7 +344,7 @@ impl GgufWeights {
         let all = (files.iter().enumerate())
             .flat_map(|(at, file)| file.tensors().iter().map(move |info| (at, file, info)));
         for (at, file, info) in all {
-            if info.name == ROPE_FREQS && arch == "gemma4" {
+            if info.name == ROPE_FREQS && family(&arch) == "gemma4" {
                 continue; // which pairs turn: `gemma4_config` reads it
             }
             if info.name == ROPE_FREQS {
@@ -587,7 +621,7 @@ fn kv_heads(meta: &Value, arch: &str) -> Result<usize, WeightError> {
     match &meta[&key] {
         Value::Array(per_layer) => {
             let first = per_layer.first().and_then(Value::as_u64);
-            if arch != "gemma4" && per_layer.iter().any(|v| v.as_u64() != first) {
+            if family(arch) != "gemma4" && per_layer.iter().any(|v| v.as_u64() != first) {
                 return Err(unsupported(
                     &key,
                     "a different number of KV heads per layer",
@@ -696,7 +730,7 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
             .collect::<Vec<_>>()
             .into();
     }
-    if arch.starts_with("gemma") {
+    if family(&arch).starts_with("gemma") {
         config["hidden_activation"] = "gelu_pytorch_tanh".into();
         // The converter stored each norm with its 1 added.
         config["gguf_norms_offset"] = true.into();
@@ -727,8 +761,11 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
     if arch == "gemma3n" {
         gemma3n_config(weights, &mut config)?;
     }
-    if arch == "gemma4" {
-        gemma4_config(weights, &mut config)?;
+    if family(&arch) == "gemma4" {
+        gemma4_config(weights, &arch, &mut config)?;
+    }
+    if arch == DIFFUSION_GEMMA {
+        config["canvas_length"] = number(meta, "diffusion.canvas_length")?.into();
     }
     if is_hybrid(&arch) {
         hybrid_config(meta, &arch, &mut config)?;
@@ -927,10 +964,10 @@ fn gemma3n_config(weights: &GgufWeights, config: &mut Value) -> Result<(), Weigh
 /// What Gemma 4 has beside the other families: two kinds of layers, each
 /// with its own heads and rotary embedding, layers that read others' keys
 /// and values, per-layer inputs, and experts beside the feed-forward.
-fn gemma4_config(weights: &GgufWeights, config: &mut Value) -> Result<(), WeightError> {
+fn gemma4_config(weights: &GgufWeights, arch: &str, config: &mut Value) -> Result<(), WeightError> {
     let meta = weights.metadata();
-    let of = |k: &str| &meta[format!("gemma4.{k}")];
-    let (sliding, types) = sliding_layers(meta, "gemma4")?;
+    let of = |k: &str| &meta[format!("{arch}.{k}")];
+    let (sliding, types) = sliding_layers(meta, arch)?;
     // A value a layer: the sliding layers' and the full ones' (else null).
     let split = |v: &Value| -> (Value, Value) {
         let at = |kind| sliding.iter().position(|&s| s == kind);

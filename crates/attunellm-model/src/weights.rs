@@ -144,7 +144,7 @@ pub struct LayerBiases<T = Vec<f32>> {
 }
 
 /// A gated feed-forward (SwiGLU, or GeGLU): `down · (act(gate · x) · up · x)`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Mlp<M> {
     pub gate: M,
     pub up: M,
@@ -566,6 +566,14 @@ impl PleTables {
     }
 }
 
+/// What a model that writes blocks makes of its last guess at one: a norm
+/// and a feed-forward over the mean of the embeddings it thinks likely.
+#[derive(Clone, Debug)]
+pub struct Conditioning {
+    pub norm: Vec<f32>,
+    pub mlp: Mlp<Matrix>,
+}
+
 pub struct LlamaWeights<T = Vec<f32>> {
     pub embed: T,
     pub layers: Vec<LayerWeights<T>>,
@@ -582,6 +590,8 @@ pub struct LlamaWeights<T = Vec<f32>> {
     pub mixer: Option<HyperWeights<T>>,
     /// Qwen4: the table of each of the config's `ngrams`.
     pub ngrams: Vec<Arc<NgramTable>>,
+    /// DiffusionGemma's.
+    pub conditioning: Option<Conditioning>,
 }
 
 /// Loads one tensor after checking its shape.
@@ -743,6 +753,7 @@ fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
         "model.language_model.",
         "language_model.model.",
         "text_decoder.model.",
+        "model.decoder.",
         "language_model.",
         "",
     ]
@@ -982,6 +993,39 @@ fn load_mlp(
     })
 }
 
+/// What a model that writes blocks has beside its layers. Its layers read
+/// text and blocks with the same weights, which the checkpoint has once but
+/// for the scales of their outputs: two of them, which must be the same too.
+fn load_conditioning(r: &Reader<'_>, c: &LlamaConfig) -> Result<Option<Conditioning>, ModelError> {
+    if c.diffusion.is_none() {
+        return Ok(None);
+    }
+    for i in 0..c.n_layers {
+        let [name, text] =
+            ["", "model.encoder.language_model."].map(|at| format!("{at}layers.{i}.layer_scalar"));
+        if !has_tensor(r.source, &text) {
+            continue;
+        }
+        let text = tensor(r.source, r.registry, &text, &[1])?;
+        if text != r.get(&name, &[1])? {
+            return Err(ModelError::Unsupported(format!(
+                "layer {i} has other scales for text than for blocks"
+            )));
+        }
+    }
+    let parts = ["gate_proj", "up_proj", "down_proj"];
+    Ok(Some(Conditioning {
+        norm: r.norm("self_conditioning.pre_norm.weight", c.hidden_size)?,
+        mlp: load_mlp(
+            r,
+            "self_conditioning",
+            parts,
+            c.intermediate_size,
+            c.hidden_size,
+        )?,
+    }))
+}
+
 /// Whether the checkpoint has the tensor `name` of the decoder.
 fn has(r: &Reader<'_>, name: &str) -> bool {
     r.source.tensor_info(&r.full(name)).is_ok()
@@ -1217,6 +1261,7 @@ impl LlamaWeights {
             final_norm,
             mixer: mixer.map(|m| m.map(dense)).transpose()?,
             ngrams: load_ngram_tables(&r, c)?,
+            conditioning: load_conditioning(&r, c)?,
             lm_head: load_lm_head(&r, c)?.map(Matrix::into_dense),
             ple: load_ple(&r, c)?,
             altup_in,
@@ -1278,6 +1323,10 @@ pub trait LlamaWeightSet {
     fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
         Ok(Vec::new())
     }
+    /// For a model that writes blocks.
+    fn conditioning(&self) -> Result<Option<Conditioning>, ModelError> {
+        Ok(None)
+    }
     /// What drafts for the model, to load beside it (`WithHead`).
     fn head(&self) -> Result<Option<Drafter>, ModelError> {
         Ok(None)
@@ -1327,6 +1376,9 @@ impl LlamaWeightSet for WithHead<'_> {
     fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
         self.model.ngram_tables()
     }
+    fn conditioning(&self) -> Result<Option<Conditioning>, ModelError> {
+        self.model.conditioning()
+    }
     fn head(&self) -> Result<Option<Drafter>, ModelError> {
         Ok(Some(self.head.clone()))
     }
@@ -1364,6 +1416,9 @@ impl LlamaWeightSet for LlamaWeights {
     }
     fn lm_head(&self) -> Result<Option<Matrix>, ModelError> {
         Ok(self.lm_head.clone().map(Matrix::Dense))
+    }
+    fn conditioning(&self) -> Result<Option<Conditioning>, ModelError> {
+        Ok(self.conditioning.clone())
     }
     fn values(&self) -> usize {
         LlamaWeights::values(self)
@@ -1452,6 +1507,9 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
     }
     fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
         load_ngram_tables(&self.reader, &self.config)
+    }
+    fn conditioning(&self) -> Result<Option<Conditioning>, ModelError> {
+        load_conditioning(&self.reader, &self.config)
     }
 }
 
@@ -1861,6 +1919,7 @@ impl<T> LlamaWeights<T> {
         Ok(LlamaWeights {
             mixer,
             ngrams: self.ngrams.clone(),
+            conditioning: self.conditioning.clone(),
             embed: f(&self.embed, Embedding)?,
             layers,
             final_norm: f(&self.final_norm, Norm)?,
@@ -1958,6 +2017,7 @@ mod tests {
             altup_out: Vec::new(),
             mixer: None,
             ngrams: Vec::new(),
+            conditioning: None,
         };
         let sums = w.map(|t| Ok::<f32, ()>(t.iter().sum())).unwrap();
         assert_eq!(sums.embed, 6.0);
@@ -1984,6 +2044,7 @@ mod tests {
             altup_out: Vec::new(),
             mixer: None,
             ngrams: Vec::new(),
+            conditioning: None,
         };
         // An attention test layer has 14 one-value tensors, a linear one 14.
         assert_eq!(w.values(), 10 + 2 + 3 * 14);
@@ -2001,6 +2062,7 @@ mod tests {
             altup_out: Vec::new(),
             mixer: None,
             ngrams: Vec::new(),
+            conditioning: None,
         };
         let kinds = w.map_kinds(|_, kind| Ok::<_, ()>(kind)).unwrap();
         assert_eq!(kinds.embed, TensorKind::Embedding);

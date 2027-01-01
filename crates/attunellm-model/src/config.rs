@@ -248,6 +248,9 @@ pub struct LlamaConfig {
     /// Whether a token sees later ones too, as an embedder's do: all of its
     /// text, and in the layers that slide `sliding_window / 2` on each side.
     pub both_ways: bool,
+    /// How it writes its text, if that is a block of tokens at a time and not
+    /// one after another (DiffusionGemma).
+    pub diffusion: Option<Diffusion>,
     /// Which layers attend within the window, `n_layers` of them.
     pub sliding_layers: Vec<bool>,
     /// RoPE's theta in the sliding-window layers, when it differs.
@@ -340,6 +343,7 @@ enum Widths {
 #[derive(Deserialize)]
 struct RawConfig {
     model_type: String,
+    canvas_length: Option<usize>,
     vocab_size: usize,
     hidden_size: usize,
     /// Absent when every layer is a mixture of experts (Qwen3.5 MoE).
@@ -563,6 +567,7 @@ impl LlamaConfig {
         // A model with a vision tower keeps its text model's numbers apart.
         let tie_on_top = json["tie_word_embeddings"].as_bool();
         let pali = json["model_type"] == "paligemma";
+        let block = json["canvas_length"].clone();
         if let Some(text_config) = json.get_mut("text_config").map(serde_json::Value::take) {
             json = text_config;
         }
@@ -571,6 +576,13 @@ impl LlamaConfig {
             // (`whole_prompt`).
             json["use_bidirectional_attention"] = false.into();
             fill_gemma(&mut json);
+        }
+        if json["model_type"] == "diffusion_gemma_text" {
+            // Gemma 4 26B-A4B's layers.
+            json["model_type"] = "gemma4_text".into();
+            json["enable_moe_block"] = json["num_experts"].as_u64().is_some_and(|n| n > 0).into();
+            json["attention_k_eq_v"] = true.into();
+            json["canvas_length"] = block.clone();
         }
         if json["model_type"] == "recurrent_gemma" {
             fill_recurrent_gemma(&mut json);
@@ -1091,7 +1103,12 @@ impl LlamaConfig {
             }
             _ => None,
         };
+        let diffusion = match raw.canvas_length {
+            Some(0) => return Err(ModelError::Config("blocks of no tokens".to_string())),
+            block => block.map(Diffusion::usual),
+        };
         Ok(Self {
+            diffusion,
             global_head_dim: gemma4_parts.global_head_dim,
             global_kv_heads: gemma4_parts.global_kv_heads,
             global_values_are_keys: gemma4 && raw.attention_k_eq_v,
@@ -1449,6 +1466,74 @@ fn qwen4_parts(
 }
 
 /// Gemma 4's per-layer shapes, from its config.
+/// How a model that writes a block of tokens at a time makes it from noise:
+/// pass after pass it keeps the tokens it is sure of and draws the others
+/// anew. As transformers' `DiffusionGemmaGenerationConfig` has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Diffusion {
+    /// Tokens of a block.
+    pub block: usize,
+    /// The most passes over one.
+    pub steps: usize,
+    /// A pass keeps its surest tokens as long as those before have no more
+    /// entropy together, in nats.
+    pub entropy_bound: f32,
+    /// What the logits are divided by: the second before the first pass,
+    /// less for each, down to just above the first at the last.
+    pub temperatures: [f32; 2],
+    /// A block is done once its likeliest tokens are those of so many passes
+    /// before, and their mean entropy is less than `confidence`.
+    pub stable: usize,
+    pub confidence: f32,
+}
+
+impl Diffusion {
+    /// Blocks of `block` tokens, and for the rest what DiffusionGemma's
+    /// `generation_config.json` says.
+    pub fn usual(block: usize) -> Self {
+        Self {
+            block,
+            steps: 48,
+            entropy_bound: 0.1,
+            temperatures: [0.4, 0.8],
+            stable: 1,
+            confidence: 0.005,
+        }
+    }
+
+    /// With what `generation_config.json` says.
+    pub fn with_settings(mut self, text: &str) -> Result<Self, ModelError> {
+        let v: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| ModelError::Config(e.to_string()))?;
+        let real = |v: &serde_json::Value, usual: f32| v.as_f64().map_or(usual, |v| v as f32);
+        let whole = |key: &str, usual| v[key].as_u64().map_or(usual, |n| n as usize);
+        self.steps = whole("max_denoising_steps", self.steps);
+        self.stable = whole("stability_threshold", self.stable);
+        self.confidence = real(&v["confidence_threshold"], self.confidence);
+        let [low, high] = self.temperatures;
+        self.temperatures = [real(&v["t_min"], low), real(&v["t_max"], high)];
+        self.entropy_bound = real(&v["sampler_config"]["entropy_bound"], self.entropy_bound);
+        let kind = &v["sampler_config"]["_cls_name"];
+        if !(kind.is_null() || kind == "EntropyBoundSamplerConfig") {
+            return Err(ModelError::Unsupported(format!("blocks made by {kind}")));
+        }
+        let [low, high] = self.temperatures;
+        if self.steps == 0 || low.min(high) < 0.0 || low.max(high) <= 0.0 {
+            return Err(ModelError::Config(format!(
+                "{} passes over a block, at temperatures {low} to {high}",
+                self.steps
+            )));
+        }
+        Ok(self)
+    }
+
+    /// The temperature of a pass, `left` of them to go with itself.
+    pub fn temperature(&self, left: usize) -> f32 {
+        let [low, high] = self.temperatures;
+        low + (high - low) * (left as f32 / self.steps as f32)
+    }
+}
+
 struct Gemma4Layers {
     global_head_dim: Option<usize>,
     global_kv_heads: Option<usize>,

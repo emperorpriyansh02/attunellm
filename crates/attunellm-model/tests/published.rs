@@ -177,6 +177,8 @@ fn check(dir: &Path) -> Result<String, ModelError> {
     weights.final_norm()?;
     weights.lm_head()?;
     weights.stream_mixer()?;
+    let blocks = weights.conditioning()?.is_some();
+    assert_eq!(blocks, c.diffusion.is_some());
     let mut table = String::new();
     for (t, n) in weights.ngram_tables()?.iter().zip(&c.ngrams) {
         // The last row is in the hole at the end of the last file.

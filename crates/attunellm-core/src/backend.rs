@@ -1741,6 +1741,45 @@ pub trait Backend {
         })
     }
 
+    /// Each of the first `rows` rows of logits (`vocab` long) becomes the
+    /// probabilities `softmax(x / temperature)`. Of each, `picks` gets its most
+    /// likely token (the first of equals) and the one at which the sum of the
+    /// probabilities from token 0 on passes `draws[r]`, from 0 to 1: one drawn
+    /// by them; and `entropy` its entropy, in nats.
+    #[allow(clippy::too_many_arguments)]
+    fn soften(
+        &self,
+        _x: &mut Self::Buffer,
+        _vocab: usize,
+        _rows: usize,
+        _temperature: f32,
+        _draws: &Self::Buffer,
+        _picks: &mut Self::Indices,
+        _entropy: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "soften",
+            detail: "this backend has no soften".to_string(),
+        })
+    }
+
+    /// `out[r] = Σ_v x[r][v] · table[v]` for the first `rows` rows of `x`, as
+    /// long as `table` has rows of `row_len` values (f32 or f16): the mean of
+    /// an embedding table by the probabilities in `x`.
+    fn mix_table(
+        &self,
+        _x: &Self::Buffer,
+        _table: &Self::Buffer,
+        _row_len: usize,
+        _rows: usize,
+        _out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "mix_table",
+            detail: "this backend has no mix_table".to_string(),
+        })
+    }
+
     /// Row `r` of `out` = the mean of rows `r · group` to `(r + 1) · group` of
     /// `x`, for the first `rows` rows of `out`: patches of a picture that
     /// become one token.
@@ -2478,6 +2517,47 @@ pub fn check_im2col_2d(
     let outs = product(op, batch, product(op, rows, cols)?)?;
     check_rows(op, outs, conv.width(), &[out])?;
     Ok((rows, cols))
+}
+
+/// A `soften` of `rows` rows.
+pub fn check_soften(
+    x: usize,
+    vocab: usize,
+    rows: usize,
+    temperature: f32,
+    [draws, entropy, picks]: [usize; 3],
+) -> Result<(), BackendError> {
+    let op = "soften";
+    // Not a number is no temperature either.
+    if vocab == 0 || !(temperature > 0.0 && temperature.is_finite()) {
+        return Err(shape(
+            op,
+            format!("a temperature of {temperature} over {vocab} tokens"),
+        ));
+    }
+    check_rows(op, rows, vocab, &[x])?;
+    check_rows(op, rows, 1, &[draws, entropy])?;
+    check_rows(op, rows, 2, &[picks])
+}
+
+/// A `mix_table` of `rows` rows; returns the rows of the table.
+pub fn check_mix_table(
+    x: usize,
+    table: usize,
+    row_len: usize,
+    rows: usize,
+    out: usize,
+) -> Result<usize, BackendError> {
+    let op = "mix_table";
+    if row_len == 0 || table == 0 || !table.is_multiple_of(row_len) {
+        return Err(shape(
+            op,
+            format!("a table of {table} values in rows of {row_len}"),
+        ));
+    }
+    check_rows(op, rows, table / row_len, &[x])?;
+    check_rows(op, rows, row_len, &[out])?;
+    Ok(table / row_len)
 }
 
 /// A `cumulative_norm` of `rows` rows.

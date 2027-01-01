@@ -11,8 +11,8 @@
 use std::path::PathBuf;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, BatchLanguageModel, Dtype, NearLayout, Precision,
-    generate_batch,
+    AttentionKernel, AttentionPlan, Backend, BatchLanguageModel, Dtype, Event, NearLayout,
+    Precision, Request, SamplingParams, Scheduler, SchedulerConfig, generate_batch,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::CudaBackend;
@@ -42,16 +42,11 @@ fn fixture(name: &str) -> PathBuf {
     .collect()
 }
 
-fn tiny<B: attunellm_core::Backend>(backend: B, name: &str, precision: Precision) -> Llama<B> {
+fn tiny<B: Backend>(backend: B, name: &str, precision: Precision) -> Llama<B> {
     tiny_as(backend, name, precision, KvLayout::for_batch(4, 64, 16))
 }
 
-fn tiny_as<B: attunellm_core::Backend>(
-    backend: B,
-    name: &str,
-    precision: Precision,
-    layout: KvLayout,
-) -> Llama<B> {
+fn tiny_as<B: Backend>(backend: B, name: &str, precision: Precision, layout: KvLayout) -> Llama<B> {
     let c = LlamaConfig::from_json(
         &std::fs::read_to_string(fixture(name).join("config.json")).unwrap(),
     )
@@ -149,6 +144,73 @@ fn recurrentgemma_tokens_on_the_gpu_match_transformers() {
         let got = generate_batch(&mut gpu, &prompts, 12, &[]).unwrap();
         assert_eq!(got, want, "{precision:?}");
     }
+}
+
+/// DiffusionGemma (make_diffusiongemma_fixtures.py): transformers' blocks in
+/// f32, alone and beside each other, and f16 against f16 on the CPU.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn diffusiongemma_blocks_on_the_gpu_match_transformers() {
+    let name = "tiny_diffusiongemma";
+    let read = |file: &str| std::fs::read_to_string(fixture(file)).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&read("tiny_diffusiongemma_ref.json")).unwrap();
+    let [prompts, mut want] = ["prompts", "answers"]
+        .map(|key| serde_json::from_value::<Vec<Vec<u32>>>(json[key].clone()).unwrap());
+    for answer in &mut want {
+        let end = answer.iter().position(|&t| t == 1);
+        answer.truncate(end.map_or(answer.len(), |end| end + 1));
+    }
+    let half = Precision::all(Dtype::F16);
+    let on_cpu = blocks(tiny_blocks(CpuBackend, name, half), &prompts);
+    for (precision, want) in [(Precision::default(), want), (half, on_cpu)] {
+        let gpu = tiny_blocks(CudaBackend::new().unwrap(), name, precision);
+        assert_eq!(blocks(gpu, &prompts), want, "{precision:?}");
+    }
+}
+
+/// `tiny` for a model that writes blocks, with its settings.
+fn tiny_blocks<B: Backend>(backend: B, name: &str, precision: Precision) -> Llama<B> {
+    let read = |file: &str| std::fs::read_to_string(fixture(&format!("{name}/{file}"))).unwrap();
+    let mut c = LlamaConfig::from_json(&read("config.json")).unwrap();
+    let settings = read("generation_config.json");
+    c.diffusion = (c.diffusion).map(|d| d.with_settings(&settings).unwrap());
+    let file = WeightFile::open(fixture(&format!("{name}/model.safetensors"))).unwrap();
+    let weights = LlamaWeights::load(&file, &DequantRegistry::with_defaults(), &c).unwrap();
+    let layout = KvLayout {
+        max_tokens: 40,
+        ..KvLayout::for_batch(3, 128, 8)
+    };
+    Llama::with_precision(backend, c, &weights, layout, precision).unwrap()
+}
+
+/// 24 tokens after each prompt, its noise from the seed 100 and its place.
+fn blocks<B: Backend>(mut model: Llama<B>, prompts: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    let mut scheduler = Scheduler::new(SchedulerConfig::for_model(&model));
+    for (id, prompt) in prompts.iter().enumerate() {
+        let sampling = SamplingParams {
+            seed: 100 + id as u64,
+            ..SamplingParams::default()
+        };
+        let request = Request {
+            id,
+            prompt: prompt.clone(),
+            max_new: 24,
+            stop: vec![1],
+            sampling,
+            media: None,
+        };
+        scheduler.submit(request).unwrap();
+    }
+    let mut answers = vec![Vec::new(); prompts.len()];
+    while !scheduler.is_idle() {
+        for event in scheduler.step(&mut model).unwrap() {
+            if let Event::Finished { id, tokens, .. } = event {
+                answers[*id] = tokens.clone();
+            }
+        }
+    }
+    answers
 }
 
 /// Layers with a sliding window on pages of their own, as many as the windows

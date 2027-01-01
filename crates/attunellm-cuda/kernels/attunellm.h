@@ -251,6 +251,15 @@ int atl_im2col_2d(const float* x, int batch, int rows, int cols, int channels, i
 // values up to its end, then times w over its last axis of last values. stats: 2 * rows.
 int atl_cumulative_norm(float* x, const float* w, int rows, int row_len, int last, float eps,
                         float* stats);
+// DiffusionGemma (soften.cu): each of rows rows of logits becomes the
+// probabilities at temperature; picks: a row's likeliest token and the one the
+// draw (0 to 1) falls on, two a row; entropy: one a row, in nats.
+int atl_soften(float* logits, int vocab, int rows, float temperature, const float* draws,
+               unsigned int* picks, float* entropy);
+// out[r] = sum over the tokens of shares[r][t] * table[t], rows of row_len values of
+// f32 or, if half, f16 (matmul.cu).
+int atl_mix_table(const float* shares, const void* table, int half, int tokens, int row_len,
+                  int rows, float* out);
 // Values from to to (not itself) of each row of x, between low and high.
 int atl_clamp(float* x, int rows, int row_len, int from, int to, float low, float high);
 // x[r][c] *= w[c] for rows rows of row_len values.
