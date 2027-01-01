@@ -14,9 +14,9 @@ use attunellm_core::backend::{
     check_copy_within, check_cumulative_norm, check_delta_rule, check_depthwise_conv1d,
     check_depthwise_conv2d, check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col,
     check_im2col_2d, check_indices, check_layer_norm, check_lstm_cell, check_matmul,
-    check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention, check_rg_lru,
-    check_rope, check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_swiglu,
-    check_write_kv, int4_is_a_cache,
+    check_matmul_part, check_mix_table, check_paged_attention, check_rank, check_rel_pos_attention,
+    check_rg_lru, check_rope, check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul,
+    check_soften, check_swiglu, check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_sizes, check_pick_blocks};
 use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, check_upload_experts};
@@ -1698,6 +1698,88 @@ impl Backend for CudaBackend {
                     a[7],
                     a[8],
                     a[9],
+                    out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn soften(
+        &self,
+        x: &mut CudaBuffer,
+        vocab: usize,
+        rows: usize,
+        temperature: f32,
+        draws: &CudaBuffer,
+        picks: &mut CudaIndices,
+        entropy: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "soften";
+        check_soften(
+            x.len(),
+            vocab,
+            rows,
+            temperature,
+            [draws.len(), entropy.len(), picks.capacity()],
+        )?;
+        f32s(op, &[x, draws, entropy])?;
+        let (v, r) = (int(op, vocab)?, int(op, rows)?);
+        // SAFETY: `x` holds `rows` rows of `vocab`, `draws` and `entropy` a
+        // value a row and `picks` two (checked above).
+        self.timed(op, [rows, vocab, 0], rows * vocab * 16, || {
+            check(unsafe {
+                ffi::atl_soften(
+                    x.as_mut_ptr(),
+                    v,
+                    r,
+                    temperature,
+                    draws.as_ptr(),
+                    picks.as_mut_ptr(),
+                    entropy.as_mut_ptr(),
+                )
+            })
+        })?;
+        // Tokens of a row, all of them below `vocab`.
+        picks.set_in_use(2 * rows, vocab as u32);
+        Ok(())
+    }
+
+    fn mix_table(
+        &self,
+        x: &CudaBuffer,
+        table: &CudaBuffer,
+        row_len: usize,
+        rows: usize,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "mix_table";
+        let tokens = check_mix_table(x.len(), table.len(), row_len, rows, out.len())?;
+        f32s(op, &[x, out])?;
+        let half = match (table.dtype(), table.quant()) {
+            (Dtype::F16, None) => true,
+            (Dtype::F16, Some(Quant::Packed(p))) if p.cols == row_len => true,
+            (Dtype::F16, Some(_)) => {
+                return Err(BackendError::Shape {
+                    op,
+                    detail: format!("a table that is not in rows of {row_len}"),
+                });
+            }
+            _ => f32s(op, &[table]).map(|_| false)?,
+        };
+        let (t, len, r) = (int(op, tokens)?, int(op, row_len)?, int(op, rows)?);
+        int(op, rows * tokens)?; // the kernel's value count fits an int
+        // SAFETY: `table` holds `tokens` rows of `row_len` values of its
+        // dtype, `x` a share of each and `out` a row, for every row (checked
+        // above).
+        self.timed(op, [rows, tokens, row_len], rows * tokens * 4, || {
+            check(unsafe {
+                ffi::atl_mix_table(
+                    x.as_ptr(),
+                    table.raw(),
+                    i32::from(half),
+                    t,
+                    len,
+                    r,
                     out.as_mut_ptr(),
                 )
             })

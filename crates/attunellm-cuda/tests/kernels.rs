@@ -2461,6 +2461,93 @@ fn cache_pages_go_to_the_host_and_come_back() {
     }
 }
 
+/// DiffusionGemma's two: probabilities from logits with what is chosen by
+/// them, and the means of a table by those.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn rows_of_logits_soften_as_on_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    for (rows, vocab) in [(1, 1), (3, 96), (5, 257), (64, 49_152), (4, 262_144)] {
+        for temperature in [0.4, 1.0] {
+            let logits: Vec<f32> = data(rows * vocab, 61).iter().map(|v| v * 9.0).collect();
+            let draws: Vec<f32> = (0..rows).map(|r| (r as f32 * 0.37) % 1.0).collect();
+            let (mut want, mut spread) = (logits.clone(), vec![0.0; rows]);
+            let mut ci = c.alloc_indices(2 * rows).unwrap();
+            c.soften(
+                &mut want,
+                vocab,
+                rows,
+                temperature,
+                &draws,
+                &mut ci,
+                &mut spread,
+            )
+            .unwrap();
+            let (mut x, mut entropy) = (up(&g, &logits), g.alloc(rows).unwrap());
+            let mut gi = g.alloc_indices(2 * rows).unwrap();
+            g.soften(
+                &mut x,
+                vocab,
+                rows,
+                temperature,
+                &up(&g, &draws),
+                &mut gi,
+                &mut entropy,
+            )
+            .unwrap();
+            let name = format!("soften {rows}x{vocab} at {temperature}");
+            let got = down(&g, &x, rows * vocab);
+            assert_close(&name, &got, &want, TOL);
+            assert_close(&name, &down(&g, &entropy, rows), &spread, 1e-3);
+            let mut picks = vec![0; 2 * rows];
+            g.read_indices(&gi, &mut picks).unwrap();
+            for (r, (got, want)) in picks.chunks(2).zip(ci.values().chunks(2)).enumerate() {
+                assert_eq!(got[0], want[0], "{name}: the likeliest of row {r}");
+                // The same token, or one next to it where the draw falls on
+                // the edge between two.
+                if got[1] != want[1] {
+                    let row = &x_row(&logits, vocab, r, temperature);
+                    let upto = |t: u32| row[..=t as usize].iter().sum::<f64>();
+                    let edge = upto(got[1].min(want[1])) - f64::from(draws[r]);
+                    assert!(
+                        edge.abs() < 1e-4,
+                        "{name}: row {r} drew {got:?}, not {want:?}"
+                    );
+                }
+            }
+            // The means, by both forms of the table.
+            let width = 48;
+            if vocab > 60_000 {
+                continue;
+            }
+            let table = data(vocab * width, 62);
+            for dtype in [Dtype::F32, Dtype::F16] {
+                let (ct, gt) = (
+                    c.upload_as(&table, dtype).unwrap(),
+                    g.upload_matrix(&table, width, dtype).unwrap(),
+                );
+                let mut want_mean = vec![0.0; rows * width];
+                c.mix_table(&want, &ct, width, rows, &mut want_mean)
+                    .unwrap();
+                let mut mean = g.alloc(rows * width).unwrap();
+                g.mix_table(&x, &gt, width, rows, &mut mean).unwrap();
+                let tol = if dtype == Dtype::F32 { TOL } else { 3e-3 };
+                let name = format!("mix_table {rows}x{vocab} {}", dtype.name());
+                assert_close(&name, &down(&g, &mean, rows * width), &want_mean, tol);
+            }
+        }
+    }
+}
+
+/// Row `r`'s probabilities, in double precision.
+fn x_row(logits: &[f32], vocab: usize, r: usize, temperature: f32) -> Vec<f64> {
+    let row = &logits[r * vocab..][..vocab];
+    let max = row.iter().copied().fold(f32::MIN, f32::max);
+    let weight = |v: &f32| (f64::from(v - max) / f64::from(temperature)).exp();
+    let total: f64 = row.iter().map(weight).sum();
+    row.iter().map(|v| weight(v) / total).collect()
+}
+
 /// RecurrentGemma's recurrent unit: one token a chunk, and chunks of several,
 /// one of which starts its sequence, then a step that takes up their states.
 #[test]

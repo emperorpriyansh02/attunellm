@@ -255,6 +255,45 @@ fn gemmas_hear_and_see_files_as_transformers_does() {
 }
 
 #[test]
+fn a_model_that_writes_blocks_answers_chats_as_transformers_does() {
+    let s = serve("tiny_diffusiongemma", true);
+    let text = std::fs::read_to_string(model("tiny_diffusiongemma_ref.json")).unwrap();
+    let want: Value = serde_json::from_str(&text).unwrap();
+    let url = format!("data:image/png;base64,{}", scene());
+    let picture = json!({"type": "image_url", "image_url": {"url": url}});
+    let words = json!({"type": "text", "text": "what is this"});
+    let chat = |content: Value, more: Value| {
+        let mut body = json!({"messages": [{"role": "user", "content": content}],
+            "max_tokens": 24, "temperature": 0, "seed": 7, "stop_token_ids": [1]});
+        for (key, value) in more.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        body
+    };
+    for (key, content) in [
+        ("text", json!([words])),
+        ("picture", json!([picture, words])),
+    ] {
+        let want = &want["chats"][key];
+        let body = chat(content, json!({}));
+        let (_, tokens) = post(&s, "/tokenize", &json!({"messages": body["messages"]}));
+        assert_eq!(tokens["tokens"], want["ids"], "{key}");
+        let (status, got) = post(&s, "/v1/chat/completions", &body);
+        assert_eq!(status, 200, "{got}");
+        let said = &got["choices"][0]["message"]["content"];
+        assert_eq!(*said, want["text"], "{key}");
+    }
+    // What needs one token after another is refused, not answered wrongly.
+    for more in [
+        json!({"logprobs": true}),
+        json!({"response_format": {"type": "json_object"}}),
+    ] {
+        let (status, got) = post(&s, "/v1/chat/completions", &chat(json!([words]), more));
+        assert_eq!(status, 400, "{got}");
+    }
+}
+
+#[test]
 fn paligemma_reads_its_pictures_and_the_text_after_them() {
     let s = serve("tiny_paligemma", true);
     let want = reference("tiny_paligemma");

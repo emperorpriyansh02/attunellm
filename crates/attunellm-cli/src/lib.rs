@@ -513,6 +513,17 @@ fn build_on_cuda(
     Err(EngineError::NoCuda)
 }
 
+/// The decoder's config from `config.json`'s text and, for a model that
+/// writes its text in blocks, how from `generation_config.json`.
+pub(crate) fn read_config(dir: &Path, text: &str) -> Result<LlamaConfig, EngineError> {
+    let mut config = LlamaConfig::from_json(text)?;
+    let settings = dir.join("generation_config.json");
+    if let Some(blocks) = config.diffusion.filter(|_| settings.exists()) {
+        config.diffusion = Some(blocks.with_settings(&read(&settings)?)?);
+    }
+    Ok(config)
+}
+
 /// Every id that should end a served request: the config's end-of-sequence
 /// ids, `generation_config.json`'s, and the tokenizer's `eos_token` (a chat
 /// model's end-of-turn token often appears only there).
@@ -789,7 +800,7 @@ impl Engine {
     ) -> Result<Self, EngineError> {
         let dir = &gguf_folder(dir.as_ref())?;
         let config_text = read(&dir.join("config.json"))?;
-        let config = LlamaConfig::from_json(&config_text)?;
+        let config = read_config(dir, &config_text)?;
         let raw: serde_json::Value =
             serde_json::from_str(&config_text).map_err(|e| ModelError::Config(e.to_string()))?;
         if device == Device::Cuda && !cfg!(feature = "cuda") {
