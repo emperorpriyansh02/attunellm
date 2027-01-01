@@ -24,7 +24,10 @@ use attunellm_cli::{
 use std::path::Path;
 
 use attunellm_cli::server::tools::Effort;
-use attunellm_core::{Drafts, Dtype, KernelCheck, Percentiles, Policy, SamplingParams};
+use attunellm_cli::sight::Sight;
+use attunellm_core::{
+    Drafts, Dtype, KernelCheck, Percentiles, Policy, SamplingParams, TextTokenizer,
+};
 use attunellm_model::{Fit, Task, WhisperLayout};
 
 const USAGE: &str = "\
@@ -93,6 +96,11 @@ options:
   --kv-cache T           the KV cache alone: f32, f16, int8 (half of f16's memory,
                          so twice the tokens) or int4 (int8 keys and 4-bit values:
                          2.5 times f16's tokens; default: as --precision has it)
+  --no-pictures          leave out what reads pictures, and the memory it takes, for a
+                         model that could see
+  --fetch-pictures       serve: fetch pictures that a chat links to (http and https); without
+                         it they come as data: links only, and no client can have the server
+                         call other machines
   --no-cuda-graphs       launch every kernel of a decode step separately
   --temperature T        0 is greedy (default 0)
   --top-k N              keep the N most likely tokens (default: all)
@@ -164,6 +172,8 @@ struct Args {
     kv_cache: Option<Dtype>,
     kv_ram_gb: f64,
     graphs: bool,
+    pictures: bool,
+    fetch_pictures: bool,
     sampling: SamplingParams,
     ignore_eos: bool,
     json: bool,
@@ -242,6 +252,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         kv_cache: None,
         kv_ram_gb: 0.0,
         graphs: true,
+        pictures: true,
+        fetch_pictures: false,
         sampling: SamplingParams::default(),
         ignore_eos: false,
         json: false,
@@ -374,6 +386,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--kv-ram-gb" => a.kv_ram_gb = real(&arg, args.next())?,
             "--no-cuda-graphs" => a.graphs = false,
+            "--no-pictures" => a.pictures = false,
+            "--fetch-pictures" => a.fetch_pictures = true,
             "--prefill" => a.prefill = true,
             "--after" => a.after = number(&arg, args.next())?,
             "--text" => a.text = Some(args.next().ok_or("--text needs a file")?),
@@ -500,6 +514,7 @@ fn open(a: &Args, batch: usize) -> Result<Engine, EngineError> {
         kv_cache: a.kv_cache,
         kv_host_bytes: (a.kv_ram_gb * 1e9) as usize,
         graphs: a.graphs,
+        pictures: a.pictures,
         fit: a.fit,
     };
     let mut engine = Engine::open_with_head(
@@ -706,6 +721,7 @@ fn calibrate(a: &Args) -> Result<(), EngineError> {
         precision: a.precision,
         kv_cache: a.kv_cache,
         graphs: a.graphs,
+        pictures: a.pictures,
         ..Limits::default()
     };
     let mut engine = Engine::open_with_head(
@@ -757,6 +773,7 @@ fn tune(a: &Args) -> Result<(), EngineError> {
         precision: a.precision,
         kv_cache: a.kv_cache,
         graphs: a.graphs,
+        pictures: a.pictures,
         ..Limits::default()
     };
     let mut engine = Engine::open_with_head(
@@ -1143,6 +1160,11 @@ fn serve(a: &Args) -> Result<(), EngineError> {
     )?;
     let stop = attunellm_cli::served_stop_tokens(&dir, &tokenizer, &engine.facts.stop);
     let chat = server::chat::ChatTemplate::from_dir(&dir).map_err(fail)?;
+    let sight = match engine.facts.sees {
+        true => Sight::open(&dir, |t| tokenizer.encode(t).ok()).map_err(fail)?,
+        false => None,
+    };
+    let sight = sight.map(|s| s.fetching(a.fetch_pictures));
     let name = a.served_name.clone().unwrap_or_else(|| {
         dir.file_name()
             .map_or("model".to_string(), |n| n.to_string_lossy().into_owned())
@@ -1165,6 +1187,7 @@ fn serve(a: &Args) -> Result<(), EngineError> {
         separate_reasoning: a.separate_reasoning,
         thinking: a.thinking,
         defaults: server::openai::Defaults::of_dir(&dir).map_err(fail)?,
+        sight,
     };
     let router = server::router(served, &engine);
     let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(e.to_string()))?;

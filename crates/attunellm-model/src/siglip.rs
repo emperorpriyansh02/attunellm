@@ -140,6 +140,37 @@ pub struct SiglipWeights {
 }
 
 impl SiglipWeights {
+    /// What stands before the names of the model's parts and the tower's.
+    fn prefixes(source: &dyn WeightSource) -> Option<(&'static str, String)> {
+        let has = |p: &str| {
+            let name = format!("{p}embeddings.patch_embedding.weight");
+            source.tensor_info(&name).is_ok()
+        };
+        let all = ["", "model."].map(|m| {
+            ["vision_tower.vision_model.", "vision_tower."].map(|t| (m, format!("{m}{t}")))
+        });
+        all.into_iter().flatten().find(|(_, p)| has(p))
+    }
+
+    /// Whether `source` has such a tower.
+    pub fn there(source: &dyn WeightSource) -> bool {
+        Self::prefixes(source).is_some()
+    }
+
+    /// How many values they are.
+    pub fn values(&self) -> usize {
+        let layer = |l: &EncoderLayer<Vec<f32>>| {
+            [&l.wqkv, &l.wo, &l.fc1, &l.fc2]
+                .iter()
+                .map(|m| m.len())
+                .sum::<usize>()
+        };
+        self.patch.0.len()
+            + self.positions.len()
+            + self.layers.iter().map(layer).sum::<usize>()
+            + self.projector.matrix.len()
+    }
+
     /// By Hugging Face's names, with or without the `model.` in front and
     /// the `vision_model.` inside that came and went with its versions.
     pub fn load(
@@ -148,17 +179,7 @@ impl SiglipWeights {
         c: &SiglipConfig,
     ) -> Result<Self, ModelError> {
         let d = c.hidden_size;
-        let has = |p: &str| {
-            let name = format!("{p}embeddings.patch_embedding.weight");
-            source.tensor_info(&name).is_ok()
-        };
-        let whole = ["", "model."].map(|m| {
-            ["vision_tower.vision_model.", "vision_tower."].map(|t| (m, format!("{m}{t}")))
-        });
-        let (model, tower) = whole
-            .into_iter()
-            .flatten()
-            .find(|(_, p)| has(p))
+        let (model, tower) = Self::prefixes(source)
             .ok_or_else(|| ModelError::Config("no vision tower in the weights".to_string()))?;
         let reader = |prefix| Reader {
             source,

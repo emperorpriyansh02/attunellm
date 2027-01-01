@@ -46,6 +46,7 @@ impl LiveEngine for SpeechEngine {
             },
             stop: Vec::new(),
             description: self.description.clone(),
+            sees: false,
         }
     }
 

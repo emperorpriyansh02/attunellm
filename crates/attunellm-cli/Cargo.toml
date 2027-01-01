@@ -20,6 +20,7 @@ attunellm-core.workspace = true
 attunellm-cpu.workspace = true
 attunellm-cuda = { workspace = true, optional = true }
 attunellm-grammar.workspace = true
+attunellm-image.workspace = true
 attunellm-loader.workspace = true
 attunellm-model.workspace = true
 attunellm-quant.workspace = true
@@ -35,6 +36,8 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 # Hima's text form (clean_text): NFC and Unicode categories.
 unicode-normalization = "0.1"
 unicode-general-category = "1"
+# Pictures behind links in a chat (`--fetch-pictures`).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 
 [lints]

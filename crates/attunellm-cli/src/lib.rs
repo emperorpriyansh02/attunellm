@@ -14,6 +14,7 @@ pub mod embed;
 #[cfg(feature = "cuda")]
 pub mod profile;
 pub mod server;
+pub mod sight;
 pub mod speech;
 
 use std::path::Path;
@@ -31,7 +32,7 @@ use attunellm_cpu::CpuBackend;
 use attunellm_loader::open_model_weights;
 use attunellm_model::{
     Fit, HeadConfig, HeadWeights, KvLayout, LazyLlamaWeights, Llama, LlamaConfig, LlamaWeightSet,
-    ModelError, WithHead,
+    ModelError, TowerWeights, WithHead,
 };
 use attunellm_quant::DequantRegistry;
 use attunellm_tokenizer::HfTokenizer;
@@ -106,6 +107,8 @@ pub struct Limits {
     /// Bytes of the host's memory for KV pages the cache has no room for.
     pub kv_host_bytes: usize,
     pub graphs: bool,
+    /// Load what reads the pictures in a chat, if the model has it.
+    pub pictures: bool,
     /// For each of `max_batch` sequences the longest context the model reads,
     /// or that fits on the GPU, in place of `max_context` and `kv_pages`, and
     /// what may change to make room for it.
@@ -227,6 +230,7 @@ impl Default for Limits {
             kv_cache: None,
             kv_host_bytes: 0,
             graphs: true,
+            pictures: true,
             fit: None,
         }
     }
@@ -333,6 +337,8 @@ pub struct Engine {
     precision_check: Option<PrecisionCheck>,
     /// Why auto chose a precision without checking it, if it did.
     precision_note: Option<String>,
+    /// Whether it reads pictures.
+    sees: bool,
 }
 
 /// A model built, how `f16` fared against `f32` if that was checked, and why
@@ -348,9 +354,12 @@ type Built = (
 /// continues each probe and records its logits; it is then dropped, so the
 /// two never share the device's memory, and the `f16` model reads the same
 /// tokens. `f16` is kept if it passes, else the `f32` model is built again.
+/// The model that stays gets `tower`, for pictures.
+#[allow(clippy::too_many_arguments)]
 fn build_on<B: Backend + Clone + 'static>(
     backend: B,
     weights: &dyn LlamaWeightSet,
+    tower: Option<&TowerWeights>,
     config: LlamaConfig,
     layout: KvLayout,
     choice: PrecisionChoice,
@@ -363,9 +372,16 @@ fn build_on<B: Backend + Clone + 'static>(
             "a context by the memory that is free: the {name} backend does not say how much is"
         ))));
     }
-    let build_as = |layout, precision| {
-        let model =
+    let build_as = |layout: KvLayout, precision, tower: Option<&TowerWeights>| {
+        // The tower first: the KV cache takes what memory is left.
+        let tower = tower
+            .map(|t| t.build(&backend, precision, layout.max_tokens))
+            .transpose()?;
+        let mut model =
             Llama::with_precision(backend.clone(), config.clone(), weights, layout, precision)?;
+        if let Some(tower) = tower {
+            model.set_tower(tower)?;
+        }
         if let Some((kept, all)) = model.expert_slots().filter(|(kept, all)| kept < all) {
             eprintln!(
                 "experts: {kept} of a layer's {all} on the GPU at a time, the rest in the host's memory"
@@ -373,7 +389,7 @@ fn build_on<B: Backend + Clone + 'static>(
         }
         Ok::<_, ModelError>(model)
     };
-    let build = |precision| build_as(layout, precision);
+    let build = |precision| build_as(layout, precision, tower);
     // The cache as asked for, whatever the weights; only the model to check
     // against is all f32.
     let with_cache = |p: Precision| Precision {
@@ -403,7 +419,9 @@ fn build_on<B: Backend + Clone + 'static>(
     // 15 GB GPU) gets int8 weights and an f16 cache, unchecked: neither
     // f32 nor f16 fits to check against.
     let f16_bytes = weights.values() * 2;
-    if let Some(free) = backend.free_memory()
+    let tower_bytes = tower.map_or(0, TowerWeights::values) * 2;
+    let free_memory = || (backend.free_memory()).map(|free| free.saturating_sub(tower_bytes));
+    if let Some(free) = free_memory()
         && backend.dtypes().contains(&Dtype::I8)
         && f16_bytes > free / 10 * 7
     {
@@ -436,7 +454,7 @@ fn build_on<B: Backend + Clone + 'static>(
         fit: None,
         ..layout
     };
-    let mut model = build_as(to_check, full)?;
+    let mut model = build_as(to_check, full, None)?;
     let vocab = config.vocab_size;
     let max = LanguageModel::max_context(&model);
     let mut sequences = Vec::with_capacity(probes.len());
@@ -468,6 +486,7 @@ fn build_on<B: Backend + Clone + 'static>(
 #[cfg(feature = "cuda")]
 fn build_on_cuda(
     weights: &dyn LlamaWeightSet,
+    tower: Option<&TowerWeights>,
     config: LlamaConfig,
     layout: KvLayout,
     choice: PrecisionChoice,
@@ -475,12 +494,15 @@ fn build_on_cuda(
     probes: &[Vec<u32>],
 ) -> Result<Built, EngineError> {
     let backend = attunellm_cuda::CudaBackend::new()?;
-    build_on(backend, weights, config, layout, choice, kv_cache, probes)
+    build_on(
+        backend, weights, tower, config, layout, choice, kv_cache, probes,
+    )
 }
 
 #[cfg(not(feature = "cuda"))]
 fn build_on_cuda(
     _: &dyn LlamaWeightSet,
+    _: Option<&TowerWeights>,
     _: LlamaConfig,
     _: KvLayout,
     _: PrecisionChoice,
@@ -727,12 +749,17 @@ impl Engine {
             Some(both) => both,
             None => &own,
         };
+        let tower = match limits.pictures {
+            true => TowerWeights::load(file.as_ref(), &registry, &config_text)?,
+            false => None,
+        };
         let layout = limits.layout();
         let (choice, kv) = (limits.precision, limits.kv_cache);
         let (mut model, device, precision_check, precision_note) = match device {
             Device::Cpu => build_on(
                 CpuBackend,
                 weights,
+                tower.as_ref(),
                 config.clone(),
                 layout,
                 choice.on_cpu(),
@@ -744,7 +771,15 @@ impl Engine {
                     .iter()
                     .map(|t| tokenizer.encode(t))
                     .collect::<Result<Vec<_>, _>>()?;
-                build_on_cuda(weights, config.clone(), layout, choice, kv, &probes)?
+                build_on_cuda(
+                    weights,
+                    tower.as_ref(),
+                    config.clone(),
+                    layout,
+                    choice,
+                    kv,
+                    &probes,
+                )?
             }
         };
         drop(with_head);
@@ -762,6 +797,7 @@ impl Engine {
             tuned: None,
             precision_check,
             precision_note,
+            sees: tower.is_some(),
         })
         .and_then(|mut engine| {
             match limits.attention {
@@ -1006,11 +1042,16 @@ impl Engine {
         &self.stop
     }
 
+    /// Whether it reads the pictures in a prompt.
+    pub fn sees(&self) -> bool {
+        self.sees
+    }
+
     /// One line on how the model runs: device, precision, graphs, batch,
     /// attention.
     pub fn description(&self) -> String {
         format!(
-            "{}, {}, cuda graphs {}, up to {} sequences, KV cache of {} tokens{}, attention: {}{}",
+            "{}, {}, cuda graphs {}, up to {} sequences, KV cache of {} tokens{}, attention: {}{}{}",
             self.device,
             self.precision().name(),
             if self.graphs_enabled() { "on" } else { "off" },
@@ -1029,7 +1070,8 @@ impl Engine {
                 (true, Some(_)) => ", drafts from an EAGLE-3 head and from the text",
                 (false, Some(_)) => ", drafts from the text",
                 (_, None) => "",
-            }
+            },
+            if self.sees { ", reads pictures" } else { "" },
         )
     }
 
@@ -1078,6 +1120,7 @@ impl server::LiveEngine for Engine {
             vocab_size: BatchLanguageModel::vocab_size(self.model.as_ref()),
             stop: self.stop.clone(),
             description: self.description(),
+            sees: self.sees,
         }
     }
 
@@ -1192,6 +1235,7 @@ mod tests {
         let (model, _, check, _) = build_on(
             CpuBackend,
             &weights,
+            None,
             config.clone(),
             layout,
             PrecisionChoice::Auto,
@@ -1206,6 +1250,7 @@ mod tests {
         let (model, _, check, _) = build_on(
             CpuBackend,
             &weights,
+            None,
             config.clone(),
             layout,
             PrecisionChoice::Fixed(Precision::default()),
@@ -1221,6 +1266,7 @@ mod tests {
             let (model, _, check, _) = build_on(
                 CpuBackend,
                 &weights,
+                None,
                 config.clone(),
                 layout,
                 choice,

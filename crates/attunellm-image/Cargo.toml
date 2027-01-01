@@ -1,0 +1,20 @@
+[package]
+name = "attunellm-image"
+description = "Pictures for AttuneLLM's models that see: decoding, resizing and cutting into patches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+attunellm-core.workspace = true
+attunellm-loader.workspace = true
+attunellm-quant.workspace = true
+
+[lints]
+workspace = true

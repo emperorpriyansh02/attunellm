@@ -15,7 +15,9 @@ use attunellm_grammar::{Form, Tag};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::Written;
 use super::chat::Message;
+use crate::sight::{mark, unmarked};
 
 /// A request the server refuses, with OpenAI's error type.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +53,9 @@ pub enum Prompts {
 pub enum Prompt {
     Text(String),
     Ids(Vec<u32>),
+    /// A chat's, which holds the special tokens its template wrote: none are
+    /// added to it.
+    Chat(Written),
 }
 
 /// `stop` can be one string or a list.
@@ -173,7 +178,8 @@ pub struct ToolUse {
     pub parallel: bool,
 }
 
-/// A message's content: text, or a list of parts of which only text is read.
+/// A message's content: text, or a list of parts, of which text and pictures
+/// are read.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Content {
@@ -771,23 +777,34 @@ impl ChatBody {
         }
     }
 
-    /// The messages with their content as text.
-    pub fn messages(&self) -> Result<Vec<Message>, BadRequest> {
+    /// The messages with their content as text, in which each picture has a
+    /// mark (`sight::mark`), and the pictures' links.
+    pub fn messages(&self) -> Result<(Vec<Message>, Vec<String>), BadRequest> {
         if self.messages.is_empty() {
             return refuse("messages must not be empty");
         }
-        self.messages
+        let mut links = Vec::new();
+        let messages = self
+            .messages
             .iter()
             .map(|m| {
                 let content = match &m.content {
                     None => String::new(),
-                    Some(Content::Text(t)) => t.clone(),
+                    Some(Content::Text(t)) => unmarked(t),
                     Some(Content::Parts(parts)) => {
                         let mut text = String::new();
                         for p in parts {
                             match p["type"].as_str() {
                                 Some("text") => {
-                                    text.push_str(p["text"].as_str().unwrap_or_default())
+                                    text += &unmarked(p["text"].as_str().unwrap_or_default());
+                                }
+                                Some("image_url") => {
+                                    let url = &p["image_url"];
+                                    let Some(url) = url["url"].as_str().or(url.as_str()) else {
+                                        return refuse("an image_url needs a `url`");
+                                    };
+                                    text += &mark(links.len());
+                                    links.push(url.to_string());
                                 }
                                 other => {
                                     return refuse(format!(
@@ -810,7 +827,17 @@ impl ChatBody {
                     reasoning_content: m.reasoning_content.clone(),
                 })
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((messages, links))
+    }
+
+    /// Whether any message has a picture.
+    pub fn has_pictures(&self) -> bool {
+        let parts = self.messages.iter().filter_map(|m| match &m.content {
+            Some(Content::Parts(parts)) => Some(parts),
+            _ => None,
+        });
+        parts.flatten().any(|p| p["type"] == "image_url")
     }
 }
 
@@ -1030,6 +1057,7 @@ mod tests {
             chat(json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [
                 {"id": "1", "type": "function", "function": {"name": "f", "arguments": arguments}}]}]}))
             .messages()
+            .map(|(messages, _)| messages)
         };
         for arguments in [json!("{\"a\": 1}"), json!({"a": 1})] {
             let m = with(arguments).unwrap();
@@ -1110,14 +1138,14 @@ mod tests {
                 "max_completion_tokens": 9}"#,
         )
         .unwrap();
-        let m = c.messages().unwrap();
+        let m = c.messages().unwrap().0;
         assert_eq!(m[1].content, "Hi there");
         assert_eq!(c.common.check(Kind::Chat).unwrap().max_tokens, Some(9));
         let image: ChatBody = serde_json::from_str(
             r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]}"#,
         )
         .unwrap();
-        assert!(image.messages().is_err());
+        assert!(image.messages().is_err()); // no link
         let empty: ChatBody = serde_json::from_str(r#"{"messages": []}"#).unwrap();
         assert!(empty.messages().is_err());
     }

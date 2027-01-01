@@ -5,9 +5,11 @@
 //! embeddings. The decoder does the rest as for text, so that everything it
 //! can do (cached prefixes, drafts, graphs) it does for such chats too.
 
-use attunellm_core::{Backend, Piece, PieceKind, SeqChunk};
+use attunellm_core::{Backend, Piece, PieceKind, Precision, SeqChunk, WeightSource};
+use attunellm_quant::DequantRegistry;
 
 use crate::error::ModelError;
+use crate::siglip::{Siglip, SiglipConfig, SiglipWeights};
 
 /// Encodes pictures, clips or both for a decoder.
 pub trait MediaTower<B: Backend> {
@@ -102,5 +104,52 @@ impl<B: Backend> Tower<B> {
         }
         b.write_indices(at, step as u32, &mut self.at)?;
         Ok(())
+    }
+}
+
+/// The weights of a model's tower, whichever kind it has.
+pub enum TowerWeights {
+    Siglip(SiglipConfig, SiglipWeights),
+}
+
+impl TowerWeights {
+    /// The tower of the model with this `config.json`; None if it has none
+    /// (or none that is read here).
+    pub fn load(
+        source: &dyn WeightSource,
+        registry: &DequantRegistry,
+        config: &str,
+    ) -> Result<Option<Self>, ModelError> {
+        let Some(c) = SiglipConfig::from_json(config)? else {
+            return Ok(None);
+        };
+        // A text-only copy of a model keeps its config.
+        if !SiglipWeights::there(source) {
+            return Ok(None);
+        }
+        let weights = SiglipWeights::load(source, registry, &c)?;
+        Ok(Some(Self::Siglip(c, weights)))
+    }
+
+    /// How many values it has.
+    pub fn values(&self) -> usize {
+        match self {
+            Self::Siglip(_, w) => w.values(),
+        }
+    }
+
+    /// The tower on `b`, for a decoder that takes steps of `tokens` tokens.
+    pub fn build<B: Backend + 'static>(
+        &self,
+        b: &B,
+        precision: Precision,
+        tokens: usize,
+    ) -> Result<Tower<B>, ModelError> {
+        match self {
+            Self::Siglip(c, w) => {
+                let eye = Siglip::new(b, c.clone(), w, precision)?;
+                Tower::new(b, Box::new(eye), tokens, c.out)
+            }
+        }
     }
 }
