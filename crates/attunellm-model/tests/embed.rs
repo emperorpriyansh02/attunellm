@@ -1,11 +1,14 @@
 //! Embedding models against their own code: tiny random BERT, XLM-RoBERTa
 //! and NomicBERT encoders, and tiny_qwen3 as a decoder embedder, with every
 //! token's last hidden state from transformers and Nomic's modeling code
-//! (`tests/fixtures/make_embed_fixtures.py`).
+//! (`tests/fixtures/make_embed_fixtures.py`); and a tiny EmbeddingGemma, a
+//! decoder whose tokens see later ones too (`make_embeddinggemma_fixtures.py`).
 
 use std::path::PathBuf;
 
-use attunellm_core::{Dtype, EmbedSpec, Pooling, Precision, cosine, embed_all, load_f32, pool};
+use attunellm_core::{
+    Dtype, EmbedSpec, Pooling, Precision, SeqChunk, cosine, embed_all, load_f32, pool,
+};
 use attunellm_cpu::CpuBackend;
 use attunellm_loader::WeightFile;
 use attunellm_model::{
@@ -173,4 +176,55 @@ fn a_decoder_embeds_with_its_last_token() {
             );
         }
     }
+}
+
+#[test]
+fn an_embeddinggemma_s_tokens_see_both_ways() {
+    let json = std::fs::read_to_string(fixture("tiny_embeddinggemma_ref.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let inputs: Vec<Vec<u32>> = serde_json::from_value(json["inputs"].clone()).unwrap();
+    let dir = fixture("tiny_embeddinggemma");
+    let config =
+        LlamaConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    assert!(config.both_ways && config.layer_rules(0).ranged && !config.layer_rules(5).ranged);
+    let registry = DequantRegistry::with_defaults();
+    let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+    let weights = LlamaWeights::load(&file, &registry, &config).unwrap();
+    let layout = KvLayout::for_batch(4, 64, 4);
+    let mut model = Llama::new(CpuBackend, config, &weights, layout).unwrap();
+    let refs = WeightFile::open(fixture("tiny_embeddinggemma_ref.safetensors")).unwrap();
+    // The first's last token alone saw the whole text in a causal model too.
+    for pooling in [Pooling::Mean, Pooling::Cls] {
+        let spec = EmbedSpec {
+            pooling,
+            normalize: false,
+        };
+        model.set_embed_spec(spec);
+        let got = embed_all(&mut model, &inputs).unwrap();
+        for (i, v) in got.iter().enumerate() {
+            let mut want = vec![0.0; D];
+            let hidden = load_f32(&refs, &registry, &format!("hidden_{i}")).unwrap();
+            pool(&hidden, D, spec, &mut want);
+            let diff = max_difference(v, &want);
+            assert!(diff < TOLERANCE, "{pooling:?}, input {i}: {diff}");
+        }
+    }
+    // It reads a text whole or not at all.
+    let pages = [0, 1];
+    let chunk = |tokens, pos| SeqChunk {
+        tokens,
+        pos,
+        pages: &pages,
+        near: None,
+        slot: 0,
+        media: None,
+        prompt_len: 0,
+        outs: 1,
+    };
+    assert!(model.step_logits(&[chunk(&[5, 6], 0)]).is_ok());
+    let refused = model
+        .step_logits(&[chunk(&[7], 2)])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("whole"), "{refused}");
 }

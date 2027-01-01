@@ -45,7 +45,10 @@ pub use calibrate::{LineFit, StepModel, fit_line, measure_steps};
 pub use clip::{ClipModel, serve_clip_live, transcribe_all};
 pub use constraint::{Constraint, SharedConstraint, keep_allowed};
 pub use draft::{Store, SuffixAutomaton};
-pub use embed::{EmbedSpec, EmbeddingModel, Pooling, cosine, embed_all, normalize, pool};
+pub use embed::{
+    Dense, DenseActivation, EmbedSpec, EmbeddingModel, Pooling, Projected, cosine, embed_all,
+    normalize, pool,
+};
 pub use generate::{GenerateError, LanguageModel, argmax, generate};
 pub use half::{Dtype, Precision, f16_to_f32, f32_to_f16, round_to_f16};
 pub use kv::{NearPages, PagePool, PageSource, SeqPages};

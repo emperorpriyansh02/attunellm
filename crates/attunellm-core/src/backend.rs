@@ -262,6 +262,10 @@ const SPLIT_SHARED: usize = 12 * 1024 - 64;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScoreRules {
     pub window: usize,
+    /// The first position each row sees stands in `seq_lens` too, after all
+    /// the lengths, in place of a window. So a row may see later tokens and
+    /// not the earliest: those of its picture, or around it in an embedder.
+    pub ranged: bool,
     pub softcap: f32,
     pub scale: f32,
 }
@@ -269,6 +273,7 @@ pub struct ScoreRules {
 impl PartialEq for ScoreRules {
     fn eq(&self, other: &Self) -> bool {
         self.window == other.window
+            && self.ranged == other.ranged
             && self.softcap.to_bits() == other.softcap.to_bits()
             && self.scale.to_bits() == other.scale.to_bits()
     }
@@ -279,6 +284,7 @@ impl Eq for ScoreRules {}
 impl std::hash::Hash for ScoreRules {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.window.hash(state);
+        self.ranged.hash(state);
         self.softcap.to_bits().hash(state);
         self.scale.to_bits().hash(state);
     }
@@ -287,7 +293,7 @@ impl std::hash::Hash for ScoreRules {
 impl ScoreRules {
     /// Plain attention: every position, no cap, `head_dim^-1/2`.
     pub fn is_plain(&self) -> bool {
-        self.window == 0 && self.softcap == 0.0 && self.scale == 0.0
+        self.window == 0 && !self.ranged && self.softcap == 0.0 && self.scale == 0.0
     }
 
     /// Scores as plain attention has them (a window may still apply).
@@ -352,7 +358,8 @@ pub fn cache_bytes(heads: usize, head_dim: usize, dtype: Dtype) -> usize {
 /// Sequence `b`'s keys and values live in the cache pages listed in row `b`
 /// of the page table (`max_pages` entries per row); position `t` is slot
 /// `page_table[b][t / page_size] * page_size + t % page_size`. Each row
-/// attends to its own positions `0..seq_len[b]`. Later attention variants add
+/// attends to its own positions `0..seq_len[b]` (`ScoreRules` may leave out
+/// the first of them). Later attention variants add
 /// fields here instead of changing every backend's signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PagedAttention {
@@ -370,6 +377,19 @@ pub struct PagedAttention {
 }
 
 impl PagedAttention {
+    /// The rows of a call whose `seq_lens` has `count` entries: one a row, or
+    /// two with ranges.
+    pub fn rows(&self, count: usize) -> Result<usize, BackendError> {
+        match self.rules.ranged {
+            false => Ok(count),
+            true if count.is_multiple_of(2) => Ok(count / 2),
+            true => Err(shape(
+                "paged_attention",
+                format!("{count} entries are no lengths with as many starts"),
+            )),
+        }
+    }
+
     /// Query heads per KV head.
     pub fn group(&self) -> usize {
         self.n_heads / self.n_kv_heads.max(1)
@@ -2830,6 +2850,7 @@ mod tests {
         // It has the score rules; tensor-prefill does not.
         let gemma = ScoreRules {
             window: 4096,
+            ranged: false,
             softcap: 50.0,
             scale: 0.0625,
         };

@@ -225,3 +225,43 @@ fn a_decoder_embeds_on_the_gpu() {
         assert_close(&format!("qwen3 last token, input {i}"), v, &want, TOLERANCE);
     }
 }
+
+/// Every kernel that an embedder whose tokens see later ones may run, with
+/// texts shorter and longer than its window.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn a_tiny_embeddinggemma_embeds_on_the_gpu() {
+    let json = std::fs::read_to_string(fixture("tiny_embeddinggemma_ref.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let inputs: Vec<Vec<u32>> = serde_json::from_value(json["inputs"].clone()).unwrap();
+    let dir = fixture("tiny_embeddinggemma");
+    let config =
+        LlamaConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    let registry = DequantRegistry::with_defaults();
+    let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
+    let weights = LlamaWeights::load(&file, &registry, &config).unwrap();
+    let refs = WeightFile::open(fixture("tiny_embeddinggemma_ref.safetensors")).unwrap();
+    let spec = EmbedSpec {
+        pooling: Pooling::Mean,
+        normalize: true,
+    };
+    for (dtype, tolerance) in [(Dtype::F32, TOLERANCE), (Dtype::F16, 2e-2)] {
+        let layout = KvLayout::for_batch(4, 64, 4);
+        let mut model = Llama::with_precision(
+            gpu(),
+            config.clone(),
+            &weights,
+            layout,
+            Precision::all(dtype),
+        )
+        .unwrap();
+        model.set_embed_spec(spec);
+        let got = embed_all(&mut model, &inputs).unwrap();
+        for (i, v) in got.iter().enumerate() {
+            let mut want = vec![0.0; D];
+            let hidden = load_f32(&refs, &registry, &format!("hidden_{i}")).unwrap();
+            pool(&hidden, D, spec, &mut want);
+            assert_close(&format!("{dtype:?}, input {i}"), v, &want, tolerance);
+        }
+    }
+}

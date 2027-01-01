@@ -1,0 +1,14 @@
+{
+  "__version__": {
+    "pytorch": "2.16.0+cu132",
+    "sentence_transformers": "6.3.0",
+    "transformers": "5.27.1"
+  },
+  "default_prompt_name": null,
+  "model_type": "SentenceTransformer",
+  "prompts": {
+    "document": "a good food : ",
+    "query": "the cat ran : "
+  },
+  "similarity_fn_name": "cosine"
+}

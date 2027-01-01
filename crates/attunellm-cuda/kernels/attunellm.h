@@ -167,7 +167,9 @@ int atl_write_kv(const float* k, const float* v, int kv_dim, const unsigned int*
                  int rows, void* k_cache, void* v_cache, int kv_type);
 // Attention kernels: 0 reference, 1 grouped, 2 split-KV, 3 tiled. `tiles` holds
 // n_tiles (first row, rows) pairs for the tiled kernel; `splits` and `tile_rows`
-// come from the core's PagedAttention::splits and ::tile_rows.
+// come from the core's PagedAttention::splits and ::tile_rows. Row r sees the
+// positions before seq_lens[r]: all (window 0), its last `window`, or with a
+// window below 0 those from seq_lens[batch + r] on.
 int atl_paged_attention(const float* q, const void* k_cache, const void* v_cache,
                         const unsigned int* page_table, const unsigned int* seq_lens,
                         const unsigned int* tiles, float* scores, float* out, int n_heads,
