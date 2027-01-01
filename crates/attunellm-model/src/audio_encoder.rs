@@ -6,7 +6,7 @@
 //! lives for one step, every row's length its window's.
 
 use attunellm_core::{
-    AttentionKernel, Backend, DeviceBuffer, Dtype, PagedAttention, QkvLayout, QkvPrep, ScoreRules,
+    AttentionKernel, Backend, DeviceBuffer, Dtype, PagedAttention, QkvLayout, QkvPrep,
     attention_tiles,
 };
 
@@ -229,11 +229,6 @@ impl<B: Backend> LayerBuffers<B> {
             ffn,
             host: Host::default(),
         })
-    }
-
-    /// How scores are made from now on.
-    pub fn set_rules(&mut self, rules: ScoreRules) {
-        self.shape.rules = rules;
     }
 
     /// Attention of the queries in `q` over `k` and `v`, each ready as it is,
