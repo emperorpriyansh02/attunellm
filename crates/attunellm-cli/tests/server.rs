@@ -114,6 +114,7 @@ impl LiveEngine for Tiny {
             vocab_size: BatchLanguageModel::vocab_size(&self.0),
             stop: Vec::new(),
             description: "tiny".into(),
+            sees: false,
         }
     }
     fn serve(&mut self, io: &mut dyn LiveIo) {
@@ -137,6 +138,7 @@ impl LiveEngine for Scripted {
             vocab_size: 99, // with the end token and the markers
             stop: Vec::new(),
             description: "scripted".into(),
+            sees: false,
         }
     }
     fn serve(&mut self, io: &mut dyn LiveIo) {
@@ -208,6 +210,7 @@ impl LiveEngine for Broken {
             vocab_size: 96,
             stop: Vec::new(),
             description: "broken".into(),
+            sees: false,
         }
     }
     fn serve(&mut self, io: &mut dyn LiveIo) {
@@ -291,6 +294,7 @@ fn run_as(
         separate_reasoning: false,
         thinking,
         defaults: Default::default(),
+        sight: None,
     };
     let router = server::router(served, &engine);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

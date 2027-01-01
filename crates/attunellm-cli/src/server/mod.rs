@@ -33,8 +33,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use attunellm_core::{
-    Command, DraftStats, Event, GenerateError, LiveIo, Request, SamplingParams, StepCosts,
-    TextTokenizer, TokenLogprobs,
+    Command, DraftStats, Event, GenerateError, LiveIo, Media, Request, SamplingParams, StepCosts,
+    TextTokenizer, TokenLogprobs, is_media_token,
 };
 use attunellm_grammar::{Before, Form};
 use axum::extract::rejection::JsonRejection;
@@ -49,6 +49,7 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::sight::{self, Shown, Sight};
 use chat::{ChatTemplate, Message};
 use openai::{
     BadRequest, ChatBody, CompletionBody, Defaults, Generation, KeepLast, Kind, Prompt, ToolChoice,
@@ -76,6 +77,8 @@ pub struct EngineFacts {
     pub stop: Vec<u32>,
     /// One line for the log: device, precision, batch.
     pub description: String,
+    /// Whether it reads the pictures in a prompt.
+    pub sees: bool,
 }
 
 /// From the HTTP side to the engine thread.
@@ -281,6 +284,23 @@ pub struct Served {
     pub thinking: Effort,
     /// What requests get where they say nothing.
     pub defaults: Defaults,
+    /// How the model wants pictures, if it reads any.
+    pub sight: Option<Sight>,
+}
+
+impl Served {
+    /// A chat's tokens and the media they stand for.
+    fn tokens(&self, chat: &Written) -> Result<(Vec<u32>, Option<Media>), ApiError> {
+        let encode = |text: &str| self.tokenizer.encode_rendered(text);
+        match &self.sight {
+            Some(sight) => sight
+                .prompt(&chat.text, &chat.pictures, encode)
+                .map_err(ApiError::bad),
+            None => encode(&chat.text)
+                .map(|ids| (ids, None))
+                .map_err(|e| ApiError::bad(e.to_string())),
+        }
+    }
 }
 
 struct AppState {
@@ -480,17 +500,22 @@ fn start(
     }
     let mut ready = Vec::with_capacity(prompts.len());
     for prompt in prompts {
+        let mut media = None;
         let ids = match prompt {
-            // A chat prompt holds the special tokens its template wrote, so
-            // none are added to it.
-            Prompt::Text(text) => match kind {
-                Kind::Chat => st.served.tokenizer.encode_rendered(text),
-                Kind::Completion => st.served.tokenizer.encode(text),
-            }
-            .map_err(|e| ApiError::bad(e.to_string()))?,
+            Prompt::Text(text) => st
+                .served
+                .tokenizer
+                .encode(text)
+                .map_err(|e| ApiError::bad(e.to_string()))?,
             Prompt::Ids(ids) => ids.clone(),
+            Prompt::Chat(chat) => {
+                let (ids, read) = st.served.tokens(chat)?;
+                media = read;
+                ids
+            }
         };
         let keep = match spec.keep_last {
+            _ if media.is_some() => ids.len(),
             None => ids.len(),
             Some(KeepLast::Tokens(n)) => n,
             Some(KeepLast::WhatFits) => st.max_context - reserve(st, &spec),
@@ -499,7 +524,8 @@ fn start(
         if ids.is_empty() {
             return Err(ApiError::bad("the prompt has no tokens"));
         }
-        if let Some(t) = ids.iter().find(|&&t| t as usize >= st.vocab_size) {
+        let outside = |t: &&u32| **t as usize >= st.vocab_size && !is_media_token(**t);
+        if let Some(t) = ids.iter().find(outside) {
             return Err(ApiError::bad(format!(
                 "the prompt's token {t} is outside the vocabulary of {}",
                 st.vocab_size
@@ -523,7 +549,7 @@ fn start(
         }
         let echo = match (spec.echo, prompt) {
             (false, _) => String::new(),
-            (true, Prompt::Text(text)) => text.clone(),
+            (true, Prompt::Text(text) | Prompt::Chat(Written { text, .. })) => text.clone(),
             (true, Prompt::Ids(ids)) => if spec.skip_special_tokens {
                 st.served.tokenizer.decode_text(ids)
             } else {
@@ -531,7 +557,7 @@ fn start(
             }
             .map_err(|e| ApiError::bad(e.to_string()))?,
         };
-        ready.push((ids, max_tokens, echo));
+        ready.push((ids, media.map(Arc::new), max_tokens, echo));
     }
     // End-of-sequence unless ignored, and the request's own stop tokens.
     let mut stop_ids = if spec.ignore_eos {
@@ -543,7 +569,7 @@ fn start(
     let spec = Arc::new(spec);
     let mut jobs = Vec::with_capacity(ready.len() * spec.n);
     let mut prompt_tokens = 0;
-    for (ids, max_new, echo) in ready {
+    for (ids, media, max_new, echo) in ready {
         prompt_tokens += ids.len();
         for choice in 0..spec.n {
             let id = st.next_id.fetch_add(1, Ordering::Relaxed);
@@ -573,7 +599,7 @@ fn start(
                 max_new,
                 stop: stop_ids.clone(),
                 sampling,
-                media: None,
+                media: media.clone(),
             };
             st.engine
                 .send(ToEngine::Submit(request, tx))
@@ -582,7 +608,7 @@ fn start(
                 id,
                 index: jobs.len(),
                 echo: echo.clone(),
-                prompt_tail: ids[ids.len().saturating_sub(8)..].to_vec(),
+                prompt_tail: tail(&ids),
                 spec: spec.clone(),
                 reading: reading.clone(),
                 stop_ids: stop_ids.clone(),
@@ -594,6 +620,13 @@ fn start(
         jobs,
         prompt_tokens,
     })
+}
+
+/// The last tokens of a prompt that are text, which the answer's follows.
+fn tail(ids: &[u32]) -> Vec<u32> {
+    let last = &ids[ids.len().saturating_sub(8)..];
+    let from = last.iter().rposition(|&t| is_media_token(t));
+    last[from.map_or(0, |i| i + 1)..].to_vec()
 }
 
 /// The room to leave after a prompt that is cut to fit, for its answer.
@@ -871,6 +904,13 @@ fn effort(served: &Served, b: &ChatBody, kwargs: &mut Map<String, Value>) -> Eff
     effort
 }
 
+/// A chat as its template wrote it, with the pictures it has signs for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Written {
+    pub text: String,
+    pub pictures: Vec<Arc<Shown>>,
+}
+
 /// A chat's prompt, how to read its answers, and what may stand before
 /// their form. A form in `spec` becomes one that also lets the model call
 /// its tools, or, where a call is asked for, one of calls alone.
@@ -878,11 +918,18 @@ fn chat_prompt(
     st: &AppState,
     b: &ChatBody,
     spec: &mut Generation,
-) -> Result<(String, Option<Reading>, Before), ApiError> {
+) -> Result<(Written, Option<Reading>, Before), ApiError> {
     let served = &st.served;
     let source = served.chat.source();
     let usage = b.tool_use()?;
-    let mut messages = b.messages()?;
+    let (mut messages, links) = b.messages()?;
+    let pictures = match (&served.sight, links.is_empty()) {
+        (_, true) => Vec::new(),
+        (None, _) => return Err(ApiError::bad("this model reads no pictures")),
+        (Some(sight), _) => (links.iter())
+            .map(|link| sight.show(link).map(Arc::new).map_err(ApiError::bad))
+            .collect::<Result<_, _>>()?,
+    };
     if !source.contains("developer") {
         // OpenAI's newer name for the system's role.
         for m in messages.iter_mut().filter(|m| m.role == "developer") {
@@ -930,21 +977,22 @@ fn chat_prompt(
     let thinking = Thinking::of_template(source);
     let effort = effort(served, b, &mut kwargs);
     let render = |messages: &[Message]| {
-        let messages =
-            serde_json::to_value(messages).map_err(|e| ApiError::internal(e.to_string()))?;
+        let marked = messages.iter().flat_map(|m| sight::marked(&m.content));
+        let pictures = marked.map(|k| pictures[k].clone()).collect();
+        let messages = chat::to_json(messages).map_err(ApiError::internal)?;
         let prompt = served.chat.render_with(&messages, in_template, &kwargs);
         let prompt = prompt.map_err(ApiError::bad)?;
         // Some templates open a thought whatever `enable_thinking` says.
-        Ok(match thinking {
+        let text = match thinking {
             Some(t) if effort == Effort::Off => t.closed(prompt),
             _ => prompt,
-        })
+        };
+        Ok(Written { text, pictures })
     };
     let prompt = if b.trims()? {
         let room = st.max_context - reserve(st, spec);
         latest_that_fit(&messages, render, |prompt| {
-            let ids = served.tokenizer.encode_rendered(prompt);
-            Ok(ids.map_err(|e| ApiError::bad(e.to_string()))?.len() <= room)
+            Ok(served.tokens(prompt)?.0.len() <= room)
         })?
     } else {
         render(&messages)?
@@ -953,16 +1001,16 @@ fn chat_prompt(
     let separate = b
         .separate_reasoning
         .unwrap_or(served.separate_reasoning || spec.form.is_some());
-    let limit = thinking.and_then(|t| t.limit(effort, &prompt, served.tokenizer.as_ref()));
+    let limit = thinking.and_then(|t| t.limit(effort, &prompt.text, served.tokenizer.as_ref()));
     spec.thought = limit.map(Arc::new);
-    let before = thinking.map_or(Before::Nothing, |t| t.before(&prompt, separate));
+    let before = thinking.map_or(Before::Nothing, |t| t.before(&prompt.text, separate));
     let reading = (format.is_some() || (separate && thinking.is_some())).then(|| Reading {
         format,
         tools: Arc::new(offered),
         parallel: usage.parallel,
         thinking,
         separate,
-        inside: thinking.is_some_and(|t| t.is_open(&prompt)),
+        inside: thinking.is_some_and(|t| t.is_open(&prompt.text)),
     });
     Ok((prompt, reading, before))
 }
@@ -972,9 +1020,9 @@ fn chat_prompt(
 /// message and all after it always stay.
 fn latest_that_fit(
     messages: &[Message],
-    render: impl Fn(&[Message]) -> Result<String, ApiError>,
-    fits: impl Fn(&str) -> Result<bool, ApiError>,
-) -> Result<String, ApiError> {
+    render: impl Fn(&[Message]) -> Result<Written, ApiError>,
+    fits: impl Fn(&Written) -> Result<bool, ApiError>,
+) -> Result<Written, ApiError> {
     let whole = render(messages)?;
     if fits(&whole)? {
         return Ok(whole);
@@ -1013,8 +1061,21 @@ fn start_chat(st: &AppState, mut b: ChatBody, up_to: bool) -> Result<Jobs, ApiEr
     let mut spec = b.common.check(Kind::Chat)?;
     spec.up_to = up_to;
     let (prompt, reading, before) = chat_prompt(st, &b, &mut spec)?;
-    let prompts = [Prompt::Text(prompt)];
+    let prompts = [Prompt::Chat(prompt)];
     start(st, &prompts, spec, Kind::Chat, reading, before)
+}
+
+/// `start_chat`; away from the threads that answer clients if it has
+/// pictures, which take a while to fetch, decode and cut.
+async fn begin_chat(st: &Arc<AppState>, b: ChatBody, up_to: bool) -> Result<Jobs, ApiError> {
+    if !b.has_pictures() {
+        return start_chat(st, b, up_to);
+    }
+    let st = st.clone();
+    let started = tokio::task::spawn_blocking(move || start_chat(&st, b, up_to));
+    started
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
 }
 
 async fn chat_completions(
@@ -1023,7 +1084,7 @@ async fn chat_completions(
 ) -> Result<Response, ApiError> {
     let b = body(parsed)?;
     st.serves(b.common.model.as_deref())?;
-    let jobs = start_chat(&st, b, false)?;
+    let jobs = begin_chat(&st, b, false).await?;
     respond(st, jobs, Kind::Chat).await
 }
 
@@ -1034,17 +1095,23 @@ async fn tokenize(
 ) -> Result<Json<Value>, ApiError> {
     let b = body(parsed)?;
     st.serves(b["model"].as_str())?;
-    let tokenizer = &st.served.tokenizer;
     let ids = match b["prompt"].as_str() {
-        Some(text) => tokenizer.encode(text),
+        Some(text) => {
+            (st.served.tokenizer.encode(text)).map_err(|e| ApiError::bad(e.to_string()))?
+        }
         None if b["messages"].is_array() => {
             let chat = answer::chat_body(b)?;
             let mut spec = chat.common.check(Kind::Chat)?;
-            tokenizer.encode_rendered(&chat_prompt(&st, &chat, &mut spec)?.0)
+            let (prompt, ..) = chat_prompt(&st, &chat, &mut spec)?;
+            let (mut ids, _) = st.served.tokens(&prompt)?;
+            let soft = st.served.sight.as_ref().map_or(0, Sight::soft);
+            for t in ids.iter_mut().filter(|t| is_media_token(**t)) {
+                *t = soft;
+            }
+            ids
         }
         None => return Err(ApiError::bad("give a `prompt` or `messages`")),
     };
-    let ids = ids.map_err(|e| ApiError::bad(e.to_string()))?;
     Ok(Json(
         json!({"count": ids.len(), "max_model_len": st.max_context, "tokens": ids}),
     ))

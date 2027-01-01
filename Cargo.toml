@@ -23,6 +23,7 @@ attunellm-audio = { path = "crates/attunellm-audio" }
 attunellm-core = { path = "crates/attunellm-core" }
 attunellm-cpu = { path = "crates/attunellm-cpu" }
 attunellm-cuda = { path = "crates/attunellm-cuda" }
+attunellm-image = { path = "crates/attunellm-image" }
 attunellm-grammar = { path = "crates/attunellm-grammar" }
 attunellm-loader = { path = "crates/attunellm-loader" }
 attunellm-model = { path = "crates/attunellm-model" }

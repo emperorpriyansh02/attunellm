@@ -1,0 +1,4 @@
+{{ bos_token }}{% for m in messages %}{{ '<start_of_turn>' + ('model' if m.role == 'assistant' else m.role) + '
+' }}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}<start_of_image>{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% endif %}{{ '<end_of_turn>
+' }}{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model
+' }}{% endif %}

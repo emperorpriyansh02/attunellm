@@ -135,6 +135,24 @@ impl Message {
     }
 }
 
+/// Messages as a template reads them: a content with pictures is a list of
+/// its parts.
+pub fn to_json(messages: &[Message]) -> Result<Json, String> {
+    let mut all = serde_json::to_value(messages).map_err(|e| e.to_string())?;
+    for m in all.as_array_mut().into_iter().flatten() {
+        let content = crate::sight::content(m["content"].as_str().unwrap_or_default());
+        m["content"] = content;
+    }
+    Ok(all)
+}
+
+/// PaliGemma's prompts, for which its tokenizer has no template: its
+/// pictures, `<bos>`, the text and a line's end.
+const PALIGEMMA: &str = "{% for m in messages %}{% if m.content is not string %}{% for p in m.content %}\
+    {% if p.type == 'image' %}<image>{% endif %}{% endfor %}{% endif %}{% endfor %}{{ bos_token }}\
+    {% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}\
+    {% if p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% endif %}{% endfor %}{{ '\n' }}";
+
 pub struct ChatTemplate {
     env: Environment<'static>,
     bos: String,
@@ -229,15 +247,20 @@ impl ChatTemplate {
                     .map(String::from),
                 _ => None,
             });
+        let model: serde_json::Value = std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
         match own {
             Some(t) => Self::new(&t, &bos, &eos, true),
+            None if model["model_type"] == "paligemma" => Self::new(PALIGEMMA, &bos, &eos, true),
             None => Self::new(CHATML, &bos, &eos, false),
         }
     }
 
     /// The prompt for `messages`, ready for the assistant's reply.
     pub fn render(&self, messages: &[Message]) -> Result<String, String> {
-        let messages = serde_json::to_value(messages).map_err(|e| e.to_string())?;
+        let messages = to_json(messages)?;
         self.render_with(&messages, &[], &serde_json::Map::new())
     }
 
