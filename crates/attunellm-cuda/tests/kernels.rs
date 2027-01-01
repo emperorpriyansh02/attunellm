@@ -2290,7 +2290,7 @@ fn the_conformer_ops_match_the_cpu() {
         channels: 16,
         kernel: 3,
         stride: 2,
-        pad: 1,
+        pad: [[1, 1]; 2],
     };
     let (orows, ocols) = conv.out_shape().unwrap();
     let batch = 2;

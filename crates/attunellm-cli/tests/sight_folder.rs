@@ -206,19 +206,29 @@ fn a_chat_with_pictures_is_answered_as_by_transformers_in_every_api() {
 }
 
 #[test]
-fn gemma_4_hears_and_sees_files_as_transformers_does() {
+fn gemmas_hear_and_see_files_as_transformers_does() {
     let speech = crate_dir("attunellm-audio/tests/fixtures").join("speech.wav");
-    let speech = base64(&std::fs::read(speech).unwrap());
+    let file = std::fs::read(speech).unwrap();
     let picture = json!({"type": "image_url", "image_url": {
         "url": format!("data:image/png;base64,{}", scene())}});
-    let sounds = [
-        json!({"type": "input_audio", "input_audio": {"data": speech, "format": "wav"}}),
-        json!({"type": "audio_url", "audio_url": {"url": format!("data:audio/wav;base64,{speech}")}}),
-    ];
+    let sounds = |file: &[u8]| {
+        let speech = base64(file);
+        let url = format!("data:audio/wav;base64,{speech}");
+        [
+            json!({"type": "input_audio", "input_audio": {"data": speech, "format": "wav"}}),
+            json!({"type": "audio_url", "audio_url": {"url": url}}),
+        ]
+    };
+    // Gemma 3n's reference is of a clip of a multiple of 128 samples.
+    let whole = (file.len() - 44) / 256 * 256;
+    let mut cut = file[..44 + whole].to_vec();
+    cut[4..8].copy_from_slice(&(whole as u32 + 36).to_le_bytes());
+    cut[40..44].copy_from_slice(&(whole as u32).to_le_bytes());
     // As safetensors, and as GGUF with the towers in a file beside.
     let both = ["tiny_gemma4_small", "tiny_gemma4_unified"];
     let both = both.iter().flat_map(|n| [(*n, ""), (*n, "_gguf")]);
-    for (name, form) in both {
+    for (name, form) in both.chain([("tiny_gemma3n_sight", "")]) {
+        let sounds = sounds(if name.contains("3n") { &cut } else { &file });
         let s = serve(&format!("{name}{form}"), true);
         let text = std::fs::read_to_string(model(&format!("{name}_ref.json"))).unwrap();
         let want: Value = serde_json::from_str(&text).unwrap();

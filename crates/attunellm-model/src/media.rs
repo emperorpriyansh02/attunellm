@@ -9,6 +9,7 @@ use attunellm_core::{Backend, Piece, PieceKind, Precision, SeqChunk, WeightSourc
 use attunellm_quant::DequantRegistry;
 
 use crate::error::ModelError;
+use crate::gemma3n_sight::{Gemma3nSight, Gemma3nSightConfig, Gemma3nSightWeights};
 use crate::gemma4_sight::{Gemma4Sight, Gemma4SightConfig, Gemma4SightWeights};
 use crate::siglip::{Siglip, SiglipConfig, SiglipWeights};
 
@@ -134,6 +135,7 @@ impl<B: Backend> Tower<B> {
 pub enum TowerWeights {
     Siglip(Box<(SiglipConfig, SiglipWeights)>),
     Gemma4(Box<(Gemma4SightConfig, Gemma4SightWeights)>),
+    Gemma3n(Box<(Gemma3nSightConfig, Gemma3nSightWeights)>),
 }
 
 impl TowerWeights {
@@ -157,6 +159,12 @@ impl TowerWeights {
             let weights = Gemma4SightWeights::load(source, registry, &c)?;
             return Ok(Some(Self::Gemma4(Box::new((c, weights)))));
         }
+        if let Some(c) = Gemma3nSightConfig::from_json(config)?
+            && Gemma3nSightWeights::there(source)
+        {
+            let weights = Gemma3nSightWeights::load(source, registry, &c)?;
+            return Ok(Some(Self::Gemma3n(Box::new((c, weights)))));
+        }
         Ok(None)
     }
 
@@ -165,6 +173,7 @@ impl TowerWeights {
         match self {
             Self::Siglip(both) => both.1.values(),
             Self::Gemma4(both) => both.1.values(),
+            Self::Gemma3n(both) => both.1.values(),
         }
     }
 
@@ -184,6 +193,11 @@ impl TowerWeights {
             Self::Gemma4(both) => {
                 let (c, w) = both.as_ref();
                 let sight = Gemma4Sight::new(b, c.clone(), w, precision)?;
+                Tower::new(b, Box::new(sight), tokens, c.out)
+            }
+            Self::Gemma3n(both) => {
+                let (c, w) = both.as_ref();
+                let sight = Gemma3nSight::new(b, c.clone(), w, precision)?;
                 Tower::new(b, Box::new(sight), tokens, c.out)
             }
         }

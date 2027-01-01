@@ -49,7 +49,7 @@ fn prompts_with_pictures_give_transformers_logits_on_the_gpu() {
                 t.model.set_attention_plan(AttentionPlan::only(kernel));
                 for i in 0..t.prompts() {
                     let all = t.values(&format!("logits_{i}"));
-                    let want = &all[all.len() - 96..];
+                    let want = &all[all.len() - t.model.config().vocab_size..];
                     let splits = if t.whole_prompt { 1 } else { 2 };
                     for split in [0, 2].into_iter().take(splits) {
                         let off = largest_difference(&t.logits(i, split), want);
@@ -69,6 +69,25 @@ fn prompts_with_pictures_give_transformers_logits_on_the_gpu() {
                         assert_eq!(answer, t.answer(i), "{name}, round {round}, prompt {i}");
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The towers of a published model that `tools/real_towers.py` fetched, in 32
+/// and in 16 bits, as a server has them; twice, so that the second time tells
+/// the speed.
+#[test]
+#[ignore = "needs a CUDA GPU and ATTUNELLM_TOWER, a folder of tools/real_towers.py's"]
+fn a_published_tower_makes_what_transformers_does_on_the_gpu() {
+    let dir = std::path::PathBuf::from(std::env::var("ATTUNELLM_TOWER").unwrap());
+    let g = CudaBackend::new().expect("a CUDA GPU");
+    for (dtype, most) in [(Dtype::F32, 5e-3), (Dtype::F16, 5e-2)] {
+        for round in 0..2 {
+            let made = sight::published(&g, &dir, Precision::all(dtype));
+            for (k, (off, size)) in made.into_iter().enumerate() {
+                println!("{dtype:?}, {round}, piece {k}: off by {off:.2e} of {size:.2}");
+                assert!(off < most * size, "piece {k}: {off} of {size}");
             }
         }
     }

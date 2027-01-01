@@ -18,7 +18,7 @@ use attunellm_audio::UsmMel;
 use attunellm_core::{Media, Piece, PieceKind, media_token};
 use attunellm_image::{Filter, PictureReader, Size};
 use attunellm_model::gemma4_sight::{Hearing, MOST_SOUND};
-use attunellm_model::{Gemma4SightConfig, SiglipConfig};
+use attunellm_model::{EarShape, Gemma3nSightConfig, Gemma4SightConfig, SiglipConfig};
 use serde_json::{Value, json};
 
 /// Around the kind and number of a picture or clip in a text: private
@@ -109,21 +109,32 @@ struct Place {
     /// What a prompt holds instead, with one `soft` for all of its tokens.
     written: &'static str,
     soft: u32,
+    /// The token that closes it, where its rows are the tower's too.
+    close: Option<u32>,
 }
 
-/// How a model wants pictures: how to cut them, and the patches on each side
-/// of the square that is a token.
+/// How a model wants pictures: how to cut them, and into how many tokens.
 #[derive(Clone, Debug)]
 struct Pictures {
     reader: PictureReader,
-    pool: usize,
+    tokens: Tokens,
     place: Place,
+}
+
+/// The tokens of a picture.
+#[derive(Clone, Copy, Debug)]
+enum Tokens {
+    /// One for each square of so many patches a side.
+    Squares(usize),
+    Always(usize),
 }
 
 /// How a model wants sound.
 #[derive(Clone, Debug)]
 struct Sounds {
     form: SoundForm,
+    /// The tokens of every clip, where they do not go by its length.
+    always: Option<usize>,
     place: Place,
 }
 
@@ -131,8 +142,8 @@ struct Sounds {
 enum SoundForm {
     /// So many samples a token.
     Samples(usize),
-    /// Log-mel frames, four to a token.
-    Mel(Arc<UsmMel>),
+    /// Log-mel frames, for a tower that makes rows of them.
+    Mel(Arc<UsmMel>, Arc<EarShape>),
 }
 
 /// Samples a second of sound that is read as it is.
@@ -211,28 +222,56 @@ fn file(url: &str, fetches: bool) -> Result<Vec<u8>, String> {
 
 /// The signs of a family's pictures and sound: what its template writes, what
 /// a prompt holds, and the token for each row.
-struct Signs([&'static str; 3]);
+struct Signs([&'static str; 3], Option<&'static str>);
 
-const GEMMA3: Signs = Signs([
-    "<start_of_image>",
-    "\n\n<start_of_image><image_soft_token><end_of_image>\n\n",
-    "<image_soft_token>",
-]);
-const PALIGEMMA: Signs = Signs(["<image>", "<image>", "<image>"]);
-const GEMMA4: Signs = Signs(["<|image|>", "<|image><|image|><image|>", "<|image|>"]);
-const GEMMA4_SOUND: Signs = Signs(["<|audio|>", "<|audio><|audio|><audio|>", "<|audio|>"]);
+const GEMMA3: Signs = Signs(
+    [
+        "<start_of_image>",
+        "\n\n<start_of_image><image_soft_token><end_of_image>\n\n",
+        "<image_soft_token>",
+    ],
+    None,
+);
+const PALIGEMMA: Signs = Signs(["<image>", "<image>", "<image>"], None);
+/// The tokens that close Gemma 3n's are the pieces' own (`gemma3n_sight`).
+const GEMMA3N: Signs = Signs(
+    [
+        "<image_soft_token>",
+        "\n\n<start_of_image><image_soft_token>\n\n",
+        "<image_soft_token>",
+    ],
+    Some("<end_of_image>"),
+);
+const GEMMA3N_SOUND: Signs = Signs(
+    [
+        "<audio_soft_token>",
+        "\n\n<start_of_audio><audio_soft_token>\n\n",
+        "<audio_soft_token>",
+    ],
+    Some("<end_of_audio>"),
+);
+const GEMMA4: Signs = Signs(
+    ["<|image|>", "<|image><|image|><image|>", "<|image|>"],
+    None,
+);
+const GEMMA4_SOUND: Signs = Signs(
+    ["<|audio|>", "<|audio><|audio|><audio|>", "<|audio|>"],
+    None,
+);
 
 impl Signs {
     fn place(&self, encode: &impl Fn(&str) -> Option<Vec<u32>>) -> Result<Place, String> {
-        let Signs([sign, written, soft]) = *self;
-        match encode(soft).as_deref() {
-            Some([soft]) => Ok(Place {
-                sign,
-                written,
-                soft: *soft,
-            }),
-            _ => Err(format!("the tokenizer has no `{soft}`")),
-        }
+        let Signs([sign, written, soft], close) = *self;
+        let token = |text: &str| match encode(text).as_deref() {
+            Some([id]) => Ok(*id),
+            _ => Err(format!("the tokenizer has no `{text}`")),
+        };
+        Ok(Place {
+            sign,
+            written,
+            soft: token(soft)?,
+            close: close.map(token).transpose()?,
+        })
     }
 }
 
@@ -264,11 +303,45 @@ impl Sight {
             return Ok(Some(Self {
                 pictures: Some(Pictures {
                     reader,
-                    pool: eye.pool,
+                    tokens: Tokens::Squares(eye.pool),
                     place: signs.place(&encode)?,
                 }),
                 sounds: None,
                 whole_prompt: eye.whole_prompt,
+                fetches: false,
+            }));
+        }
+        let mel = |ear: &EarShape| {
+            let mel = UsmMel::from_json(settings.as_deref().unwrap_or("{}"));
+            let mel = mel.map_err(|e| e.to_string())?;
+            Ok::<_, String>(SoundForm::Mel(Arc::new(mel), Arc::new(ear.clone())))
+        };
+        if let Some(c) = Gemma3nSightConfig::from_json(&config).map_err(|e| e.to_string())? {
+            let side = json!({"height": c.side, "width": c.side});
+            let usual = || json!({"size": side, "resample": 2, "do_normalize": false}).to_string();
+            let text = settings.clone().unwrap_or_else(usual);
+            let mut reader = PictureReader::from_json(&text, 1).map_err(wrong)?;
+            if reader.size != Size::Square(c.side) {
+                return Err(format!(
+                    "pictures of {:?} for a tower of {} pixels a side",
+                    reader.size, c.side
+                ));
+            }
+            // Its network reads values from 0 to 1.
+            (reader.mean, reader.std) = ([0.0; 3], [1.0; 3]);
+            let [picture, clip] = c.piece_tokens();
+            return Ok(Some(Self {
+                pictures: Some(Pictures {
+                    reader,
+                    tokens: Tokens::Always(picture),
+                    place: GEMMA3N.place(&encode)?,
+                }),
+                sounds: Some(Sounds {
+                    form: mel(&c.ear)?,
+                    always: Some(clip),
+                    place: GEMMA3N_SOUND.place(&encode)?,
+                }),
+                whole_prompt: false,
                 fetches: false,
             }));
         }
@@ -294,11 +367,9 @@ impl Sight {
             Some(ear) => Some(Sounds {
                 form: match ear {
                     Hearing::Samples(n) => SoundForm::Samples(*n),
-                    Hearing::Tower(_) => {
-                        let mel = UsmMel::from_json(settings.as_deref().unwrap_or("{}"));
-                        SoundForm::Mel(Arc::new(mel.map_err(|e| e.to_string())?))
-                    }
+                    Hearing::Tower(ear) => mel(ear)?,
                 },
+                always: None,
                 place: GEMMA4_SOUND.place(&encode)?,
             }),
             None => None,
@@ -306,7 +377,7 @@ impl Sight {
         Ok(Some(Self {
             pictures: Some(Pictures {
                 reader,
-                pool,
+                tokens: Tokens::Squares(pool),
                 place: GEMMA4.place(&encode)?,
             }),
             sounds,
@@ -328,13 +399,29 @@ impl Sight {
         }
     }
 
-    /// The token that stands for such a piece's in a vocabulary.
-    pub fn soft(&self, kind: Medium) -> u32 {
-        let place = match kind {
+    fn place(&self, kind: Medium) -> Option<&Place> {
+        match kind {
             Medium::Picture => self.pictures.as_ref().map(|p| &p.place),
             Medium::Sound => self.sounds.as_ref().map(|s| &s.place),
-        };
-        place.map_or(0, |p| p.soft)
+        }
+    }
+
+    /// Puts the vocabulary's tokens where a prompt's `ids` have those of
+    /// `media`.
+    pub fn name_tokens(&self, media: &Media, ids: &mut [u32]) {
+        for p in &media.pieces {
+            let kind = match p.kind {
+                PieceKind::Picture { .. } => Medium::Picture,
+                PieceKind::Sound => Medium::Sound,
+            };
+            let (Some(place), Some(run)) = (self.place(kind), ids.get_mut(p.at..p.end())) else {
+                continue;
+            };
+            run.fill(place.soft);
+            if let (Some(close), Some(last)) = (place.close, run.last_mut()) {
+                *last = close;
+            }
+        }
     }
 
     /// The picture or clip behind a link, cut for the model.
@@ -359,7 +446,10 @@ impl Sight {
                     },
                     rows,
                     width: patches.values.len() / rows.max(1),
-                    tokens: rows / (p.pool * p.pool),
+                    tokens: match p.tokens {
+                        Tokens::Squares(pool) => rows / (pool * pool),
+                        Tokens::Always(n) => n,
+                    },
                     features: patches.values,
                     key,
                 })
@@ -388,8 +478,8 @@ impl Sight {
         let text = written.fold(text.to_string(), |text, p| text.replace(p.sign, p.written));
         let ids = encode(&text)?;
         let [picture, sound] =
-            [Medium::Picture, Medium::Sound].map(|k| (self.takes(k), self.soft(k)));
-        let stands = |id: u32| (picture.0 && id == picture.1) || (sound.0 && id == sound.1);
+            [Medium::Picture, Medium::Sound].map(|k| self.place(k).map(|p| p.soft));
+        let stands = |id: u32| picture == Some(id) || sound == Some(id);
         let places = ids.iter().filter(|&&t| stands(t)).count();
         if places != shown.len() {
             return Err(format!(
@@ -409,7 +499,7 @@ impl Sight {
                 all.push(id);
                 continue;
             };
-            if (p.kind == PieceKind::Sound) != (sound.0 && id == sound.1) {
+            if (p.kind == PieceKind::Sound) != (sound == Some(id)) {
                 return Err("the template puts sound in a picture's place".to_string());
             }
             media.pieces.push(Piece {
@@ -432,27 +522,27 @@ fn hear(s: &Sounds, file: &[u8], key: u64) -> Result<Shown, String> {
     let clip = attunellm_audio::decode(file).map_err(|e| e.to_string())?;
     let rate = match &s.form {
         SoundForm::Samples(_) => RATE,
-        SoundForm::Mel(mel) => mel.rate,
+        SoundForm::Mel(mel, _) => mel.rate,
     };
     let seconds = clip.seconds();
     let samples = attunellm_audio::resample(&clip.samples, clip.rate, rate);
-    let (features, rows, width, tokens) = match &s.form {
+    let (features, rows, width, heard) = match &s.form {
         SoundForm::Samples(n) => {
             let rows = samples.len().div_ceil(*n);
             let mut all = samples;
             all.resize(rows * n, 0.0);
             (all, rows, *n, rows)
         }
-        SoundForm::Mel(mel) => {
+        SoundForm::Mel(mel, ear) => {
             let rows = mel.frames(samples.len());
-            let tokens = rows.div_ceil(2).div_ceil(2);
-            (mel.features(&samples), rows, mel.n_mels, tokens)
+            (mel.features(&samples), rows, mel.n_mels, ear.rows(rows))
         }
     };
-    if tokens == 0 {
+    if heard == 0 {
         return Err("a clip too short to hear".to_string());
     }
-    if tokens > MOST_SOUND {
+    // One of them is the token that closes the clip.
+    if heard > s.always.map_or(MOST_SOUND, |n| n - 1) {
         return Err(format!(
             "a clip of {seconds:.1} s: this model hears at most 30 s at a time"
         ));
@@ -462,7 +552,7 @@ fn hear(s: &Sounds, file: &[u8], key: u64) -> Result<Shown, String> {
         features,
         rows,
         width,
-        tokens,
+        tokens: s.always.unwrap_or(heard),
         key,
     })
 }

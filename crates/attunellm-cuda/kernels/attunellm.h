@@ -243,9 +243,14 @@ int atl_im2col(const float* x, int batch, int rows, int channels, int kernel, in
                int out_rows, float* out);
 // im2col for a 2-D convolution over batch images of rows x cols positions, channels
 // last: out has batch * out_rows * out_cols positions of kernel * kernel * channels
-// values, taps row-major (zeros outside the image).
+// values, taps row-major (zeros outside the image; above and left: how many before the
+// first row and column).
 int atl_im2col_2d(const float* x, int batch, int rows, int cols, int channels, int kernel,
-                  int stride, int pad, int out_rows, int out_cols, float* out);
+                  int stride, int above, int left, int out_rows, int out_cols, float* out);
+// Each of rows rows of row_len values normed, in place, by the mean and variance of all
+// values up to its end, then times w over its last axis of last values. stats: 2 * rows.
+int atl_cumulative_norm(float* x, const float* w, int rows, int row_len, int last, float eps,
+                        float* stats);
 // Values from to to (not itself) of each row of x, between low and high.
 int atl_clamp(float* x, int rows, int row_len, int from, int to, float low, float high);
 // x[r][c] *= w[c] for rows rows of row_len values.
@@ -265,8 +270,8 @@ int atl_depthwise_conv1d(const float* x, const float* w, const float* bias,
                          const unsigned int* bounds, int rows, int channels, int kernel,
                          float* out);
 int atl_depthwise_conv2d(const float* x, const float* w, const float* bias, int batch, int rows,
-                         int cols, int channels, int kernel, int stride, int pad, int out_rows,
-                         int out_cols, float* out);
+                         int cols, int channels, int kernel, int stride, int above, int left,
+                         int out_rows, int out_cols, float* out);
 // One LSTM cell step per row: gates [rows][4 hidden] (i, f, g, o); c and h in place.
 int atl_lstm_cell(const float* gates, int rows, int hidden, float* c, float* h);
 // GroupNorm with a group per channel: each column of x [rows][channels] over its rows.

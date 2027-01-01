@@ -52,7 +52,8 @@ pub fn depthwise_conv2d(
         return;
     };
     let (ch, k) = (conv.channels, conv.kernel);
-    let at = |n: usize, s: usize| (n * conv.stride) as isize - conv.pad as isize + s as isize;
+    let at = |n: usize, s: usize, pad: usize| (n * conv.stride + s) as isize - pad as isize;
+    let [[above, _], [left, _]] = conv.pad;
     for b in 0..batch {
         let image = &x[b * conv.rows * conv.cols * ch..];
         for r in 0..rows {
@@ -61,12 +62,12 @@ pub fn depthwise_conv2d(
                 for (c, v) in o.iter_mut().enumerate() {
                     let mut acc = bias[c];
                     for i in 0..k {
-                        let y = at(r, i);
+                        let y = at(r, i, above);
                         if y < 0 || y >= conv.rows as isize {
                             continue;
                         }
                         for j in 0..k {
-                            let z = at(q, j);
+                            let z = at(q, j, left);
                             if z < 0 || z >= conv.cols as isize {
                                 continue;
                             }
@@ -76,6 +77,25 @@ pub fn depthwise_conv2d(
                     }
                     *v = acc;
                 }
+            }
+        }
+    }
+}
+
+/// Each row normed by all values up to its end (see
+/// `Backend::cumulative_norm`), in place.
+pub fn cumulative_norm(x: &mut [f32], w: &[f32], row_len: usize, eps: f32) {
+    let (mut sum, mut squares) = (0.0f64, 0.0f64);
+    for (r, row) in x.chunks_exact_mut(row_len).enumerate() {
+        let count = ((r + 1) * row_len) as f64;
+        sum += row.iter().map(|&v| f64::from(v)).sum::<f64>();
+        let mean = (sum / count) as f32;
+        let off = |v: &f32| f64::from((v - mean) * (v - mean));
+        squares += row.iter().map(off).sum::<f64>();
+        let inv = ((squares / count) as f32 + eps).sqrt().recip();
+        for part in row.chunks_exact_mut(w.len()) {
+            for (v, w) in part.iter_mut().zip(w) {
+                *v = (*v - mean) * inv * w;
             }
         }
     }
@@ -280,7 +300,7 @@ mod tests {
             channels: 2,
             kernel: 3,
             stride: 2,
-            pad: 1,
+            pad: [[1, 1]; 2],
         };
         let x: Vec<f32> = (0..18).map(|i| i as f32).collect();
         let mut w = vec![1.0; 9];
@@ -293,6 +313,19 @@ mod tests {
         // (0,0),(0,1),(1,0),(1,1) → 0 + 2 + 6 + 8. Channel 1 is the centre
         // tap, x at (2r, 2q), plus its bias 1.
         assert_eq!(out, [16.0, 2.0, 24.0, 6.0, 40.0, 14.0, 48.0, 18.0]);
+    }
+
+    /// The second row is normed by both: mean 2.5, and squares from each row's
+    /// own mean, (1 + 1 + 0.25 + 6.25) / 4.
+    #[test]
+    fn a_cumulative_norm_looks_back() {
+        let mut x = [0.0, 2.0, 3.0, 5.0];
+        cumulative_norm(&mut x, &[1.0, 2.0], 2, 0.0);
+        let inv = 2.125f32.sqrt().recip();
+        let want = [-1.0, 2.0, 0.5 * inv, 5.0 * inv];
+        for (x, want) in x.iter().zip(want) {
+            assert!((x - want).abs() < 1e-6, "{x} {want}");
+        }
     }
 
     /// With p, u and v at zero it is plain attention; a position table that

@@ -31,6 +31,7 @@ pub fn im2col_2d(x: &[f32], conv: Conv2d, batch: usize, out: &mut [f32]) {
         return;
     };
     let (c, k, width) = (conv.channels, conv.kernel, conv.width());
+    let [[above, _], [left, _]] = conv.pad;
     let image = conv.rows * conv.cols * c;
     for b in 0..batch {
         let img = &x[b * image..(b + 1) * image];
@@ -40,8 +41,8 @@ pub fn im2col_2d(x: &[f32], conv: Conv2d, batch: usize, out: &mut [f32]) {
                 let patch = &mut out[at..at + width];
                 for (t, tap) in patch.chunks_exact_mut(c).enumerate() {
                     let (i, j) = (t / k, t % k);
-                    let src_r = (r * conv.stride + i).checked_sub(conv.pad);
-                    let src_c = (q * conv.stride + j).checked_sub(conv.pad);
+                    let src_r = (r * conv.stride + i).checked_sub(above);
+                    let src_c = (q * conv.stride + j).checked_sub(left);
                     match (src_r, src_c) {
                         (Some(sr), Some(sc)) if sr < conv.rows && sc < conv.cols => {
                             let from = (sr * conv.cols + sc) * c;
@@ -62,6 +63,7 @@ pub fn conv2d(x: &[f32], w: &[f32], bias: &[f32], conv: Conv2d, batch: usize) ->
     let (rows, cols) = conv.out_shape().unwrap_or((0, 0));
     let (c, k) = (conv.channels, conv.kernel);
     let outs = w.len() / (c * k * k);
+    let [[above, _], [left, _]] = conv.pad;
     let mut y = vec![0.0f32; batch * rows * cols * outs];
     for b in 0..batch {
         for r in 0..rows {
@@ -71,8 +73,8 @@ pub fn conv2d(x: &[f32], w: &[f32], bias: &[f32], conv: Conv2d, batch: usize) ->
                     for i in 0..k {
                         for j in 0..k {
                             let (Some(sr), Some(sc)) = (
-                                (r * conv.stride + i).checked_sub(conv.pad),
-                                (q * conv.stride + j).checked_sub(conv.pad),
+                                (r * conv.stride + i).checked_sub(above),
+                                (q * conv.stride + j).checked_sub(left),
                             ) else {
                                 continue;
                             };
@@ -138,7 +140,7 @@ mod tests {
                 channels,
                 kernel: 3,
                 stride: 2,
-                pad: 1,
+                pad: [[1, 1]; 2],
             };
             let (batch, outs) = (2, 4);
             let x: Vec<f32> = (0..batch * rows * cols * channels)

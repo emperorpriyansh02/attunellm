@@ -1,5 +1,6 @@
 //! Tiny models that see and hear (`fixtures/make_gemma_vision_fixtures.py`,
-//! `fixtures/make_gemma4_sight_fixtures.py`) on any backend, with their
+//! `fixtures/make_gemma4_sight_fixtures.py`,
+//! `fixtures/make_gemma3n_sight_fixtures.py`) on any backend, with their
 //! prompts and transformers' answers: for this crate's tests and the GPU's
 //! (attunellm-cuda's `tests/sight.rs`).
 
@@ -7,20 +8,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use attunellm_core::{
-    Backend, Event, Media, Piece, PieceKind, Precision, Request, SamplingParams, Scheduler,
-    SeqChunk, WeightSource, load_f32, media_token,
+    Backend, DeviceBuffer, Event, Media, Piece, PieceKind, Precision, Request, SamplingParams,
+    Scheduler, SeqChunk, WeightSource, load_f32, media_token,
 };
 use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights, TowerWeights};
 use attunellm_quant::DequantRegistry;
 
-pub const NAMES: [&str; 6] = [
+pub const NAMES: [&str; 7] = [
     "gemma3_vision",
     "paligemma",
     "paligemma2",
     "gemma4_vision",
     "gemma4_small",
     "gemma4_unified",
+    "gemma3n_sight",
 ];
 pub const STEP: usize = 80;
 
@@ -74,6 +76,61 @@ pub fn open<B: Backend + 'static>(b: B, name: &str, precision: Precision) -> Tin
     }
 }
 
+/// Picture or clip `k` of a file of references: its features at `from` of a
+/// media's and its tokens at `at` of a prompt.
+fn piece_of(
+    refs: &WeightFile,
+    json: &serde_json::Value,
+    k: usize,
+    from: usize,
+    at: usize,
+) -> Piece {
+    let shape = |name: &str| refs.tensor_info(name).unwrap().shape.clone();
+    let features = shape(&format!("piece_{k}"));
+    let p = &json["pieces"][k];
+    let side = |i: usize| p["picture"][i].as_u64().unwrap() as usize;
+    Piece {
+        kind: match p["sound"] == true {
+            true => PieceKind::Sound,
+            false => PieceKind::Picture {
+                wide: side(0),
+                high: side(1),
+            },
+        },
+        from,
+        rows: features[0],
+        width: features[1],
+        at,
+        tokens: shape(&format!("rows_{k}"))[0],
+    }
+}
+
+/// What the towers in a folder of `tools/real_towers.py` make of its pieces on
+/// `b`: how far from transformers', and the largest value there.
+pub fn published<B: Backend + 'static>(b: &B, dir: &Path, precision: Precision) -> Vec<(f32, f32)> {
+    let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let registry = DequantRegistry::with_defaults();
+    let weights = WeightFile::open(dir.join("model.safetensors")).unwrap();
+    let refs = WeightFile::open(dir.join("ref.safetensors")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text("ref.json")).unwrap();
+    let tower = TowerWeights::load(&weights, &registry, &text("config.json"));
+    let mut tower = tower.unwrap().unwrap().build(b, precision, STEP).unwrap();
+    (0..json["pieces"].as_array().unwrap().len())
+        .map(|k| {
+            let read = |name: String| load_f32(&refs, &registry, &name).unwrap();
+            let piece = piece_of(&refs, &json, k, 0, 0);
+            let want = read(format!("rows_{k}"));
+            let start = std::time::Instant::now();
+            let made = tower.make(b, &piece, &read(format!("piece_{k}"))).unwrap();
+            let mut got = vec![0.0; made.len()];
+            b.download(made, &mut got).unwrap();
+            println!("{} tokens in {:.1?}", piece.tokens, start.elapsed());
+            let size = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            (largest_difference(&got[..want.len()], &want), size)
+        })
+        .collect()
+}
+
 impl<B: Backend> Tiny<B> {
     pub fn values(&self, name: &str) -> Vec<f32> {
         load_f32(&self.refs, &DequantRegistry::with_defaults(), name).unwrap()
@@ -86,24 +143,7 @@ impl<B: Backend> Tiny<B> {
     /// Picture or clip `k`, its features at `from` of a media's and its tokens
     /// at `at` of a prompt.
     pub fn piece(&self, k: usize, from: usize, at: usize) -> Piece {
-        let shape = |name: &str| self.refs.tensor_info(name).unwrap().shape.clone();
-        let features = shape(&format!("piece_{k}"));
-        let p = &self.json["pieces"][k];
-        let side = |i: usize| p["picture"][i].as_u64().unwrap() as usize;
-        Piece {
-            kind: match p["sound"] == true {
-                true => PieceKind::Sound,
-                false => PieceKind::Picture {
-                    wide: side(0),
-                    high: side(1),
-                },
-            },
-            from,
-            rows: features[0],
-            width: features[1],
-            at,
-            tokens: shape(&format!("rows_{k}"))[0],
-        }
+        piece_of(&self.refs, &self.json, k, from, at)
     }
 
     /// Prompt `i`: its tokens, a picture's or clip's by its content, and its

@@ -442,7 +442,10 @@ impl UsmMel {
         if v["feature_extractor"].is_object() {
             v = v["feature_extractor"].take();
         }
-        let older = v["feature_extractor_type"] == "Gemma3nAudioFeatureExtractor";
+        // A `preprocessor_config.json` shared with the pictures' settings names
+        // only the processor.
+        let older = v["feature_extractor_type"] == "Gemma3nAudioFeatureExtractor"
+            || v["processor_class"] == "Gemma3nProcessor";
         let real = |key: &str, default: f64| v[key].as_f64().unwrap_or(default);
         let num = |key: &str, default: usize| v[key].as_u64().map_or(default, |n| n as usize);
         let scaled = |key: &str| v[key].as_array().is_some_and(|a| !a.is_empty());

@@ -11,11 +11,12 @@ use std::rc::Rc;
 
 use attunellm_core::backend::{
     check_argmax, check_bias_add, check_bounds, check_channel_norm, check_conv1d, check_copy,
-    check_copy_within, check_delta_rule, check_depthwise_conv1d, check_depthwise_conv2d,
-    check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col, check_im2col_2d,
-    check_indices, check_layer_norm, check_lstm_cell, check_matmul, check_matmul_part,
-    check_paged_attention, check_rank, check_rel_pos_attention, check_rope, check_rope_write_kv,
-    check_rows, check_scatter, check_sigmoid_mul, check_swiglu, check_write_kv, int4_is_a_cache,
+    check_copy_within, check_cumulative_norm, check_delta_rule, check_depthwise_conv1d,
+    check_depthwise_conv2d, check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col,
+    check_im2col_2d, check_indices, check_layer_norm, check_lstm_cell, check_matmul,
+    check_matmul_part, check_paged_attention, check_rank, check_rel_pos_attention, check_rope,
+    check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul, check_swiglu,
+    check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_sizes, check_pick_blocks};
 use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, check_upload_experts};
@@ -1676,7 +1677,8 @@ impl Backend for CudaBackend {
             int(op, conv.channels)?,
             int(op, conv.kernel)?,
             int(op, conv.stride)?,
-            int(op, conv.pad)?,
+            int(op, conv.pad[0][0])?,
+            int(op, conv.pad[1][0])?,
             int(op, rows)?,
             int(op, cols)?,
         ];
@@ -1695,7 +1697,38 @@ impl Backend for CudaBackend {
                     a[6],
                     a[7],
                     a[8],
+                    a[9],
                     out.as_mut_ptr(),
+                )
+            })
+        })
+    }
+
+    fn cumulative_norm(
+        &self,
+        x: &mut CudaBuffer,
+        w: &CudaBuffer,
+        rows: usize,
+        row_len: usize,
+        eps: f32,
+        stats: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "cumulative_norm";
+        check_cumulative_norm(x.len(), w.len(), rows, row_len, stats.len())?;
+        f32s(op, &[x, w, stats])?;
+        let (n, len, last) = (int(op, rows)?, int(op, row_len)?, int(op, w.len())?);
+        // SAFETY: `x` holds the rows, `stats` two values for each, and the
+        // weights go into a row without a rest (checked above).
+        self.timed(op, [rows, row_len, 0], rows * row_len * 16, || {
+            check(unsafe {
+                ffi::atl_cumulative_norm(
+                    x.as_mut_ptr(),
+                    w.as_ptr(),
+                    n,
+                    len,
+                    last,
+                    eps,
+                    stats.as_mut_ptr(),
                 )
             })
         })
@@ -2006,13 +2039,15 @@ impl Backend for CudaBackend {
             conv.channels,
             conv.kernel,
             conv.stride,
-            conv.pad,
+            conv.pad[0][0],
+            conv.pad[1][0],
             rows,
             cols,
         ]
         .map(|v| int(op, v));
-        let [b, r, c, ch, k, st, pd, orr, oc] = args;
-        let (b, r, c, ch, k, st, pd, orr, oc) = (b?, r?, c?, ch?, k?, st?, pd?, orr?, oc?);
+        let [b, r, c, ch, k, st, above, left, orr, oc] = args;
+        let (b, r, c, ch, k) = (b?, r?, c?, ch?, k?);
+        let (st, above, left, orr, oc) = (st?, above?, left?, orr?, oc?);
         // SAFETY: the shapes were checked against every buffer above.
         self.timed(
             op,
@@ -2030,7 +2065,8 @@ impl Backend for CudaBackend {
                         ch,
                         k,
                         st,
-                        pd,
+                        above,
+                        left,
                         orr,
                         oc,
                         out.as_mut_ptr(),

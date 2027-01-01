@@ -45,9 +45,10 @@ pub struct EncoderLayer<T> {
 
 /// Attention scratch for steps of up to `rows` rows over sequences of up to
 /// `max_pages` pages: every kernel's need, the row-hungry ones counted for at
-/// most `SCRATCH_ROWS` rows.
+/// most `SCRATCH_ROWS` rows. `heads`: of the queries, and of the keys and
+/// values.
 pub(crate) fn scratch(
-    heads: usize,
+    heads: [usize; 2],
     head_dim: usize,
     page_size: usize,
     max_pages: usize,
@@ -57,8 +58,8 @@ pub(crate) fn scratch(
         .into_iter()
         .filter_map(|kernel| {
             let p = PagedAttention {
-                n_heads: heads,
-                n_kv_heads: heads,
+                n_heads: heads[0],
+                n_kv_heads: heads[1],
                 head_dim,
                 page_size,
                 max_pages,
@@ -214,7 +215,7 @@ impl<B: Backend> LayerBuffers<B> {
             att: b.alloc(rows * wide[0])?,
             proj: b.alloc(rows * d)?,
             up: b.alloc(rows * ffn)?,
-            scores: b.alloc(scratch(heads, head_dim, PAGE, max_pages, rows))?,
+            scores: b.alloc(scratch([heads; 2], head_dim, PAGE, max_pages, rows))?,
             k_cache: b.alloc_as(pages * PAGE * wide[0], kv_dtype)?,
             v_cache: b.alloc_as(pages * PAGE * wide[0], kv_dtype)?,
             zeros: b.alloc_indices(rows)?,

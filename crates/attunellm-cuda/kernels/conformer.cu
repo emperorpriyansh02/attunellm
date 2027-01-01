@@ -174,8 +174,9 @@ __global__ void depthwise_conv1d_kernel(const float* x, const float* w, const fl
 
 // One thread per (image, output position, channel), channels last.
 __global__ void depthwise_conv2d_kernel(const float* x, const float* w, const float* bias, int rows,
-                                        int cols, int channels, int kernel, int stride, int pad,
-                                        int out_rows, int out_cols, size_t n, float* out) {
+                                        int cols, int channels, int kernel, int stride, int above,
+                                        int left, int out_rows, int out_cols, size_t n,
+                                        float* out) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     int c = static_cast<int>(i % channels);
@@ -186,10 +187,10 @@ __global__ void depthwise_conv2d_kernel(const float* x, const float* w, const fl
     const float* image = x + b * rows * cols * channels;
     float acc = bias[c];
     for (int a = 0; a < kernel; ++a) {
-        int y = r * stride - pad + a;
+        int y = r * stride - above + a;
         if (y < 0 || y >= rows) continue;
         for (int j = 0; j < kernel; ++j) {
-            int z = q * stride - pad + j;
+            int z = q * stride - left + j;
             if (z < 0 || z >= cols) continue;
             acc += w[(c * kernel + a) * kernel + j] *
                    image[(static_cast<size_t>(y) * cols + z) * channels + c];
@@ -315,13 +316,68 @@ int atl_depthwise_conv1d(const float* x, const float* w, const float* bias,
 }
 
 int atl_depthwise_conv2d(const float* x, const float* w, const float* bias, int batch, int rows,
-                         int cols, int channels, int kernel, int stride, int pad, int out_rows,
-                         int out_cols, float* out) {
+                         int cols, int channels, int kernel, int stride, int above, int left,
+                         int out_rows, int out_cols, float* out) {
     size_t n = static_cast<size_t>(batch) * out_rows * out_cols * channels;
     if (n == 0) return 0;
     depthwise_conv2d_kernel<<<static_cast<unsigned int>((n + BLOCK - 1) / BLOCK), BLOCK, 0,
-                              g_stream>>>(x, w, bias, rows, cols, channels, kernel, stride, pad,
-                                          out_rows, out_cols, n, out);
+                              g_stream>>>(x, w, bias, rows, cols, channels, kernel, stride, above,
+                                          left, out_rows, out_cols, n, out);
+    return launch_status();
+}
+
+// The steps of a cumulative norm: the sum of each row; by one thread, the mean
+// of all up to each row; the squares from that mean in each row; by one thread,
+// what all of them up to each row scale it by; the values.
+__global__ void row_sums_kernel(const float* x, int n, const float* means, float* out) {
+    const float* row = x + static_cast<size_t>(blockIdx.x) * n;
+    float mean = means != nullptr ? means[blockIdx.x] : 0.0f;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = row[i] - mean;
+        sum += means != nullptr ? v * v : v;
+    }
+    sum = block_sum(sum);
+    if (threadIdx.x == 0) out[blockIdx.x] = sum;
+}
+
+__global__ void running_means_kernel(float* sums, int rows, int n) {
+    double all = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        all += sums[r];
+        sums[r] = static_cast<float>(all / (static_cast<double>(r + 1) * n));
+    }
+}
+
+__global__ void running_scales_kernel(float* squares, int rows, int n, float eps) {
+    double all = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        all += squares[r];
+        float variance = static_cast<float>(all / (static_cast<double>(r + 1) * n));
+        squares[r] = 1.0f / sqrtf(variance + eps);
+    }
+}
+
+__global__ void apply_norm_kernel(float* x, const float* w, const float* means,
+                                  const float* scales, int rows, int n, int last) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(rows) * n) return;
+    size_t r = i / n;
+    x[i] = (x[i] - means[r]) * scales[r] * w[i % n % last];
+}
+
+int atl_cumulative_norm(float* x, const float* w, int rows, int row_len, int last, float eps,
+                        float* stats) {
+    size_t n = static_cast<size_t>(rows) * row_len;
+    if (n == 0) return 0;
+    float* means = stats;
+    float* scales = stats + rows;
+    row_sums_kernel<<<rows, BLOCK, 0, g_stream>>>(x, row_len, nullptr, means);
+    running_means_kernel<<<1, 1, 0, g_stream>>>(means, rows, row_len);
+    row_sums_kernel<<<rows, BLOCK, 0, g_stream>>>(x, row_len, means, scales);
+    running_scales_kernel<<<1, 1, 0, g_stream>>>(scales, rows, row_len, eps);
+    apply_norm_kernel<<<static_cast<unsigned int>((n + BLOCK - 1) / BLOCK), BLOCK, 0, g_stream>>>(
+        x, w, means, scales, rows, row_len, last);
     return launch_status();
 }
 

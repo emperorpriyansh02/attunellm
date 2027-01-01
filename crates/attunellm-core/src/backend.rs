@@ -717,8 +717,8 @@ impl RelPosAttention {
 
 /// A 2-D convolution over images of `rows` × `cols` positions of `channels`
 /// values, stored row by row with the channels last: a square kernel of
-/// `kernel` taps, the same `stride` and `pad` both ways (Qwen3-ASR's audio
-/// stem: 3, 2 and 1 over time × frequency).
+/// `kernel` taps, the same `stride` both ways (Qwen3-ASR's audio stem: 3 and
+/// 2 over time × frequency, padded by 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv2d {
     pub rows: usize,
@@ -726,24 +726,39 @@ pub struct Conv2d {
     pub channels: usize,
     pub kernel: usize,
     pub stride: usize,
-    pub pad: usize,
+    /// Zeros before the first and after the last row, then column.
+    pub pad: [[usize; 2]; 2],
 }
 
 impl Conv2d {
+    /// The same convolution with an output for every `stride` positions each
+    /// way: as many zeros as that takes, the odd one after (TensorFlow's
+    /// `SAME`).
+    pub fn same(self) -> Self {
+        let along = |n: usize| {
+            let reach = n.div_ceil(self.stride.max(1)).saturating_sub(1) * self.stride;
+            let pad = (reach + self.kernel).saturating_sub(n);
+            [pad / 2, pad - pad / 2]
+        };
+        Self {
+            pad: [along(self.rows), along(self.cols)],
+            ..self
+        }
+    }
+
     /// Output rows and columns of each image, or None if the kernel does not
     /// fit.
     pub fn out_shape(&self) -> Option<(usize, usize)> {
-        let along = |n: usize| {
-            Conv1d {
-                rows: n,
-                channels: self.channels,
-                kernel: self.kernel,
-                stride: self.stride,
-                pad: self.pad,
-            }
-            .out_rows()
+        let along = |n: usize, [before, after]: [usize; 2]| {
+            let steps = (n + before + after).checked_sub(self.kernel)?;
+            Some(steps.checked_div(self.stride)? + 1)
         };
-        Some((along(self.rows)?, along(self.cols)?))
+        let some = self.rows > 0 && self.cols > 0 && self.kernel > 0;
+        some.then_some(())?;
+        Some((
+            along(self.rows, self.pad[0])?,
+            along(self.cols, self.pad[1])?,
+        ))
     }
 
     /// Values in one output position of `im2col_2d`: every tap's channels.
@@ -1505,7 +1520,8 @@ pub trait Backend {
 
     /// Depthwise 2-D convolution of `batch` images of `conv.rows ×
     /// conv.cols` positions, channels last: `out[r][q][c] = bias[c] +
-    /// Σ_ij w[c][i][j] · x[r·stride − pad + i][q·stride − pad + j][c]`.
+    /// Σ_ij w[c][i][j] · x[r·stride − pad + i][q·stride − pad + j][c]`, by the
+    /// zeros before each.
     fn depthwise_conv2d(
         &self,
         _x: &Self::Buffer,
@@ -1627,7 +1643,8 @@ pub trait Backend {
     /// Unfolds a 2-D convolution's input: `x` holds `batch` images of
     /// `conv.rows` × `conv.cols` positions (channels last); output position
     /// (r, c) of an image holds input positions (r·stride − pad + i,
-    /// c·stride − pad + j) for every tap (i, j), i major, each `channels`
+    /// c·stride − pad + j), by the zeros before each, for every tap (i, j), i
+    /// major, each `channels`
     /// long (zeros outside the image). Output positions go row by row, so a
     /// matmul with weights laid out as [out][i][j][in] convolves and leaves
     /// the result channels last.
@@ -1641,6 +1658,26 @@ pub trait Backend {
         Err(BackendError::Shape {
             op: "im2col_2d",
             detail: "this backend has no im2col_2d".to_string(),
+        })
+    }
+
+    /// Norms each row of `x` by all values up to its end (Gemma 3n's ears),
+    /// in place: with `m_r` the mean of rows 0 to r, and `v_r` the mean over
+    /// those rows of `(x[t] − m_t)²`, `x[r] = (x[r] − m_r) / √(v_r + eps)`,
+    /// then times `w`, which goes over the last axis of a row. `stats`:
+    /// scratch of `2 · rows` values.
+    fn cumulative_norm(
+        &self,
+        _x: &mut Self::Buffer,
+        _w: &Self::Buffer,
+        _rows: usize,
+        _row_len: usize,
+        _eps: f32,
+        _stats: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Shape {
+            op: "cumulative_norm",
+            detail: "this backend has no cumulative_norm".to_string(),
         })
     }
 
@@ -2354,6 +2391,22 @@ pub fn check_im2col_2d(
     let outs = product(op, batch, product(op, rows, cols)?)?;
     check_rows(op, outs, conv.width(), &[out])?;
     Ok((rows, cols))
+}
+
+/// A `cumulative_norm` of `rows` rows.
+pub fn check_cumulative_norm(
+    x: usize,
+    w: usize,
+    rows: usize,
+    row_len: usize,
+    stats: usize,
+) -> Result<(), BackendError> {
+    let op = "cumulative_norm";
+    if w == 0 || row_len == 0 || !row_len.is_multiple_of(w) {
+        return Err(shape(op, format!("{w} weights for rows of {row_len}")));
+    }
+    check_rows(op, rows, row_len, &[x])?;
+    check_rows(op, rows, 2, &[stats])
 }
 
 /// `bounds` holds a (first, end) pair for each of `rows` rows, each a
@@ -3079,7 +3132,7 @@ mod tests {
             channels: 3,
             kernel: 3,
             stride: 2,
-            pad: 1,
+            pad: [[1, 1]; 2],
         };
         // 5 × 4 → 3 × 2 positions, twice.
         assert_eq!(check_depthwise_conv2d(120, 27, 3, conv, 2, 36), Ok((3, 2)));
@@ -3221,7 +3274,7 @@ mod tests {
             channels: 1,
             kernel: 3,
             stride: 2,
-            pad: 1,
+            pad: [[1, 1]; 2],
         };
         assert_eq!(conv.out_shape(), Some((50, 64)));
         assert_eq!(
@@ -3232,14 +3285,28 @@ mod tests {
         assert!(check_im2col_2d(3 * 12_800, conv, 3, 3 * 3200 * 9 - 1).is_err());
         let tiny = Conv2d {
             rows: 0,
-            pad: 0,
+            pad: [[0, 0]; 2],
             ..conv
         };
         assert!(check_im2col_2d(0, tiny, 1, 0).is_err());
+        // Gemma 3n's eye: an output for every other pixel, no zero before.
+        let eye = Conv2d { cols: 101, ..conv }.same();
+        assert_eq!(eye.pad, [[0, 1], [1, 1]]);
+        assert_eq!(eye.out_shape(), Some((50, 51)));
+        let wide = Conv2d { kernel: 5, ..conv }.same();
+        assert_eq!(wide.pad, [[1, 2]; 2]);
         assert!(check_scatter(6, 3, 2, 4, 12).is_ok());
         assert!(check_scatter(5, 3, 2, 4, 12).is_err());
         assert!(check_scatter(6, 3, 2, 5, 12).is_err());
         assert!(check_scatter(6, 0, 2, 4, 12).is_err());
+    }
+
+    #[test]
+    fn a_cumulative_norm_checks_its_shapes() {
+        assert!(check_cumulative_norm(24, 4, 3, 8, 6).is_ok());
+        assert!(check_cumulative_norm(24, 3, 3, 8, 6).is_err());
+        assert!(check_cumulative_norm(23, 4, 3, 8, 6).is_err());
+        assert!(check_cumulative_norm(24, 4, 3, 8, 5).is_err());
     }
 
     #[test]
