@@ -20,9 +20,10 @@ use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights};
 use attunellm_quant::DequantRegistry;
 
-const MODELS: [&str; 5] = [
+const MODELS: [&str; 6] = [
     "tiny_gemma",
     "tiny_gemma2",
+    "tiny_vaultgemma",
     "tiny_gemma3_long",
     "tiny_gemma3_scaled",
     "tiny_gemma3_vlm",

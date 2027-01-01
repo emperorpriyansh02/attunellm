@@ -17,6 +17,7 @@
 //! | `ministral3` | Ministral 3 (the text model of `mistral3`) | YaRN RoPE (inverse frequencies blended between theta's and theta's interpolated by `factor`); queries scaled by `1 + β·ln(1 + ⌊pos / original⌋)` (Llama 4's attention temperature) |
 //! | `gemma` | Gemma 1 (2B, 7B) | embeddings scaled by √hidden; GELU (tanh) gates the feed-forward; every RMSNorm scales by `1 + w`; head of 256 (2B: one KV head) |
 //! | `gemma2` | Gemma 2 (2B, 9B) | Gemma 1's, plus a norm after attention and after the feed-forward as well as before each; every other layer attends within a sliding window; attention scores and the final logits soft-capped (`cap · tanh(x / cap)`); queries scaled by `query_pre_attn_scalar^-1/2` |
+//! | `vaultgemma` | VaultGemma (1B) | Gemma 2's, with Gemma 1's two norms a layer |
 //! | `gemma3_text` | Gemma 3 (its text model; 270M is Hima's writer; 4B's language model) | Gemma 2's norms, plus QK-norm; five of every six layers slide, with their own RoPE theta; no soft-capping |
 //! | `gemma3n_text` | Gemma 3n E2B and E4B (their language model) | Gemma 4's plain norms, value norm, unscaled q·k, KV sharing and per-layer inputs (from a table that may have fewer rows than the vocabulary: other ids read row 0), plus AltUp (four streams of the hidden state, predicted and corrected around each layer, the per-layer inputs added to streams 1-3), LAuReL (a low-rank residual beside attention), activation sparsity in the first layers' feed-forwards, and feed-forward widths per layer; heads of one size, plain rotary |
 //! | `gemma4_text` | Gemma 4 (its language model): E2B, E4B, 12B (`gemma4_unified_text`), 31B and the 26B-A4B mixture | Gemma 3's layout with plain RMSNorm weights (`x̂ · w`); the full-attention layers have heads of their own size (512) and proportional rotary (a quarter of the pairs turn, at frequencies over the whole head); an RMSNorm without weights on each value head; `q · k` unscaled; the last layers reuse the keys and values of the last earlier layer of their type, with feed-forwards twice as wide (E2B); per-layer inputs (a token table and a projection of the embeddings, added to each layer's output through a gate); each layer's output multiplied by a scalar; final soft-capping. The larger ones have fewer key heads in the full-attention layers, whose values are their keys; 26B-A4B adds experts beside each feed-forward, chosen from the layer's own norm of the residual, each side normed before they join |
@@ -63,6 +64,7 @@ pub enum Architecture {
     Ministral3,
     Gemma3n,
     Gemma4,
+    VaultGemma,
 }
 
 /// Gemma 3n's AltUp: `inputs` streams of the hidden state; stream 0 goes
@@ -91,6 +93,7 @@ impl Architecture {
             Architecture::Ministral3 => "ministral3",
             Architecture::Gemma3n => "gemma3n",
             Architecture::Gemma4 => "gemma4",
+            Architecture::VaultGemma => "vaultgemma",
         }
     }
 }
@@ -493,6 +496,7 @@ impl LlamaConfig {
             | "qwen4_exp_text" => Architecture::Qwen4,
             "gemma" => Architecture::Gemma,
             "gemma2" => Architecture::Gemma2,
+            "vaultgemma" => Architecture::VaultGemma,
             "gemma3_text" => Architecture::Gemma3,
             "mistral" | "ministral" | "mixtral" => Architecture::Mistral,
             "ministral3" => Architecture::Ministral3,
@@ -509,6 +513,7 @@ impl LlamaConfig {
                 | Architecture::Gemma3
                 | Architecture::Gemma3n
                 | Architecture::Gemma4
+                | Architecture::VaultGemma
         );
         let gemma3 = architecture == Architecture::Gemma3;
         let gemma3n = architecture == Architecture::Gemma3n;
@@ -579,22 +584,21 @@ impl LlamaConfig {
             }
             _ => None,
         };
-        if gemma4 {
-            let refuse = |what: &str| Err(ModelError::Unsupported(format!("Gemma 4 {what}")));
-            // "vision": only an image's tokens attend both ways.
-            if raw
-                .use_bidirectional_attention
-                .as_ref()
-                .is_some_and(|v| !v.is_null() && v != "vision")
-            {
-                return refuse("bidirectional attention");
-            }
-            if raw
-                .vocab_size_per_layer_input
-                .is_some_and(|v| v != raw.vocab_size)
-            {
-                return refuse("per-layer inputs over a vocabulary of their own");
-            }
+        // "vision": only an image's tokens attend both ways.
+        let both_ways = raw.use_bidirectional_attention.as_ref();
+        if both_ways.is_some_and(|v| !v.is_null() && v != "vision" && v != false) {
+            return Err(ModelError::Unsupported(
+                "attention to later tokens (an embedding model's)".to_string(),
+            ));
+        }
+        // Without per-layer inputs their vocabulary says nothing: 0 in
+        // Google's own 4-bit 12B.
+        let per_layer_inputs = raw.hidden_size_per_layer_input.is_some_and(|d| d > 0);
+        let of_its_own = (raw.vocab_size_per_layer_input).is_some_and(|v| v != raw.vocab_size);
+        if gemma4 && per_layer_inputs && of_its_own {
+            return Err(ModelError::Unsupported(
+                "Gemma 4 per-layer inputs over a vocabulary of their own".to_string(),
+            ));
         }
         let activation = raw
             .hidden_activation
@@ -644,6 +648,7 @@ impl LlamaConfig {
         let sliding_by_default = matches!(
             architecture,
             Architecture::Gemma2
+                | Architecture::VaultGemma
                 | Architecture::Gemma3
                 | Architecture::Gemma3n
                 | Architecture::Gemma4
@@ -651,10 +656,9 @@ impl LlamaConfig {
         let layer_types = match (&raw.layer_types, sliding_by_default) {
             (None, true) => {
                 // Gemma 2: every other layer slides; Gemma 3: five of six.
-                let default = if architecture == Architecture::Gemma2 {
-                    2
-                } else {
-                    6
+                let default = match architecture {
+                    Architecture::Gemma2 | Architecture::VaultGemma => 2,
+                    _ => 6,
                 };
                 let pattern = raw
                     .sliding_window_pattern
@@ -1017,7 +1021,8 @@ impl LlamaConfig {
                 None
             },
             embed_scale: gemma.then(|| (raw.hidden_size as f32).sqrt()),
-            sandwich_norms: gemma && architecture != Architecture::Gemma,
+            sandwich_norms: gemma
+                && !matches!(architecture, Architecture::Gemma | Architecture::VaultGemma),
             yarn,
             query_scale,
             vocab_size: raw.vocab_size,
