@@ -2,7 +2,29 @@
   "architectures": [
     "Gemma4ForConditionalGeneration"
   ],
-  "audio_config": null,
+  "audio_config": {
+    "attention_chunk_size": 4,
+    "attention_context_left": 5,
+    "attention_context_right": 0,
+    "attention_invalid_logits_value": -1000000000.0,
+    "attention_logit_cap": 50.0,
+    "conv_kernel_size": 5,
+    "gradient_clipping": 10000000000.0,
+    "hidden_act": "silu",
+    "hidden_size": 32,
+    "initializer_range": 0.02,
+    "model_type": "gemma4_audio",
+    "num_attention_heads": 2,
+    "num_hidden_layers": 2,
+    "output_proj_dims": 24,
+    "residual_weight": 0.5,
+    "rms_norm_eps": 1e-06,
+    "subsampling_conv_channels": [
+      128,
+      8
+    ],
+    "use_clipped_linears": true
+  },
   "audio_token_id": 95,
   "boa_token_id": 256000,
   "boi_token_id": 91,

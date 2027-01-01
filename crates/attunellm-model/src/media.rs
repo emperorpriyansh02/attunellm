@@ -133,7 +133,7 @@ impl<B: Backend> Tower<B> {
 /// The weights of a model's tower, whichever kind it has.
 pub enum TowerWeights {
     Siglip(SiglipConfig, SiglipWeights),
-    Gemma4(Gemma4SightConfig, Gemma4SightWeights),
+    Gemma4(Box<(Gemma4SightConfig, Gemma4SightWeights)>),
 }
 
 impl TowerWeights {
@@ -155,7 +155,7 @@ impl TowerWeights {
             && Gemma4SightWeights::there(source)
         {
             let weights = Gemma4SightWeights::load(source, registry, &c)?;
-            return Ok(Some(Self::Gemma4(c, weights)));
+            return Ok(Some(Self::Gemma4(Box::new((c, weights)))));
         }
         Ok(None)
     }
@@ -164,7 +164,7 @@ impl TowerWeights {
     pub fn values(&self) -> usize {
         match self {
             Self::Siglip(_, w) => w.values(),
-            Self::Gemma4(_, w) => w.values(),
+            Self::Gemma4(both) => both.1.values(),
         }
     }
 
@@ -180,7 +180,8 @@ impl TowerWeights {
                 let eye = Siglip::new(b, c.clone(), w, precision)?;
                 Tower::new(b, Box::new(eye), tokens, c.out)
             }
-            Self::Gemma4(c, w) => {
+            Self::Gemma4(both) => {
+                let (c, w) = both.as_ref();
                 let sight = Gemma4Sight::new(b, c.clone(), w, precision)?;
                 Tower::new(b, Box::new(sight), tokens, c.out)
             }

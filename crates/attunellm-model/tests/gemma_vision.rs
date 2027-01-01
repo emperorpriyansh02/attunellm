@@ -29,9 +29,9 @@ fn a_tower_makes_what_transformers_does_of_pictures_and_sound() {
             let got = made.make(&b, piece, &features).unwrap();
             let off = largest_difference(&got[..want.len()], &want);
             assert!(off < TOLERANCE, "{name}, {k}: {off}");
-            // One of another size is refused.
+            // One whose tokens do not fit its size is refused.
             let odd = Piece {
-                rows: piece.rows - 1,
+                tokens: piece.tokens + 1,
                 ..*piece
             };
             assert!(made.make(&b, &odd, &features).is_err(), "{name}, {k}");

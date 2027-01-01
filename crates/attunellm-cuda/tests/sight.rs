@@ -10,10 +10,33 @@
 mod sight;
 
 use attunellm_core::{
-    AttentionKernel, AttentionPlan, Dtype, Precision, Scheduler, SchedulerConfig,
+    AttentionKernel, AttentionPlan, Backend, DeviceBuffer, Dtype, Precision, Scheduler,
+    SchedulerConfig,
 };
 use attunellm_cuda::CudaBackend;
 use sight::{NAMES, largest_difference, open};
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn towers_make_what_transformers_do_on_the_gpu() {
+    for (dtype, tolerance) in [(Dtype::F32, 2e-3), (Dtype::F16, 0.1)] {
+        for name in NAMES {
+            let gpu = CudaBackend::new().expect("a CUDA GPU");
+            let t = open(gpu.clone(), name, Precision::all(dtype));
+            let tower = sight::tower(name);
+            let mut made = tower.build(&gpu, Precision::all(dtype), 80).unwrap();
+            for k in 0..t.pieces() {
+                let features = t.values(&format!("piece_{k}"));
+                let want = t.values(&format!("rows_{k}"));
+                let rows = made.make(&gpu, &t.piece(k, 0, 0), &features).unwrap();
+                let mut got = vec![0.0; rows.len()];
+                gpu.download(rows, &mut got).unwrap();
+                let off = largest_difference(&got[..want.len()], &want);
+                assert!(off < tolerance, "{name} as {dtype:?}, {k}: {off}");
+            }
+        }
+    }
+}
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
