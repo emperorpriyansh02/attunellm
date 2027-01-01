@@ -246,6 +246,10 @@ int atl_im2col(const float* x, int batch, int rows, int channels, int kernel, in
 // values, taps row-major (zeros outside the image).
 int atl_im2col_2d(const float* x, int batch, int rows, int cols, int channels, int kernel,
                   int stride, int pad, int out_rows, int out_cols, float* out);
+// Values from to to (not itself) of each row of x, between low and high.
+int atl_clamp(float* x, int rows, int row_len, int from, int to, float low, float high);
+// x[r][c] *= w[c] for rows rows of row_len values.
+int atl_scale_columns(float* x, const float* w, int rows, int row_len);
 // Row r of out = the mean of rows r * group to (r + 1) * group of x.
 int atl_mean_rows(const float* x, int row_len, int group, int rows, float* out);
 // out[rows[i]] = src[i] for count rows of row_len values (the inverse of gather).
@@ -273,7 +277,7 @@ int atl_grouped_conv1d(const float* x, const float* w, const float* bias, const 
                        int rows, int channels, int groups, int kernel, float* out);
 int atl_rel_pos_attention(const float* qkv, const float* p, const float* u, const float* v,
                           const unsigned int* bounds, int rows, int heads, int head_dim,
-                          int centre, int max_window, float* out);
+                          int centre, int max_window, float cap, float* out);
 // Causal depthwise convolution (kernel taps per channel) and SiLU over the
 // first conv_dim values of each row; state: slots x conv_dim x (kernel - 1).
 // Chunks are clamped to max_rows rows; a chunk naming a slot beyond `slots`

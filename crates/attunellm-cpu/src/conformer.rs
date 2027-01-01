@@ -184,7 +184,11 @@ pub fn rel_pos_attention(
                 for e in 0..d {
                     s += (q[e] + u[h * d + e]) * k[e] + (q[e] + v[h * d + e]) * pos[e];
                 }
-                scores.push(s * scale);
+                let s = s * scale;
+                scores.push(match a.cap > 0.0 {
+                    true => a.cap * (s / a.cap).tanh(),
+                    false => s,
+                });
             }
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut total = 0.0f32;
@@ -300,6 +304,7 @@ mod tests {
             heads: 1,
             head_dim: 1,
             positions: 3,
+            cap: 0.0,
         };
         // q, k, v per row.
         let qkv = [1.0, 1.0, 10.0, 1.0, 1.0, 20.0];
@@ -318,5 +323,11 @@ mod tests {
             &mut out,
         );
         assert!((out[0] - 10.0).abs() < 1e-3 && (out[1] - 20.0).abs() < 1e-3);
+        // Scores of 101 and 1, kept below 1, are all but equal.
+        let capped = RelPosAttention { cap: 1.0, ..a };
+        let p = [0.0, 100.0, 0.0];
+        rel_pos_attention(&qkv, &p, &[0.0], &[0.0], capped, &bounds, &mut out);
+        let share = 1.0 / (1.0 + (1.0f32.tanh() - 1.0).exp());
+        assert!((out[0] - (10.0 * share + 20.0 * (1.0 - share))).abs() < 1e-3);
     }
 }

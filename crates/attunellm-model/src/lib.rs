@@ -14,6 +14,7 @@ pub mod eagle;
 pub mod encoder;
 pub mod error;
 pub mod fastconformer;
+pub mod gemma4_sight;
 pub mod hima;
 pub mod llama;
 pub mod matrix;
@@ -38,10 +39,11 @@ pub use eagle::{HeadConfig, HeadWeights};
 pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeights};
 pub use error::ModelError;
 pub use fastconformer::{FastConformer, FastConformerConfig, FastConformerWeights, ctc_greedy};
+pub use gemma4_sight::{Gemma4Sight, Gemma4SightConfig, Gemma4SightWeights};
 pub use hima::{HIMA_LANGUAGES, HimaConfig, HimaWeights};
 pub use llama::{Injection, Llama, PLE_ON_HOST, SCRATCH_ROWS, TABLE_ON_HOST};
 pub use matrix::{CheckpointQuant, Matrix, load_matrix, load_stack, table_dtype, upload_matrix};
-pub use media::{MediaTower, Tower, TowerWeights};
+pub use media::{MediaTower, Sees, Tower, TowerWeights};
 pub use ngram::{NgramConfig, NgramTable};
 pub use qwen3_asr::{
     AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,

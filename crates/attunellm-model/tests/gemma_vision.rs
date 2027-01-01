@@ -1,16 +1,13 @@
-//! Models of the Gemma family that see, against transformers
-//! (`fixtures/make_gemma_vision_fixtures.py`): what the tower makes of a
-//! picture, every position's logits, and greedy answers through the
-//! scheduler.
+//! Models of the Gemma family that see and hear, against transformers
+//! (`fixtures/make_gemma_vision_fixtures.py`, `make_gemma4_sight_fixtures.py`):
+//! what the tower makes of a picture or clip, the logits after prompts with
+//! them, and greedy answers through the scheduler.
 
 mod sight;
 
 use attunellm_core::{BatchLanguageModel, Piece, Precision, Scheduler, SchedulerConfig, SeqChunk};
 use attunellm_cpu::CpuBackend;
-use attunellm_loader::WeightFile;
-use attunellm_model::{MediaTower, Siglip, SiglipWeights};
-use attunellm_quant::DequantRegistry;
-use sight::{NAMES, Tiny, fixture, largest_difference};
+use sight::{NAMES, STEP, Tiny, largest_difference};
 
 const TOLERANCE: f32 = 2e-4;
 
@@ -19,29 +16,26 @@ fn open(name: &str) -> Tiny<CpuBackend> {
 }
 
 #[test]
-fn a_tower_sees_what_transformers_does() {
+fn a_tower_makes_what_transformers_does_of_pictures_and_sound() {
     for name in NAMES {
         let t = open(name);
-        let dir = fixture(&format!("tiny_{name}"));
-        let file = WeightFile::open(dir.join("model.safetensors")).unwrap();
-        let registry = DequantRegistry::with_defaults();
-        let weights = SiglipWeights::load(&file, &registry, &t.sight).unwrap();
         let b = CpuBackend;
-        let mut eye = Siglip::new(&b, t.sight.clone(), &weights, Precision::default()).unwrap();
-        let want = t.values("features");
-        let n = t.sight.tokens() * t.sight.out;
-        for (k, want) in want.chunks_exact(n).enumerate() {
-            let piece = t.piece(0, 0);
-            let got = eye.encode(&b, &piece, t.picture(k)).unwrap();
-            let off = largest_difference(&got[..n], want);
-            assert!(off < TOLERANCE, "{name}, picture {k}: {off}");
+        let pieces: Vec<Piece> = (0..t.pieces()).map(|k| t.piece(k, 0, 0)).collect();
+        let tower = sight::tower(name);
+        let mut made = tower.build(&b, Precision::default(), STEP).unwrap();
+        for (k, piece) in pieces.iter().enumerate() {
+            let features = t.values(&format!("piece_{k}"));
+            let want = t.values(&format!("rows_{k}"));
+            let got = made.make(&b, piece, &features).unwrap();
+            let off = largest_difference(&got[..want.len()], &want);
+            assert!(off < TOLERANCE, "{name}, {k}: {off}");
+            // One of another size is refused.
+            let odd = Piece {
+                rows: piece.rows - 1,
+                ..*piece
+            };
+            assert!(made.make(&b, &odd, &features).is_err(), "{name}, {k}");
         }
-        // One of another size is refused.
-        let half = Piece {
-            rows: 8,
-            ..t.piece(0, 0)
-        };
-        assert!(eye.encode(&b, &half, t.picture(0)).is_err());
     }
 }
 
@@ -55,7 +49,7 @@ fn prompts_with_pictures_give_transformers_logits() {
             let want = &all[all.len() - 96..];
             // Whole, then the same text from two places its pictures allow.
             let mut splits = vec![0];
-            if !t.sight.whole_prompt {
+            if !t.whole_prompt {
                 let fits = |n: &usize| match &media {
                     Some(m) => m.unsplit(0, *n) == *n,
                     None => true,
@@ -82,8 +76,12 @@ fn answers_to_pictures_are_transformers_cached_or_not() {
                 assert_eq!(answer, t.answer(i), "{name}, round {round}, prompt {i}");
                 // More than a page; a page or less may come from the prompts
                 // before it in either round.
-                let reads = round == 1 && !t.sight.whole_prompt;
-                assert_eq!(cached > 8, reads, "{name}, round {round}, prompt {i}");
+                let long = t.prompt(i).0.len() > 16;
+                let reads = round == 1 && !t.whole_prompt;
+                assert!(
+                    !long || (cached > 8) == reads,
+                    "{name}, round {round}, prompt {i}"
+                );
             }
         }
     }

@@ -205,7 +205,8 @@ constexpr int REL_MAX_DIM = 256;  // head sizes up to this
 // head's values.
 __global__ void rel_pos_attention_kernel(const float* qkv, const float* p, const float* u,
                                          const float* v, const unsigned int* bounds, int heads,
-                                         int head_dim, int centre, int max_window, float* out) {
+                                         int head_dim, int centre, int max_window, float cap,
+                                         float* out) {
     extern __shared__ float scores[];
     __shared__ float qu[REL_MAX_DIM];
     __shared__ float qv[REL_MAX_DIM];
@@ -233,6 +234,7 @@ __global__ void rel_pos_attention_kernel(const float* qkv, const float* p, const
         float s = 0.0f;
         for (int e = 0; e < head_dim; ++e) s += qu[e] * k[e] + qv[e] * pos[e];
         s *= scale;
+        if (cap > 0.0f) s = cap * tanhf(s / cap);
         scores[j - first] = s;
         mx = fmaxf(mx, s);
     }
@@ -326,13 +328,14 @@ int atl_depthwise_conv2d(const float* x, const float* w, const float* bias, int 
 // `max_window`: the longest window (its scores go to shared memory).
 int atl_rel_pos_attention(const float* qkv, const float* p, const float* u, const float* v,
                           const unsigned int* bounds, int rows, int heads, int head_dim,
-                          int centre, int max_window, float* out) {
+                          int centre, int max_window, float cap, float* out) {
     if (rows == 0 || heads == 0) return 0;
     if (head_dim > REL_MAX_DIM) return static_cast<int>(cudaErrorInvalidValue);
     size_t shared = static_cast<size_t>(max_window) * sizeof(float);
     if (shared > 48 * 1024) return static_cast<int>(cudaErrorInvalidValue);
     dim3 grid(rows, heads);
     rel_pos_attention_kernel<<<grid, BLOCK, shared, g_stream>>>(qkv, p, u, v, bounds, heads,
-                                                                 head_dim, centre, max_window, out);
+                                                                 head_dim, centre, max_window, cap,
+                                                                 out);
     return launch_status();
 }

@@ -3,7 +3,29 @@
   "torch": "2.16.0+cu132",
   "transformers": "5.27.1"
  },
- "image_token": 90,
+ "tokens": {
+  "image": 90
+ },
+ "pieces": [
+  {
+   "picture": [
+    8,
+    8
+   ]
+  },
+  {
+   "picture": [
+    8,
+    8
+   ]
+  },
+  {
+   "picture": [
+    8,
+    8
+   ]
+  }
+ ],
  "prompts": [
   {
    "ids": [
@@ -32,7 +54,7 @@
     10,
     11
    ],
-   "pictures": [
+   "pieces": [
     0
    ]
   },
@@ -87,7 +109,7 @@
     21,
     22
    ],
-   "pictures": [
+   "pieces": [
     1,
     2
    ]
@@ -107,7 +129,7 @@
     39,
     40
    ],
-   "pictures": []
+   "pieces": []
   }
  ],
  "answers": [

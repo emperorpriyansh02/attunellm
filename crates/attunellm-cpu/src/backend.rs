@@ -593,6 +593,35 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn clamp(
+        &self,
+        x: &mut Vec<f32>,
+        rows: usize,
+        row_len: usize,
+        cols: std::ops::Range<usize>,
+        [low, high]: [f32; 2],
+    ) -> Result<(), BackendError> {
+        check_rows("clamp", rows, row_len.max(cols.end), &[x.len()])?;
+        for row in x.chunks_exact_mut(row_len.max(1)).take(rows) {
+            let values = row[cols.clone()].iter_mut();
+            values.for_each(|v| *v = v.max(low).min(high));
+        }
+        Ok(())
+    }
+
+    fn scale_columns(
+        &self,
+        x: &mut Vec<f32>,
+        w: &Vec<f32>,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        check_rows("scale_columns", rows, w.len(), &[x.len()])?;
+        for row in x.chunks_exact_mut(w.len().max(1)).take(rows) {
+            row.iter_mut().zip(w).for_each(|(v, w)| *v *= w);
+        }
+        Ok(())
+    }
+
     fn mean_rows(
         &self,
         x: &Vec<f32>,

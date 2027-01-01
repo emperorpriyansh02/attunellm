@@ -2313,12 +2313,13 @@ fn the_conformer_ops_match_the_cpu() {
     .unwrap();
     assert_close("depthwise_conv2d", &down(&g, &got2, len), &want2, TOL);
 
-    for head_dim in [64, 128] {
+    for (head_dim, cap) in [(64, 0.0), (128, 0.0), (128, 2.0)] {
         let a = RelPosAttention {
             rows,
             heads: 4,
             head_dim,
             positions: 2 * 12 - 1,
+            cap,
         };
         let width = a.width();
         let (qkv, p, u, v) = (
@@ -2342,7 +2343,7 @@ fn the_conformer_ops_match_the_cpu() {
         )
         .unwrap();
         assert_close(
-            &format!("rel_pos_attention, heads of {head_dim}"),
+            &format!("rel_pos_attention, heads of {head_dim}, capped at {cap}"),
             &down(&g, &got, rows * width),
             &want,
             TOL,

@@ -6,7 +6,7 @@
 //! lives for one step, every row's length its window's.
 
 use attunellm_core::{
-    AttentionKernel, Backend, DeviceBuffer, Dtype, PagedAttention, QkvLayout, QkvPrep,
+    AttentionKernel, Backend, DeviceBuffer, Dtype, PagedAttention, QkvLayout, QkvPrep, ScoreRules,
     attention_tiles,
 };
 
@@ -149,12 +149,57 @@ impl<B: Backend> LayerBuffers<B> {
         ffn: usize,
         kv_dtype: Dtype,
     ) -> Result<Self, ModelError> {
+        let wide = [d, 3 * d];
+        Self::with(
+            b,
+            [rows, windows, max_window],
+            d,
+            [heads, d / heads],
+            wide,
+            ffn,
+            kv_dtype,
+        )
+    }
+
+    /// Buffers for one window of up to `rows` rows of `d` values, whose
+    /// queries, keys and values (`heads` of each, and the size of one) are
+    /// made apart: `qkv` holds one of the three, for `attend_apart`.
+    pub fn apart(
+        b: &B,
+        rows: usize,
+        d: usize,
+        [heads, head_dim]: [usize; 2],
+        ffn: usize,
+        kv_dtype: Dtype,
+    ) -> Result<Self, ModelError> {
+        let wide = [heads * head_dim, heads * head_dim];
+        Self::with(
+            b,
+            [rows, 1, rows],
+            d,
+            [heads, head_dim],
+            wide,
+            ffn,
+            kv_dtype,
+        )
+    }
+
+    /// `wide`: the values of a row's queries, and of `qkv`.
+    fn with(
+        b: &B,
+        [rows, windows, max_window]: [usize; 3],
+        d: usize,
+        [heads, head_dim]: [usize; 2],
+        wide: [usize; 2],
+        ffn: usize,
+        kv_dtype: Dtype,
+    ) -> Result<Self, ModelError> {
         let max_pages = max_window.div_ceil(PAGE).max(1);
         let pages = rows.div_ceil(PAGE) + windows + 1;
         let shape = PagedAttention {
             n_heads: heads,
             n_kv_heads: heads,
-            head_dim: d / heads,
+            head_dim,
             page_size: PAGE,
             max_pages,
             kernel: AttentionKernel::Tiled,
@@ -164,14 +209,14 @@ impl<B: Backend> LayerBuffers<B> {
         Ok(Self {
             h: b.alloc(rows * d)?,
             xb: b.alloc(rows * d)?,
-            qkv: b.alloc(rows * 3 * d)?,
-            q: b.alloc(rows * d)?,
-            att: b.alloc(rows * d)?,
+            qkv: b.alloc(rows * wide[1])?,
+            q: b.alloc(rows * wide[0])?,
+            att: b.alloc(rows * wide[0])?,
             proj: b.alloc(rows * d)?,
             up: b.alloc(rows * ffn)?,
-            scores: b.alloc(scratch(heads, d / heads, PAGE, max_pages, rows))?,
-            k_cache: b.alloc_as(pages * PAGE * d, kv_dtype)?,
-            v_cache: b.alloc_as(pages * PAGE * d, kv_dtype)?,
+            scores: b.alloc(scratch(heads, head_dim, PAGE, max_pages, rows))?,
+            k_cache: b.alloc_as(pages * PAGE * wide[0], kv_dtype)?,
+            v_cache: b.alloc_as(pages * PAGE * wide[0], kv_dtype)?,
             zeros: b.alloc_indices(rows)?,
             slots: b.alloc_indices(rows)?,
             table: b.alloc_indices(rows * max_pages)?,
@@ -184,6 +229,45 @@ impl<B: Backend> LayerBuffers<B> {
             ffn,
             host: Host::default(),
         })
+    }
+
+    /// How scores are made from now on.
+    pub fn set_rules(&mut self, rules: ScoreRules) {
+        self.shape.rules = rules;
+    }
+
+    /// Attention of the queries in `q` over `k` and `v`, each ready as it is,
+    /// into `att`.
+    pub fn attend_apart(
+        &mut self,
+        b: &B,
+        k: &B::Buffer,
+        v: &B::Buffer,
+        attn: &PagedAttention,
+    ) -> Result<(), ModelError> {
+        let wide = attn.n_heads * attn.head_dim;
+        let dtype = self.shape.kv_dtype;
+        b.write_kv(
+            k,
+            v,
+            wide,
+            &self.slots,
+            &mut self.k_cache,
+            &mut self.v_cache,
+            dtype,
+        )?;
+        b.paged_attention(
+            &self.q,
+            &self.k_cache,
+            &self.v_cache,
+            attn,
+            &self.table,
+            &self.lens,
+            &self.tiles,
+            &mut self.scores,
+            &mut self.att,
+        )?;
+        Ok(())
     }
 
     /// Writes the indices for `windows`, runs of rows one after another, and
