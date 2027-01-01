@@ -1327,6 +1327,7 @@ impl Scheduler {
             }
         }
         let of = |id: usize| self.running.iter().find(|s| s.id == id);
+        let apart = self.config.near.is_some();
         let asks: Vec<HeadAsk<'_>> = (fresh.iter())
             .filter_map(|f| {
                 let s = of(f.id)?;
@@ -1335,6 +1336,7 @@ impl Scheduler {
                     next: &s.tokens[f.pos + 1..][..f.rows],
                     pos: f.pos,
                     pages: s.pages.pages(),
+                    near: apart.then_some(s.near.pages()),
                     guesses: f.guesses,
                 })
             })

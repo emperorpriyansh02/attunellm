@@ -14,7 +14,7 @@ use attunellm_core::{WeightSource, f16_to_f32, f32_to_f16, load_f32};
 use attunellm_quant::{DequantRegistry, NumberFormat};
 
 use crate::config::{Architecture, LayerKind, LlamaConfig, MoeConfig};
-use crate::eagle::{HeadConfig, HeadWeights};
+use crate::drafter::Drafter;
 use crate::error::ModelError;
 use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack};
 use crate::ngram::{NgramConfig, NgramTable};
@@ -1278,17 +1278,16 @@ pub trait LlamaWeightSet {
     fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
         Ok(Vec::new())
     }
-    /// An EAGLE-3 head to load beside the model (`WithHead`).
-    fn head(&self) -> Result<Option<(HeadConfig, HeadWeights)>, ModelError> {
+    /// What drafts for the model, to load beside it (`WithHead`).
+    fn head(&self) -> Result<Option<Drafter>, ModelError> {
         Ok(None)
     }
 }
 
-/// A model's weights with an EAGLE-3 head's.
+/// A model's weights with those of what drafts for it.
 pub struct WithHead<'a> {
     pub model: &'a dyn LlamaWeightSet,
-    pub config: HeadConfig,
-    pub weights: HeadWeights,
+    pub head: Drafter,
 }
 
 impl LlamaWeightSet for WithHead<'_> {
@@ -1328,8 +1327,8 @@ impl LlamaWeightSet for WithHead<'_> {
     fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
         self.model.ngram_tables()
     }
-    fn head(&self) -> Result<Option<(HeadConfig, HeadWeights)>, ModelError> {
-        Ok(Some((self.config.clone(), self.weights.clone())))
+    fn head(&self) -> Result<Option<Drafter>, ModelError> {
+        Ok(Some(self.head.clone()))
     }
 }
 

@@ -7,10 +7,12 @@
 //! The arithmetic runs on a `Backend` (the core's compute port): the CPU
 //! kernels of `attunellm-cpu`, or CUDA kernels on a GPU.
 
+pub mod assistant;
 pub mod audio_encoder;
 pub mod cache;
 pub mod config;
 mod conv2d;
+pub mod drafter;
 pub mod eagle;
 pub mod encoder;
 pub mod error;
@@ -35,10 +37,12 @@ pub mod wav2vec2;
 pub mod weights;
 pub mod whisper;
 
+pub use assistant::{AssistantConfig, AssistantWeights};
 pub use cache::{DEFAULT_STEP_TOKENS, Fit, KvLayout, PagedKvCache};
 pub use config::{
     Architecture, HyperConnections, LayerKind, LlamaConfig, MlpActivation, MoeConfig,
 };
+pub use drafter::Drafter;
 pub use eagle::{HeadConfig, HeadWeights};
 pub use encoder::{Encoder, EncoderConfig, EncoderKind, EncoderMlp, EncoderWeights};
 pub use error::ModelError;
