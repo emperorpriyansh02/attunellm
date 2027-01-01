@@ -1,6 +1,7 @@
 // Paged causal attention: every row attends to its sequence's positions
 // 0..seq_lens[row], or with a window w > 0 to the last w of them,
-// seq_lens[row] - w .. seq_lens[row] (Mistral's sliding window). Position t
+// seq_lens[row] - w .. seq_lens[row] (Mistral's sliding window), or with w < 0
+// to its range, seq_lens[rows + row] .. seq_lens[row]. Position t
 // of row b lives in cache slot
 //     page_table[b * max_pages + t / page_size] * page_size + t % page_size.
 // Query head h reads key/value head h / (n_heads / n_kv_heads).
@@ -40,32 +41,35 @@ __device__ inline size_t slot_of(const unsigned int* pages, int t, int page_size
     return static_cast<size_t>(pages[t / page_size]) * page_size + t % page_size;
 }
 
+// The first position a row sees: of its last `window` (0: of all), or with a
+// window below 0 the one `rows` entries on in seq_lens.
+__device__ inline int row_start(const unsigned int* seq_lens, int row, int rows, int window) {
+    const int len = static_cast<int>(seq_lens[row]);
+    if (window < 0) return min(static_cast<int>(seq_lens[rows + row]), len);
+    return window > 0 && len > window ? len - window : 0;
+}
+
 // How scores differ from plain scaled dot products (Gemma): a row sees only
-// its last `window` positions (0: all), scores are soft-capped to
+// its window or range (row_start), scores are soft-capped to
 // softcap * tanh(s / softcap) (0: not), and q . k is multiplied by `scale`
 // (resolved by the launcher: head_dim^-1/2 unless the model says).
 struct ScoreRules {
     int window;
     float softcap;
     float scale;
-    __device__ int first(int seq_len) const {
-        return window > 0 && seq_len > window ? seq_len - window : 0;
+    int rows;
+    __device__ int first(const unsigned int* seq_lens, int row) const {
+        return row_start(seq_lens, row, rows, window);
     }
     __device__ float cap(float s) const { return softcap > 0.0f ? softcap * tanhf(s / softcap) : s; }
 };
 
-// The first position a row of seq_len attends to: the last `window` (0: all).
-__device__ inline int window_start(int seq_len, int window) {
-    return window > 0 && seq_len > window ? seq_len - window : 0;
-}
-
 // The first position any of rows [first, first + count) attends to.
-__device__ inline int tile_window_start(const unsigned int* seq_lens, int first, int count,
-                                        int window) {
-    if (window <= 0) return 0;
+__device__ inline int tile_start(const unsigned int* seq_lens, int first, int count, int rows,
+                                 int window) {
+    if (window == 0) return 0;
     int lo = 0x7fffffff;
-    for (int r = first; r < first + count; ++r)
-        lo = min(lo, window_start(static_cast<int>(seq_lens[r]), window));
+    for (int r = first; r < first + count; ++r) lo = min(lo, row_start(seq_lens, r, rows, window));
     return lo;
 }
 
@@ -87,7 +91,7 @@ __global__ void reference_kernel(const float* q, K k_cache, V v_cache,
     const unsigned int* pages = page_table + static_cast<size_t>(b) * max_pages;
     const float* q_head = q + static_cast<size_t>(b) * q_dim + h * head_dim;
     float* s = scores + (static_cast<size_t>(b) * n_heads + h) * max_pages * page_size;
-    int first = r.first(seq_len);
+    int first = r.first(seq_lens, b);
 
     float local_max = -INFINITY;
     for (int t = first + threadIdx.x; t < seq_len; t += blockDim.x) {
@@ -155,7 +159,7 @@ __global__ void grouped_kernel(const float* q, K k_cache, V v_cache,
     const float* q_group = q + static_cast<size_t>(b) * q_dim + kvh * group * head_dim;
     // Head j's scores: the reference layout, row b, query head kvh * group + j.
     float* s = scores + (static_cast<size_t>(b) * n_heads + kvh * group) * max_len;
-    int first = r.first(seq_len);
+    int first = r.first(seq_lens, b);
 
     for (int i = threadIdx.x; i < group * head_dim; i += blockDim.x) qs[i] = q_group[i];
     __syncthreads();
@@ -209,7 +213,7 @@ __global__ void split_kernel(const float* q, K k_cache, V v_cache,
     int group = n_heads / n_kv_heads;
     int seq_len = static_cast<int>(seq_lens[b]);
     int end = min(split * SPLIT_KEYS + SPLIT_KEYS, seq_len);
-    int start = max(split * SPLIT_KEYS, r.first(seq_len));
+    int start = max(split * SPLIT_KEYS, r.first(seq_lens, b));
     int stride = head_dim + 2;
     auto part = [&](int j) {
         return partial + ((static_cast<size_t>(b) * n_heads + kvh * group + j) * splits + split) * stride;
@@ -348,12 +352,12 @@ __global__ void tiled_kernel(const float* q, K k_cache, V v_cache,
         m[i] = -INFINITY;
         l[i] = 0.0f;
         len[i] = v < nq ? static_cast<int>(seq_lens[first + v / group]) : 0;
-        low[i] = window_start(len[i], window);
+        low[i] = v < nq ? row_start(seq_lens, first + v / group, rows, window) : 0;
 #pragma unroll
         for (int c = 0; c < MAX_DPL; ++c) acc[i][c] = 0.0f;
     }
 
-    for (int t0 = tile_window_start(seq_lens, first, count, window); t0 < max_len; t0 += key_tile) {
+    for (int t0 = tile_start(seq_lens, first, count, rows, window); t0 < max_len; t0 += key_tile) {
         __syncthreads();  // the previous tile is no longer read
         for (int i = threadIdx.x; i < key_tile * head_dim; i += blockDim.x) {
             int k = i / head_dim;
@@ -592,7 +596,7 @@ __global__ void flash_decode_kernel(const float* q, K k_cache, V v_cache,
     int warp = threadIdx.x / WARP;
     int seq_len = static_cast<int>(seq_lens[b]);
     // The row's positions [first, seq_len), split evenly.
-    int first = r.first(seq_len);
+    int first = r.first(seq_lens, b);
     int len = seq_len - first;
     int used = flash_used(len, static_cast<int>(gridDim.z));
     if (split >= used) return;
@@ -918,7 +922,7 @@ __global__ void __launch_bounds__(FLASH_WARPS * WARP)
     int tig = lane & 3;
     int seq_len = static_cast<int>(seq_lens[b]);
     // The row's positions [first, seq_len), split evenly.
-    int first = r.first(seq_len);
+    int first = r.first(seq_lens, b);
     int len = seq_len - first;
     int used = tensor_used(len, static_cast<int>(gridDim.z));
     if (split >= used) return;
@@ -1300,8 +1304,8 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     int r1 = r0 + 8;
     int len0 = r0 < count ? static_cast<int>(seq_lens[first + r0]) : 0;
     int len1 = r1 < count ? static_cast<int>(seq_lens[first + r1]) : 0;
-    int low0 = window_start(len0, window);
-    int low1 = window_start(len1, window);
+    int low0 = r0 < count ? row_start(seq_lens, first + r0, rows, window) : 0;
+    int low1 = r1 < count ? row_start(seq_lens, first + r1, rows, window) : 0;
     // The keys this warp needs, then the keys any warp of the block needs.
     int warp_len = max(len0, len1);
 #pragma unroll
@@ -1370,7 +1374,7 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
         *reinterpret_cast<uint4*>(ks + key * STRIDE + part * 8) = x.there ? to_halves(x.k) : zero;
         *reinterpret_cast<uint4*>(vs + key * STRIDE + part * 8) = x.there ? to_halves(x.v) : zero;
     };
-    const int start = tile_window_start(seq_lens, first, count, window);
+    const int start = tile_start(seq_lens, first, count, rows, window);
     Loaded next[AHEAD ? CHUNKS : 1];
     if constexpr (AHEAD) {
 #pragma unroll
@@ -1653,7 +1657,7 @@ static int paged_attention(const float* q, K k_cache, V v_cache,
     if (n_heads == 0 || batch == 0) return 0;
     int group = n_heads / n_kv_heads;
     bool own_scores = softcap > 0.0f || scale > 0.0f;
-    ScoreRules r{window, softcap, scale > 0.0f ? scale : 1.0f / sqrtf(static_cast<float>(head_dim))};
+    ScoreRules r{window, softcap, scale > 0.0f ? scale : 1.0f / sqrtf(static_cast<float>(head_dim)), batch};
     // The tiled kernel has windows, but no caps or scales; tensor-prefill no caps.
     if ((own_scores && kernel == 3) || (softcap > 0.0f && kernel == 7))
         return static_cast<int>(cudaErrorInvalidValue);

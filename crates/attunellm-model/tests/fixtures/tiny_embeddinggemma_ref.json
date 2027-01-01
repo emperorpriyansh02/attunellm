@@ -1,0 +1,59 @@
+{
+ "versions": {
+  "torch": "2.16.0+cu132",
+  "transformers": "5.27.1",
+  "sentence_transformers": "6.3.0"
+ },
+ "inputs": [
+  [
+   2
+  ],
+  [
+   2,
+   17,
+   42,
+   9,
+   3
+  ],
+  [
+   2,
+   10,
+   17,
+   24,
+   31,
+   38,
+   45,
+   52,
+   59,
+   66,
+   73,
+   80,
+   87,
+   94,
+   11,
+   18,
+   25,
+   32,
+   39,
+   46,
+   53,
+   60,
+   67,
+   74,
+   81,
+   88,
+   5,
+   12,
+   19,
+   26,
+   33,
+   3
+  ]
+ ],
+ "texts": [
+  "the cat sat",
+  "a big red dog ran over the old road by the river at night",
+  "moon",
+  "she eats warm food and drinks cold water in the small house near the sea , is it good"
+ ]
+}

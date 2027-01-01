@@ -1104,8 +1104,8 @@ fn gemma_4_s_attention(
         kv_dtype,
         rules: ScoreRules {
             window,
-            softcap: 0.0,
             scale: 1.0 / head_dim as f32,
+            ..ScoreRules::default()
         },
     };
     assert!(p.supported(), "{kernel:?}");
@@ -1823,27 +1823,19 @@ fn the_decode_kernels_match_the_cpu_with_many_long_sequences() {
 fn the_score_rules_match_the_cpu() {
     use attunellm_core::ScoreRules;
     let (g, c) = (gpu(), CpuBackend);
+    let rules = |window, ranged, softcap, scale| ScoreRules {
+        window,
+        ranged,
+        softcap,
+        scale,
+    };
     let rule_sets = [
-        ScoreRules {
-            window: 7,
-            softcap: 0.0,
-            scale: 0.0,
-        },
-        ScoreRules {
-            window: 0,
-            softcap: 2.0,
-            scale: 0.0,
-        },
-        ScoreRules {
-            window: 40,
-            softcap: 3.0,
-            scale: 1.0,
-        },
-        ScoreRules {
-            window: 300,
-            softcap: 0.0,
-            scale: 0.0625,
-        },
+        rules(7, false, 0.0, 0.0),
+        rules(0, false, 2.0, 0.0),
+        rules(40, false, 3.0, 1.0),
+        rules(300, false, 0.0, 0.0625),
+        rules(0, true, 0.0, 0.0625),
+        rules(0, true, 3.0, 0.0),
     ];
     for (n_heads, n_kv_heads, head_dim) in [
         (8, 2, 256),
@@ -1864,7 +1856,14 @@ fn the_score_rules_match_the_cpu() {
         let cache = pages * page_size * n_kv_heads * head_dim;
         let (q, k, v) = (data(q_len, 71), data(cache, 72), data(cache, 73));
         let (gt, ct) = indices(&g, &table, pages as u32);
-        let (gl, cl) = indices(&g, &lens, (max_pages * page_size + 1) as u32);
+        // A row's range starts anywhere, at its last position at the latest.
+        let starts = lens
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n - 1) * (i as u32 % 4) / 3);
+        let ranges: Vec<u32> = lens.iter().copied().chain(starts).collect();
+        let most = (max_pages * page_size + 1) as u32;
+        let (plain, ranged) = (indices(&g, &lens, most), indices(&g, &ranges, most));
         let none = c.alloc_indices(0).unwrap();
         for dtype in [Dtype::F32, Dtype::F16] {
             let stored = |x: &[f32]| -> Vec<f32> {
@@ -1881,6 +1880,7 @@ fn the_score_rules_match_the_cpu() {
                 up(&g, &q),
             );
             for rules in rule_sets {
+                let (gl, cl) = if rules.ranged { &ranged } else { &plain };
                 let mut p = PagedAttention {
                     n_heads,
                     n_kv_heads,
@@ -1899,7 +1899,7 @@ fn the_score_rules_match_the_cpu() {
                     &vs,
                     &p,
                     &ct,
-                    &cl,
+                    cl,
                     &none,
                     &mut scratch,
                     &mut expected,
@@ -1926,7 +1926,7 @@ fn the_score_rules_match_the_cpu() {
                     let (gtiles, _) = indices(&g, &tiles, rows as u32 + 1);
                     let mut scores = g.alloc(p.scratch(rows).unwrap().max(1)).unwrap();
                     let mut out = g.alloc(q_len).unwrap();
-                    g.paged_attention(&gq, &gk, &gv, &p, &gt, &gl, &gtiles, &mut scores, &mut out)
+                    g.paged_attention(&gq, &gk, &gv, &p, &gt, gl, &gtiles, &mut scores, &mut out)
                         .unwrap();
                     let what = format!(
                         "{kernel:?}, {n_heads}/{n_kv_heads} heads of {head_dim}, {} cache, {rules:?}",

@@ -125,6 +125,7 @@ mod tests {
         kv_dtype: Dtype::F32,
         rules: ScoreRules {
             window: 0,
+            ranged: false,
             softcap: 0.0,
             scale: 0.0,
         },
@@ -214,7 +215,7 @@ mod tests {
         let (q, k, v) = (values(3 * 8, 2), values(12 * 4, 3), values(12 * 4, 4));
         let run = |p: &PagedAttention, table: &[u32], lens: &[u32]| {
             let (mut out, mut scratch) = (vec![0.0; 3 * 8], vec![0.0; 3 * 2 * 12]);
-            crate::batch::paged_attention(&q, &k, &v, p, table, lens, &mut scratch, &mut out);
+            crate::batch::paged_attention(&q, &k, &v, p, table, lens, None, &mut scratch, &mut out);
             out
         };
         let picked = run(&INDEX.over_picks(&PAGED), &own, &own_lens);

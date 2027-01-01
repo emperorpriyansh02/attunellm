@@ -220,6 +220,7 @@ const RULES: [ScoreRules; 6] = [
 const fn rules(window: usize, softcap: f32, scale: f32) -> ScoreRules {
     ScoreRules {
         window,
+        ranged: false,
         softcap,
         scale,
     }

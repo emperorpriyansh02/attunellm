@@ -234,6 +234,9 @@ pub struct LlamaConfig {
     pub mlp_activation: MlpActivation,
     /// The window of the sliding-window layers (Mistral, Gemma 3).
     pub sliding_window: Option<usize>,
+    /// Whether a token sees later ones too, as an embedder's do: all of its
+    /// text, and in the layers that slide `sliding_window / 2` on each side.
+    pub both_ways: bool,
     /// Which layers attend within the window, `n_layers` of them.
     pub sliding_layers: Vec<bool>,
     /// RoPE's theta in the sliding-window layers, when it differs.
@@ -584,12 +587,15 @@ impl LlamaConfig {
             }
             _ => None,
         };
-        // "vision": only an image's tokens attend both ways.
-        let both_ways = raw.use_bidirectional_attention.as_ref();
-        if both_ways.is_some_and(|v| !v.is_null() && v != "vision" && v != false) {
-            return Err(ModelError::Unsupported(
-                "attention to later tokens (an embedding model's)".to_string(),
-            ));
+        // An embedder's tokens see later ones too; with "vision" only those of
+        // a picture do.
+        let both_ways = (raw.use_bidirectional_attention.as_ref())
+            .is_some_and(|v| !v.is_null() && v != "vision" && v != false);
+        if both_ways && !gemma3 {
+            return Err(ModelError::Unsupported(format!(
+                "attention to later tokens in `{}`",
+                raw.model_type
+            )));
         }
         // Without per-layer inputs their vocabulary says nothing: 0 in
         // Google's own 4-bit 12B.
@@ -1014,6 +1020,7 @@ impl LlamaConfig {
             zero_centered_norms: (hybrid || (gemma && !gemma_late)) && !raw.gguf_norms_offset,
             mlp_activation,
             sliding_window,
+            both_ways,
             sliding_layers,
             rope_theta_local: if gemma3 || gemma_late {
                 rope_theta_local
@@ -1050,23 +1057,32 @@ impl LlamaConfig {
     /// sliding window if any layer slides, the soft-cap and the scale.
     pub fn score_rules(&self) -> attunellm_core::ScoreRules {
         attunellm_core::ScoreRules {
-            window: self.sliding_window.unwrap_or(0),
+            window: match self.both_ways {
+                true => 0,
+                false => self.sliding_window.unwrap_or(0),
+            },
+            ranged: self.both_ways && self.sliding_window.is_some(),
             softcap: self.attn_softcap.unwrap_or(0.0),
             scale: self.attn_scale.unwrap_or(0.0),
         }
     }
 
-    /// Layer `l`'s score rules: the window only if it slides.
+    /// Layer `l`'s score rules: the window (or range) only if it slides.
     pub fn layer_rules(&self, l: usize) -> attunellm_core::ScoreRules {
-        let slides = self.sliding_layers.get(l).copied().unwrap_or(false);
-        attunellm_core::ScoreRules {
-            window: if slides {
-                self.sliding_window.unwrap_or(0)
-            } else {
-                0
-            },
-            ..self.score_rules()
+        let rules = self.score_rules();
+        if self.slides(l) {
+            return rules;
         }
+        attunellm_core::ScoreRules {
+            window: 0,
+            ranged: false,
+            ..rules
+        }
+    }
+
+    /// Whether layer `l` sees only the tokens near each.
+    pub fn slides(&self, l: usize) -> bool {
+        self.sliding_layers.get(l).copied().unwrap_or(false)
     }
 
     /// RoPE's theta in layer `l`.

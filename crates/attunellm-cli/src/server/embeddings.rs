@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use crate::embed::Embedder;
+use crate::embed::{Embedder, Prompts};
 
 /// One request's inputs and where its vectors go.
 struct Job {
@@ -38,6 +38,7 @@ pub struct EmbedThread {
     pub description: String,
     pub dim: usize,
     pub normalized: bool,
+    pub prompts: Prompts,
 }
 
 impl EmbedThread {
@@ -63,12 +64,13 @@ impl EmbedThread {
                     embedder.description.clone(),
                     embedder.dim(),
                     embedder.spec.normalize,
+                    embedder.prompts.clone(),
                 );
                 let _ = ready_tx.send(Ok(facts));
                 serve(&mut embedder, &rx);
             })
             .map_err(|e| format!("cannot start the embedding thread: {e}"))?;
-        let (description, dim, normalized) = ready_rx
+        let (description, dim, normalized, prompts) = ready_rx
             .recv()
             .map_err(|_| "the embedding thread ended while starting".to_string())??;
         Ok(Self {
@@ -77,6 +79,7 @@ impl EmbedThread {
             description,
             dim,
             normalized,
+            prompts,
         })
     }
 
@@ -133,6 +136,7 @@ struct AppState {
     tx: Sender<Job>,
     dim: usize,
     normalized: bool,
+    prompts: Prompts,
 }
 
 /// The routes, on top of a running embedder.
@@ -147,6 +151,7 @@ pub fn router(
         tx: thread.tx.clone().expect("a running thread"),
         dim: thread.dim,
         normalized: thread.normalized,
+        prompts: thread.prompts.clone(),
     });
     Router::new()
         .route("/health", get(|| async { StatusCode::OK }))
@@ -178,6 +183,10 @@ struct Body {
     encoding_format: Option<String>,
     #[serde(default)]
     dimensions: Option<usize>,
+    /// Which of the model's prompts to put before each text
+    /// (sentence-transformers' name for it): "query", "document".
+    #[serde(default)]
+    prompt_name: Option<String>,
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -218,7 +227,17 @@ async fn embeddings(
         Ok(b) => b,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
     };
-    let encode = |t: &str| st.tokenizer.encode(t).map_err(|e| e.to_string());
+    let prompt = match st.prompts.get(body.prompt_name.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let encode = |t: &str| {
+        let ids = match prompt.is_empty() {
+            true => st.tokenizer.encode(t),
+            false => st.tokenizer.encode(&format!("{prompt}{t}")),
+        };
+        ids.map_err(|e| e.to_string())
+    };
     let inputs: Result<Vec<Vec<u32>>, String> = match body.input {
         Input::Text(t) => encode(&t).map(|ids| vec![ids]),
         Input::Texts(ts) => ts.iter().map(|t| encode(t)).collect(),

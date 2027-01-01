@@ -1157,6 +1157,7 @@ impl Backend for CpuBackend {
         scores: &mut Vec<f32>,
         out: &mut Vec<f32>,
     ) -> Result<(), BackendError> {
+        let rows = p.rows(seq_lens.count())?;
         check_paged_attention(
             q.len(),
             k_cache.len(),
@@ -1164,7 +1165,7 @@ impl Backend for CpuBackend {
             p,
             page_table.count(),
             page_table.limit(),
-            seq_lens.count(),
+            rows,
             seq_lens.limit(),
             tiles.count(),
             tiles.limit(),
@@ -1174,7 +1175,6 @@ impl Backend for CpuBackend {
         // The CPU has one implementation, the reference, for every kernel. It
         // keeps a score per position, which another kernel's scratch may not
         // have room for; then it works in a buffer of its own.
-        let rows = seq_lens.count();
         let need = PagedAttention {
             kernel: AttentionKernel::Reference,
             ..*p
@@ -1191,6 +1191,7 @@ impl Backend for CpuBackend {
         // A kernel of tiles gives the rows in them and leaves the others.
         let q_dim = p.n_heads * p.head_dim;
         let tiled = p.kernel.takes_tiles().then(|| tiles.values());
+        let (lens, starts) = seq_lens.values().split_at(rows);
         let all = [0, rows as u32];
         for tile in tiled.unwrap_or(&all).chunks_exact(2) {
             let first = (tile[0] as usize).min(rows);
@@ -1201,7 +1202,8 @@ impl Backend for CpuBackend {
                 v_cache,
                 p,
                 &page_table.values()[first * p.max_pages..],
-                &seq_lens.values()[first..end],
+                &lens[first..end],
+                p.rules.ranged.then(|| &starts[first..end]),
                 scratch,
                 &mut out[first * q_dim..],
             );

@@ -94,7 +94,7 @@ fn reads_each_gemma_s_config() {
 }
 
 #[test]
-fn attention_to_later_tokens_is_refused_where_it_is_the_model_s() {
+fn attention_to_later_tokens_is_an_embedder_s() {
     let json = std::fs::read_to_string(fixture("tiny_gemma3_long").join("config.json")).unwrap();
     let with = |value: serde_json::Value| {
         let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -102,10 +102,9 @@ fn attention_to_later_tokens_is_refused_where_it_is_the_model_s() {
         LlamaConfig::from_json(&config.to_string())
     };
     // EmbeddingGemma's; and what the models that write say.
-    let refused = with(true.into()).unwrap_err().to_string();
-    assert!(refused.contains("later tokens"), "{refused}");
+    assert!(with(true.into()).unwrap().both_ways);
     for written in [serde_json::Value::Null, false.into(), "vision".into()] {
-        assert!(with(written).is_ok());
+        assert!(!with(written).unwrap().both_ways);
     }
 }
 
