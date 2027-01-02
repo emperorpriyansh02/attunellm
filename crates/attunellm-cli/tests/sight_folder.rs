@@ -294,6 +294,50 @@ fn a_model_that_writes_blocks_answers_chats_as_transformers_does() {
 }
 
 #[test]
+fn a_model_with_an_encoder_answers_chats_as_transformers_does() {
+    let text = std::fs::read_to_string(model("tiny_t5gemma_ref.json")).unwrap();
+    let want: Value = serde_json::from_str(&text).unwrap();
+    let url = format!("data:image/png;base64,{}", scene());
+    let picture = json!({"type": "image_url", "image_url": {"url": url}});
+    let words = json!({"type": "text", "text": "what is this"});
+    for (name, sees) in [("t5gemma", false), ("t5gemma2", true)] {
+        let s = serve(&format!("tiny_{name}"), sees);
+        let mut chats = vec![("text", json!([words]))];
+        if sees {
+            chats.push(("picture", json!([picture, words])));
+        }
+        for (key, content) in chats {
+            let want = &want[format!("{name}_chats")][key];
+            let messages = json!([{"role": "user", "content": content}]);
+            let (_, tokens) = post(&s, "/tokenize", &json!({"messages": messages}));
+            assert_eq!(tokens["tokens"], want["ids"], "{name}, {key}");
+            let chat = json!({"messages": messages, "max_tokens": 24, "temperature": 0});
+            for again in 0..2 {
+                let (status, got) = post(&s, "/v1/chat/completions", &chat);
+                assert_eq!(status, 200, "{got}");
+                let said = &got["choices"][0]["message"]["content"];
+                assert_eq!(*said, want["text"], "{name}, {key}, {again}");
+            }
+            // The answer may be one word again and again: what the first token
+            // could have been tells more.
+            let mut ask = chat.clone();
+            ask["logprobs"] = true.into();
+            ask["top_logprobs"] = 5.into();
+            let (_, got) = post(&s, "/v1/chat/completions", &ask);
+            let top = &got["choices"][0]["logprobs"]["content"][0]["top_logprobs"];
+            let top: Vec<f64> = (top.as_array().unwrap().iter())
+                .map(|t| t["logprob"].as_f64().unwrap())
+                .collect();
+            for (got, want) in top.iter().zip(want["first"].as_array().unwrap()) {
+                let far = (got - want.as_f64().unwrap()).abs();
+                assert!(far < 1e-4, "{name}, {key}: {top:?} {}", want);
+            }
+            assert_eq!(top.len(), 5);
+        }
+    }
+}
+
+#[test]
 fn paligemma_reads_its_pictures_and_the_text_after_them() {
     let s = serve("tiny_paligemma", true);
     let want = reference("tiny_paligemma");

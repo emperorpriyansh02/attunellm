@@ -248,6 +248,16 @@ pub struct LlamaConfig {
     /// Whether a token sees later ones too, as an embedder's do: all of its
     /// text, and in the layers that slide `sliding_window / 2` on each side.
     pub both_ways: bool,
+    /// How many tokens before and after itself one of those sees in the layers
+    /// that slide, where that is not half the window on each side; for the
+    /// encoder of a T5Gemma alone.
+    pub reach: Option<[usize; 2]>,
+    /// The encoder whose states of the prompt the layers attend to as well, and
+    /// how (T5Gemma).
+    pub source: Option<Box<SourceConfig>>,
+    /// The token whose row of the table is a vector of its own (T5Gemma 2's
+    /// end of a picture).
+    pub own_row: Option<usize>,
     /// How it writes its text, if that is a block of tokens at a time and not
     /// one after another (DiffusionGemma).
     pub diffusion: Option<Diffusion>,
@@ -558,10 +568,67 @@ fn fill_recurrent_gemma(config: &mut serde_json::Value) {
 }
 
 impl LlamaConfig {
+    /// A T5Gemma: a decoder of Gemma 2's layers, or of Gemma 3's for the second,
+    /// and an encoder of the same.
+    fn t5_gemma(json: &serde_json::Value) -> Result<Self, ModelError> {
+        let second = json["model_type"] == "t5gemma2";
+        if json["tie_word_embeddings"] == false {
+            return Err(ModelError::Unsupported(
+                "a T5Gemma with an output layer of its own".to_string(),
+            ));
+        }
+        let part = |name: &str| -> Result<Self, ModelError> {
+            let whole = &json[name];
+            let mut part = match &whole["text_config"] {
+                text if text.is_object() => text.clone(),
+                _ => whole.clone(),
+            };
+            if !part.is_object() {
+                return Err(ModelError::Config(format!("a T5Gemma without its {name}")));
+            }
+            part["model_type"] = if second { "gemma3_text" } else { "gemma2" }.into();
+            part["tie_word_embeddings"] = true.into();
+            part["quantization_config"] = json["quantization_config"].clone();
+            if !second {
+                fill_gemma(&mut part);
+            }
+            Self::from_json(&part.to_string())
+        };
+        let (mut encoder, mut decoder) = (part("encoder")?, part("decoder")?);
+        let window = encoder.sliding_window.unwrap_or(0);
+        encoder.both_ways = true;
+        // As each one's mask in transformers has it.
+        encoder.reach = Some(match second {
+            true => [window.div_ceil(2).saturating_sub(1), window / 2],
+            false => [window; 2],
+        });
+        let token = |v: &serde_json::Value| v.as_u64().map(|t| t as usize);
+        encoder.own_row = token(&json["eoi_token_index"])
+            .or(token(&json["encoder"]["eoi_token_index"]))
+            .filter(|&t| second && t < encoder.vocab_size);
+        if second && encoder.hidden_size != decoder.hidden_size {
+            return Err(ModelError::Config(format!(
+                "an encoder {} wide for a decoder {} wide that reads its states as its own",
+                encoder.hidden_size, decoder.hidden_size
+            )));
+        }
+        let start = token(&json["decoder_start_token_id"]);
+        let start = start.or(token(&json["decoder"]["bos_token_id"]));
+        decoder.source = Some(Box::new(SourceConfig {
+            encoder,
+            merged: second,
+            start: start.unwrap_or(2) as u32,
+        }));
+        Ok(decoder)
+    }
+
     /// Parses and checks a `config.json`.
     pub fn from_json(text: &str) -> Result<Self, ModelError> {
         let config = |e: serde_json::Error| ModelError::Config(e.to_string());
         let mut json: serde_json::Value = serde_json::from_str(text).map_err(config)?;
+        if matches!(json["model_type"].as_str(), Some("t5gemma" | "t5gemma2")) {
+            return Self::t5_gemma(&json);
+        }
         // How the checkpoint stores its matrices sits at the top.
         let quant = CheckpointQuant::from_config(&json)?;
         // A model with a vision tower keeps its text model's numbers apart.
@@ -1108,6 +1175,9 @@ impl LlamaConfig {
             block => block.map(Diffusion::usual),
         };
         Ok(Self {
+            reach: None,
+            source: None,
+            own_row: None,
             diffusion,
             global_head_dim: gemma4_parts.global_head_dim,
             global_kv_heads: gemma4_parts.global_kv_heads,
@@ -1204,11 +1274,11 @@ impl LlamaConfig {
     /// sliding window if any layer slides, the soft-cap and the scale.
     pub fn score_rules(&self) -> attunellm_core::ScoreRules {
         attunellm_core::ScoreRules {
-            window: match self.both_ways {
+            window: match self.both_ways || self.source.is_some() {
                 true => 0,
                 false => self.sliding_window.unwrap_or(0),
             },
-            ranged: self.both_ways && self.sliding_window.is_some(),
+            ranged: self.source.is_some() || (self.both_ways && self.sliding_window.is_some()),
             softcap: self.attn_softcap.unwrap_or(0.0),
             scale: self.attn_scale.unwrap_or(0.0),
         }
@@ -1217,7 +1287,7 @@ impl LlamaConfig {
     /// Layer `l`'s score rules: the window (or range) only if it slides.
     pub fn layer_rules(&self, l: usize) -> attunellm_core::ScoreRules {
         let rules = self.score_rules();
-        if self.slides(l) {
+        if self.slides(l) || self.source.is_some() {
             return rules;
         }
         attunellm_core::ScoreRules {
@@ -1466,6 +1536,18 @@ fn qwen4_parts(
 }
 
 /// Gemma 4's per-layer shapes, from its config.
+/// What a decoder reads beside its own text: what an encoder makes of the
+/// prompt, in which every token sees all the others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceConfig {
+    pub encoder: LlamaConfig,
+    /// The layers attend to their own text and the encoder's at once, with the
+    /// same projections (T5Gemma 2), not to one after the other.
+    pub merged: bool,
+    /// The token an answer begins after.
+    pub start: u32,
+}
+
 /// How a model that writes a block of tokens at a time makes it from noise:
 /// pass after pass it keeps the tokens it is sure of and draws the others
 /// anew. As transformers' `DiffusionGemmaGenerationConfig` has it.

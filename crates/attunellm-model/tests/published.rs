@@ -174,6 +174,22 @@ fn check(dir: &Path) -> Result<String, ModelError> {
             *forms.entry(format!("experts {form}")).or_default() += 1;
         }
     }
+    // T5Gemma's encoder is read as its decoder is, and each layer's attention
+    // to it where that is apart.
+    if let Some(source) = &c.source {
+        let part = weights.encoder()?.expect("an encoder");
+        for i in 0..source.encoder.n_layers {
+            kept(part.set().layer(i)?, &mut forms);
+        }
+        part.set().embed()?;
+        part.set().final_norm()?;
+        for i in 0..c.n_layers {
+            layers.insert(i);
+            assert_eq!(weights.cross(i)?.is_some(), !source.merged);
+            weights.layer(i)?;
+        }
+    }
+    weights.embed()?;
     weights.final_norm()?;
     weights.lm_head()?;
     weights.stream_mixer()?;

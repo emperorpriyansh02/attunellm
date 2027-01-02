@@ -416,6 +416,11 @@ fn build_on<B: Backend + Clone + 'static>(
         );
         return Ok((Box::new(build(half)?), name, None, Some(note)));
     }
+    // Nor can one be read a token at a time whose encoder reads its prompts.
+    if config.source.is_some() {
+        let note = "f16 unchecked: an encoder reads its prompts whole".to_string();
+        return Ok((Box::new(build(half)?), name, None, Some(note)));
+    }
     // A model whose f16 weights take most of the device (7B and more on a
     // 15 GB GPU) gets int8 weights and an f16 cache, unchecked: neither
     // f32 nor f16 fits to check against.
@@ -872,6 +877,8 @@ impl Engine {
         })
         .and_then(|mut engine| {
             match limits.attention {
+                // One with an encoder has no steps of any length to time.
+                AttentionChoice::Auto if engine.model.starts_answer().is_some() => {}
                 AttentionChoice::Auto => {
                     engine.tune(&engine.tune_spec())?;
                 }
