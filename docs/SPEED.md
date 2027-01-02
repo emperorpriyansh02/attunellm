@@ -19,10 +19,12 @@ With speculative decoding an engine guesses the next few tokens, and the model c
 | AttuneLLM | from the text | 16 | `--draft-tokens 16` |
 | vLLM 0.36.0 | EAGLE-3 | 5 | `--speculative-config '{"method":"eagle3","model":"HEAD","num_speculative_tokens":5}'` |
 | vLLM 0.36.0 | from the text | 16 | `--speculative-config '{"method":"ngram","num_speculative_tokens":16,"prompt_lookup_min":2,"prompt_lookup_max":5}'` |
-| SGLang 1.0.1 | EAGLE-3 | SGLang's default | `--speculative-algorithm EAGLE3 --speculative-draft-model-path HEAD` |
+| SGLang 1.0.1 | EAGLE-3 | 3, SGLang's default for this model | `--speculative-algorithm EAGLE3 --speculative-draft-model-path HEAD` |
 | SGLang 1.0.1 | from the text | 12, SGLang's default | `--speculative-algorithm NGRAM` |
 
 AttuneLLM's numbers are upper limits: it guesses fewer tokens, or none, when more are not worth their time.
+
+**Two of SGLang's defaults held it back here, and we left them as they were.** It guessed 3 tokens with EAGLE-3 where the others had up to 5. And with guessing it answers at most 48 requests at a time unless `--max-running-requests` says otherwise, so with 64 users some had to wait. The next test gives every engine 5 tokens and room for all 64, and times AttuneLLM with the EAGLE-3 model alone. Its numbers will replace these.
 
 The same for all:
 
