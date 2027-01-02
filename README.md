@@ -39,7 +39,7 @@ You need Linux on x86-64, Python 3.10 or newer, and an NVIDIA GPU from Turing (T
 
 - **Tunes itself:** at start-up it checks and times its attention kernels on your GPU with your model, and takes the fastest that agree with the reference.
 - **Many users at once:** continuous batching, a prefix cache that reuses what prompts share, and paged keys and values in f16, int8 or int4.
-- **Speculative decoding:** from the text itself (`--draft-tokens 16`) or with an EAGLE-3 model (`--draft-model NAME`). It times its own steps and guesses only where that pays.
+- **Speculative decoding:** guesses from the text itself (`--draft-tokens 16`), or from the text and an EAGLE-3 model together (`--draft-model NAME`). It times its own steps and guesses only where that pays.
 - **As long a chat as your GPU can hold:** `--max-context auto` finds it.
 - **Thinking levels:** off, low, medium, high or a number of tokens, for any model that thinks.
 - **Tools and structured output:** tool calls, JSON schemas, regular expressions and grammars.
@@ -48,17 +48,29 @@ You need Linux on x86-64, Python 3.10 or newer, and an NVIDIA GPU from Turing (T
 
 ## Speed
 
-Tokens per second on one NVIDIA L4 (24 GB) with Qwen3-4B-Instruct-2507 in f16, 29 December 2026, against vLLM and SGLang on the same machine:
+Tokens per second on one NVIDIA L4 (24 GB) with Qwen3-4B-Instruct-2507 in f16, 28 and 29 December 2026, against vLLM and SGLang on the same machine:
 
 | Load | AttuneLLM | vLLM | SGLang |
 | --- | --- | --- | --- |
 | One chat | 30.9 | 30.3 | 30.4 |
 | 64 chats, short prompts | 1,394 | 1,404 | 1,395 |
 | 64 chats, prompts of about 1,300 tokens | 306 | 286 | 284 |
-| One user, editing code, with an EAGLE-3 model | 153 | 86 | 72 |
-| 64 users, maths, with an EAGLE-3 model | 1,285 | 1,195 | 1,169 |
 
 With Qwen3.5-0.8B and 64 long prompts, vLLM is ahead: 1,374 against 1,206.
+
+With speculative decoding, same model and machine:
+
+| Load | AttuneLLM | vLLM | SGLang |
+| --- | --- | --- | --- |
+| One user, editing code | 153 | 144 | 144 |
+| One user, maths | 65 | 64 | 59 |
+| One user, chat | 41 | 41 | 41 |
+| 8 users, editing code | 822 | 628 | 953 |
+| 8 users, maths | 315 | 322 | 286 |
+| 64 users, maths | 1,285 | 1,195 | 1,169 |
+| 64 users, quoting a document | 901 | 927 | 973 |
+
+AttuneLLM guesses from the text and with an EAGLE-3 model at once. vLLM and SGLang ran with one of the two at a time, and each row shows their faster one. These are single runs. [Every number, the settings, and a correction to the README of 0.1.0](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/SPEED.md).
 
 One chat of about 129,000 tokens on the same L4, 30 December 2026, against Ollama with the same GGUF files:
 
@@ -81,6 +93,7 @@ One chat of about 129,000 tokens on the same L4, 30 December 2026, against Ollam
 ## More
 
 - [User guide](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/GUIDE.md): commands, options, choosing settings, common errors.
+- [Speed](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/SPEED.md): how the comparisons were measured, and every number with speculative decoding.
 - [GPUs](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/GPUS.md): building it yourself, and checking a new GPU.
 
 ## Licence
