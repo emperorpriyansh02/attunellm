@@ -3,12 +3,14 @@
 
     python tools/l4_gate.py FOLDER NAME...
 
-FOLDER has gputests.log and a NAME.json of tools/compare.py for each model.
+FOLDER has gputests.log and a NAME.json for each model: of tools/compare.py,
+or as senses/NAME of tools/senses.py and drafts/NAME of tools/l4_drafts.py.
 A release stops at a GPU test that fails, a model that was not measured, one
 that gets more than MATHS of 100 questions fewer right than the best other
 engine (or fewer than ALONE where there is none), or is more than SLOWER
 slower than the version before. Where another engine is faster it says so, and
-that stops nothing.
+that stops nothing. What a model sees, hears and writes is held to the other
+engines' within SENSE of what was asked, and its vectors to within CLOSE.
 """
 
 import json
@@ -17,6 +19,7 @@ import re
 import sys
 
 MATHS, ALONE, SLOWER, LEVEL = 5, 60, 0.05, 0.03
+SENSE, CLOSE = 0.1, 0.995
 LOADS = [("one", "one chat"), ("short", "short prompts"), ("long", "long prompts")]
 
 
@@ -30,12 +33,45 @@ def tests(path):
     return tuple(sum(int(x[i]) for x in found) for i in (0, 1)) if found else None
 
 
+def judge_senses(name, ours, others):
+    out = []
+    for sense in ("see", "hear", "write"):
+        if sense not in ours:
+            continue
+        right, n = ours[sense]["right"], ours[sense]["asked"]
+        best = max((v[sense]["right"] for v in others.values() if sense in v), default=None)
+        least = ALONE * n / 100 if best is None else best - SENSE * n
+        beside = "nothing beside it" if best is None else f"the best other {best}"
+        out.append(("PASS" if right >= least else "FAIL", f"{name}, {sense}: {right} of {n} right, {beside}"))
+    for key, close in ours.items():
+        if key.startswith("close to "):
+            out.append(("PASS" if close >= CLOSE else "FAIL", f"{name}: vectors {key[9:]}'s but for {1 - close:.5f}"))
+    return out or [("FAIL", f"{name}: nothing was checked")]
+
+
+def judge_drafts(name, ours, others):
+    out = []
+    for task, mine in ours["tasks"].items():
+        for k, v in others.items():
+            theirs = v["tasks"].get(task, {}).get("tok_per_s")
+            if theirs:
+                x = mine["tok_per_s"] / theirs
+                level = "BEHIND" if x < 1 - LEVEL else "AHEAD" if x > 1 + LEVEL else "LEVEL"
+                out.append((level, f"{name}, {task}: {mine['tok_per_s']} tokens/s, {k} {theirs}"))
+    return out
+
+
 def judge(name, run):
     """Lines of (level, text) about one model."""
     engines = run["engines"]
     ours = engines.get("attunellm", {"error": "not run"})
     if "error" in ours:
         return [("FAIL", f"{name}: {ours['error'][:300]}")]
+    if "one" not in ours:
+        rest = {k: v for k, v in engines.items() if k != "attunellm"}
+        notes = [("NOTE", f"{name}: {k} did not run: {v['error'][:160]}") for k, v in rest.items() if "error" in v]
+        well = {k: v for k, v in rest.items() if "error" not in v}
+        return notes + (judge_drafts if "tasks" in ours else judge_senses)(name, ours, well)
     out = []
     others = {k: v for k, v in engines.items() if k != "attunellm" and "error" not in v}
     for k, v in engines.items():
