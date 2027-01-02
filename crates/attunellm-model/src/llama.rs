@@ -27,6 +27,7 @@
 mod assistant;
 mod blocks;
 mod head;
+mod source;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,6 +53,7 @@ use crate::ngram::NgramTable;
 use assistant::DeviceAssistant;
 use blocks::{BlockRoom, Blocks, DeviceConditioning};
 use head::{DeviceHead, HeadRoom};
+use source::{Scratch, Source, SourceSteps, source_len};
 
 use crate::stacked::Stacked;
 use crate::streams::{DeviceHyper, DeviceIndex, DeviceNgram, StreamScratch};
@@ -405,6 +407,8 @@ pub(crate) struct HostSteps {
     pub(crate) touches: Vec<u32>,
     pub(crate) entries: Vec<u32>,
     pub(crate) repeat: Vec<u32>,
+    /// For a decoder with an encoder.
+    source: SourceSteps,
 }
 
 /// The one sequence of the single-sequence API.
@@ -443,6 +447,8 @@ pub struct Llama<B: Backend> {
     /// while it writes some).
     block_room: Option<BlockRoom>,
     blocks: Option<Blocks<B>>,
+    /// The encoder whose states the layers attend to.
+    source: Option<Source<B>>,
     max_batch: usize,
     /// Places for snapshots after the slots of `conv_states` and `rec_states`.
     state_places: usize,
@@ -546,9 +552,9 @@ struct Loaded<B: Backend> {
     backend: B,
     config: LlamaConfig,
     weights: DeviceWeights<B::Buffer>,
+    source: Option<Source<B>>,
 }
 
-/// What of the weights the rest of a model goes by.
 /// What the chunks of a step are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reads {
@@ -561,6 +567,7 @@ enum Reads {
     Block,
 }
 
+/// What of the weights the rest of a model goes by.
 struct Shape {
     /// Each KV cache layer's heads and values a head, without the head's.
     kv_heads: Vec<(usize, usize)>,
@@ -1041,10 +1048,17 @@ impl<B: Backend> Llama<B> {
         };
         let fit = layout.fit;
         let layouts = fit.map(|fit| layouts_to_fit(b, c, &shape, layout, precision, fit));
+        let source = match &config.source {
+            Some(s) => Some(Source::load(
+                &backend, &config, s, weights, layout, precision,
+            )?),
+            None => None,
+        };
         let mut loaded = Some(Loaded {
             backend,
             config,
             weights: on_device,
+            source,
         });
         let Some(layouts) = layouts else {
             return Self::assemble(&mut loaded, &shape, layout, precision);
@@ -1105,6 +1119,7 @@ impl<B: Backend> Llama<B> {
             backend: self.backend,
             config: self.config,
             weights: self.weights,
+            source: self.source,
         }
     }
 
@@ -1149,7 +1164,10 @@ impl<B: Backend> Llama<B> {
         let (block, spare) = blocks.map_or((0, 0), |b| (b.shape.block, b.spare));
         let max_pages = (max_context + block).div_ceil(layout.page_size);
         layout.pages += spare;
-        let results = blocks.map_or(n, |b| b.rows.max(n));
+        let results = match c.reach {
+            Some(_) => 1, // an encoder's states go to no output layer
+            None => blocks.map_or(n, |b| b.rows.max(n)),
+        };
         // An EAGLE-3 head's keys and values are one more layer.
         let head = shape.head.as_ref();
         if matches!(head, Some(Drafter::Eagle(..)))
@@ -1442,7 +1460,9 @@ impl<B: Backend> Llama<B> {
                 PagedKvCache::<B>::page_bytes(&heads, layout.page_size, precision.kv_cache)
             };
             let window = windows.iter().flatten().copied().max();
-            let window = window.filter(|&w| w < max_context && !c.recurrent());
+            let window = window.filter(|&w| {
+                w < max_context && !c.recurrent() && c.source.is_none() && c.reach.is_none()
+            });
             // The host's memory has whole pages only.
             window
                 .filter(|_| layout.host_bytes == 0)
@@ -1503,7 +1523,7 @@ impl<B: Backend> Llama<B> {
         let positions = b.alloc_indices(rows)?;
         let table = b.alloc_indices(rows * max_pages)?;
         let lens = b.alloc_indices(rows)?;
-        let ranged = config.both_ways || blocks.is_some();
+        let ranged = config.both_ways || blocks.is_some() || config.source.is_some();
         let ranges = b.alloc_indices(if ranged { 2 * rows } else { 0 })?;
         let last_rows = b.alloc_indices(results)?;
         let tiles = b.alloc_indices(2 * rows)?;
@@ -1535,12 +1555,25 @@ impl<B: Backend> Llama<B> {
         };
         let slots_of_rows = b.alloc_indices(rows)?;
         let ple_values = rows * c.per_layer_input.unwrap_or(0);
-        let logit_values = n * c.vocab_size;
+        let logit_values = if c.reach.is_some() {
+            0
+        } else {
+            n * c.vocab_size
+        };
+        if let Some(Loaded {
+            backend,
+            source: Some(source),
+            ..
+        }) = loaded
+        {
+            source.make_room(backend, rows)?;
+        }
         // Nothing after this fails: the weights move into the model.
         let Loaded {
             backend,
             config,
             weights,
+            source,
         } = loaded.take().ok_or_else(gone)?;
         let mut model = Self {
             weights,
@@ -1608,6 +1641,7 @@ impl<B: Backend> Llama<B> {
             tower: None,
             block_room,
             blocks,
+            source,
             max_batch: slots,
             state_places: places,
             max_tokens: rows,
@@ -1626,6 +1660,9 @@ impl<B: Backend> Llama<B> {
             backend,
         };
         model.short_chunk = model.attention(AttentionKernel::Reference).short_chunk();
+        if model.source.is_some() {
+            model.plan = model.default_attention_plan(); // no step to time others on
+        }
         Ok(model)
     }
 
@@ -1742,10 +1779,12 @@ impl<B: Backend> Llama<B> {
             + (self.block_room)
                 .filter(|_| block)
                 .map_or(0, |room| room.shape.block);
-        let ranged = both_ways || block || (slides && chunks.iter().any(whole));
+        let source = self.config.source.as_ref().map(|s| s.merged);
+        let [before, after] = self.config.reach.unwrap_or([window / 2; 2]);
+        let ranged = both_ways || block || source.is_some() || (slides && chunks.iter().any(whole));
         let wanted = self.plan.kernel_for(rows, decode, longest);
         let attn = self.fit_kernel(wanted, rows, ranged)?;
-        self.alone = if both_ways || block {
+        self.alone = if both_ways || block || source.is_some() {
             None // its rows' ranges are the whole step's
         } else if attn.kernel.takes_tiles() && (1..chunks.len()).contains(&short) {
             let wanted = self.plan.kernel_for(leading, true, longest);
@@ -1769,6 +1808,9 @@ impl<B: Backend> Llama<B> {
         h.near_lens.clear();
         h.from_tower.clear();
         h.starts.clear();
+        h.source.whole_lens.clear();
+        h.source.whole_starts.clear();
+        h.source.ring.clear();
         h.last_rows.clear();
         h.spans.clear();
         h.slot_used.fill(false);
@@ -1792,6 +1834,12 @@ impl<B: Backend> Llama<B> {
                 u32::from(c.pos == 0),
             ]);
             let end = c.pos + c.tokens.len();
+            let answer = c.pos.saturating_sub(source_len(c));
+            if source == Some(true) && c.tokens.len() > 1 && answer + c.tokens.len() > window {
+                return Err(ModelError::Batch(
+                    "many tokens at once of an answer longer than the window".to_string(),
+                ));
+            }
             if both_ways && c.pos > 0 {
                 return Err(ModelError::Batch(
                     "a model that sees later tokens reads each text whole".to_string(),
@@ -1878,11 +1926,33 @@ impl<B: Backend> Llama<B> {
                 } else {
                     h.ids.push(token);
                 }
-                h.positions.push(pos as u32);
+                let source_at = source.map(|merged| (source_len(c), merged));
+                h.positions
+                    .push((pos - source_at.map_or(0, |s| s.0)) as u32);
                 h.slots
                     .push(c.pages[pos / ps] * ps as u32 + (pos % ps) as u32);
                 h.table.extend_from_slice(c.pages);
                 h.table.resize(h.table.len() + width - c.pages.len(), 0);
+                if let Some((from, merged)) = source_at {
+                    // The answer, and the prompt by itself or with it.
+                    let first = (pos + 1).saturating_sub(window);
+                    h.lens.push(from as u32);
+                    h.source.whole_lens.push(pos as u32 + 1);
+                    h.source
+                        .whole_starts
+                        .push(if merged { 0 } else { from as u32 });
+                    let turn = from + (pos - from) % window.max(1);
+                    h.source
+                        .ring
+                        .push(c.pages[turn / ps] * ps as u32 + (turn % ps) as u32);
+                    let (to, start) = match merged {
+                        true => (from + (pos - from + 1).min(window), 0),
+                        false => (pos + 1, first.max(from)),
+                    };
+                    h.near_lens.push(to as u32);
+                    h.starts.push(start as u32);
+                    continue;
+                }
                 if block {
                     // All of it, and as much of the text before as its first
                     // token sees.
@@ -1893,8 +1963,8 @@ impl<B: Backend> Llama<B> {
                 }
                 if both_ways {
                     h.lens.push(end as u32);
-                    h.near_lens.push(end.min(pos + window / 2 + 1) as u32);
-                    h.starts.push(pos.saturating_sub(window / 2) as u32);
+                    h.near_lens.push(end.min(pos + after + 1) as u32);
+                    h.starts.push(pos.saturating_sub(before) as u32);
                     continue;
                 }
                 h.lens.push(sees as u32);
@@ -1909,7 +1979,8 @@ impl<B: Backend> Llama<B> {
                     h.starts.push(from as u32);
                 }
             }
-            if (c.outs == 0 && self.block_room.is_none()) || c.outs > c.tokens.len() {
+            let none = reads != Reads::Text || self.block_room.is_some();
+            if (c.outs == 0 && !none) || c.outs > c.tokens.len() {
                 return Err(ModelError::Batch(format!(
                     "{} results of a chunk of {} tokens",
                     c.outs,
@@ -1934,6 +2005,10 @@ impl<B: Backend> Llama<B> {
         if ranged {
             h.near_lens.append(&mut h.starts);
             b.write_indices(&h.near_lens, max_len + 1, &mut self.ranges)?;
+        }
+        if let Some(source) = &mut self.source {
+            let slots = self.cache.slots() as u32;
+            source.write(b, &mut h.source, max_len, slots)?;
         }
         b.write_indices(&h.last_rows, rows as u32, &mut self.last_rows)?;
         attention_tiles(
@@ -1999,6 +2074,31 @@ impl<B: Backend> Llama<B> {
     /// Runs one step for `chunks`, leaving the logits after each chunk's last
     /// token (its last `outs` tokens) on the backend. Returns their number.
     fn run(
+        &mut self,
+        chunks: &[SeqChunk<'_>],
+        inject: Option<Injection<'_, B>>,
+    ) -> Result<usize, ModelError> {
+        if self.source.is_some() {
+            self.read_sources(chunks)?;
+            // What is left is the answers'.
+            let own: Vec<_> = (chunks.iter())
+                .map(|c| {
+                    let read = source_len(c).saturating_sub(c.pos);
+                    SeqChunk {
+                        tokens: &c.tokens[read..],
+                        pos: c.pos + read,
+                        media: None,
+                        ..*c
+                    }
+                })
+                .collect();
+            return self.run_rows(&own, inject);
+        }
+        self.run_rows(chunks, inject)
+    }
+
+    /// The rest of `run`: a step of the decoder alone.
+    fn run_rows(
         &mut self,
         chunks: &[SeqChunk<'_>],
         inject: Option<Injection<'_, B>>,
@@ -2313,6 +2413,11 @@ impl<B: Backend> Llama<B> {
                         Some(n) => (&n.slots, &n.table, &n.alone_table),
                         None => (&self.slots, &self.table, &self.alone_table),
                     };
+                    let ring = match &self.source {
+                        Some(s) if c.slides(l) => s.ring()?,
+                        _ => None,
+                    };
+                    let slots = ring.unwrap_or(slots);
                     let (k_cache, v_cache) = self.cache.layer_mut(*cache_layer);
                     let prep = QkvPrep {
                         bias: bqkv.as_ref(),
@@ -2370,9 +2475,10 @@ impl<B: Backend> Llama<B> {
                         )?;
                     }
                     let layer_attn = fit_layer(c, attn, l, n, max_room)?;
-                    let lens = match layer_attn.rules.ranged {
-                        true => &self.ranges,
-                        false => &self.lens,
+                    let lens = match (&self.source, layer_attn.rules.ranged) {
+                        (Some(s), _) if !c.slides(l) => s.whole()?,
+                        (_, true) => &self.ranges,
+                        (_, false) => &self.lens,
                     };
                     if let Some(own) = self
                         .alone
@@ -2544,6 +2650,22 @@ impl<B: Backend> Llama<B> {
             } else if let (Some(s), Some([_, mlp])) = (&mut self.streams, &layer.hyper) {
                 s.add(b, out, Some(&layer.mlp_norm), eps, n, &mut self.x)?;
                 s.mix(b, mlp, n, &mut self.xb)?;
+            } else if let (Some(source), DeviceMixer::Attention { cache_layer, .. }) =
+                (self.source.as_ref().filter(|s| s.is_apart()), &layer.mixer)
+            {
+                // T5Gemma: attention to its encoder's states comes between.
+                b.add_in_place(&mut self.x, out, n * d)?;
+                let on = Scratch {
+                    x: &mut self.x,
+                    xb: &mut self.xb,
+                    q: &mut self.q,
+                    scores: &mut self.scores,
+                    att: &mut self.att,
+                    proj: &mut self.proj,
+                };
+                let rows = [&self.table, &self.lens, &self.tiles];
+                source.attend(b, c, (l, *cache_layer), n, attn, &self.cache, rows, on)?;
+                b.rms_norm(&self.x, &layer.mlp_norm, eps, n, &mut self.xb)?;
             } else {
                 // x += attention; xb = norm(x), in one kernel.
                 let only_mlp = layer.mlp.as_ref().filter(|_| layer.moe.is_none());
@@ -2772,6 +2894,9 @@ impl<B: Backend> Llama<B> {
 
     /// Has `tower` read the pictures and sound in prompts from now on.
     pub fn set_tower(&mut self, tower: Tower<B>) -> Result<(), ModelError> {
+        if let Some(source) = &mut self.source {
+            return source.set_tower(tower); // the prompt is its encoder's
+        }
         if self.ranges.capacity() < 2 * self.max_tokens {
             self.ranges = self.backend.alloc_indices(2 * self.max_tokens)?;
         }
@@ -3728,8 +3853,12 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
         self.config.recurrent()
     }
 
+    fn starts_answer(&self) -> Option<u32> {
+        self.config.source.as_ref().map(|s| s.start)
+    }
+
     fn checks_drafts(&self) -> bool {
-        !self.config.recurrent()
+        !self.config.recurrent() && self.source.is_none()
     }
 
     fn has_head(&self) -> bool {

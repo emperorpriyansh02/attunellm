@@ -36,7 +36,8 @@ pub struct SiglipConfig {
     pub normed: bool,
     /// The decoder's width.
     pub out: usize,
-    /// PaliGemma's whole prompt sees itself, not only the picture.
+    /// The whole prompt sees itself, not only the picture (PaliGemma, and what
+    /// T5Gemma 2's encoder reads).
     pub whole_prompt: bool,
 }
 
@@ -44,7 +45,10 @@ impl SiglipConfig {
     /// The tower of a `config.json`; None if it has none that is SigLIP's.
     pub fn from_json(text: &str) -> Result<Option<Self>, ModelError> {
         let v: Value = serde_json::from_str(text).map_err(|e| ModelError::Config(e.to_string()))?;
+        let second_t5 = v["model_type"] == "t5gemma2"; // its encoder sees
+        let v = if second_t5 { &v["encoder"] } else { &v };
         let (gemma3, pali) = match v["model_type"].as_str() {
+            _ if second_t5 => (true, false),
             Some("gemma3" | "shieldgemma2") => (true, false),
             Some("paligemma") => (false, true),
             _ => return Ok(None),
@@ -76,7 +80,7 @@ impl SiglipConfig {
             pool: 1,
             normed: gemma3,
             out: out as usize,
-            whole_prompt: pali,
+            whole_prompt: pali || second_t5,
         };
         let side = config.image_size / config.patch_size.max(1);
         if gemma3 {
@@ -146,7 +150,7 @@ impl SiglipWeights {
             let name = format!("{p}embeddings.patch_embedding.weight");
             source.tensor_info(&name).is_ok()
         };
-        let all = ["", "model."].map(|m| {
+        let all = ["", "model.", "model.encoder.", "encoder."].map(|m| {
             ["vision_tower.vision_model.", "vision_tower."].map(|t| (m, format!("{m}{t}")))
         });
         all.into_iter().flatten().find(|(_, p)| has(p))

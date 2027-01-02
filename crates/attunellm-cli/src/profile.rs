@@ -87,6 +87,13 @@ pub fn profile_decode(
     let after = prompts.as_ref().map_or(0, |r| r.after);
     let context_with = |more: usize| (after + context + more).max(limits.max_context);
     let config = crate::read_config(dir, &read(&dir.join("config.json"))?)?;
+    if config.source.is_some() {
+        return Err(EngineError::Model(
+            attunellm_model::ModelError::Unsupported(
+                "a profile of a model whose encoder reads its prompts".to_string(),
+            ),
+        ));
+    }
     let file = attunellm_loader::open_model_weights(dir)?;
     // A layer at a time, as `Engine::open`: an 8B model is 33 GB in f32, more
     // than the host may have.
