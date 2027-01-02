@@ -34,6 +34,7 @@ mod stored;
 mod streams;
 pub mod transducer;
 pub mod voxtral;
+pub mod voxtral_realtime;
 pub mod wav2vec2;
 pub mod weights;
 pub mod whisper;
@@ -64,6 +65,7 @@ pub use qwen3_asr::{
 pub use siglip::{Siglip, SiglipConfig, SiglipWeights, VisionProjector};
 pub use transducer::{Transducer, TransducerConfig, TransducerWeights};
 pub use voxtral::{VoxtralConfig, VoxtralEar, VoxtralEarWeights};
+pub use voxtral_realtime::{VoxtralRealtime, VoxtralRealtimeConfig, VoxtralRealtimeWeights};
 pub use wav2vec2::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, normalize_samples};
 pub use weights::{
     AttentionWeights, Conditioning, CrossWeights, Held, HyperWeights, IndexWeights, LayerWeights,

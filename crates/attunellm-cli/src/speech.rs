@@ -20,8 +20,9 @@ use attunellm_model::{
     AudioTowerConfig, AudioTowerWeights, FastConformer, FastConformerConfig, FastConformerWeights,
     HimaConfig, HimaWeights, KvLayout, Llama, LlamaWeights, ModelError, ProjectorWeights, Qwen3Asr,
     Qwen3AsrConfig, Task, TowerWeights, Transducer, TransducerConfig, TransducerWeights,
-    VoxtralConfig, Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, Whisper, WhisperConfig,
-    WhisperGeneration, WhisperLayout, WhisperWeights, normalize_samples,
+    VoxtralConfig, VoxtralRealtime, VoxtralRealtimeConfig, VoxtralRealtimeWeights, Wav2Vec2,
+    Wav2Vec2Config, Wav2Vec2Weights, Whisper, WhisperConfig, WhisperGeneration, WhisperLayout,
+    WhisperWeights, normalize_samples,
 };
 
 use crate::server::chat::ChatTemplate;
@@ -38,6 +39,7 @@ pub fn is_speech_model(dir: &Path) -> bool {
             || Qwen3AsrConfig::is_qwen3_asr(&t)
             || HimaConfig::is_hima(&t)
             || VoxtralConfig::is_voxtral(&t)
+            || VoxtralRealtimeConfig::is_realtime(&t)
             || FastConformerConfig::is_fastconformer(&t)
             || FastConformerConfig::is_transducer(&t)
             || Wav2Vec2Config::is_wav2vec2(&t)
@@ -122,6 +124,70 @@ impl VoxtralTokens {
             )));
         }
         Ok(t)
+    }
+}
+
+/// Seconds of sound in one request to Voxtral Realtime: longer audio is cut.
+const REALTIME_SECONDS: usize = 600;
+/// Its context here: a token for each 80 ms of those, and the padding.
+const REALTIME_CONTEXT: usize = 8192;
+/// Tokens of silence after the sound beyond the delay and the first token, for
+/// a long last word (mistral-common's `OFFLINE_STREAMING_BUFFER_TOKENS`).
+const LAST_WORD: usize = 10;
+
+/// How mistral-common gives Voxtral Realtime a clip: `<s>` and one
+/// `[STREAMING_PAD]` for each token of silence before the sound and of the
+/// delay, and the sound with that silence before it and some after it.
+#[derive(Clone, Copy, Debug)]
+struct RealtimePrompt {
+    bos: u32,
+    pad: u32,
+    eos: u32,
+    /// Tokens of silence in front.
+    before: usize,
+    after: usize,
+    delay: usize,
+    /// Samples a token stands for.
+    each: usize,
+}
+
+impl RealtimePrompt {
+    fn find(
+        dir: &Path,
+        tokenizer: &HfTokenizer,
+        config: &VoxtralRealtimeConfig,
+        hop: usize,
+    ) -> Result<Self, EngineError> {
+        let id = |name: &str| {
+            let id = tokenizer.token_id(name);
+            id.ok_or_else(|| audio_error(format!("the tokenizer has no `{name}`")))
+        };
+        // The model's own word on the silence, if its tekken.json is there.
+        let tekken = std::fs::read_to_string(dir.join("tekken.json")).ok();
+        let tekken: serde_json::Value = tekken
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let before = tekken["audio"]["streaming_n_left_pad_tokens"].as_u64();
+        Ok(Self {
+            bos: id("<s>")?,
+            pad: id("[STREAMING_PAD]")?,
+            eos: id("</s>")?,
+            before: before.unwrap_or(32) as usize,
+            after: config.delay + 1 + LAST_WORD,
+            delay: config.delay,
+            each: config.frames_per_token * hop,
+        })
+    }
+
+    /// The tokens of the prompt, and the sound with its silences.
+    fn of(&self, samples: &[f32]) -> (Vec<u32>, Vec<f32>) {
+        let mut ids = vec![self.pad; 1 + self.before + self.delay];
+        ids[0] = self.bos;
+        let whole = samples.len().div_ceil(self.each) + self.after;
+        let mut sound = vec![0.0; self.before * self.each];
+        sound.extend_from_slice(samples);
+        sound.resize((self.before + whole) * self.each, 0.0);
+        (ids, sound)
     }
 }
 
@@ -394,6 +460,7 @@ enum Family {
     Hima {
         config: Box<HimaConfig>,
     },
+    Realtime(RealtimePrompt),
     Voxtral {
         config: Box<VoxtralConfig>,
         tokens: VoxtralTokens,
@@ -491,6 +558,20 @@ impl SpeechFront {
                 tokenizer: Some(HfTokenizer::from_file(dir.join("tokenizer.json"))?),
             });
         }
+        if VoxtralRealtimeConfig::is_realtime(&text) {
+            let config = VoxtralRealtimeConfig::from_json(&text)?;
+            let tokenizer =
+                HfTokenizer::from_file(crate::tokenizer_dir(dir).join("tokenizer.json"))?;
+            let mut mel = LogMel::whisper(config.n_mels, WINDOW_SECONDS);
+            let said: serde_json::Value =
+                serde_json::from_str(&feature_config(dir)?).map_err(audio_error)?;
+            mel.highest = Some(said["global_log_mel_max"].as_f64().unwrap_or(1.5) as f32);
+            return Ok(Self {
+                family: Family::Realtime(RealtimePrompt::find(dir, &tokenizer, &config, mel.hop)?),
+                mel,
+                tokenizer: Some(tokenizer),
+            });
+        }
         if VoxtralConfig::is_voxtral(&text) {
             let config = VoxtralConfig::from_json(&text)?;
             let tokenizer =
@@ -571,6 +652,7 @@ impl SpeechFront {
             Family::Qwen3Asr { .. }
             | Family::Hima { .. }
             | Family::Voxtral { .. }
+            | Family::Realtime(..)
             | Family::Clip { .. } => false,
         }
     }
@@ -580,7 +662,10 @@ impl SpeechFront {
     pub fn spaces_windows(&self) -> bool {
         matches!(
             self.family,
-            Family::Hima { .. } | Family::Voxtral { .. } | Family::Clip { .. }
+            Family::Hima { .. }
+                | Family::Voxtral { .. }
+                | Family::Realtime(..)
+                | Family::Clip { .. }
         )
     }
 
@@ -690,6 +775,38 @@ impl SpeechFront {
         };
         match &self.family {
             Family::Clip { .. } => unreachable!("a clip model's requests are made above"),
+            Family::Realtime(prompt) => {
+                if task == Task::Translate {
+                    return Err(audio_error(
+                        "Voxtral Realtime transcribes; it does not translate",
+                    ));
+                }
+                let pieces = samples.chunks(REALTIME_SECONDS * self.mel.rate as usize);
+                let none: [&[f32]; 1] = [&[]];
+                let pieces: Vec<&[f32]> = match samples.is_empty() {
+                    true => none.to_vec(),
+                    false => pieces.collect(),
+                };
+                let ask = |piece: &[f32]| {
+                    let (ids, sound) = prompt.of(piece);
+                    let (features, frames) = self.mel.features_whole(&sound, 0, 1);
+                    Request {
+                        id: next_id(),
+                        // A token for each of the sound that is left.
+                        max_new: (sound.len() / prompt.each).saturating_sub(ids.len()).max(1),
+                        prompt: ids,
+                        stop: vec![prompt.eos],
+                        sampling: sampling.clone(),
+                        media: Some(Arc::new(Media {
+                            features,
+                            frames,
+                            bins: self.mel.n_mels,
+                            ..Media::default()
+                        })),
+                    }
+                };
+                Ok(pieces.into_iter().map(ask).collect())
+            }
             Family::Voxtral { config, tokens } => {
                 if task == Task::Translate {
                     return Err(audio_error(
@@ -872,7 +989,9 @@ impl SpeechFront {
             } => Ok(chars.decode(tokens)),
             Family::Clip { .. } => Ok(self.tok()?.decode_text(tokens)?.trim().to_string()),
             Family::Whisper { .. } => Ok(self.tok()?.decode_text(tokens)?),
-            Family::Voxtral { .. } => Ok(self.tok()?.decode_text(tokens)?.trim().to_string()),
+            Family::Voxtral { .. } | Family::Realtime(..) => {
+                Ok(self.tok()?.decode_text(tokens)?.trim().to_string())
+            }
             Family::Qwen3Asr { .. } => Ok(qwen3_asr_text(&self.tok()?.decode(tokens)?)),
             Family::Hima { config } => {
                 let end = config.row_of(config.eos);
@@ -1187,6 +1306,9 @@ fn open_generative(
     if VoxtralConfig::is_voxtral(text) {
         return open_voxtral(dir, text, device, precision, layout);
     }
+    if VoxtralRealtimeConfig::is_realtime(text) {
+        return open_realtime(dir, text, device, precision, layout);
+    }
     let config = WhisperConfig::from_json(text)?;
     let generation = WhisperGeneration::from_json(&read(&dir.join("generation_config.json"))?)?;
     let file = open_model_weights(dir)?;
@@ -1341,6 +1463,90 @@ fn open_qwen3_asr(
         precision.kv_cache.name(),
         model.max_batch(),
         model.max_media(),
+    );
+    Ok((model, description))
+}
+
+/// Voxtral Realtime's parts, read from a folder.
+struct RealtimeParts {
+    config: VoxtralRealtimeConfig,
+    weights: VoxtralRealtimeWeights,
+}
+
+fn build_realtime<B: Backend + 'static>(
+    backend: B,
+    p: RealtimeParts,
+    layout: WhisperLayout,
+    precision: Precision,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    let name = backend.name();
+    // Room for as many clips of two minutes, or for one of the longest.
+    let usual = KvLayout::for_batch(layout.max_batch, 2048, layout.page_size);
+    let kv = KvLayout {
+        max_tokens: layout.max_tokens.max(layout.max_batch),
+        max_context: REALTIME_CONTEXT,
+        pages: usual.pages.max(REALTIME_CONTEXT.div_ceil(layout.page_size)),
+        ..usual
+    };
+    let model = VoxtralRealtime::new(
+        backend,
+        p.config,
+        &p.weights,
+        kv,
+        precision,
+        layout.max_media,
+    )?;
+    Ok((Box::new(model), name))
+}
+
+#[cfg(feature = "cuda")]
+fn build_realtime_cuda(
+    p: RealtimeParts,
+    layout: WhisperLayout,
+    precision: Precision,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    build_realtime(attunellm_cuda::CudaBackend::new()?, p, layout, precision)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn build_realtime_cuda(
+    _: RealtimeParts,
+    _: WhisperLayout,
+    _: Precision,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    Err(EngineError::NoCuda)
+}
+
+fn open_realtime(
+    dir: &Path,
+    text: &str,
+    device: Device,
+    precision: Precision,
+    layout: WhisperLayout,
+) -> Result<(Box<dyn BatchLanguageModel>, String), EngineError> {
+    let config = VoxtralRealtimeConfig::from_json(text)?;
+    let file = open_model_weights(dir)?;
+    let registry = DequantRegistry::with_defaults();
+    let weights = VoxtralRealtimeWeights::load(file.as_ref(), &registry, &config)?;
+    let shape = format!(
+        "Voxtral Realtime (encoder {} layers of {}, decoder {} layers of {}, {} ms behind)",
+        config.encoder.n_layers,
+        config.encoder.hidden_size,
+        config.text.n_layers,
+        config.text.hidden_size,
+        config.delay * 80
+    );
+    let parts = RealtimeParts { config, weights };
+    let (model, on) = match device {
+        Device::Cpu => build_realtime(CpuBackend, parts, layout, precision)?,
+        Device::Cuda => build_realtime_cuda(parts, layout, precision)?,
+    };
+    let description = format!(
+        "{shape} on {on}, {} weights, {} KV cache, up to {} sequences, clips of up to {} s",
+        precision.weights.name(),
+        precision.kv_cache.name(),
+        model.max_batch(),
+        REALTIME_SECONDS,
     );
     Ok((model, description))
 }

@@ -360,6 +360,10 @@ pub struct LlamaConfig {
     /// The checkpoint's query and key projections have the two values rotary
     /// turns together in rows beside each other, and not half a head apart.
     pub interleaved_rotary: bool,
+    /// Every layer slides and the caller gives a sequence the same pages again
+    /// once they are out of every window, so that its text may be longer than
+    /// the cache (an encoder of sound).
+    pub ring: bool,
     /// ...and which layers are, `n_layers` of them. In one, the feed-forward
     /// width is that of the shared expert (0: none).
     pub moe_layers: Vec<bool>,
@@ -1326,6 +1330,7 @@ impl LlamaConfig {
             moe_layers,
             latent,
             interleaved_rotary: raw.interleaved_rotary,
+            ring: false,
             architecture,
             quant,
             attention_bias,

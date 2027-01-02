@@ -1,0 +1,11 @@
+{
+ "feature_extractor": {
+  "feature_extractor_type": "VoxtralRealtimeFeatureExtractor",
+  "feature_size": 128,
+  "global_log_mel_max": 1.5,
+  "hop_length": 160,
+  "n_fft": 400,
+  "win_length": 400,
+  "sampling_rate": 16000
+ }
+}

@@ -210,6 +210,9 @@ pub struct LogMel {
     pub rate: u32,
     /// Samples in one window (30 s for Whisper); audio is cut or padded to it.
     pub window_samples: usize,
+    /// What the log of every clip counts as its highest: the clip's own if
+    /// none. A model that hears a clip as it is spoken cannot know that.
+    pub highest: Option<f32>,
     /// Each mel filter's first FFT bin and its weights from there: the
     /// triangles' nonzero part, so a frame costs hundreds of multiplies
     /// instead of bins × mels.
@@ -257,6 +260,7 @@ impl LogMel {
             hop,
             rate,
             window_samples,
+            highest: None,
             filters,
             hann,
             fft: FftPlanner::new().plan_fft_forward(n_fft),
@@ -375,6 +379,7 @@ impl LogMel {
                 max = max.max(*r);
             }
         }
+        let max = self.highest.unwrap_or(max);
         for v in out.iter_mut() {
             *v = (v.max(max - 8.0) + 4.0) / 4.0;
         }

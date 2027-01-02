@@ -487,6 +487,9 @@ pub struct Llama<B: Backend> {
     /// Gated DeltaNet scratch (Qwen3.5).
     linear: Option<LinearScratch<B::Buffer>>,
     latent: Option<LatentScratch<B::Buffer>>,
+    /// What is added to each row's embedding, where a step brings that
+    /// (`add_to_embeddings`).
+    added: Option<B::Buffer>,
     /// Gemma 4: each layer's per-layer inputs for this step, and scratch
     /// of one per-layer input per row.
     ple_in: Vec<B::Buffer>,
@@ -1156,7 +1159,10 @@ impl<B: Backend> Llama<B> {
         let max_context = layout
             .max_context
             .min(config.context_limit())
-            .min(layout.pages * layout.page_size);
+            .min(match config.ring {
+                true => usize::MAX,
+                false => layout.pages * layout.page_size,
+            });
         let max_pages = max_context.div_ceil(layout.page_size);
         let limited = row_limited(config, layout.page_size, max_pages, precision.kv_cache);
         if limited {
@@ -1473,7 +1479,11 @@ impl<B: Backend> Llama<B> {
             };
             let window = windows.iter().flatten().copied().max();
             let window = window.filter(|&w| {
-                w < max_context && !c.recurrent() && c.source.is_none() && c.reach.is_none()
+                w < max_context
+                    && !c.ring
+                    && !c.recurrent()
+                    && c.source.is_none()
+                    && c.reach.is_none()
             });
             // The host's memory has whole pages only.
             window
@@ -1529,7 +1539,10 @@ impl<B: Backend> Llama<B> {
         };
         debug_assert!(n_attention == kv_heads.len());
         // A smaller cache may hold fewer tokens than one sequence wanted.
-        let max_context = max_context.min((pages - spare) / at_once * layout.page_size);
+        let max_context = match config.ring {
+            true => max_context,
+            false => max_context.min((pages - spare) / at_once * layout.page_size),
+        };
         let max_pages = (max_context + block).div_ceil(layout.page_size);
         let ids = b.alloc_indices(rows)?;
         let positions = b.alloc_indices(rows)?;
@@ -1603,6 +1616,7 @@ impl<B: Backend> Llama<B> {
             gate,
             inv_freq,
             latent,
+            added: None,
             linear,
             ple_in,
             ple_tmp,
@@ -2267,6 +2281,9 @@ impl<B: Backend> Llama<B> {
         if let Some(i) = inject {
             b.scatter_rows(i.rows, d, i.at, into)?;
         }
+        if let Some(added) = &self.added {
+            b.add_in_place(into, added, n * d)?;
+        }
         Ok(())
     }
 
@@ -2919,6 +2936,38 @@ impl<B: Backend> Llama<B> {
         self.host.hidden.resize(rows * d, 0.0);
         self.backend.download(&self.xb, &mut self.host.hidden)?;
         Ok(&self.host.hidden)
+    }
+
+    /// From now on adds rows to the embeddings of every step: those
+    /// `write_additions` wrote before it.
+    pub(crate) fn add_to_embeddings(&mut self) -> Result<(), ModelError> {
+        let values = self.max_tokens * self.config.hidden_size;
+        self.added = Some(self.backend.alloc(values)?);
+        self.graphs.clear();
+        Ok(())
+    }
+
+    pub(crate) fn write_additions(&mut self, rows: &[f32]) -> Result<(), ModelError> {
+        let added = self.added.as_mut();
+        let added =
+            added.ok_or_else(|| ModelError::Batch("nothing is added to tokens".to_string()))?;
+        Ok(self.backend.write(rows, added)?)
+    }
+
+    /// The final hidden states, normed, of a part of a sequence whose
+    /// embeddings are `rows`.
+    pub(crate) fn encode_rows(
+        &mut self,
+        chunk: &SeqChunk<'_>,
+        rows: &B::Buffer,
+    ) -> Result<&B::Buffer, ModelError> {
+        let (n, attn) = self.prepare(std::slice::from_ref(chunk), Reads::Text)?;
+        let (d, eps) = (self.config.hidden_size, self.config.rms_norm_eps);
+        self.backend.copy(rows, 0, &mut self.x, 0, n * d)?;
+        self.layers(n, &attn)?;
+        let (b, norm) = (&self.backend, &self.weights.final_norm);
+        b.rms_norm(&self.x, norm, eps, n, &mut self.xb)?;
+        Ok(&self.xb)
     }
 
     /// Has `tower` read the pictures and sound in prompts from now on.

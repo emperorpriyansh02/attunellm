@@ -318,6 +318,53 @@ fn a_voxtral_folder_writes_what_transformers_writes() {
     assert_eq!(front.text(&tokens, 12).unwrap(), text.join(" "));
 }
 
+/// The tiny Voxtral Realtime of make_voxtral_realtime_fixtures.py as a folder,
+/// with mistral-common's silences and AttuneLLM's own features.
+#[test]
+fn a_realtime_folder_writes_what_transformers_writes() {
+    let dir = crate_dir(&[
+        "attunellm-model",
+        "tests",
+        "fixtures",
+        "tiny_voxtral_realtime",
+    ]);
+    assert!(is_speech_model(&dir));
+    let text = std::fs::read_to_string(dir.with_file_name("tiny_voxtral_realtime_ref.json"));
+    let reference: serde_json::Value = serde_json::from_str(&text.unwrap()).unwrap();
+    let want = &reference["a"];
+    let front = SpeechFront::open(&dir).unwrap();
+    let audio = crate_dir(&["attunellm-audio", "tests", "fixtures", "speech.wav"]);
+    let samples = front.load_audio(&std::fs::read(audio).unwrap()).unwrap();
+    let plain = SamplingParams::default;
+    let requests = front.requests(&samples, None, Task::Transcribe, plain(), || 0);
+    let requests = requests.unwrap();
+    assert_eq!(requests.len(), 1);
+    let ids: Vec<u32> = serde_json::from_value(want["prompt"].clone()).unwrap();
+    assert_eq!(requests[0].prompt, ids);
+    let frames = requests[0].media.as_ref().unwrap().frames;
+    assert_eq!(frames, want["frames"].as_u64().unwrap() as usize);
+    let layout = WhisperLayout {
+        page_size: 16,
+        max_batch: 2,
+        max_tokens: 64,
+        max_media: 1,
+    };
+    let (mut model, description) =
+        open_model(&dir, Device::Cpu, PrecisionChoice::Auto, layout).unwrap();
+    println!("{description}");
+    let clips = [samples.clone(), samples];
+    let texts = transcribe(&mut model, &front, &clips, None, Task::Transcribe, plain()).unwrap();
+    // The signs for silence and for a new word are no words.
+    let tokens: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
+    let words = tokens
+        .iter()
+        .filter(|t| !(0..=4).contains(*t) && !(24..=25).contains(*t));
+    let words: Vec<_> = (words.filter(|t| !(32..=33).contains(*t)))
+        .map(|t| format!("w{t}"))
+        .collect();
+    assert_eq!(texts, [words.join(" "), words.join(" ")]);
+}
+
 /// A Parakeet CTC folder (make_parakeet_fixtures.py): NeMo's features of
 /// speech.wav, the encoder and greedy CTC, as transformers' ParakeetForCTC.
 #[test]
