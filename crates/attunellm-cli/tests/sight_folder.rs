@@ -260,7 +260,8 @@ fn gemmas_hear_and_see_files_as_transformers_does() {
 }
 
 /// Mistral's: lines of a picture that end with tokens of the text, more of
-/// them than a step takes, in a model stored as values and in 8 bits.
+/// them than a step takes, in a model stored as values, in 8 bits, and as GGUF
+/// with the eye in a file beside.
 #[test]
 fn mistrals_see_files_as_transformers_does() {
     let url = format!("data:image/png;base64,{}", scene());
@@ -269,8 +270,10 @@ fn mistrals_see_files_as_transformers_does() {
         ("tiny_mistral3_sight", 96),
         ("tiny_mistral3_sight", 7),
         ("tiny_mistral3_sight_fp8", 96),
+        ("tiny_mistral3_sight_gguf", 96),
     ] {
-        let text = std::fs::read_to_string(model(&format!("{name}_ref.json"))).unwrap();
+        let file = format!("{}_ref.json", name.trim_end_matches("_gguf"));
+        let text = std::fs::read_to_string(model(&file)).unwrap();
         let want = &serde_json::from_str::<Value>(&text).unwrap()["picture"];
         let s = serve_steps(name, true, tokens);
         let content = json!([picture, {"type": "text", "text": "what is this"}]);

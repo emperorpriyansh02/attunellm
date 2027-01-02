@@ -46,10 +46,10 @@
     "model_type": "pixtral",
     "num_attention_heads": 4,
     "num_channels": 3,
-    "num_hidden_layers": 2,
+    "num_hidden_layers": 3,
     "patch_size": 4,
     "rope_parameters": {
-      "rope_theta": 100.0,
+      "rope_theta": 10000.0,
       "rope_type": "axial"
     }
   },

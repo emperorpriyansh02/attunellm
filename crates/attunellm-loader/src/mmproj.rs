@@ -10,6 +10,7 @@ use attunellm_quant::DequantRegistry;
 use serde_json::{Value, json};
 
 use crate::WeightFile;
+use crate::gguf_model::unpermute;
 
 /// The towers' tensors under Hugging Face's names.
 pub struct MmprojWeights {
@@ -145,6 +146,29 @@ const GEMMA4_REST: [(&str, &str); 17] = [
     ("uv.patch_norm.3", "vision_embedder.pos_norm"),
 ];
 
+const PIXTRAL_PARTS: [(&str, &str); 9] = [
+    ("attn_q", "attention.q_proj"),
+    ("attn_k", "attention.k_proj"),
+    ("attn_v", "attention.v_proj"),
+    ("attn_out", "attention.o_proj"),
+    ("ln1", "attention_norm"),
+    ("ln2", "ffn_norm"),
+    ("ffn_gate", "feed_forward.gate_proj"),
+    ("ffn_up", "feed_forward.up_proj"),
+    ("ffn_down", "feed_forward.down_proj"),
+];
+const PIXTRAL_REST: [(&str, &str); 6] = [
+    ("v.patch_embd", "vision_tower.patch_conv"),
+    ("v.pre_ln", "vision_tower.ln_pre"),
+    ("mm.input_norm", "multi_modal_projector.norm"),
+    (
+        "mm.patch_merger",
+        "multi_modal_projector.patch_merger.merging_layer",
+    ),
+    ("mm.1", "multi_modal_projector.linear_1"),
+    ("mm.2", "multi_modal_projector.linear_2"),
+];
+
 fn lookup(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
     table.iter().find(|(n, _)| *n == name).map(|(_, to)| *to)
 }
@@ -178,6 +202,19 @@ fn siglip_name(name: &str, up_first: bool) -> Option<String> {
             let part = lookup(&SIGLIP_PARTS, part)?;
             format!("{tower}encoder.layers.{layer}.{part}.{kind}")
         }
+    })
+}
+
+/// A Pixtral tower's tensor `name` in Hugging Face's words. None for the
+/// embedding of `[IMG_BREAK]`, which is the decoder's too.
+fn pixtral_name(name: &str) -> Option<String> {
+    let (stem, kind) = name.rsplit_once('.')?;
+    Some(match in_layer(stem, "v") {
+        Some((layer, part)) => {
+            let part = lookup(&PIXTRAL_PARTS, part)?;
+            format!("vision_tower.transformer.layers.{layer}.{part}.{kind}")
+        }
+        None => format!("{}.{kind}", lookup(&PIXTRAL_REST, stem)?),
     })
 }
 
@@ -299,6 +336,7 @@ impl MmprojWeights {
                 gemma4_config(&meta, &file, kind == "gemma4uv")?,
                 Value::Null,
             ),
+            "pixtral" => pixtral_config(&meta, &file)?,
             _ => {
                 return Err(wrong(format!(
                     "an mmproj file for `{kind}` models, which are not read here"
@@ -314,9 +352,20 @@ impl MmprojWeights {
         for info in file.tensors() {
             let name = match kind.as_str() {
                 "gemma3" => siglip_name(&info.name, up_first),
+                "pixtral" => pixtral_name(&info.name),
                 _ => gemma4_name(&info.name, kind == "gemma4uv"),
             };
             let Some(name) = name else { continue };
+            // Queries and keys in the order of llama.cpp's rotary, as in its
+            // files of a `llama`.
+            if kind == "pixtral"
+                && let Some("q_proj.weight" | "k_proj.weight") =
+                    name.rsplit_once("attention.").map(|(_, part)| part)
+            {
+                let heads = number(&meta, "vision.attention.head_count")? as usize;
+                let bytes = file.tensor_bytes(&info.name)?;
+                changed.insert(name.clone(), unpermute(bytes, &info.shape, heads)?);
+            }
             let read = || load_f32(&file, &registry, &info.name);
             let (format, shape) = match undo(&name, &info.shape, read)? {
                 Some(c) => {
@@ -380,6 +429,41 @@ fn gemma3_config(meta: &Value) -> Result<(Value, Value), WeightError> {
     });
     let preprocessor = json!({
         "size": {"height": size, "width": size}, "resample": 2, "do_normalize": true,
+        "image_mean": meta["clip.vision.image_mean"], "image_std": meta["clip.vision.image_std"],
+    });
+    Ok((config, preprocessor))
+}
+
+/// Pixtral's; without a merging matrix, the first one's.
+fn pixtral_config(meta: &Value, file: &WeightFile) -> Result<(Value, Value), WeightError> {
+    let vision = |key: &str| number(meta, &format!("vision.{key}"));
+    let has = |name: &str| file.tensor_info(name).is_ok();
+    // The metadata's projection_dim is some other width.
+    let out = file.tensor_info("mm.2.weight")?.shape.first().copied();
+    let act = |key: &str| meta[key] == true;
+    let size = vision("image_size")?;
+    let config = json!({
+        "model_type": if has("mm.patch_merger.weight") { "mistral3" } else { "llava" },
+        "spatial_merge_size": vision("spatial_merge_size").unwrap_or(2),
+        "multimodal_projector_bias": has("mm.1.bias"),
+        "projector_hidden_act": "gelu",
+        "text_config": {
+            "hidden_size": out,
+            "rms_norm_eps": meta["clip.vision.attention.layer_norm_epsilon"],
+        },
+        "vision_config": {
+            "model_type": "pixtral",
+            "hidden_size": vision("embedding_length")?, "image_size": size,
+            "patch_size": vision("patch_size")?,
+            "intermediate_size": vision("feed_forward_length")?,
+            "num_attention_heads": vision("attention.head_count")?,
+            "num_hidden_layers": vision("block_count")?,
+            "rope_theta": meta["clip.rope.freq_base"].as_f64().unwrap_or(10_000.0),
+            "hidden_act": if act("clip.use_gelu") { "gelu" } else { "silu" },
+        },
+    });
+    let preprocessor = json!({
+        "size": {"longest_edge": size}, "resample": 3, "do_normalize": true,
         "image_mean": meta["clip.vision.image_mean"], "image_std": meta["clip.vision.image_std"],
     });
     Ok((config, preprocessor))

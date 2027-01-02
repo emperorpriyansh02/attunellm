@@ -25,7 +25,7 @@
     "resample": 3,
     "rescale_factor": 0.00392156862745098,
     "size": {
-      "longest_edge": 40
+      "longest_edge": 64
     }
   },
   "image_token": "[IMG]",

@@ -27,8 +27,9 @@ use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 15] = [
+const ARCHITECTURES: [(&str, &str, bool); 16] = [
     ("llama", "llama", true),
+    (MISTRAL3, "ministral3", true),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
     ("qwen2moe", "qwen2_moe", false),
@@ -44,6 +45,9 @@ const ARCHITECTURES: [(&str, &str, bool); 15] = [
     ("gemma4", "gemma4_text", false),
     (DIFFUSION_GEMMA, "gemma4_text", false),
 ];
+
+/// Ministral 3's, with YaRN and a scale of the queries.
+const MISTRAL3: &str = "mistral3";
 
 /// Gemma 4's layers, for text written a block at a time.
 const DIFFUSION_GEMMA: &str = "diffusion-gemma";
@@ -504,7 +508,11 @@ fn ngram_table(meta: &Value, arch: &str) -> Option<String> {
 
 /// Undoes llama.cpp's `permute`: within each of `heads` heads, Hugging
 /// Face row `p·half + j` is GGUF row `2j + p`.
-fn unpermute(bytes: &[u8], shape: &[usize], heads: usize) -> Result<Vec<u8>, WeightError> {
+pub(crate) fn unpermute(
+    bytes: &[u8],
+    shape: &[usize],
+    heads: usize,
+) -> Result<Vec<u8>, WeightError> {
     let rows = shape.first().copied().unwrap_or(0);
     if heads == 0
         || rows == 0
@@ -693,6 +701,25 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
             "rope_type": kind,
             "factor": meta[&key("rope.scaling.factor")].as_f64().unwrap_or(1.0),
         });
+        if arch == MISTRAL3 {
+            let scaling = |k: &str, default: f64| {
+                let v = meta[&key(&format!("rope.scaling.{k}"))].as_f64();
+                Value::from(v.unwrap_or(default))
+            };
+            let rope = &mut config["rope_scaling"];
+            rope["beta_fast"] = scaling("yarn_beta_fast", 32.0);
+            rope["beta_slow"] = scaling("yarn_beta_slow", 1.0);
+            // Of the two that `attention_factor` comes from, the file has one;
+            // the other is 1 in every Ministral 3.
+            rope["mscale"] = 1.0.into();
+            rope["mscale_all_dim"] = scaling("yarn_log_multiplier", 0.0);
+            rope["original_max_position_embeddings"] =
+                number(meta, &key("rope.scaling.original_context_length"))?.into();
+            rope["llama_4_scaling_beta"] = meta[&key("attention.temperature_scale")]
+                .as_f64()
+                .unwrap_or(0.0)
+                .into();
+        }
     }
     // Experts: Mixtral is a `llama` with them.
     if let Some(experts) = meta[&key("expert_count")].as_u64().filter(|&e| e > 0) {
@@ -1352,6 +1379,10 @@ mod tests {
         assert_eq!(
             hf_name("qwen3next", "blk.0.ssm_in.weight").unwrap(),
             "model.layers.0.linear_attn.in_proj_qkvz.weight"
+        );
+        assert_eq!(
+            hf_name(MISTRAL3, "blk.2.ffn_norm.weight").unwrap(),
+            "model.layers.2.post_attention_layernorm.weight"
         );
         assert!(hf_name("llama", "blk.0.post_ffw_norm.weight").is_none());
         assert!(hf_name("llama", "something.else").is_none());

@@ -46,10 +46,11 @@ def text(**more):
 
 
 def vision():
+    # Three layers: llama.cpp's converter names the projector's second matrix by a layer.
     return transformers.PixtralVisionConfig(
-        hidden_size=32, intermediate_size=48, num_hidden_layers=2, num_attention_heads=4, image_size=64,
+        hidden_size=32, intermediate_size=48, num_hidden_layers=3, num_attention_heads=4, image_size=64,
         patch_size=PATCH, num_channels=3, hidden_act="silu",
-        rope_parameters={"rope_type": "default", "rope_theta": 100.0})
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0})
 
 
 def init(model, seed):
@@ -164,7 +165,7 @@ words = tokenizer()
 words.chat_template = TEMPLATE
 processor = transformers.PixtralProcessor(
     image_processor=transformers.PixtralImageProcessor(
-        size={"longest_edge": 40}, patch_size={"height": PATCH * 2, "width": PATCH * 2}),
+        size={"longest_edge": 64}, patch_size={"height": PATCH * 2, "width": PATCH * 2}),
     tokenizer=words, patch_size=PATCH, spatial_merge_size=2, chat_template=TEMPLATE)
 scene = Image.open(CRATES / "attunellm-image/tests/fixtures/scene.png").convert("RGB")
 said = [dict(role="user", content=[dict(type="image"), dict(type="text", text="what is this")])]
