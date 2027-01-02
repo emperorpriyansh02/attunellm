@@ -63,7 +63,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "attunellm-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-core",
  "attunellm-loader",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "attunellm-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-audio",
  "attunellm-core",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "attunellm-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-quant",
  "thiserror",
@@ -109,14 +109,14 @@ dependencies = [
 
 [[package]]
 name = "attunellm-cpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-core",
 ]
 
 [[package]]
 name = "attunellm-cuda"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-core",
  "attunellm-cpu",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "attunellm-grammar"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-core",
  "attunellm-tokenizer",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "attunellm-loader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-core",
  "attunellm-quant",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "attunellm-model"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-core",
  "attunellm-cpu",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "attunellm-quant"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "half",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "attunellm-tokenizer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "attunellm-core",
  "serde_json",

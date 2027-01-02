@@ -55,7 +55,7 @@ Tokens per second on one NVIDIA L4 (24 GB) with Qwen3-4B-Instruct-2507 in f16, 2
 | One chat | 30.9 | 30.3 | 30.4 |
 | 64 chats, short prompts | 1,394 | 1,404 | 1,395 |
 | 64 chats, prompts of about 1,300 tokens | 306 | 286 | 284 |
-| One user, editing code, with an EAGLE-3 model | 153 | 86 | 72 |
+| One user, editing code, each with its best way of drafting | 153 | 144 | 144 |
 | 64 users, maths, with an EAGLE-3 model | 1,285 | 1,195 | 1,169 |
 
 With Qwen3.5-0.8B and 64 long prompts, vLLM is ahead: 1,374 against 1,206.
