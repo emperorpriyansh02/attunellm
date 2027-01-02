@@ -30,6 +30,9 @@ pub struct Media {
     /// Every token of the prompt sees all of it, text too (PaliGemma): it is
     /// read in one step, and no other prompt can use its pages.
     pub whole_prompt: bool,
+    /// A piece may be read in parts, by several steps: its tokens see only
+    /// those before them (Mistral, whose pictures are longer than a step).
+    pub splits: bool,
 }
 
 /// What a piece of media is.
@@ -52,6 +55,9 @@ pub struct Piece {
     pub width: usize,
     pub at: usize,
     pub tokens: usize,
+    /// What its content is known by (`media_token`'s): a tower that made its
+    /// rows for the step before need not make them again.
+    pub key: u64,
 }
 
 impl Piece {
@@ -75,6 +81,7 @@ impl Media {
             bins: 0,
             pieces: Vec::new(),
             whole_prompt: true,
+            splits: false,
         }
     }
 
@@ -83,10 +90,13 @@ impl Media {
         self.whole_prompt || self.pieces.is_empty()
     }
 
-    /// The most of `n` tokens from position `from` that split no piece: 0 if
-    /// the one there is longer.
+    /// The most of `n` tokens from position `from` that split no piece that
+    /// must be whole: 0 if the one there is longer.
     pub fn unsplit(&self, from: usize, n: usize) -> usize {
         let to = from + n;
+        if self.splits {
+            return n;
+        }
         match self.pieces.iter().find(|p| p.at < to && to < p.end()) {
             Some(p) => p.at.max(from) - from,
             None => n,

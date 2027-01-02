@@ -258,6 +258,13 @@ unsafe extern "C" {
         rows: i32,
         theta: f32,
     ) -> i32;
+    pub fn atl_rope_by(
+        x: *mut f32,
+        n_heads: i32,
+        head_dim: i32,
+        rows: i32,
+        angles: *const f32,
+    ) -> i32;
     pub fn atl_silu_mul(gate: *const f32, up: *const f32, out: *mut f32, n: i32) -> i32;
     pub fn atl_add_in_place(x: *mut f32, y: *const f32, n: i32) -> i32;
     pub fn atl_write_kv(

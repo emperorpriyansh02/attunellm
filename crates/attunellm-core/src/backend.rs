@@ -1199,6 +1199,24 @@ pub trait Backend: Clone {
         theta: f32,
     ) -> Result<(), BackendError>;
 
+    /// Turns value `i` of every head of row `r` of `x` with value `i +
+    /// head_dim / 2` by `angles[r][i]`, for `rows` rows: a rotary whose angles
+    /// go by more than one position (a patch's places down and across).
+    fn rope_by(
+        &self,
+        x: &mut Self::Buffer,
+        n_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        angles: &Self::Buffer,
+    ) -> Result<(), BackendError> {
+        let _ = (x, n_heads, head_dim, rows, angles);
+        Err(BackendError::Shape {
+            op: "rope_by",
+            detail: "this backend turns by positions only".to_string(),
+        })
+    }
+
     /// The first `n` values: `out = silu(gate) * up`.
     fn silu_mul(
         &self,
@@ -2321,6 +2339,19 @@ pub fn check_rope(
     check_rows("rope", rows, product("rope", n_heads, head_dim)?, &[x])
 }
 
+/// `x` holds `rows` rows of heads of an even size, `angles` one for each pair
+/// of a head in each.
+pub fn check_rope_by(
+    x: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rows: usize,
+    angles: usize,
+) -> Result<(), BackendError> {
+    check_rope(x, n_heads, head_dim, rows)?;
+    check_rows("rope_by", rows, head_dim / 2, &[angles])
+}
+
 /// `qkv` holds one row of `layout` per position and `q` one row of queries;
 /// the slots fit both caches; positions and slots come one per row; the
 /// head size is even.
@@ -3234,6 +3265,8 @@ mod tests {
         assert!(check_rope(64, 4, 8, 2).is_ok());
         assert!(check_rope(63, 4, 8, 2).is_err());
         assert!(check_rope(60, 4, 5, 3).is_err()); // odd head_dim
+        assert!(check_rope_by(64, 4, 8, 2, 8).is_ok());
+        assert!(check_rope_by(64, 4, 8, 2, 7).is_err());
         assert!(check_write_kv(32, 32, 16, 2, 6, 96, 96).is_ok());
         assert!(check_write_kv(32, 32, 16, 2, 7, 96, 96).is_err()); // slot 6 past the cache
     }

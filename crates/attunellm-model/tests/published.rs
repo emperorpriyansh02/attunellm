@@ -255,6 +255,7 @@ fn check(dir: &Path) -> Result<String, ModelError> {
         // the KV cache, whose scales it finds itself.
         let aside = [
             ".input_scale",
+            ".activation_scale",
             ".input_global_scale",
             ".k_scale",
             ".v_scale",

@@ -1901,7 +1901,12 @@ impl<B: Backend> Llama<B> {
                 let mut near = sees;
                 if is_media_token(token) {
                     while pieces.next_if(|p| p.end() <= pos).is_some() {}
-                    let piece = pieces.peek().filter(|p| p.at <= pos && p.end() <= end);
+                    // One whose tokens see only those before may go on in the
+                    // next step.
+                    let piece = pieces.peek().filter(|p| {
+                        let parts = tower.is_some_and(|t| t.sees(p.kind) == Sees::Before);
+                        p.at <= pos && (p.end() <= end || parts)
+                    });
                     let (Some(piece), Some(tower)) = (piece, tower) else {
                         return Err(ModelError::Batch(
                             match tower {

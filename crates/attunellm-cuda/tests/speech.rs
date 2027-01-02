@@ -125,6 +125,7 @@ fn media(file: &WeightFile, key: &str) -> Media {
         bins: MELS,
         pieces: Vec::new(),
         whole_prompt: false,
+        splits: false,
     }
 }
 
@@ -379,6 +380,7 @@ fn tiny_qwen3_asr_on_the_gpu_matches_transformers() {
             bins: MELS,
             pieces: Vec::new(),
             whole_prompt: false,
+            splits: false,
         }
     };
     let build = |precision: Precision| {

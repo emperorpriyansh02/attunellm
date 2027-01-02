@@ -1,0 +1,228 @@
+{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {
+      "id": 0,
+      "content": "<unk>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 1,
+      "content": "<s>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 2,
+      "content": "</s>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 3,
+      "content": "[INST]",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 4,
+      "content": "[/INST]",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 10,
+      "content": "[IMG]",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 11,
+      "content": "<pad>",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 12,
+      "content": "[IMG_BREAK]",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    },
+    {
+      "id": 13,
+      "content": "[IMG_END]",
+      "single_word": false,
+      "lstrip": false,
+      "rstrip": false,
+      "normalized": false,
+      "special": true
+    }
+  ],
+  "normalizer": null,
+  "pre_tokenizer": {
+    "type": "Split",
+    "pattern": {
+      "Regex": "\n| "
+    },
+    "behavior": "Isolated",
+    "invert": false
+  },
+  "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+      {
+        "Sequence": {
+          "id": "A",
+          "type_id": 0
+        }
+      }
+    ],
+    "pair": [
+      {
+        "Sequence": {
+          "id": "A",
+          "type_id": 0
+        }
+      },
+      {
+        "Sequence": {
+          "id": "B",
+          "type_id": 1
+        }
+      }
+    ],
+    "special_tokens": {}
+  },
+  "decoder": {
+    "type": "Fuse"
+  },
+  "model": {
+    "type": "WordLevel",
+    "vocab": {
+      "<unk>": 0,
+      "<s>": 1,
+      "</s>": 2,
+      "[INST]": 3,
+      "[/INST]": 4,
+      " ": 5,
+      "\n": 6,
+      "look": 7,
+      "at": 8,
+      "this": 9,
+      "[IMG]": 10,
+      "<pad>": 11,
+      "[IMG_BREAK]": 12,
+      "[IMG_END]": 13,
+      "and": 14,
+      "that": 15,
+      "what": 16,
+      "is": 17,
+      "here": 18,
+      "w0": 19,
+      "w1": 20,
+      "w2": 21,
+      "w3": 22,
+      "w4": 23,
+      "w5": 24,
+      "w6": 25,
+      "w7": 26,
+      "w8": 27,
+      "w9": 28,
+      "w10": 29,
+      "w11": 30,
+      "w12": 31,
+      "w13": 32,
+      "w14": 33,
+      "w15": 34,
+      "w16": 35,
+      "w17": 36,
+      "w18": 37,
+      "w19": 38,
+      "w20": 39,
+      "w21": 40,
+      "w22": 41,
+      "w23": 42,
+      "w24": 43,
+      "w25": 44,
+      "w26": 45,
+      "w27": 46,
+      "w28": 47,
+      "w29": 48,
+      "w30": 49,
+      "w31": 50,
+      "w32": 51,
+      "w33": 52,
+      "w34": 53,
+      "w35": 54,
+      "w36": 55,
+      "w37": 56,
+      "w38": 57,
+      "w39": 58,
+      "w40": 59,
+      "w41": 60,
+      "w42": 61,
+      "w43": 62,
+      "w44": 63,
+      "w45": 64,
+      "w46": 65,
+      "w47": 66,
+      "w48": 67,
+      "w49": 68,
+      "w50": 69,
+      "w51": 70,
+      "w52": 71,
+      "w53": 72,
+      "w54": 73,
+      "w55": 74,
+      "w56": 75,
+      "w57": 76,
+      "w58": 77,
+      "w59": 78,
+      "w60": 79,
+      "w61": 80,
+      "w62": 81,
+      "w63": 82,
+      "w64": 83,
+      "w65": 84,
+      "w66": 85,
+      "w67": 86,
+      "w68": 87,
+      "w69": 88,
+      "w70": 89,
+      "w71": 90,
+      "w72": 91,
+      "w73": 92,
+      "w74": 93,
+      "w75": 94,
+      "w76": 95
+    },
+    "unk_token": "<unk>"
+  }
+}

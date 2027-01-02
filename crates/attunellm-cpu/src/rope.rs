@@ -30,6 +30,18 @@ pub fn rope_partial(
     rope_pairs(x, n_heads, head_dim, rotary, rotary / 2, pos, theta, 1.0);
 }
 
+/// Turns value `i` of every head of `row` with value `i + head_dim / 2` by
+/// `angles[i]`.
+pub fn rope_by(row: &mut [f32], head_dim: usize, angles: &[f32]) {
+    for head in row.chunks_exact_mut(head_dim) {
+        let (a, b) = head.split_at_mut(head_dim / 2);
+        for ((a, b), angle) in a.iter_mut().zip(b).zip(angles) {
+            let (sin, cos) = angle.sin_cos();
+            (*a, *b) = (*a * cos - *b * sin, *b * cos + *a * sin);
+        }
+    }
+}
+
 /// `rope_partial` turning only the first `pairs` of its `rotary / 2` pairs
 /// (Gemma 4's proportional rotary: a quarter of a whole head's pairs, at
 /// frequencies over the whole head); the others are left alone. Every

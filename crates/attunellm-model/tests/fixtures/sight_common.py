@@ -29,7 +29,8 @@ def patches(pixels, side):
 def save(here, name, model, tokens, pieces, prompts, inputs, **how):
     """`tokens`: the ids that stand for a picture's or clip's; `pieces`: each a
     dict with `picture` ([wide, high]) or `sound` (True), `features` and
-    `rows`; `prompts`: ids, and the pieces in them; `inputs(ids, pieces)`: what
+    `rows` (and `line`, the tokens of a line of a picture, where each ends with
+    one of the text's); `prompts`: ids, and the pieces in them; `inputs(ids, pieces)`: what
     the model takes besides the ids; `how`: settings of `generate`."""
     out = here / f"tiny_{name}"
     shutil.rmtree(out, ignore_errors=True)
@@ -46,7 +47,7 @@ def save(here, name, model, tokens, pieces, prompts, inputs, **how):
         made[f"logits_{i}"] = new.logits[0][0]
         answers.append(new.sequences[0, ids.shape[1]:].tolist())
     save_file({k: v.float().contiguous().clone() for k, v in made.items()}, here / f"tiny_{name}_ref.safetensors")
-    shapes = [{k: v for k, v in p.items() if k in ("picture", "sound")} for p in pieces]
+    shapes = [{k: v for k, v in p.items() if k in ("picture", "sound", "line")} for p in pieces]
     with open(here / f"tiny_{name}_ref.json", "w") as f:
         json.dump({"versions": {m.__name__: m.__version__ for m in (torch, transformers)}, "tokens": tokens,
                    "pieces": shapes, "prompts": [{"ids": ids, "pieces": of} for ids, of in prompts],

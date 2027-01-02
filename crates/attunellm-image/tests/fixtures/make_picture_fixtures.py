@@ -6,7 +6,7 @@
 Written: a few files of the same 61 x 37 picture (and one whose EXIF data
 turns it), and pictures_ref.safetensors: their pixels as Pillow decodes them,
 Pillow's sizes of it, and the patches of transformers' processors (every
-29th of Gemma 4's).
+29th of Gemma 4's, every third of Pixtral's).
 """
 
 import io
@@ -71,6 +71,10 @@ def main():
         n = int((positions[:, 0] >= 0).sum())
         made[name] = (2 * got["pixel_values"][0, :n] - 1)[::29]
         made[name + " shape"] = positions[:n].max(0).values.float() + 1
+    # As it is, and with a side that is too long, in squares of 28 pixels.
+    for name, longest in [("pixtral", 1540), ("pixtral small", 50)]:
+        pixtral = transformers.PixtralImageProcessor(size=dict(longest_edge=longest), patch_size=dict(height=28, width=28))
+        made[name] = patches(pixtral(images=picture, return_tensors="pt")["pixel_values"][0], 14)[::3]
     made["long"], made["high"] = (torch.from_numpy(np.array(scene(*s))) for s in [(200, 5), (5, 90)])
     save_file({k: v.to(torch.float16).contiguous() for k, v in made.items()}, HERE / "pictures_ref.safetensors")
     print({k: tuple(v.shape) for k, v in made.items()})

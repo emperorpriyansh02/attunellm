@@ -1,6 +1,7 @@
 //! Tiny models that see and hear (`fixtures/make_gemma_vision_fixtures.py`,
 //! `fixtures/make_gemma4_sight_fixtures.py`,
-//! `fixtures/make_gemma3n_sight_fixtures.py`) on any backend, with their
+//! `fixtures/make_gemma3n_sight_fixtures.py`,
+//! `fixtures/make_pixtral_fixtures.py`) on any backend, with their
 //! prompts and transformers' answers: for this crate's tests and the GPU's
 //! (attunellm-cuda's `tests/sight.rs`).
 
@@ -15,7 +16,7 @@ use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights, TowerWeights};
 use attunellm_quant::DequantRegistry;
 
-pub const NAMES: [&str; 7] = [
+pub const NAMES: [&str; 10] = [
     "gemma3_vision",
     "paligemma",
     "paligemma2",
@@ -23,6 +24,9 @@ pub const NAMES: [&str; 7] = [
     "gemma4_small",
     "gemma4_unified",
     "gemma3n_sight",
+    "mistral3_sight",
+    "mistral3_sight_fp8",
+    "pixtral",
 ];
 pub const STEP: usize = 80;
 
@@ -89,6 +93,9 @@ fn piece_of(
     let features = shape(&format!("piece_{k}"));
     let p = &json["pieces"][k];
     let side = |i: usize| p["picture"][i].as_u64().unwrap() as usize;
+    let tokens = shape(&format!("rows_{k}"))[0];
+    // One of the text's ends each line of a Mistral's picture.
+    let ends = p["line"].as_u64().map_or(0, |l| tokens / (l as usize - 1));
     Piece {
         kind: match p["sound"] == true {
             true => PieceKind::Sound,
@@ -101,7 +108,8 @@ fn piece_of(
         rows: features[0],
         width: features[1],
         at,
-        tokens: shape(&format!("rows_{k}"))[0],
+        tokens: tokens + ends,
+        key: k as u64,
     }
 }
 
@@ -136,6 +144,11 @@ impl<B: Backend> Tiny<B> {
         load_f32(&self.refs, &DequantRegistry::with_defaults(), name).unwrap()
     }
 
+    /// Whether its pictures may be read in parts.
+    pub fn splits(&self) -> bool {
+        self.json["pieces"][0]["line"].is_u64()
+    }
+
     pub fn pieces(&self) -> usize {
         self.json["pieces"].as_array().unwrap().len()
     }
@@ -157,6 +170,7 @@ impl<B: Backend> Tiny<B> {
         let (mut ids, of) = (list(&p["ids"]), list(&p["pieces"]));
         let mut media = Media {
             whole_prompt: self.whole_prompt,
+            splits: self.splits(),
             ..Media::default()
         };
         let mut at = 0;
@@ -169,8 +183,11 @@ impl<B: Backend> Tiny<B> {
             at += ids[at..].iter().position(|&t| t == token).unwrap();
             let piece = self.piece(k as usize, media.features.len(), at);
             media.features.extend(self.values(&format!("piece_{k}")));
-            for j in 0..piece.tokens {
-                ids[at + j] = media_token(u64::from(k), j);
+            for (j, id) in ids[at..at + piece.tokens].iter_mut().enumerate() {
+                // What ends a line is the text's.
+                if *id == token || !self.splits() {
+                    *id = media_token(u64::from(k), j);
+                }
             }
             at = piece.end();
             media.pieces.push(piece);
@@ -188,7 +205,8 @@ impl<B: Backend> Tiny<B> {
     }
 
     /// The logits after prompt `i`, read in one step, or in two with the
-    /// second from `split`.
+    /// second from `split`; in as many as it takes where a picture may be read
+    /// in parts.
     pub fn logits(&mut self, i: usize, split: usize) -> Vec<f32> {
         let (ids, media) = self.prompt(i);
         let pages: Vec<u32> = (0..ids.len().div_ceil(8) as u32).collect();
@@ -205,13 +223,18 @@ impl<B: Backend> Tiny<B> {
             prompt_len: ids.len(),
             outs: 1,
         };
-        if split > 0 {
-            self.model.step_logits(&[chunk(0, split)]).unwrap();
+        let most = if self.splits() { STEP } else { usize::MAX };
+        let mut from = 0;
+        loop {
+            // A picture longer than a step takes several.
+            let end = if from < split { split } else { ids.len() };
+            let to = end.min(from.saturating_add(most));
+            let logits = self.model.step_logits(&[chunk(from, to)]).unwrap();
+            if to == ids.len() {
+                return logits.to_vec();
+            }
+            from = to;
         }
-        self.model
-            .step_logits(&[chunk(split, ids.len())])
-            .unwrap()
-            .to_vec()
     }
 
     /// What the model answers to every prompt at once, and how many of each

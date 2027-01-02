@@ -968,6 +968,7 @@ impl Scheduler {
             // Chats that answer take a token each of every step.
             let longest_piece = m.pieces.iter().map(|p| p.tokens).max();
             let (longest, room) = match longest_piece.filter(|_| !m.private()) {
+                Some(_) if m.splits => (1, c.max_tokens),
                 Some(tokens) => (tokens, c.max_tokens.saturating_sub(c.max_batch - 1)),
                 None => (r.prompt.len(), c.max_tokens),
             };
@@ -2585,6 +2586,7 @@ mod tests {
                 bins: 2,
                 pieces: Vec::new(),
                 whole_prompt: false,
+                splits: false,
             })),
             ..request(id, prompt, max_new)
         }
@@ -2644,6 +2646,7 @@ mod tests {
                     pieces.push(Piece {
                         kind: PieceKind::Picture { wide: 1, high: 1 },
                         from: pieces.len(),
+                        key,
                         rows: 1,
                         width: 1,
                         at: prompt.len(),
@@ -2683,6 +2686,37 @@ mod tests {
         assert_eq!(m.media_steps[1], [(3, 11, 0)]);
         // No step has room for a longer one beside another chat.
         assert!(s.submit(with_pictures(1, &[Err((7, 8)), Ok(1)])).is_err());
+    }
+
+    #[test]
+    fn a_picture_that_splits_is_read_in_as_many_steps_as_it_takes() {
+        // 3 tokens of text and 5 of the picture's 20, then 8, then 7 and the
+        // last of the text; each step with the media, and nothing waits.
+        let mut m = Counter::new(2, 64);
+        m.max_tokens = 8;
+        let mut s = Scheduler::new(SchedulerConfig::for_model(&m));
+        let mut r = with_pictures(0, &[Ok(1), Ok(2), Ok(3), Err((7, 20)), Ok(4)]);
+        let whole = r.media.take().unwrap();
+        assert!(
+            s.submit(Request {
+                media: Some(whole.clone()),
+                ..r.clone()
+            })
+            .is_err()
+        );
+        let splits = Media {
+            splits: true,
+            ..(*whole).clone()
+        };
+        s.submit(Request {
+            media: Some(Arc::new(splits)),
+            ..r
+        })
+        .unwrap();
+        let out = run_all_cached(&mut s, &mut m, 1);
+        assert_eq!(out[0].0, [5, 6]);
+        let with: Vec<usize> = m.media_steps.iter().map(Vec::len).collect();
+        assert_eq!(with, [1, 1, 1, 0]);
     }
 
     #[test]

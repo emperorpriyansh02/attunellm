@@ -173,6 +173,7 @@ mod tests {
                 bins: 1,
                 pieces: Vec::new(),
                 whole_prompt: false,
+                splits: false,
             })),
         }
     }

@@ -15,10 +15,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use attunellm_audio::UsmMel;
-use attunellm_core::{Media, Piece, PieceKind, media_token};
+use attunellm_core::{Media, Piece, PieceKind, is_media_token, media_token};
 use attunellm_image::{Filter, PictureReader, Size};
 use attunellm_model::gemma4_sight::{Hearing, MOST_SOUND};
-use attunellm_model::{EarShape, Gemma3nSightConfig, Gemma4SightConfig, SiglipConfig};
+use attunellm_model::{
+    EarShape, Gemma3nSightConfig, Gemma4SightConfig, PixtralConfig, SiglipConfig,
+};
 use serde_json::{Value, json};
 
 /// Around the kind and number of a picture or clip in a text: private
@@ -98,6 +100,8 @@ pub struct Shown {
     pub rows: usize,
     pub width: usize,
     pub tokens: usize,
+    /// The tokens of a line of it, where each ends with one of the text's.
+    line: usize,
     key: u64,
 }
 
@@ -111,6 +115,8 @@ struct Place {
     soft: u32,
     /// The token that closes it, where its rows are the tower's too.
     close: Option<u32>,
+    /// The tokens of the text that end its lines, and its last.
+    ends: Option<[u32; 2]>,
 }
 
 /// How a model wants pictures: how to cut them, and into how many tokens.
@@ -126,6 +132,8 @@ struct Pictures {
 enum Tokens {
     /// One for each square of so many patches a side.
     Squares(usize),
+    /// The same, and one that ends each line.
+    Lines(usize),
     Always(usize),
 }
 
@@ -156,6 +164,8 @@ pub struct Sight {
     sounds: Option<Sounds>,
     /// `Media::whole_prompt`.
     whole_prompt: bool,
+    /// `Media::splits`.
+    splits: bool,
     /// Whether to fetch files from `http` links.
     fetches: bool,
 }
@@ -254,6 +264,8 @@ const GEMMA4: Signs = Signs(
     ["<|image|>", "<|image><|image|><image|>", "<|image|>"],
     None,
 );
+/// A line of `[IMG]`s ends with `[IMG_BREAK]`, the last with `[IMG_END]`.
+const MISTRAL: Signs = Signs(["[IMG]", "[IMG]", "[IMG]"], None);
 const GEMMA4_SOUND: Signs = Signs(
     ["<|audio|>", "<|audio><|audio|><audio|>", "<|audio|>"],
     None,
@@ -271,6 +283,7 @@ impl Signs {
             written,
             soft: token(soft)?,
             close: close.map(token).transpose()?,
+            ends: None,
         })
     }
 }
@@ -308,6 +321,7 @@ impl Sight {
                 }),
                 sounds: None,
                 whole_prompt: eye.whole_prompt,
+                splits: false,
                 fetches: false,
             }));
         }
@@ -342,6 +356,41 @@ impl Sight {
                     place: GEMMA3N_SOUND.place(&encode)?,
                 }),
                 whole_prompt: false,
+                splits: false,
+                fetches: false,
+            }));
+        }
+        if let Some(c) = PixtralConfig::from_json(&config).map_err(|e| e.to_string())? {
+            let usual = json!({
+                "size": {"longest_edge": c.image_size}, "resample": 3,
+                "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711],
+            });
+            let text = settings.unwrap_or_else(|| usual.to_string());
+            let mut reader = PictureReader::from_json(&text, c.patch_size).map_err(wrong)?;
+            let Size::Longest { side, .. } = reader.size else {
+                return Err(format!("pictures of {:?} for this model", reader.size));
+            };
+            reader.size = Size::Longest {
+                side: side.min(c.image_size),
+                step: c.patch_size * c.pool,
+            };
+            let token = |text: &str| match encode(text).as_deref() {
+                Some([id]) => Ok(*id),
+                _ => Err(format!("the tokenizer has no `{text}`")),
+            };
+            return Ok(Some(Self {
+                pictures: Some(Pictures {
+                    reader,
+                    tokens: Tokens::Lines(c.pool),
+                    place: Place {
+                        ends: Some([token("[IMG_BREAK]")?, token("[IMG_END]")?]),
+                        ..MISTRAL.place(&encode)?
+                    },
+                }),
+                sounds: None,
+                whole_prompt: false,
+                splits: true,
                 fetches: false,
             }));
         }
@@ -382,6 +431,7 @@ impl Sight {
             }),
             sounds,
             whole_prompt: false,
+            splits: false,
             fetches: false,
         }))
     }
@@ -417,7 +467,9 @@ impl Sight {
             let (Some(place), Some(run)) = (self.place(kind), ids.get_mut(p.at..p.end())) else {
                 continue;
             };
-            run.fill(place.soft);
+            for t in run.iter_mut().filter(|t| is_media_token(**t)) {
+                *t = place.soft;
+            }
             if let (Some(close), Some(last)) = (place.close, run.last_mut()) {
                 *last = close;
             }
@@ -439,6 +491,14 @@ impl Sight {
             (Medium::Picture, Some(p), _) => {
                 let patches = p.reader.read(file).map_err(|e| e.to_string())?;
                 let rows = patches.wide * patches.high;
+                let (tokens, line) = match p.tokens {
+                    Tokens::Squares(pool) => (rows / (pool * pool), 0),
+                    Tokens::Lines(pool) => {
+                        let line = patches.wide / pool + 1;
+                        (line * (patches.high / pool), line)
+                    }
+                    Tokens::Always(n) => (n, 0),
+                };
                 Ok(Shown {
                     kind: PieceKind::Picture {
                         wide: patches.wide,
@@ -446,10 +506,8 @@ impl Sight {
                     },
                     rows,
                     width: patches.values.len() / rows.max(1),
-                    tokens: match p.tokens {
-                        Tokens::Squares(pool) => rows / (pool * pool),
-                        Tokens::Always(n) => n,
-                    },
+                    tokens,
+                    line,
                     features: patches.values,
                     key,
                 })
@@ -491,6 +549,7 @@ impl Sight {
         let mut all = Vec::with_capacity(ids.len() + more);
         let mut media = Media {
             whole_prompt: self.whole_prompt,
+            splits: self.splits,
             ..Media::default()
         };
         let mut next = shown.iter();
@@ -509,9 +568,15 @@ impl Sight {
                 width: p.width,
                 at: all.len(),
                 tokens: p.tokens,
+                key: p.key,
             });
             media.features.extend_from_slice(&p.features);
-            all.extend((0..p.tokens).map(|i| media_token(p.key, i)));
+            let ends = self.place(Medium::Picture).and_then(|p| p.ends);
+            all.extend((0..p.tokens).map(|i| match ends {
+                Some([_, last]) if i + 1 == p.tokens => last,
+                Some([end, _]) if p.line > 0 && (i + 1) % p.line == 0 => end,
+                _ => media_token(p.key, i),
+            }));
         }
         Ok((all, Some(media)))
     }
@@ -553,6 +618,7 @@ fn hear(s: &Sounds, file: &[u8], key: u64) -> Result<Shown, String> {
         rows,
         width,
         tokens: s.always.unwrap_or(heard),
+        line: 0,
         key,
     })
 }

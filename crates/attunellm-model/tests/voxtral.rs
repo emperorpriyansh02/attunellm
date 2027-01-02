@@ -49,6 +49,7 @@ fn clip(file: &WeightFile, json: &serde_json::Value, key: &str) -> Media {
         bins: MELS,
         pieces: Vec::new(),
         whole_prompt: false,
+        splits: false,
     }
 }
 

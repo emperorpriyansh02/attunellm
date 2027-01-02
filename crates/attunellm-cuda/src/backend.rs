@@ -15,8 +15,8 @@ use attunellm_core::backend::{
     check_depthwise_conv2d, check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col,
     check_im2col_2d, check_indices, check_layer_norm, check_lstm_cell, check_matmul,
     check_matmul_part, check_mix_table, check_paged_attention, check_rank, check_rel_pos_attention,
-    check_rg_lru, check_rope, check_rope_write_kv, check_rows, check_scatter, check_sigmoid_mul,
-    check_soften, check_swiglu, check_write_kv, int4_is_a_cache,
+    check_rg_lru, check_rope, check_rope_by, check_rope_write_kv, check_rows, check_scatter,
+    check_sigmoid_mul, check_soften, check_swiglu, check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_sizes, check_pick_blocks};
 use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, check_upload_experts};
@@ -1385,6 +1385,25 @@ impl Backend for CudaBackend {
                 })
             },
         )
+    }
+
+    fn rope_by(
+        &self,
+        x: &mut CudaBuffer,
+        n_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        angles: &CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "rope_by";
+        check_rope_by(x.len(), n_heads, head_dim, rows, angles.len())?;
+        f32s(op, &[x, angles])?;
+        int(op, rows * n_heads * head_dim)?; // the kernel's thread count fits an int
+        let (heads, dim, r) = (int(op, n_heads)?, int(op, head_dim)?, int(op, rows)?);
+        // SAFETY: `x` holds `rows` rows of n_heads × head_dim floats, `angles` half a head each (checked above).
+        self.timed(op, [rows, n_heads, head_dim], x.len() * 8, || {
+            check(unsafe { ffi::atl_rope_by(x.as_mut_ptr(), heads, dim, r, angles.as_ptr()) })
+        })
     }
 
     fn silu_mul(

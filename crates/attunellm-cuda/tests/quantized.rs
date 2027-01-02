@@ -185,6 +185,7 @@ fn whisper_with_quantized_weights_matches_the_cpu() {
         bins: mels,
         pieces: Vec::new(),
         whole_prompt: false,
+        splits: false,
     };
     fn build<B: Backend>(backend: B, precision: Precision) -> Whisper<B> {
         let dir = fixture("tiny_whisper");

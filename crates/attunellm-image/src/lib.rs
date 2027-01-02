@@ -75,6 +75,9 @@ pub enum Size {
     /// Its own shape, in at most so many patches, with sides of whole
     /// squares of `pool` × `pool` patches (Gemma 4).
     Patches { most: usize, pool: usize },
+    /// Its own shape and size, unless a side has more than `side` pixels,
+    /// stretched to whole squares of `step` pixels (Mistral).
+    Longest { side: usize, step: usize },
 }
 
 /// What a model makes of a picture before its tower reads it.
@@ -137,6 +140,10 @@ impl PictureReader {
                 let side = |key: &str| v["size"][key].as_u64().map(|n| n as usize);
                 match (side("height"), side("width")) {
                     (Some(h), Some(w)) if h == w => Size::Square(h),
+                    (None, None) if side("longest_edge").is_some() => Size::Longest {
+                        side: side("longest_edge").unwrap_or_default(),
+                        step: patch,
+                    },
                     _ => return Err(config(format!("a picture size of {}", v["size"]))),
                 }
             }
@@ -161,6 +168,14 @@ impl PictureReader {
         let fit = match self.size {
             Size::Square(side) => Some((side, side)),
             Size::Patches { most, pool } => self.fit(wide, high, most, pool),
+            Size::Longest { side, step } => {
+                let over = (high as f64 / side as f64).max(wide as f64 / side as f64);
+                let whole = |n: usize| match over > 1.0 {
+                    true => ((n as f64 / over).floor() as usize).max(1).div_ceil(step) * step,
+                    false => n.div_ceil(step) * step,
+                };
+                Some((whole(wide), whole(high)))
+            }
         };
         let (w, h) = fit
             .filter(|_| wide > 0 && high > 0)

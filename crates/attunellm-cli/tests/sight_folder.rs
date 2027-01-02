@@ -56,11 +56,16 @@ impl Drop for Running {
 }
 
 fn serve(name: &str, pictures: bool) -> Running {
+    serve_steps(name, pictures, 96)
+}
+
+/// With steps of at most `max_tokens` tokens.
+fn serve_steps(name: &str, pictures: bool, max_tokens: usize) -> Running {
     let dir = gguf_folder(&model(name)).unwrap();
     let limits = Limits {
         max_batch: 4,
         max_context: 128,
-        max_tokens: 96,
+        max_tokens,
         page_size: 8,
         pictures,
         ..Limits::default()
@@ -251,6 +256,35 @@ fn gemmas_hear_and_see_files_as_transformers_does() {
         let (_, about) = post(&s, "/api/show", &json!({"model": "m"}));
         let can = about["capabilities"].as_array().unwrap();
         assert!(can.contains(&json!("vision")) && can.contains(&json!("audio")));
+    }
+}
+
+/// Mistral's: lines of a picture that end with tokens of the text, more of
+/// them than a step takes, in a model stored as values and in 8 bits.
+#[test]
+fn mistrals_see_files_as_transformers_does() {
+    let url = format!("data:image/png;base64,{}", scene());
+    let picture = json!({"type": "image_url", "image_url": {"url": url}});
+    for (name, tokens) in [
+        ("tiny_mistral3_sight", 96),
+        ("tiny_mistral3_sight", 7),
+        ("tiny_mistral3_sight_fp8", 96),
+    ] {
+        let text = std::fs::read_to_string(model(&format!("{name}_ref.json"))).unwrap();
+        let want = &serde_json::from_str::<Value>(&text).unwrap()["picture"];
+        let s = serve_steps(name, true, tokens);
+        let content = json!([picture, {"type": "text", "text": "what is this"}]);
+        let messages = json!([{"role": "user", "content": content}]);
+        let (_, all) = post(&s, "/tokenize", &json!({"messages": messages}));
+        assert_eq!(all["tokens"], want["ids"], "{name}");
+        let chat = json!({"messages": messages, "max_tokens": 8, "temperature": 0});
+        // The second time from the cache.
+        for again in 0..2 {
+            let (status, got) = post(&s, "/v1/chat/completions", &chat);
+            assert_eq!(status, 200, "{got}");
+            let said = &got["choices"][0]["message"]["content"];
+            assert_eq!(*said, want["text"], "{name}, steps of {tokens}, {again}");
+        }
     }
 }
 

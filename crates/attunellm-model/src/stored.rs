@@ -10,7 +10,7 @@
 //! | `weight_packed` I32, `weight_scale` (`weight_zero_point`) | integers of 2 to 8 bits, packed |
 //! | `weight_packed` U8, `weight_scale` E4M3, `weight_global_scale` | NVFP4 |
 //! | `weight` U8, `weight_scale` E4M3, `weight_scale_2` | NVFP4 as ModelOpt writes it |
-//! | `weight` F8_E4M3, `weight_scale` | FP8 with a scale a tensor or an output |
+//! | `weight` F8_E4M3, `weight_scale` or `weight_scale_inv` | FP8 with a scale a tensor or an output |
 //! | `weight` I8, `weight_scale` (`weight_zero_point`) | int8, a byte a value |
 //! | `weight` U32, `scales`, `biases` | MLX's affine integers |
 
@@ -112,7 +112,13 @@ impl Tensors<'_> {
     /// tensor's repeated for its outputs. With how many inputs one covers.
     fn scales(&self) -> Result<(Vec<f32>, usize), ModelError> {
         let [outs, ins] = self.shape;
-        let (v, shape) = self.floats("weight_scale")?;
+        // FP8's own name says inverse and means the same: what a stored value
+        // is multiplied by.
+        let inverse = format!("{}.weight_scale_inv", self.name);
+        let (v, shape) = match self.source.tensor_info(&inverse) {
+            Ok(_) => self.floats("weight_scale_inv")?,
+            Err(_) => self.floats("weight_scale")?,
+        };
         match shape[..] {
             _ if v.len() == 1 => Ok((vec![v[0]; outs], ins)),
             [n] if n == outs => Ok((v, ins)),

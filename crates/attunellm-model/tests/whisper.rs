@@ -54,6 +54,7 @@ fn media(file: &WeightFile, key: &str) -> Media {
         bins: MELS,
         pieces: Vec::new(),
         whole_prompt: false,
+        splits: false,
     }
 }
 
@@ -278,6 +279,7 @@ fn a_sequence_must_start_with_its_audio() {
         bins: MELS,
         pieces: Vec::new(),
         whole_prompt: false,
+        splits: false,
     };
     assert!(m.step(&[chunk(&[1], 0, &[0], 0, Some(&wrong))]).is_err());
     assert!(m.step(&[chunk(&[1], 0, &[0], 0, Some(&a))]).is_ok());

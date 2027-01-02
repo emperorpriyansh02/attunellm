@@ -154,6 +154,9 @@ int atl_add_rms_norm(float* x, const float* y, const float* weight, float eps, v
                      int n, int rows);
 int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions, int rows,
              float theta);
+// Value i of each head of row r turned with value i + head_dim / 2 by
+// angles[r * head_dim / 2 + i].
+int atl_rope_by(float* x, int n_heads, int head_dim, int rows, const float* angles);
 int atl_silu_mul(const float* gate, const float* up, float* out, int n);
 int atl_add_in_place(float* x, const float* y, int n);
 // What a KV cache holds: floats, halves, int8 codes with a float scale for

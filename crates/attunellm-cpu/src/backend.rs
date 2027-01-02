@@ -10,9 +10,9 @@ use attunellm_core::backend::{
     check_depthwise_conv2d, check_gated_rms_norm, check_gather, check_grouped_conv1d, check_im2col,
     check_im2col_2d, check_indices, check_int8_cache, check_layer_norm, check_lstm_cell,
     check_matmul, check_matmul_part, check_mix_table, check_paged_attention, check_rank,
-    check_rel_pos_attention, check_rg_lru, check_rope, check_rope_write_kv, check_rows,
-    check_scatter, check_sigmoid_mul, check_soften, check_spans, check_swiglu, check_write_kv,
-    int4_is_a_cache,
+    check_rel_pos_attention, check_rg_lru, check_rope, check_rope_by, check_rope_write_kv,
+    check_rows, check_scatter, check_sigmoid_mul, check_soften, check_spans, check_swiglu,
+    check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_keys, check_pick_blocks};
 use attunellm_core::moe::{
@@ -316,6 +316,22 @@ impl Backend for CpuBackend {
     ) -> Result<(), BackendError> {
         check_rope(x.len(), n_heads, head_dim, positions.count())?;
         batch::rope_rows(x, n_heads, head_dim, positions.values(), theta);
+        Ok(())
+    }
+
+    fn rope_by(
+        &self,
+        x: &mut Vec<f32>,
+        n_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        angles: &Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_rope_by(x.len(), n_heads, head_dim, rows, angles.len())?;
+        let rows_of = x.chunks_exact_mut((n_heads * head_dim).max(1)).take(rows);
+        for (row, angles) in rows_of.zip(angles.chunks_exact((head_dim / 2).max(1))) {
+            crate::rope::rope_by(row, head_dim, angles);
+        }
         Ok(())
     }
 

@@ -134,6 +134,40 @@ fn patches_are_transformers() {
     }
 }
 
+/// Mistral's: a picture's own size, stretched to whole squares of 2 x 2
+/// patches, and no side longer than the model's.
+#[test]
+fn mistral_s_pictures_are_transformers() {
+    let refs = Refs::open();
+    let scene = refs.picture("scene.png");
+    for (name, longest, size) in [
+        ("pixtral", 1540, [6, 4]),
+        ("pixtral small", 50, [4, 4]),
+        ("", 28, [2, 2]),
+    ] {
+        let json = format!(
+            r#"{{"size": {{"longest_edge": {longest}}}, "resample": 3, "do_normalize": true,
+                "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711]}}"#
+        );
+        let mut reader = PictureReader::from_json(&json, 14).unwrap();
+        let (side, step) = (longest, 14);
+        assert_eq!(reader.size, Size::Longest { side, step });
+        reader.size = Size::Longest { side, step: 28 };
+        let got = reader.cut(&scene).unwrap();
+        assert_eq!([got.wide, got.high], size, "{name}");
+        if !name.is_empty() {
+            let some = got.values.chunks_exact(3 * 14 * 14).step_by(3);
+            // `same` counts steps of a model that divides by a half; here it
+            // is by 0.26 and more.
+            let halves = |v: f32| v * 0.52;
+            let some: Vec<f32> = some.flatten().copied().map(halves).collect();
+            let want: Vec<f32> = refs.values(name).into_iter().map(halves).collect();
+            same(name, &some, &want);
+        }
+    }
+}
+
 #[test]
 fn odd_settings_are_refused() {
     let read = |json: &str| PictureReader::from_json(json, 14);

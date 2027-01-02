@@ -105,6 +105,31 @@ fn answers_to_pictures_are_transformers_cached_or_not() {
     }
 }
 
+/// Mistral's pictures are longer than a step may be: read in parts, anywhere,
+/// they say the same, and the tower makes a picture's rows once.
+#[test]
+fn a_picture_read_in_parts_says_the_same() {
+    for name in ["mistral3_sight", "pixtral"] {
+        let mut t = open(name);
+        let (ids, media) = t.prompt(0);
+        assert!(media.unwrap().splits);
+        let all = t.values("logits_0");
+        let want = &all[all.len() - t.model.config().vocab_size..];
+        for split in 1..ids.len() {
+            let got = t.logits(0, split);
+            let off = largest_difference(&got, want);
+            assert!(off < TOLERANCE, "{name}, from {split}: {off}");
+        }
+        // And by a scheduler whose steps hold 7 tokens.
+        let mut c = SchedulerConfig::for_model(&t.model);
+        (c.max_tokens, c.max_batch) = (7, 2);
+        let mut s = Scheduler::new(c);
+        for (i, (answer, _)) in t.answers(&mut s).into_iter().enumerate() {
+            assert_eq!(answer, t.answer(i), "{name}, prompt {i}");
+        }
+    }
+}
+
 #[test]
 fn a_prompt_s_pictures_must_fit_its_tokens() {
     let mut t = open("gemma3_vision");

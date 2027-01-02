@@ -11,6 +11,7 @@ use attunellm_quant::DequantRegistry;
 use crate::error::ModelError;
 use crate::gemma3n_sight::{Gemma3nSight, Gemma3nSightConfig, Gemma3nSightWeights};
 use crate::gemma4_sight::{Gemma4Sight, Gemma4SightConfig, Gemma4SightWeights};
+use crate::pixtral::{Pixtral, PixtralConfig, PixtralWeights};
 use crate::siglip::{Siglip, SiglipConfig, SiglipWeights};
 
 /// Which tokens a token of a picture or clip sees in the decoder.
@@ -31,6 +32,18 @@ pub trait MediaTower<B: Backend> {
     /// at the start of the buffer. `features` are the piece's own.
     fn encode(&mut self, b: &B, piece: &Piece, features: &[f32]) -> Result<&B::Buffer, ModelError>;
 
+    /// What `encode` made last, where that stays until it is called again.
+    fn made(&self) -> Option<&B::Buffer> {
+        None
+    }
+
+    /// Where a piece's tokens come in lines that each end with one of the
+    /// text's (Mistral's pictures): a line's length, with that token, which
+    /// has no row. 0: every token has one.
+    fn line(&self, _piece: &Piece) -> usize {
+        0
+    }
+
     /// What every token of such a piece sees.
     fn sees(&self, kind: PieceKind) -> Sees;
 
@@ -44,6 +57,8 @@ pub struct Tower<B: Backend> {
     rows: B::Buffer,
     at: B::Indices,
     width: usize,
+    /// The piece whose rows the maker holds.
+    last: Option<(u64, PieceKind, usize)>,
 }
 
 impl<B: Backend> Tower<B> {
@@ -59,6 +74,7 @@ impl<B: Backend> Tower<B> {
             rows: b.alloc(tokens * width)?,
             at: b.alloc_indices(tokens)?,
             width,
+            last: None,
         })
     }
 
@@ -78,6 +94,7 @@ impl<B: Backend> Tower<B> {
         piece: &Piece,
         features: &[f32],
     ) -> Result<&B::Buffer, ModelError> {
+        self.last = None;
         self.maker.encode(b, piece, features)
     }
 
@@ -101,22 +118,40 @@ impl<B: Backend> Tower<B> {
     ) -> Result<(), ModelError> {
         let d = self.width;
         let mut made = 0;
-        for c in chunks {
+        'chunks: for c in chunks {
             let Some(m) = c.media else { continue };
             let to = c.pos + c.tokens.len();
             for piece in m.pieces.iter().filter(|p| p.meets(c.pos, to)) {
-                let features = m
-                    .features
-                    .get(piece.from..piece.from + piece.rows * piece.width)
-                    .ok_or_else(|| ModelError::Batch("a piece without features".to_string()))?;
-                // Those before the chunk are in the cache.
-                let skip = c.pos.saturating_sub(piece.at);
-                let n = piece.tokens - skip;
+                // Those before the chunk are in the cache, and those after it
+                // come in the next step.
+                let (from, to) = (
+                    c.pos.max(piece.at) - piece.at,
+                    to.min(piece.end()) - piece.at,
+                );
+                let line = self.maker.line(piece);
+                let rows_before = |i: usize| i - i.checked_div(line).unwrap_or(0);
+                let n = rows_before(to) - rows_before(from);
                 if made + n > at.len() {
-                    break; // the check below says so
+                    break 'chunks; // the check below says so
                 }
-                let rows = self.maker.encode(b, piece, features)?;
-                b.copy(rows, skip * d, &mut self.rows, made * d, n * d)?;
+                let id = Some((piece.key, piece.kind, piece.rows));
+                let rows = match self.maker.made().filter(|_| self.last == id) {
+                    Some(_) => self.maker.made(),
+                    None => {
+                        let features = m
+                            .features
+                            .get(piece.from..piece.from + piece.rows * piece.width)
+                            .ok_or_else(|| {
+                                ModelError::Batch("a piece without features".to_string())
+                            })?;
+                        self.last = None;
+                        let rows = self.maker.encode(b, piece, features)?;
+                        self.last = id;
+                        Some(rows)
+                    }
+                };
+                let rows = rows.ok_or_else(|| ModelError::Batch("no rows".to_string()))?;
+                b.copy(rows, rows_before(from) * d, &mut self.rows, made * d, n * d)?;
                 made += n;
             }
         }
@@ -136,6 +171,7 @@ pub enum TowerWeights {
     Siglip(Box<(SiglipConfig, SiglipWeights)>),
     Gemma4(Box<(Gemma4SightConfig, Gemma4SightWeights)>),
     Gemma3n(Box<(Gemma3nSightConfig, Gemma3nSightWeights)>),
+    Pixtral(Box<(PixtralConfig, PixtralWeights)>),
 }
 
 impl TowerWeights {
@@ -165,6 +201,12 @@ impl TowerWeights {
             let weights = Gemma3nSightWeights::load(source, registry, &c)?;
             return Ok(Some(Self::Gemma3n(Box::new((c, weights)))));
         }
+        if let Some(c) = PixtralConfig::from_json(config)?
+            && PixtralWeights::there(source)
+        {
+            let weights = PixtralWeights::load(source, registry, &c)?;
+            return Ok(Some(Self::Pixtral(Box::new((c, weights)))));
+        }
         Ok(None)
     }
 
@@ -174,6 +216,7 @@ impl TowerWeights {
             Self::Siglip(both) => both.1.values(),
             Self::Gemma4(both) => both.1.values(),
             Self::Gemma3n(both) => both.1.values(),
+            Self::Pixtral(both) => both.1.values(),
         }
     }
 
@@ -199,6 +242,11 @@ impl TowerWeights {
                 let (c, w) = both.as_ref();
                 let sight = Gemma3nSight::new(b, c.clone(), w, precision)?;
                 Tower::new(b, Box::new(sight), tokens, c.out)
+            }
+            Self::Pixtral(both) => {
+                let (c, w) = both.as_ref();
+                let eye = Pixtral::new(b, c.clone(), w, precision)?;
+                Tower::new(b, Box::new(eye), tokens, c.out)
             }
         }
     }

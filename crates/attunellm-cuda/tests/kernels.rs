@@ -205,6 +205,28 @@ fn rope_matches_the_cpu() {
 
 #[test]
 #[ignore = "needs a CUDA GPU"]
+fn rope_by_matches_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    for (heads, dim, rows) in [(1, 2, 1), (4, 8, 3), (16, 64, 300), (16, 104, 37)] {
+        let n = rows * heads * dim;
+        let (x, angles) = (data(n, 8), data(rows * dim / 2, 9));
+        let angles: Vec<f32> = angles.iter().map(|a| a * 90.0).collect();
+        let mut on_gpu = up(&g, &x);
+        let turns = up(&g, &angles);
+        g.rope_by(&mut on_gpu, heads, dim, rows, &turns).unwrap();
+        let mut expected = x.clone();
+        c.rope_by(&mut expected, heads, dim, rows, &angles).unwrap();
+        let what = format!("rope_by, {rows} rows of {heads}x{dim}");
+        assert_close(&what, &down(&g, &on_gpu, n), &expected, TOL);
+        assert!(
+            g.rope_by(&mut on_gpu, heads, dim, rows + 1, &turns)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a CUDA GPU"]
 fn write_kv_matches_the_cpu() {
     let (g, c) = (gpu(), CpuBackend);
     let (kv_dim, slots) = (192, vec![9, 0, 4]);

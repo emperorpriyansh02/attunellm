@@ -112,6 +112,23 @@ __global__ void rope_kernel(float* x, int n_heads, int head_dim, const unsigned 
     head[i + half] = b * cos_a + a * sin_a;
 }
 
+// The same pairs, each turned by an angle of its own.
+__global__ void rope_by_kernel(float* x, int n_heads, int head_dim, int rows, const float* angles) {
+    int half = head_dim / 2;
+    int per_row = n_heads * half;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * per_row) return;
+    int r = idx / per_row;
+    int i = idx % half;
+    float* head = x + static_cast<size_t>(r) * n_heads * head_dim + (idx % per_row / half) * head_dim;
+    float sin_a, cos_a;
+    sincosf(angles[static_cast<size_t>(r) * half + i], &sin_a, &cos_a);
+    float a = head[i];
+    float b = head[i + half];
+    head[i] = a * cos_a - b * sin_a;
+    head[i + half] = b * cos_a + a * sin_a;
+}
+
 // Row r of k and v into cache slot slots[r], stored as KV (float or half).
 // One thread per value.
 template <typename KV>
@@ -602,6 +619,13 @@ int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions,
     if (pairs == 0) return 0;
     rope_kernel<<<(pairs + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n_heads, head_dim, positions, rows,
                                                         theta);
+    return launch_status();
+}
+
+int atl_rope_by(float* x, int n_heads, int head_dim, int rows, const float* angles) {
+    int pairs = rows * n_heads * (head_dim / 2);
+    if (pairs == 0) return 0;
+    rope_by_kernel<<<(pairs + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n_heads, head_dim, rows, angles);
     return launch_status();
 }
 
