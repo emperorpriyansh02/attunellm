@@ -12,6 +12,7 @@ use crate::error::ModelError;
 use crate::gemma3n_sight::{Gemma3nSight, Gemma3nSightConfig, Gemma3nSightWeights};
 use crate::gemma4_sight::{Gemma4Sight, Gemma4SightConfig, Gemma4SightWeights};
 use crate::pixtral::{Pixtral, PixtralConfig, PixtralWeights};
+use crate::qwen_eye::{QwenEye, QwenEyeConfig, QwenEyeWeights};
 use crate::siglip::{Siglip, SiglipConfig, SiglipWeights};
 use crate::voxtral::{VoxtralConfig, VoxtralEar, VoxtralEarWeights};
 
@@ -38,6 +39,12 @@ pub trait MediaTower<B: Backend> {
         None
     }
 
+    /// What the decoder's first layers add to a picture's tokens, a buffer like
+    /// `encode`'s for each (Qwen3-VL).
+    fn deep(&self) -> &[B::Buffer] {
+        &[]
+    }
+
     /// Where a piece's tokens come in lines that each end with one of the
     /// text's (Mistral's pictures): a line's length, with that token, which
     /// has no row. 0: every token has one.
@@ -56,6 +63,8 @@ pub trait MediaTower<B: Backend> {
 pub struct Tower<B: Backend> {
     maker: Box<dyn MediaTower<B>>,
     rows: B::Buffer,
+    /// The same of `MediaTower::deep`.
+    deep: Vec<B::Buffer>,
     at: B::Indices,
     width: usize,
     /// The piece whose rows the maker holds.
@@ -70,7 +79,9 @@ impl<B: Backend> Tower<B> {
         tokens: usize,
         width: usize,
     ) -> Result<Self, ModelError> {
+        let deep = maker.deep().iter().map(|_| b.alloc(tokens * width));
         Ok(Self {
+            deep: deep.collect::<Result<_, _>>()?,
             maker,
             rows: b.alloc(tokens * width)?,
             at: b.alloc_indices(tokens)?,
@@ -101,6 +112,10 @@ impl<B: Backend> Tower<B> {
 
     pub(crate) fn rows(&self) -> &B::Buffer {
         &self.rows
+    }
+
+    pub(crate) fn deep(&self) -> &[B::Buffer] {
+        &self.deep
     }
 
     pub(crate) fn at(&self) -> &B::Indices {
@@ -152,7 +167,11 @@ impl<B: Backend> Tower<B> {
                     }
                 };
                 let rows = rows.ok_or_else(|| ModelError::Batch("no rows".to_string()))?;
-                b.copy(rows, rows_before(from) * d, &mut self.rows, made * d, n * d)?;
+                let (first, to) = (rows_before(from) * d, made * d);
+                b.copy(rows, first, &mut self.rows, to, n * d)?;
+                for (rows, deep) in self.maker.deep().iter().zip(&mut self.deep) {
+                    b.copy(rows, first, deep, to, n * d)?;
+                }
                 made += n;
             }
         }
@@ -174,6 +193,7 @@ pub enum TowerWeights {
     Gemma3n(Box<(Gemma3nSightConfig, Gemma3nSightWeights)>),
     Pixtral(Box<(PixtralConfig, PixtralWeights)>),
     Voxtral(Box<(VoxtralConfig, VoxtralEarWeights)>),
+    Qwen(Box<(QwenEyeConfig, QwenEyeWeights)>),
 }
 
 impl TowerWeights {
@@ -209,6 +229,12 @@ impl TowerWeights {
             let weights = PixtralWeights::load(source, registry, &c)?;
             return Ok(Some(Self::Pixtral(Box::new((c, weights)))));
         }
+        if let Some(c) = QwenEyeConfig::from_json(config)?
+            && QwenEyeWeights::there(source)
+        {
+            let weights = QwenEyeWeights::load(source, registry, &c)?;
+            return Ok(Some(Self::Qwen(Box::new((c, weights)))));
+        }
         if VoxtralConfig::is_voxtral(config) && VoxtralEarWeights::there(source) {
             let c = VoxtralConfig::from_json(config)?;
             let weights = VoxtralEarWeights::load(source, registry, &c)?;
@@ -225,6 +251,7 @@ impl TowerWeights {
             Self::Gemma3n(both) => both.1.values(),
             Self::Pixtral(both) => both.1.values(),
             Self::Voxtral(both) => both.1.values(),
+            Self::Qwen(both) => both.1.values(),
         }
     }
 
@@ -254,6 +281,11 @@ impl TowerWeights {
             Self::Pixtral(both) => {
                 let (c, w) = both.as_ref();
                 let eye = Pixtral::new(b, c.clone(), w, precision)?;
+                Tower::new(b, Box::new(eye), tokens, c.out)
+            }
+            Self::Qwen(both) => {
+                let (c, w) = both.as_ref();
+                let eye = QwenEye::new(b, c.clone(), w, precision)?;
                 Tower::new(b, Box::new(eye), tokens, c.out)
             }
             Self::Voxtral(both) => {

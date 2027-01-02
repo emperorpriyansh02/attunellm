@@ -78,6 +78,13 @@ pub enum Size {
     /// Its own shape and size, unless a side has more than `side` pixels,
     /// stretched to whole squares of `step` pixels (Mistral).
     Longest { side: usize, step: usize },
+    /// Its own shape, with sides of the nearest whole squares of `step` pixels,
+    /// made larger below `least` pixels in all and smaller above `most` (Qwen).
+    Area {
+        least: usize,
+        most: usize,
+        step: usize,
+    },
 }
 
 /// What a model makes of a picture before its tower reads it.
@@ -90,6 +97,25 @@ pub struct PictureReader {
     /// A value `v` of 0 to 1 becomes `(v - mean) / std`.
     pub mean: [f32; 3],
     pub std: [f32; 3],
+}
+
+/// The sides Qwen gives a picture of `wide` × `high`, as its `smart_resize`.
+fn area(wide: usize, high: usize, [least, most]: [usize; 2], step: usize) -> (usize, usize) {
+    let (w, h, s) = (wide as f64, high as f64, step as f64);
+    // Python rounds a half to the even one.
+    let near = |n: f64| (n / s).round_ties_even() as usize * step;
+    let (across, down) = (near(w), near(h));
+    if across * down > most {
+        let over = (w * h / most as f64).sqrt();
+        let cut = |n: f64| ((n / over / s).floor() as usize * step).max(step);
+        (cut(w), cut(h))
+    } else if across * down < least {
+        let under = (least as f64 / (w * h)).sqrt();
+        let grown = |n: f64| (n * under / s).ceil() as usize * step;
+        (grown(w), grown(h))
+    } else {
+        (across.max(step), down.max(step))
+    }
 }
 
 /// A picture cut into patches, row by row: of each, its pixels row by row,
@@ -176,6 +202,7 @@ impl PictureReader {
                 };
                 Some((whole(wide), whole(high)))
             }
+            Size::Area { least, most, step } => Some(area(wide, high, [least, most], step)),
         };
         let (w, h) = fit
             .filter(|_| wide > 0 && high > 0)

@@ -33,6 +33,51 @@ pub struct Media {
     /// A piece may be read in parts, by several steps: its tokens see only
     /// those before them (Mistral, whose pictures are longer than a step).
     pub splits: bool,
+    /// Pictures take places and not turns (Qwen): a token of one turns by its
+    /// place down and across, in squares of so many patches a side, and the
+    /// text after it goes on from the longer side. So the sequence's later
+    /// steps need the media too. 0: a token after another.
+    pub places: usize,
+}
+
+impl Media {
+    /// The positions rotary turns the sequence's tokens from `from` to `to`
+    /// by, for media with `places`: three a token (time, down, across), the
+    /// same three for one of a text. Whether any of them differ.
+    pub fn place(&self, from: usize, to: usize, out: &mut Vec<u32>) -> bool {
+        let (mut less, mut differ) = (0, false);
+        let mut pieces = self.pieces.iter().peekable();
+        for at in from..to {
+            // The pictures behind it take their longer side's places.
+            while let Some(p) = pieces.peek().filter(|p| p.end() <= at) {
+                less += p.tokens
+                    - self
+                        .sides(p)
+                        .map_or(p.tokens, |[high, wide]| high.max(wide));
+                pieces.next();
+            }
+            let inside = pieces.peek().filter(|p| p.at <= at);
+            match inside.and_then(|p| Some((p, self.sides(p)?))) {
+                Some((p, [_, wide])) => {
+                    let (start, i) = (p.at - less, at - p.at);
+                    out.extend([start, start + i / wide, start + i % wide].map(|x| x as u32));
+                    differ = true;
+                }
+                None => out.extend([(at - less) as u32; 3]),
+            }
+        }
+        differ
+    }
+
+    /// A picture's squares down and across.
+    fn sides(&self, p: &Piece) -> Option<[usize; 2]> {
+        match p.kind {
+            PieceKind::Picture { wide, high } if self.places > 0 => {
+                Some([high, wide].map(|n| (n / self.places).max(1)))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// What a piece of media is.
@@ -82,6 +127,7 @@ impl Media {
             pieces: Vec::new(),
             whole_prompt: true,
             splits: false,
+            places: 0,
         }
     }
 
@@ -747,6 +793,52 @@ pub(crate) mod tests {
             }
             Ok(&self.logits)
         }
+    }
+
+    #[test]
+    fn a_picture_takes_places_and_the_text_goes_on_from_its_longer_side() {
+        // Two words, a picture of 2 × 3 squares, a word, one of 2 × 1, a word.
+        let picture = |wide: usize, high: usize, at| Piece {
+            kind: PieceKind::Picture {
+                wide: 2 * wide,
+                high: 2 * high,
+            },
+            from: 0,
+            rows: 4 * wide * high,
+            width: 1,
+            at,
+            tokens: wide * high,
+            key: 0,
+        };
+        let media = Media {
+            pieces: vec![picture(3, 2, 2), picture(1, 2, 9)],
+            places: 2,
+            ..Media::default()
+        };
+        let mut all = Vec::new();
+        assert!(media.place(0, 12, &mut all));
+        let want = [
+            [0, 0, 0],
+            [1, 1, 1],
+            [2, 2, 2],
+            [2, 2, 3],
+            [2, 2, 4],
+            [2, 3, 2],
+            [2, 3, 3],
+            [2, 3, 4],
+            [5, 5, 5],
+            [6, 6, 6],
+            [6, 7, 6],
+            [8, 8, 8],
+        ];
+        assert_eq!(all, want.concat());
+        // A part of it says the same.
+        let mut part = Vec::new();
+        assert!(media.place(5, 9, &mut part));
+        assert_eq!(part, want[5..9].concat());
+        part.clear();
+        assert!(!media.place(11, 14, &mut part));
+        assert_eq!(part, [8, 8, 8, 9, 9, 9, 10, 10, 10]);
     }
 
     #[test]

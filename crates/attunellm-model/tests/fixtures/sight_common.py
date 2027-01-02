@@ -26,12 +26,13 @@ def patches(pixels, side):
     return x.permute(1, 3, 2, 4, 0).reshape(-1, side * side * c)
 
 
-def save(here, name, model, tokens, pieces, prompts, inputs, **how):
+def save(here, name, model, tokens, pieces, prompts, inputs, places=None, **how):
     """`tokens`: the ids that stand for a picture's or clip's; `pieces`: each a
     dict with `picture` ([wide, high]) or `sound` (True), `features` and
     `rows` (and `line`, the tokens of a line of a picture, where each ends with
     one of the text's); `prompts`: ids, and the pieces in them; `inputs(ids, pieces)`: what
-    the model takes besides the ids; `how`: settings of `generate`."""
+    the model takes besides the ids; `places`: patches on the side of a token
+    whose line and column are its place; `how`: settings of `generate`."""
     out = here / f"tiny_{name}"
     shutil.rmtree(out, ignore_errors=True)
     model.save_pretrained(out)
@@ -49,7 +50,7 @@ def save(here, name, model, tokens, pieces, prompts, inputs, **how):
     save_file({k: v.float().contiguous().clone() for k, v in made.items()}, here / f"tiny_{name}_ref.safetensors")
     shapes = [{k: v for k, v in p.items() if k in ("picture", "sound", "line")} for p in pieces]
     with open(here / f"tiny_{name}_ref.json", "w") as f:
-        json.dump({"versions": {m.__name__: m.__version__ for m in (torch, transformers)}, "tokens": tokens,
+        json.dump({**({"places": places} if places else {}), "versions": {m.__name__: m.__version__ for m in (torch, transformers)}, "tokens": tokens,
                    "pieces": shapes, "prompts": [{"ids": ids, "pieces": of} for ids, of in prompts],
                    "answers": answers}, f, indent=1)
     print(name, [f"{f.name} {f.stat().st_size}" for f in sorted(out.iterdir())], answers)

@@ -95,7 +95,8 @@ fn answers_to_pictures_are_transformers_cached_or_not() {
                 // More than a page; a page or less may come from the prompts
                 // before it in either round.
                 let long = t.prompt(i).0.len() > 16;
-                let reads = round == 1 && !t.whole_prompt;
+                // A recurrent state is kept every 64 tokens, more than these.
+                let reads = round == 1 && !t.whole_prompt && !name.starts_with("qwen35");
                 assert!(
                     !long || (cached > 8) == reads,
                     "{name}, round {round}, prompt {i}"
@@ -105,11 +106,11 @@ fn answers_to_pictures_are_transformers_cached_or_not() {
     }
 }
 
-/// Mistral's pictures are longer than a step may be: read in parts, anywhere,
+/// Mistral's and Qwen's pictures are longer than a step may be: read in parts, anywhere,
 /// they say the same, and the tower makes a picture's rows once.
 #[test]
 fn a_picture_read_in_parts_says_the_same() {
-    for name in ["mistral3_sight", "pixtral"] {
+    for name in ["mistral3_sight", "pixtral", "qwen3_vl", "qwen25_vl"] {
         let mut t = open(name);
         let (ids, media) = t.prompt(0);
         assert!(media.unwrap().splits);

@@ -44,7 +44,7 @@
 //! implemented (RoPE scalings other than YaRN, Qwen2's `use_sliding_window`,
 //! biases elsewhere, another activation) is refused.
 
-use attunellm_core::{BlockIndex, CausalConv, DeltaNet, MoeRoute, RgLru, Streams};
+use attunellm_core::{BlockIndex, CausalConv, DeltaNet, MoeRoute, RgLru, RopeAxes, Streams};
 use serde::Deserialize;
 
 use crate::error::ModelError;
@@ -360,6 +360,9 @@ pub struct LlamaConfig {
     /// The checkpoint's query and key projections have the two values rotary
     /// turns together in rows beside each other, and not half a head apart.
     pub interleaved_rotary: bool,
+    /// Which of its three positions each pair of a token turns by, for a model
+    /// whose pictures take places (Qwen's `mrope`).
+    pub axes: Option<RopeAxes>,
     /// Every layer slides and the caller gives a sequence the same pages again
     /// once they are out of every window, so that its text may be longer than
     /// the cache (an encoder of sound).
@@ -507,6 +510,10 @@ struct RopeParameters {
     mscale_all_dim: Option<f32>,
     truncate: Option<bool>,
     llama_4_scaling_beta: Option<f32>,
+    /// Qwen's: the pairs that turn by time, down and across, one section after
+    /// another or in turns.
+    mrope_section: Option<[usize; 3]>,
+    mrope_interleaved: Option<bool>,
 }
 
 impl RopeParameters {
@@ -747,6 +754,20 @@ impl LlamaConfig {
         }
         if json["model_type"] == "recurrent_gemma" {
             fill_recurrent_gemma(&mut json);
+        }
+        // The Qwens that see are those that read text, with an eye.
+        let plain = match json["model_type"].as_str() {
+            Some("qwen2_vl" | "qwen2_vl_text" | "qwen2_5_vl" | "qwen2_5_vl_text") => "qwen2",
+            Some("qwen3_vl_text") => "qwen3",
+            Some("qwen3_vl_moe_text") => "qwen3_moe",
+            _ => "",
+        };
+        if plain == "qwen3_moe" {
+            // Whatever its config says of it.
+            json["norm_topk_prob"] = true.into();
+        }
+        if !plain.is_empty() {
+            json["model_type"] = plain.into();
         }
         if json["model_type"] == "mistral" {
             fill_mistral(&mut json);
@@ -1053,7 +1074,10 @@ impl LlamaConfig {
                     "linear RoPE scaling without a factor".to_string(),
                 )),
                 "linear" => Ok(p),
-                kind if kind == "default" || (kind == "proportional" && gemma4) => {
+                // Qwen's `mrope` is the usual one for texts.
+                kind if ["default", "mrope"].contains(&kind)
+                    || (kind == "proportional" && gemma4) =>
+                {
                     if p.factor.is_some_and(|f| f != 1.0) {
                         return Err(ModelError::Unsupported("RoPE scaling".to_string()));
                     }
@@ -1075,6 +1099,7 @@ impl LlamaConfig {
             _ => 1.0,
         };
         let mut yarn = None;
+        let mut axes = None;
         let mut query_scale = None;
         // transformers 5 nests RoPE per layer type when the types differ
         // (Gemma 3); the sliding layers' theta is its own.
@@ -1118,6 +1143,10 @@ impl LlamaConfig {
             // the same position on every axis, which is plain rotary.
             Some(v) => {
                 let p = rope(v)?;
+                axes = p.mrope_section.map(|sections| RopeAxes {
+                    sections,
+                    interleaved: p.mrope_interleaved.unwrap_or(false),
+                });
                 if p.rope_type() == "linear" {
                     global_rope_factor = p.factor;
                 }
@@ -1330,6 +1359,7 @@ impl LlamaConfig {
             moe_layers,
             latent,
             interleaved_rotary: raw.interleaved_rotary,
+            axes,
             ring: false,
             architecture,
             quant,

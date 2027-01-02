@@ -57,6 +57,7 @@ fn media(file: &WeightFile, json: &serde_json::Value, key: &str) -> Media {
         pieces: Vec::new(),
         whole_prompt: false,
         splits: false,
+        places: 0,
     }
 }
 

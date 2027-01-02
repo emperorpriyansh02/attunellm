@@ -441,7 +441,8 @@ impl Sequence {
         let (m, from) = (self.media.as_deref()?, self.computed);
         let needed = match m.pieces.is_empty() {
             true => from == 0,
-            false => m.pieces.iter().any(|p| p.meets(from, from + n)),
+            // Later tokens' places depend on it too.
+            false => m.places > 0 || m.pieces.iter().any(|p| p.meets(from, from + n)),
         };
         needed.then_some(m)
     }
@@ -2587,6 +2588,7 @@ mod tests {
                 pieces: Vec::new(),
                 whole_prompt: false,
                 splits: false,
+                places: 0,
             })),
             ..request(id, prompt, max_new)
         }

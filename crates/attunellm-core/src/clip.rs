@@ -174,6 +174,7 @@ mod tests {
                 pieces: Vec::new(),
                 whole_prompt: false,
                 splits: false,
+                places: 0,
             })),
         }
     }

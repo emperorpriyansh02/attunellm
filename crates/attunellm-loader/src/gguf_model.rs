@@ -27,7 +27,7 @@ use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 17] = [
+const ARCHITECTURES: [(&str, &str, bool); 20] = [
     ("llama", "llama", true),
     (MISTRAL3, "ministral3", true),
     (MISTRAL4, "mistral4", false),
@@ -35,6 +35,10 @@ const ARCHITECTURES: [(&str, &str, bool); 17] = [
     ("qwen3", "qwen3", false),
     ("qwen2moe", "qwen2_moe", false),
     ("qwen3moe", "qwen3_moe", false),
+    // The decoders of those that see.
+    ("qwen2vl", "qwen2", false),
+    ("qwen3vl", "qwen3", false),
+    ("qwen3vlmoe", "qwen3_moe", false),
     ("qwen35", "qwen3_5_text", false),
     ("qwen35moe", "qwen3_5_moe_text", false),
     ("qwen3next", QWEN3_NEXT, false),
@@ -842,6 +846,22 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
     }
     if arch == QWEN4 {
         qwen4_config(weights, &mut config)?;
+    }
+    // Qwens that see: which pairs of a head turn by a token's place in time,
+    // down and across.
+    if let Some([time, down, across, ..]) = meta[&key("rope.dimension_sections")]
+        .as_array()
+        .map(Vec::as_slice)
+        && arch != QWEN4
+    {
+        if !is_hybrid(&arch) {
+            config["rope_parameters"] = json!({
+                "rope_type": "default", "rope_theta": config["rope_theta"],
+            });
+        }
+        let rope = &mut config["rope_parameters"];
+        rope["mrope_section"] = json!([time, down, across]);
+        rope["mrope_interleaved"] = (arch != "qwen2vl").into();
     }
     let id = |k: &str| meta[format!("tokenizer.ggml.{k}")].as_u64();
     let token = |i: Option<u64>| -> Value {

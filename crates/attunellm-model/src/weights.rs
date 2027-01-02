@@ -18,7 +18,7 @@ use crate::config::{
 };
 use crate::drafter::Drafter;
 use crate::error::ModelError;
-use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack, raw};
+use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack, load_turned_stack, raw};
 use crate::ngram::{NgramConfig, NgramTable};
 
 /// A layer as `LlamaWeightSet` hands it over: matrices dense or quantized.
@@ -1228,6 +1228,15 @@ fn load_router(
     })
 }
 
+/// The shape of a stack of matrices, decoded or not.
+fn shape_of(source: &dyn WeightSource, name: &str) -> Option<[usize; 3]> {
+    match (source.tensor_info(name), raw(source, name)) {
+        (Ok(t), _) => t.shape[..].try_into().ok(),
+        (_, Some(t)) => t.shape.try_into().ok(),
+        _ => None,
+    }
+}
+
 /// A layer's experts (none in a dense layer), however the checkpoint stores
 /// them: a matrix each, or all of a kind in one tensor (`[experts, out, in]`),
 /// gate and up fused (transformers 5) or apart (GGUF).
@@ -1237,13 +1246,14 @@ fn load_experts(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<Vec<Mlp<Mat
     };
     let (n, ff, d) = (m.route.experts, m.intermediate, c.hidden_size);
     let (at, names) = moe_names(r, &format!("layers.{i}"));
-    let stack = |name: &str, shape: [usize; 3]| {
-        load_stack(
-            r.source,
-            r.registry,
-            &format!("{}{at}.experts.{name}", r.prefix),
-            shape,
-        )
+    // `parts` matrices of each of the `n`.
+    let stack = |name: &str, [parts, rows, cols]: [usize; 3]| {
+        let name = format!("{}{at}.experts.{name}", r.prefix);
+        // As transformers: on their sides where they fit in no other way.
+        match shape_of(r.source, &name) == Some([n, cols, parts * rows]) && parts * rows != cols {
+            true => load_turned_stack(r.source, r.registry, &name, [n, parts, rows, cols]),
+            false => load_stack(r.source, r.registry, &name, [n * parts, rows, cols]),
+        }
     };
     let zip = |gate: Vec<Matrix>, up: Vec<Matrix>, down: Vec<Matrix>| {
         gate.into_iter()
@@ -1262,21 +1272,21 @@ fn load_experts(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<Vec<Mlp<Mat
             })
     };
     let down = || match named("down_proj") {
-        Some(name) => stack(&name, [n, d, ff]),
+        Some(name) => stack(&name, [1, d, ff]),
         None => Err(ModelError::Config(format!(
             "`{at}` has no down projections"
         ))),
     };
     if let Some(fused) = named("gate_up_proj") {
         let (mut gate, mut up) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        for (i, half) in stack(&fused, [2 * n, ff, d])?.into_iter().enumerate() {
+        for (i, half) in stack(&fused, [2, ff, d])?.into_iter().enumerate() {
             if i % 2 == 0 { &mut gate } else { &mut up }.push(half);
         }
         Ok(zip(gate, up, down()?))
     } else if has(r, &format!("{at}.experts.gate_proj.weight")) {
         Ok(zip(
-            stack("gate_proj.weight", [n, ff, d])?,
-            stack("up_proj.weight", [n, ff, d])?,
+            stack("gate_proj.weight", [1, ff, d])?,
+            stack("up_proj.weight", [1, ff, d])?,
             down()?,
         ))
     } else {

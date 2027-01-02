@@ -21,7 +21,7 @@ use crate::siglip::{by_squares, encoder_attention};
 use crate::weights::{has_tensor, tensor};
 
 /// The colours of a pixel.
-const CHANNELS: usize = 3;
+pub(crate) const CHANNELS: usize = 3;
 /// The tower's own norms'.
 const EPS: f32 = 1e-5;
 /// Rows that go through the feed-forward at a time: it is wide, and a large

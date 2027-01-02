@@ -1,7 +1,7 @@
 //! Tiny models that see and hear (`fixtures/make_gemma_vision_fixtures.py`,
 //! `fixtures/make_gemma4_sight_fixtures.py`,
 //! `fixtures/make_gemma3n_sight_fixtures.py`,
-//! `fixtures/make_pixtral_fixtures.py`) on any backend, with their
+//! `fixtures/make_pixtral_fixtures.py`, `fixtures/make_qwen_sight_fixtures.py`) on any backend, with their
 //! prompts and transformers' answers: for this crate's tests and the GPU's
 //! (attunellm-cuda's `tests/sight.rs`).
 
@@ -16,7 +16,7 @@ use attunellm_loader::WeightFile;
 use attunellm_model::{KvLayout, Llama, LlamaConfig, LlamaWeights, TowerWeights};
 use attunellm_quant::DequantRegistry;
 
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 15] = [
     "gemma3_vision",
     "paligemma",
     "paligemma2",
@@ -27,6 +27,11 @@ pub const NAMES: [&str; 10] = [
     "mistral3_sight",
     "mistral3_sight_fp8",
     "pixtral",
+    "qwen35_sight",
+    "qwen3_vl",
+    "qwen3_vl_moe",
+    "qwen3_vl_moe_fp8",
+    "qwen25_vl",
 ];
 pub const STEP: usize = 80;
 
@@ -146,7 +151,7 @@ impl<B: Backend> Tiny<B> {
 
     /// Whether its pictures may be read in parts.
     pub fn splits(&self) -> bool {
-        self.json["pieces"][0]["line"].is_u64()
+        self.json["pieces"][0]["line"].is_u64() || self.json["places"].is_u64()
     }
 
     pub fn pieces(&self) -> usize {
@@ -171,6 +176,7 @@ impl<B: Backend> Tiny<B> {
         let mut media = Media {
             whole_prompt: self.whole_prompt,
             splits: self.splits(),
+            places: self.json["places"].as_u64().unwrap_or(0) as usize,
             ..Media::default()
         };
         let mut at = 0;
@@ -216,10 +222,9 @@ impl<B: Backend> Tiny<B> {
             pages: &pages,
             near: None,
             slot: 0,
-            media: media.as_ref().filter(|m| {
-                let mut met = m.pieces.iter().filter(|p| p.meets(from, to));
-                met.next().is_some()
-            }),
+            media: media
+                .as_ref()
+                .filter(|m| m.places > 0 || m.pieces.iter().any(|p| p.meets(from, to))),
             prompt_len: ids.len(),
             outs: 1,
         };

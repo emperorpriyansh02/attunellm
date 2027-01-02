@@ -241,6 +241,7 @@ fn check(dir: &Path) -> Result<String, ModelError> {
         }
         // A tower is read whole, but for SigLIP's head, which Gemma leaves out.
         let parts = [
+            "visual.",
             "vision_tower",
             "multi_modal_projector",
             "vision_embedder",

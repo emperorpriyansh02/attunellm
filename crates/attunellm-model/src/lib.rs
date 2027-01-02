@@ -28,6 +28,7 @@ pub mod mobilenet;
 pub mod ngram;
 pub mod pixtral;
 pub mod qwen3_asr;
+pub mod qwen_eye;
 pub mod siglip;
 mod stacked;
 mod stored;
@@ -59,6 +60,7 @@ pub use matrix::{CheckpointQuant, Matrix, load_matrix, load_stack, table_dtype, 
 pub use media::{MediaTower, Sees, Tower, TowerWeights};
 pub use ngram::{NgramConfig, NgramTable};
 pub use pixtral::{Pixtral, PixtralConfig, PixtralWeights};
+pub use qwen_eye::{QwenEye, QwenEyeConfig, QwenEyeWeights};
 pub use qwen3_asr::{
     AudioTowerConfig, AudioTowerWeights, ProjectorWeights, Qwen3Asr, Qwen3AsrConfig,
 };

@@ -421,6 +421,119 @@ pub fn load_stack(
         .collect()
 }
 
+/// Row by row, the `rows` from row `first` of the matrix whose columns are the
+/// rows of `side`, of `wide` values each.
+fn turned<T: Copy>(side: &[T], wide: usize, first: usize, rows: usize) -> Vec<T> {
+    let cols = side.len() / wide.max(1);
+    let row = |r: usize| (0..cols).map(move |c| side[c * wide + r]);
+    (first..first + rows).flat_map(row).collect()
+}
+
+/// The same of a tensor whose matrices lie on their sides (`[count, cols,
+/// parts × rows]`, Qwen3-VL's experts): `parts` matrices of each, one after
+/// another. Over the machine's cores: a large model has 30 billion such values.
+pub fn load_turned_stack(
+    source: &dyn WeightSource,
+    registry: &DequantRegistry,
+    name: &str,
+    [count, parts, rows, cols]: [usize; 4],
+) -> Result<Vec<Matrix>, ModelError> {
+    let (wide, count) = (parts * rows, count.max(1));
+    let shape = vec![count, cols, wide];
+    // In FP8 with a scale for each block of each matrix, or as values.
+    let eight = raw(source, name).filter(|w| w.kind == "F8_E4M3");
+    let (got, bytes) = match &eight {
+        Some(w) => (w.shape.to_vec(), w.bytes),
+        None => {
+            let shape = source.tensor_info(name)?.shape.clone();
+            (shape, source.tensor_bytes(name)?)
+        }
+    };
+    if got != shape || !bytes.len().is_multiple_of(count) {
+        return Err(shape_error(name, shape, &got));
+    }
+    let fail = |e: &dyn std::fmt::Display| ModelError::Config(format!("`{name}`: {e}"));
+    let scales = match &eight {
+        None => None,
+        Some(_) => {
+            let scale = format!("{name}_scale_inv");
+            let s = source.tensor_info(&scale)?.shape.clone();
+            let [n, down, across] = s[..] else {
+                return Err(shape_error(&scale, vec![count, 1, 1], &s));
+            };
+            let whole = n == count
+                && down > 0
+                && across > 0
+                && cols.is_multiple_of(down)
+                && wide.is_multiple_of(across)
+                && rows.is_multiple_of(wide / across);
+            if !whole {
+                return Err(shape_error(&scale, vec![count, 1, 1], &s));
+            }
+            Some((tensor(source, registry, &scale, &s)?, down, across))
+        }
+    };
+    let values = match &eight {
+        Some(_) => None,
+        None => {
+            let format = source.tensor_info(name)?.format;
+            if format.info().block_values > 1 {
+                return Err(shape_error(name, shape, &got));
+            }
+            Some(registry.get(format).map_err(|e| fail(&e))?)
+        }
+    };
+    let each = bytes.len() / count;
+    let turn = |e: usize, side: &mut Vec<f32>, out: &mut Vec<Matrix>| {
+        let b = &bytes[e * each..(e + 1) * each];
+        if let Some(values) = values {
+            side.resize(cols * wide, 0.0);
+            values.dequantize(b, side).map_err(|e| fail(&e))?;
+        }
+        for part in 0..parts {
+            out.push(match &scales {
+                None => Matrix::Dense(turned(side, wide, part * rows, rows)),
+                Some((scales, down, across)) => {
+                    let (one, high) = (down * across, rows * across / wide);
+                    let some = &scales[e * one..(e + 1) * one];
+                    Matrix::Quantized(QuantMatrix {
+                        code: QuantCode::F8E4M3,
+                        rows,
+                        cols,
+                        group: cols / down,
+                        block_rows: wide / across,
+                        codes: turned(b, wide, part * rows, rows),
+                        scales: turned(some, *across, part * high, high),
+                        zeros: Vec::new(),
+                        mins: Vec::new(),
+                    })
+                }
+            });
+        }
+        Ok::<_, ModelError>(())
+    };
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = count.div_ceil(workers);
+    let all: Vec<Vec<Matrix>> = std::thread::scope(|s| {
+        let some = (0..count).step_by(share).map(|first| {
+            let turn = &turn;
+            s.spawn(move || {
+                let (mut side, mut out) = (Vec::new(), Vec::new());
+                for e in first..(first + share).min(count) {
+                    turn(e, &mut side, &mut out)?;
+                }
+                Ok::<_, ModelError>(out)
+            })
+        });
+        let some: Vec<_> = some.collect();
+        let join = |w: std::thread::ScopedJoinHandle<'_, _>| {
+            w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        };
+        some.into_iter().map(join).collect::<Result<_, _>>()
+    })?;
+    Ok(all.into_iter().flatten().collect())
+}
+
 pub(crate) fn raw<'a>(source: &'a dyn WeightSource, name: &str) -> Option<RawTensor<'a>> {
     source.raw_tensor(name).ok()
 }

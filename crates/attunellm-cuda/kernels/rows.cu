@@ -209,7 +209,23 @@ struct RopeExtras {
     float factor;           // every frequency divided by this (linear scaling)
     int pairs;              // only the first pairs turn (Gemma 4)
     int v_norm;             // an RMSNorm without weights over value heads
+    // Three positions a row, a pair turning by one of them: 0 for one a row, 1
+    // for the three in turns, 2 for one section of pairs after another; and the
+    // pairs of each.
+    int axes, sections[3];
 };
+
+// The position pair i of row r turns by (attunellm_core's RopeAxes::of).
+__device__ inline float rope_position(const RopeExtras& e, const unsigned int* positions, int r, int i) {
+    if (e.axes == 0) return static_cast<float>(positions[r]);
+    int axis = i % 3;
+    if (e.axes == 1) {
+        if (i >= 3 * e.sections[axis]) axis = 0;
+    } else {
+        axis = i < e.sections[0] ? 0 : i < e.sections[0] + e.sections[1] ? 1 : 2;
+    }
+    return static_cast<float>(positions[3 * static_cast<size_t>(r) + axis]);
+}
 
 // The inverse frequency of rotated pair i (of `rotary` values): the table's,
 // or theta's.
@@ -255,7 +271,7 @@ __global__ void rope_write_kv_kernel(const float* qkv, const float* bias, int n_
         int src = (is_q ? 0 : q_dim) + head * head_dim;
         float inv_freq = rope_inv_freq(e, theta, i, head_dim);
         float sin_a, cos_a;
-        float pos = static_cast<float>(positions[r]);
+        float pos = rope_position(e, positions, r, i);
         sincosf(pos * inv_freq, &sin_a, &cos_a);
         sin_a *= e.scale;
         cos_a *= e.scale;
@@ -335,7 +351,7 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
         float scale = 1.0f / sqrtf(warp_sum_all(squares) / HD + eps);
 #pragma unroll
         for (int i = 0; i < DPL; ++i) x[i] = x[i] * scale * weights[lane * DPL + i];
-        float pos = static_cast<float>(positions[r]);
+        float pos = static_cast<float>(positions[e.axes == 0 ? r : 3 * r]);
         bool first = lane < apart;  // holds a (the first half), not b
         int src = lane >= rotary_lanes ? lane : first ? lane + apart : lane - apart;
         float partner[DPL];
@@ -348,7 +364,7 @@ __global__ void rope_norm_write_kv_kernel(const float* qkv, const float* bias,
                 if (j >= e.pairs) continue;  // proportional rotary: this pair stays
                 float inv_freq = rope_inv_freq(e, theta, j, rotary);
                 float sin_a, cos_a;
-                sincosf(pos * inv_freq, &sin_a, &cos_a);
+                sincosf((e.axes == 0 ? pos : rope_position(e, positions, r, j)) * inv_freq, &sin_a, &cos_a);
                 sin_a *= e.scale;
                 cos_a *= e.scale;
                 x[i] = first ? x[i] * cos_a - partner[i] * sin_a : x[i] * cos_a + partner[i] * sin_a;
@@ -744,9 +760,9 @@ int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
                       const unsigned int* positions, float theta, const float* inv_freq,
                       float rope_scale, float q_beta, float q_original, float factor, int rotary,
-                      int pairs, int v_norm, const unsigned int* slots, int rows, float* q,
-                      void* k_cache, void* v_cache, int kv_type, size_t k_scales_at, size_t v_scales_at) {
-    RopeExtras e{inv_freq, rope_scale, q_beta, q_original, factor, pairs, v_norm};
+                      int pairs, int v_norm, int axes, int time, int down, int across,
+                      const unsigned int* slots, int rows, float* q, void* k_cache, void* v_cache, int kv_type, size_t k_scales_at, size_t v_scales_at) {
+    RopeExtras e{inv_freq, rope_scale, q_beta, q_original, factor, pairs, v_norm, axes, {time, down, across}};
     if (kv_type == ATL_KV_INT8 || kv_type == ATL_KV_INT4) {
         // Rows of floats first, which are then spread and rounded by head.
         const size_t n = static_cast<size_t>(rows) * n_kv_heads * head_dim;

@@ -732,6 +732,7 @@ impl SpeechFront {
                                     pieces: Vec::new(),
                                     whole_prompt: false,
                                     splits: false,
+                                    places: 0,
                                 })),
                             }
                         })
@@ -763,6 +764,7 @@ impl SpeechFront {
                             pieces: Vec::new(),
                             whole_prompt: false,
                             splits: false,
+                            places: 0,
                         })),
                     }
                 })
@@ -884,6 +886,7 @@ impl SpeechFront {
                             pieces: Vec::new(),
                             whole_prompt: false,
                             splits: false,
+                            places: 0,
                         })),
                     })
                     .collect())
@@ -930,6 +933,7 @@ impl SpeechFront {
                                 pieces: Vec::new(),
                                 whole_prompt: false,
                                 splits: false,
+                                places: 0,
                             })),
                         }
                     })
@@ -970,6 +974,7 @@ impl SpeechFront {
                                 pieces: Vec::new(),
                                 whole_prompt: false,
                                 splits: false,
+                                places: 0,
                             })),
                         })
                     })

@@ -265,6 +265,7 @@ impl Backend for Small {
                 rope_pairs: prep.rope_pairs,
                 v_norm: prep.v_norm,
                 rope_factor: prep.rope_factor,
+                axes: prep.axes,
             },
             positions,
             theta,

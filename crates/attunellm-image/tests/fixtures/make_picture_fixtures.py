@@ -75,6 +75,15 @@ def main():
     for name, longest in [("pixtral", 1540), ("pixtral small", 50)]:
         pixtral = transformers.PixtralImageProcessor(size=dict(longest_edge=longest), patch_size=dict(height=28, width=28))
         made[name] = patches(pixtral(images=picture, return_tensors="pt")["pixel_values"][0], 14)[::3]
+    # Qwen's: whole squares of 32 pixels, no fewer and no more pixels than said.
+    for name, least, most in [("qwen", 256, 10**6), ("qwen small", 256, 4096), ("qwen large", 65536, 10**6)]:
+        qwen = transformers.Qwen2VLImageProcessor(
+            patch_size=16, merge_size=2, temporal_patch_size=2, image_mean=[0.5] * 3, image_std=[0.5] * 3,
+            size=dict(shortest_edge=least, longest_edge=most))(images=picture, return_tensors="pt")
+        _, high, wide = qwen["image_grid_thw"][0].tolist()
+        x = qwen["pixel_values"].reshape(high // 2, wide // 2, 2, 2, 3, 2, 16, 16)[:, :, :, :, :, 0]
+        x = x.permute(4, 0, 2, 5, 1, 3, 6).reshape(3, high * 16, wide * 16)
+        made[name], made[name + " shape"] = patches(x, 16)[::7], torch.tensor([wide, high]).float()
     made["long"], made["high"] = (torch.from_numpy(np.array(scene(*s))) for s in [(200, 5), (5, 90)])
     save_file({k: v.to(torch.float16).contiguous() for k, v in made.items()}, HERE / "pictures_ref.safetensors")
     print({k: tuple(v.shape) for k, v in made.items()})

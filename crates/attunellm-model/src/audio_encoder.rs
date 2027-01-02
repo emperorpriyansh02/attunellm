@@ -173,10 +173,22 @@ impl<B: Backend> LayerBuffers<B> {
         ffn: usize,
         kv_dtype: Dtype,
     ) -> Result<Self, ModelError> {
+        Self::apart_in(b, [rows, 1], d, [heads, head_dim], ffn, kv_dtype)
+    }
+
+    /// `apart`, for rows in up to so many windows.
+    pub fn apart_in(
+        b: &B,
+        [rows, windows]: [usize; 2],
+        d: usize,
+        [heads, head_dim]: [usize; 2],
+        ffn: usize,
+        kv_dtype: Dtype,
+    ) -> Result<Self, ModelError> {
         let wide = [heads * head_dim, heads * head_dim];
         Self::with(
             b,
-            [rows, 1, rows],
+            [rows, windows, rows],
             d,
             [heads, head_dim],
             wide,

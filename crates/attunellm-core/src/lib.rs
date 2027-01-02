@@ -37,7 +37,7 @@ pub use attunellm_quant::{IQ_FORMATS, IQ_RUN, IqBlock, NumberFormat, iq_value};
 pub use backend::{
     Activation, AttentionKernel, Backend, BackendError, Conv1d, Conv2d, DeltaNet, DeviceBuffer,
     DeviceIndices, HostIndices, MAX_MIX, PagedAttention, QkvLayout, QkvPrep, RelPosAttention,
-    RgLru, RgLruWeights, RowMix, SPAN, ScoreRules, TENSOR_PREFILL_ROWS, attention_tiles,
+    RgLru, RgLruWeights, RopeAxes, RowMix, SPAN, ScoreRules, TENSOR_PREFILL_ROWS, attention_tiles,
     cache_bytes, cache_code_bytes, cache_scale_bytes, check_mix_rows,
 };
 pub use batch::{

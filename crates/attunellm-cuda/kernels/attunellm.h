@@ -231,12 +231,14 @@ int atl_rank_rows(float* logits, int vocab, int rows, const atl_rank_ask* host_a
 // rotary / 2 a multiple of head_dim / 32); queries to q, keys and values to
 // cache slot slots[r]. For an int8 or int4 cache the queries are spread as its keys
 // are, and head_dim is 32 to 512, a power of two.
+// axes: 0 for one position a row; 1 and 2 for three, which the pairs turn by
+// in turns or a section after another: `time`, `down` and `across` pairs.
 int atl_rope_write_kv(const float* qkv, const float* bias, const float* q_norm,
                       const float* k_norm, float eps, int n_heads, int n_kv_heads, int head_dim,
                       const unsigned int* positions, float theta, const float* inv_freq,
                       float rope_scale, float q_beta, float q_original, float factor, int rotary,
-                      int pairs, int v_norm, const unsigned int* slots, int rows, float* q,
-                      void* k_cache, void* v_cache, int kv_type, size_t k_scales_at,
+                      int pairs, int v_norm, int axes, int time, int down, int across,
+                      const unsigned int* slots, int rows, float* q, void* k_cache, void* v_cache, int kv_type, size_t k_scales_at,
                       size_t v_scales_at);
 // Qwen3.5's Gated DeltaNet (deltanet.cu). `spans` holds n_spans chunks of 4
 // values: first row, rows, state slot, 1 if the chunk starts its sequence.

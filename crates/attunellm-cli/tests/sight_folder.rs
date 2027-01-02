@@ -294,6 +294,39 @@ fn mistrals_see_files_as_transformers_does() {
     }
 }
 
+/// Qwen's: a picture's tokens have places of their own, a line and a column,
+/// and the text after it goes on from its longer side.
+#[test]
+fn qwens_see_files_as_transformers_does() {
+    let url = format!("data:image/png;base64,{}", scene());
+    let picture = json!({"type": "image_url", "image_url": {"url": url}});
+    for (name, steps) in [
+        ("tiny_qwen3_vl", 96),
+        ("tiny_qwen3_vl", 7),
+        ("tiny_qwen25_vl", 96),
+        ("tiny_qwen25_vl", 7),
+        ("tiny_qwen3_vl_gguf", 96),
+        ("tiny_qwen25_vl_gguf", 96),
+    ] {
+        let of = name.trim_end_matches("_gguf");
+        let text = std::fs::read_to_string(model(&format!("{of}_ref.json"))).unwrap();
+        let want = &serde_json::from_str::<Value>(&text).unwrap()["picture"];
+        let s = serve_steps(name, true, steps);
+        let content = json!([picture, {"type": "text", "text": "what is this"}]);
+        let messages = json!([{"role": "user", "content": content}]);
+        let (_, all) = post(&s, "/tokenize", &json!({"messages": messages}));
+        assert_eq!(all["tokens"], want["ids"], "{name}");
+        let chat = json!({"messages": messages, "max_tokens": 8, "temperature": 0});
+        // The second time from the cache.
+        for again in 0..2 {
+            let (status, got) = post(&s, "/v1/chat/completions", &chat);
+            assert_eq!(status, 200, "{got}");
+            let said = &got["choices"][0]["message"]["content"];
+            assert_eq!(*said, want["text"], "{name}, steps of {steps}, {again}");
+        }
+    }
+}
+
 /// Voxtral's: a clip of any length up to 20 minutes, in whole windows of 30 s,
 /// read over as many steps as it takes.
 #[test]

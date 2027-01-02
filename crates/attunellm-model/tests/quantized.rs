@@ -160,6 +160,7 @@ fn whisper_transcribes_with_int8_weights_close_to_f32() {
         pieces: Vec::new(),
         whole_prompt: false,
         splits: false,
+        places: 0,
     };
     let build = |precision| {
         let dir = fixture("tiny_whisper");

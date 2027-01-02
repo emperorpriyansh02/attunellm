@@ -169,6 +169,23 @@ const PIXTRAL_REST: [(&str, &str); 6] = [
     ("mm.2", "multi_modal_projector.linear_2"),
 ];
 
+const QWEN_PARTS: [(&str, &str); 6] = [
+    ("attn_qkv", "attn.qkv"),
+    ("attn_out", "attn.proj"),
+    ("ln1", "norm1"),
+    ("ln2", "norm2"),
+    ("ffn_up", "mlp.linear_fc1"),
+    ("ffn_down", "mlp.linear_fc2"),
+];
+const QWEN25_PARTS: [(&str, &str); 6] = [
+    ("attn_out", "attn.proj"),
+    ("ln1", "norm1"),
+    ("ln2", "norm2"),
+    ("ffn_gate", "mlp.gate_proj"),
+    ("ffn_up", "mlp.up_proj"),
+    ("ffn_down", "mlp.down_proj"),
+];
+
 fn lookup(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
     table.iter().find(|(n, _)| *n == name).map(|(_, to)| *to)
 }
@@ -216,6 +233,82 @@ fn pixtral_name(name: &str) -> Option<String> {
         }
         None => format!("{}.{kind}", lookup(&PIXTRAL_REST, stem)?),
     })
+}
+
+/// A Qwen's tensor `name` in Hugging Face's words; `old`: of Qwen2.5-VL;
+/// `deep`: the layers whose rows go to the decoder's first. None for what
+/// `fused` puts together.
+fn qwen_name(name: &str, old: bool, deep: &[usize]) -> Option<String> {
+    let (stem, kind) = name.rsplit_once('.')?;
+    let (parts, norm, fc) = match old {
+        true => (&QWEN25_PARTS, "ln_q", ["mlp.0", "mlp.2"]),
+        false => (&QWEN_PARTS, "norm", ["linear_fc1", "linear_fc2"]),
+    };
+    let part = if let Some((layer, part)) = in_layer(stem, "v") {
+        format!("blocks.{layer}.{}", lookup(parts, part)?)
+    } else if let Some(rest) = stem.strip_prefix("v.deepstack.") {
+        let (layer, part) = rest.split_once('.')?;
+        let layer: usize = layer.parse().ok()?;
+        let at = deep.iter().position(|&l| l == layer)?;
+        let part = lookup(
+            &[
+                ("norm", "norm"),
+                ("fc1", "linear_fc1"),
+                ("fc2", "linear_fc2"),
+            ],
+            part,
+        )?;
+        format!("deepstack_merger_list.{at}.{part}")
+    } else {
+        match stem {
+            "v.patch_embd" if kind == "bias" => "patch_embed.proj".to_string(),
+            "v.position_embd" => "pos_embed".to_string(),
+            "v.post_ln" => format!("merger.{norm}"),
+            "mm.0" => format!("merger.{}", fc[0]),
+            "mm.2" => format!("merger.{}", fc[1]),
+            _ => return None,
+        }
+    };
+    Some(format!("model.visual.{part}.{kind}"))
+}
+
+/// What llama.cpp's converter took apart of a Qwen's eye, together again: the
+/// patch filter's two frames, and Qwen2.5-VL's queries, keys and values.
+fn fused(file: &WeightFile, config: &Value) -> Result<Vec<(String, Changed)>, WeightError> {
+    let registry = DequantRegistry::with_defaults();
+    let read = |name: &str| load_f32(file, &registry, name);
+    let mut out = Vec::new();
+    let first = "v.patch_embd.weight";
+    let shape = &file.tensor_info(first)?.shape;
+    let [d, colours, high, wide] = shape[..] else {
+        return Err(wrong(format!("{first}: {shape:?}")));
+    };
+    let frames = [read(first)?, read("v.patch_embd.weight.1")?];
+    let area = high * wide;
+    let mut values = Vec::with_capacity(2 * d * colours * area);
+    for at in (0..d * colours).map(|i| i * area) {
+        for frame in &frames {
+            let some = frame.get(at..at + area);
+            values.extend_from_slice(some.ok_or_else(|| wrong("frames of two sizes"))?);
+        }
+    }
+    let shape = vec![d, colours, 2, high, wide];
+    let name = "model.visual.patch_embed.proj.weight".to_string();
+    out.push((name, Changed { values, shape }));
+    let layers = config["vision_config"]["depth"].as_u64().unwrap_or(0);
+    for l in 0..layers {
+        for (kind, width) in [("weight", Some(d)), ("bias", None)] {
+            let name = |part: &str| format!("v.blk.{l}.attn_{part}.{kind}");
+            if file.tensor_info(&name("q")).is_err() {
+                continue; // as Hugging Face has them already
+            }
+            let values = [read(&name("q"))?, read(&name("k"))?, read(&name("v"))?].concat();
+            let shape = [Some(3 * d), width].into_iter().flatten().collect();
+            let name = format!("model.visual.blocks.{l}.attn.qkv.{kind}");
+            out.push((name, Changed { values, shape }));
+        }
+    }
+    Ok(out)
 }
 
 /// Gemma 4's tensor `name` in Hugging Face's words; `bare`: of the model
@@ -337,6 +430,7 @@ impl MmprojWeights {
                 Value::Null,
             ),
             "pixtral" => pixtral_config(&meta, &file)?,
+            QWEN3 | QWEN25 => qwen_config(&meta, &file, kind == QWEN25)?,
             _ => {
                 return Err(wrong(format!(
                     "an mmproj file for `{kind}` models, which are not read here"
@@ -346,6 +440,9 @@ impl MmprojWeights {
         let width = config["vision_config"]["hidden_size"].as_u64();
         let first = file.tensor_info("v.blk.0.ffn_up.weight");
         let up_first = first.is_ok_and(|t| t.shape.last().map(|&d| d as u64) == width);
+        let deep = config["vision_config"]["deepstack_visual_indexes"].as_array();
+        let deep = deep.into_iter().flatten().filter_map(Value::as_u64);
+        let deep: Vec<usize> = deep.map(|l| l as usize).collect();
         let registry = DequantRegistry::with_defaults();
         let (mut infos, mut names) = (Vec::new(), HashMap::new());
         let mut changed = HashMap::new();
@@ -353,6 +450,7 @@ impl MmprojWeights {
             let name = match kind.as_str() {
                 "gemma3" => siglip_name(&info.name, up_first),
                 "pixtral" => pixtral_name(&info.name),
+                QWEN3 | QWEN25 => qwen_name(&info.name, kind == QWEN25, &deep),
                 _ => gemma4_name(&info.name, kind == "gemma4uv"),
             };
             let Some(name) = name else { continue };
@@ -381,6 +479,17 @@ impl MmprojWeights {
                 shape,
             });
             names.insert(name, info.name.clone());
+        }
+        if [QWEN3, QWEN25].contains(&kind.as_str()) {
+            for (name, c) in fused(&file, &config)? {
+                let bytes = c.values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                changed.insert(name.clone(), bytes);
+                infos.push(TensorInfo {
+                    name,
+                    format: NumberFormat::F32,
+                    shape: c.shape,
+                });
+            }
         }
         Ok(Self {
             file,
@@ -465,6 +574,54 @@ fn pixtral_config(meta: &Value, file: &WeightFile) -> Result<(Value, Value), Wei
     let preprocessor = json!({
         "size": {"longest_edge": size}, "resample": 3, "do_normalize": true,
         "image_mean": meta["clip.vision.image_mean"], "image_std": meta["clip.vision.image_std"],
+    });
+    Ok((config, preprocessor))
+}
+
+/// Qwen's eyes by llama.cpp's names.
+const QWEN3: &str = "qwen3vl_merger";
+const QWEN25: &str = "qwen2.5vl_merger";
+
+fn qwen_config(meta: &Value, file: &WeightFile, old: bool) -> Result<(Value, Value), WeightError> {
+    let vision = |key: &str| number(meta, &format!("vision.{key}"));
+    let first = |name: &str| {
+        let shape = file.tensor_info(name).map(|t| t.shape.first().copied());
+        shape.ok().flatten()
+    };
+    let layers = vision("block_count")?;
+    let mut eye = json!({
+        "depth": layers, "hidden_size": vision("embedding_length")?,
+        "intermediate_size": vision("feed_forward_length")?,
+        "num_heads": vision("attention.head_count")?,
+        "patch_size": vision("patch_size")?,
+        "spatial_merge_size": vision("spatial_merge_size").unwrap_or(2),
+        "out_hidden_size": first("mm.2.weight"),
+    });
+    if old {
+        // In the newer files the layers themselves, in others their distance.
+        let every = vision("n_wa_pattern").unwrap_or(8).max(1);
+        let said = meta["clip.vision.wa_layer_indexes"].as_array();
+        let whole = said.map_or_else(
+            || (1..=layers / every).map(|n| n * every - 1).collect(),
+            |all| all.iter().filter_map(Value::as_u64).collect::<Vec<_>>(),
+        );
+        eye["fullatt_block_indexes"] = whole.into();
+        let patch = vision("patch_size")?;
+        eye["window_size"] = vision("window_size").unwrap_or(8 * patch).into();
+    } else {
+        eye["num_position_embeddings"] = first("v.position_embd.weight").into();
+        let deep = meta["clip.vision.is_deepstack_layers"].as_array();
+        let deep = deep.into_iter().flatten().enumerate();
+        let deep = deep.filter(|(_, v)| **v == true).map(|(l, _)| l);
+        eye["deepstack_visual_indexes"] = deep.collect::<Vec<_>>().into();
+    }
+    let config = json!({
+        "model_type": if old { "qwen2_5_vl" } else { "qwen3_vl" }, "vision_config": eye,
+    });
+    let preprocessor = json!({
+        "image_mean": meta["clip.vision.image_mean"], "image_std": meta["clip.vision.image_std"],
+        "min_pixels": meta["clip.vision.image_min_pixels"],
+        "max_pixels": meta["clip.vision.image_max_pixels"],
     });
     Ok((config, preprocessor))
 }

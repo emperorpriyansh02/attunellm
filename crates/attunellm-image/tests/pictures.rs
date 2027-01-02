@@ -168,6 +168,34 @@ fn mistral_s_pictures_are_transformers() {
     }
 }
 
+/// Qwen's: a picture's own shape in whole squares of 2 x 2 patches, with no
+/// fewer and no more pixels than the model's settings name.
+#[test]
+fn qwen_s_pictures_are_transformers() {
+    let refs = Refs::open();
+    let scene = refs.picture("scene.png");
+    for (name, least, most) in [
+        ("qwen", 256, 1_000_000),
+        ("qwen small", 256, 4096),
+        ("qwen large", 65_536, 1_000_000),
+    ] {
+        let step = 32;
+        let reader = PictureReader {
+            size: Size::Area { least, most, step },
+            patch: 16,
+            filter: Filter::Bicubic,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+        };
+        let got = reader.cut(&scene).unwrap();
+        let shape = refs.values(&format!("{name} shape"));
+        assert_eq!([got.wide as f32, got.high as f32], shape[..], "{name}");
+        let some = got.values.chunks_exact(3 * 16 * 16).step_by(7);
+        let some: Vec<f32> = some.flatten().copied().collect();
+        same(name, &some, &refs.values(name));
+    }
+}
+
 #[test]
 fn odd_settings_are_refused() {
     let read = |json: &str| PictureReader::from_json(json, 14);

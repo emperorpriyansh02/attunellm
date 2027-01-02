@@ -9,7 +9,7 @@
 use attunellm_core::{
     AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HeadMatmul,
     HostIndices, LatentPlace, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode,
-    QuantMatrix, ScoreRules, attention_tiles, round_to_f16,
+    QuantMatrix, RopeAxes, ScoreRules, attention_tiles, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -1703,7 +1703,9 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
     // Gemma 4's: heads of 256 and 512 with the value norm, the global ones
     // turning 64 of their 256 pairs, and a layer of queries alone (it reads
     // another layer's keys and values); linear RoPE scaling (Gemma 3 4B's
-    // global layers: 8) with and without the norm.
+    // global layers: 8) with and without the norm. Each that turns whole heads, or
+    // a part of them, as plain RoPE does also by three positions a row (Qwen's
+    // pictures), its pairs in turns and section by section.
     for (heads, kv_heads, head_dim, bias, norm, rotary, yarn, pairs, v_norm, factor) in [
         (14, 2, 64, true, false, 0, false, 0, false, 0.0),
         (16, 8, 128, false, true, 0, false, 0, false, 0.0),
@@ -1729,87 +1731,107 @@ fn rope_write_kv_with_bias_and_qk_norm_matches_the_cpu() {
         let b = data(l.width(), 52);
         let (qn, kn) = (data(head_dim, 53), data(head_dim, 54));
         let (positions, slots) = ([0u32, 9, 1000, 31], [5u32, 0, 2, 7]);
-        let (gp, cp) = indices(&g, &positions, 4096);
-        let (gs, cs) = indices(&g, &slots, 8);
-        let cache = (8 * l.kv_dim()).max(1);
-        let (gb, gqn, gkn) = (up(&g, &b), up(&g, &qn), up(&g, &kn));
-        let freqs: Vec<f32> = (0..head_dim / 2)
-            .map(|i| 1.0 / (1.0 + i as f32 * 37.0))
-            .collect();
-        let gfreqs = up(&g, &freqs);
-        let (scale, query_scale) = if yarn {
-            (1.25, Some((0.1, 16.0)))
-        } else {
-            (1.0, None)
-        };
-        let gprep = QkvPrep {
-            bias: bias.then_some(&gb),
-            q_norm: norm.then_some(&gqn),
-            k_norm: (norm && kv_heads > 0).then_some(&gkn),
-            norm_eps: 1e-6,
-            rotary_dim: rotary,
-            inv_freq: yarn.then_some(&gfreqs),
-            rope_scale: scale,
-            query_scale,
-            rope_pairs: pairs,
-            v_norm,
-            rope_factor: factor,
-        };
-        let cprep = QkvPrep {
-            bias: bias.then_some(&b),
-            q_norm: norm.then_some(&qn),
-            k_norm: (norm && kv_heads > 0).then_some(&kn),
-            norm_eps: 1e-6,
-            rotary_dim: rotary,
-            inv_freq: yarn.then_some(&freqs),
-            rope_scale: scale,
-            query_scale,
-            rope_pairs: pairs,
-            v_norm,
-            rope_factor: factor,
-        };
-        let mut gq = g.alloc(rows * l.q_dim()).unwrap();
-        let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
-        g.rope_write_kv(
-            &up(&g, &qkv),
-            l,
-            gprep,
-            &gp,
-            1e6,
-            &gs,
-            &mut gq,
-            &mut gk,
-            &mut gv,
-            Dtype::F32,
-        )
-        .unwrap();
-        let mut cq = vec![0.0; rows * l.q_dim()];
-        let (mut ck, mut cv) = (vec![0.0; cache], vec![0.0; cache]);
-        c.rope_write_kv(
-            &qkv,
-            l,
-            cprep,
-            &cp,
-            1e6,
-            &cs,
-            &mut cq,
-            &mut ck,
-            &mut cv,
-            Dtype::F32,
-        )
-        .unwrap();
-        let what = format!(
-            "{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}, rotary {rotary}, \
+        let turned = if rotary > 0 { rotary } else { head_dim } / 2;
+        let sections = [turned - 2 * (turned / 3), turned / 3, turned / 3];
+        let plain = !yarn && pairs == 0;
+        for axes in [None, Some(true), Some(false)] {
+            if axes.is_some() && !plain {
+                continue;
+            }
+            let axes = axes.map(|interleaved| RopeAxes {
+                sections,
+                interleaved,
+            });
+            // A row's places in time, down and across.
+            let each = |&p: &u32| match axes {
+                Some(_) => vec![p, p + 3, 2 * p + 1],
+                None => vec![p],
+            };
+            let positions: Vec<u32> = positions.iter().flat_map(each).collect();
+            let (gp, cp) = indices(&g, &positions, 4096);
+            let (gs, cs) = indices(&g, &slots, 8);
+            let cache = (8 * l.kv_dim()).max(1);
+            let (gb, gqn, gkn) = (up(&g, &b), up(&g, &qn), up(&g, &kn));
+            let freqs: Vec<f32> = (0..head_dim / 2)
+                .map(|i| 1.0 / (1.0 + i as f32 * 37.0))
+                .collect();
+            let gfreqs = up(&g, &freqs);
+            let (scale, query_scale) = if yarn {
+                (1.25, Some((0.1, 16.0)))
+            } else {
+                (1.0, None)
+            };
+            let gprep = QkvPrep {
+                bias: bias.then_some(&gb),
+                q_norm: norm.then_some(&gqn),
+                k_norm: (norm && kv_heads > 0).then_some(&gkn),
+                norm_eps: 1e-6,
+                rotary_dim: rotary,
+                inv_freq: yarn.then_some(&gfreqs),
+                rope_scale: scale,
+                query_scale,
+                rope_pairs: pairs,
+                v_norm,
+                rope_factor: factor,
+                axes,
+            };
+            let cprep = QkvPrep {
+                bias: bias.then_some(&b),
+                q_norm: norm.then_some(&qn),
+                k_norm: (norm && kv_heads > 0).then_some(&kn),
+                norm_eps: 1e-6,
+                rotary_dim: rotary,
+                inv_freq: yarn.then_some(&freqs),
+                rope_scale: scale,
+                query_scale,
+                rope_pairs: pairs,
+                v_norm,
+                rope_factor: factor,
+                axes,
+            };
+            let mut gq = g.alloc(rows * l.q_dim()).unwrap();
+            let (mut gk, mut gv) = (g.alloc(cache).unwrap(), g.alloc(cache).unwrap());
+            g.rope_write_kv(
+                &up(&g, &qkv),
+                l,
+                gprep,
+                &gp,
+                1e6,
+                &gs,
+                &mut gq,
+                &mut gk,
+                &mut gv,
+                Dtype::F32,
+            )
+            .unwrap();
+            let mut cq = vec![0.0; rows * l.q_dim()];
+            let (mut ck, mut cv) = (vec![0.0; cache], vec![0.0; cache]);
+            c.rope_write_kv(
+                &qkv,
+                l,
+                cprep,
+                &cp,
+                1e6,
+                &cs,
+                &mut cq,
+                &mut ck,
+                &mut cv,
+                Dtype::F32,
+            )
+            .unwrap();
+            let what = format!(
+                "{heads}/{kv_heads} heads of {head_dim}, bias {bias}, norm {norm}, rotary {rotary}, \
              yarn {yarn}, pairs {pairs}, value norm {v_norm}, factor {factor}"
-        );
-        assert_close(
-            &format!("{what}: q"),
-            &down(&g, &gq, rows * l.q_dim()),
-            &cq,
-            TOL,
-        );
-        assert_close(&format!("{what}: k"), &down(&g, &gk, cache), &ck, TOL);
-        assert_close(&format!("{what}: v"), &down(&g, &gv, cache), &cv, TOL);
+            );
+            assert_close(
+                &format!("{what}: q"),
+                &down(&g, &gq, rows * l.q_dim()),
+                &cq,
+                TOL,
+            );
+            assert_close(&format!("{what}: k"), &down(&g, &gk, cache), &ck, TOL);
+            assert_close(&format!("{what}: v"), &down(&g, &gv, cache), &cv, TOL);
+        }
     }
 }
 

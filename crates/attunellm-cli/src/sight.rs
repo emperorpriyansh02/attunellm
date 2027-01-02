@@ -19,7 +19,8 @@ use attunellm_core::{Media, Piece, PieceKind, is_media_token, media_token};
 use attunellm_image::{Filter, PictureReader, Size};
 use attunellm_model::gemma4_sight::{Hearing, MOST_SOUND};
 use attunellm_model::{
-    EarShape, Gemma3nSightConfig, Gemma4SightConfig, PixtralConfig, SiglipConfig, VoxtralConfig,
+    EarShape, Gemma3nSightConfig, Gemma4SightConfig, PixtralConfig, QwenEyeConfig, SiglipConfig,
+    VoxtralConfig,
 };
 use serde_json::{Value, json};
 
@@ -168,6 +169,8 @@ pub struct Sight {
     whole_prompt: bool,
     /// `Media::splits`.
     splits: bool,
+    /// `Media::places`.
+    places: usize,
     /// Whether to fetch files from `http` links.
     fetches: bool,
 }
@@ -273,6 +276,8 @@ const GEMMA4_SOUND: Signs = Signs(
     None,
 );
 
+/// Its template writes what stands around a picture.
+const QWEN: Signs = Signs(["<|image_pad|>", "<|image_pad|>", "<|image_pad|>"], None);
 /// Its template writes what stands before a clip.
 const VOXTRAL: Signs = Signs(["[AUDIO]", "[AUDIO]", "[AUDIO]"], None);
 /// The most windows of 30 s in a clip: 20 minutes, 15,000 tokens.
@@ -329,6 +334,7 @@ impl Sight {
                 sounds: None,
                 whole_prompt: eye.whole_prompt,
                 splits: false,
+                places: 0,
                 fetches: false,
             }));
         }
@@ -364,6 +370,7 @@ impl Sight {
                 }),
                 whole_prompt: false,
                 splits: false,
+                places: 0,
                 fetches: false,
             }));
         }
@@ -398,6 +405,21 @@ impl Sight {
                 sounds: None,
                 whole_prompt: false,
                 splits: true,
+                places: 0,
+                fetches: false,
+            }));
+        }
+        if let Some(c) = QwenEyeConfig::from_json(&config).map_err(|e| e.to_string())? {
+            return Ok(Some(Self {
+                pictures: Some(Pictures {
+                    reader: qwen_reader(&c, settings.as_deref())?,
+                    tokens: Tokens::Squares(c.pool),
+                    place: QWEN.place(&encode)?,
+                }),
+                sounds: None,
+                whole_prompt: false,
+                splits: true,
+                places: c.pool,
                 fetches: false,
             }));
         }
@@ -413,6 +435,7 @@ impl Sight {
                 }),
                 whole_prompt: false,
                 splits: true,
+                places: 0,
                 fetches: false,
             }));
         }
@@ -454,6 +477,7 @@ impl Sight {
             sounds,
             whole_prompt: false,
             splits: false,
+            places: 0,
             fetches: false,
         }))
     }
@@ -569,6 +593,7 @@ impl Sight {
         let mut media = Media {
             whole_prompt: self.whole_prompt,
             splits: self.splits,
+            places: self.places,
             ..Media::default()
         };
         let mut next = shown.iter();
@@ -599,6 +624,48 @@ impl Sight {
         }
         Ok((all, Some(media)))
     }
+}
+
+/// How a Qwen wants pictures: its settings name the fewest and the most pixels
+/// (as the squares of two edges, in the newer ones).
+fn qwen_reader(c: &QwenEyeConfig, settings: Option<&str>) -> Result<PictureReader, String> {
+    let said: Value = serde_json::from_str(settings.unwrap_or("{}")).map_err(|e| e.to_string())?;
+    // transformers 5 keeps them under the processor's.
+    let said = said.get("image_processor").unwrap_or(&said);
+    let pixels = |edge: &str, name: &str, usual: usize| {
+        let of = said["size"][edge].as_u64().or(said[name].as_u64());
+        of.map_or(usual, |n| n as usize)
+    };
+    let three = |name: &str, usual: [f32; 3]| {
+        let all = said[name].as_array().filter(|a| a.len() == 3);
+        all.map_or(usual, |a| {
+            std::array::from_fn(|i| a[i].as_f64().unwrap_or(0.5) as f32)
+        })
+    };
+    let area = c.patch * c.patch;
+    let most = pixels("longest_edge", "max_pixels", 16_777_216);
+    let (usual, fewest) = match c.windows {
+        None => ([[0.5; 3]; 2], 65_536),
+        // CLIP's.
+        Some(_) => (
+            [
+                [0.481_454_66, 0.457_827_5, 0.408_210_73],
+                [0.268_629_54, 0.261_302_6, 0.275_777_1],
+            ],
+            3136,
+        ),
+    };
+    Ok(PictureReader {
+        size: Size::Area {
+            least: pixels("shortest_edge", "min_pixels", fewest),
+            most: most.min(attunellm_model::qwen_eye::MOST_PATCHES * area),
+            step: c.patch * c.pool,
+        },
+        patch: c.patch,
+        filter: Filter::Bicubic,
+        mean: three("image_mean", usual[0]),
+        std: three("image_std", usual[1]),
+    })
 }
 
 /// A number the content of a file is known by while this process runs. Keyed

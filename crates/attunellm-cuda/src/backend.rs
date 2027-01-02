@@ -1546,6 +1546,7 @@ impl Backend for CudaBackend {
             rope_pairs: prep.rope_pairs,
             v_norm: prep.v_norm,
             rope_factor: prep.rope_factor,
+            axes: prep.axes,
         };
         let rows = slots.count();
         check_rope_write_kv(
@@ -1590,6 +1591,12 @@ impl Backend for CudaBackend {
         let r = int(op, rows)?;
         let rotary = int(op, prep.rotary(layout.head_dim))?;
         let pairs = int(op, prep.pairs(layout.head_dim))?;
+        let (axes, sections) = match prep.axes {
+            None => (0, [0; 3]),
+            Some(a) => (if a.interleaved { 1 } else { 2 }, a.sections),
+        };
+        let [time, down, across] = sections.map(|n| int(op, n));
+        let (time, down, across) = (time?, down?, across?);
         let bytes = rows
             * (layout.width() * 4 + layout.q_dim() * 4 + 2 * layout.kv_dim() * cache_dtype.bytes());
         // SAFETY: `qkv` holds `rows` rows of the layout and `q` rows of
@@ -1615,6 +1622,10 @@ impl Backend for CudaBackend {
                     rotary,
                     pairs,
                     i32::from(prep.v_norm),
+                    axes,
+                    time,
+                    down,
+                    across,
                     slots.as_ptr(),
                     r,
                     q.as_mut_ptr(),

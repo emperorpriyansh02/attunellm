@@ -380,6 +380,7 @@ enum Recording<G> {
 pub(crate) struct HostSteps {
     pub(crate) ids: Vec<u32>,
     positions: Vec<u32>,
+    places: Vec<u32>,
     slots: Vec<u32>,
     table: Vec<u32>,
     /// Slots and table of the layers whose pages are apart.
@@ -487,6 +488,12 @@ pub struct Llama<B: Backend> {
     /// Gated DeltaNet scratch (Qwen3.5).
     linear: Option<LinearScratch<B::Buffer>>,
     latent: Option<LatentScratch<B::Buffer>>,
+    /// What the first layers add to a picture's tokens, a row for every token
+    /// of a step (zeros for the others'), the zeros, and whether this step has
+    /// any (Qwen3-VL).
+    deep: Vec<B::Buffer>,
+    nothing: Option<B::Buffer>,
+    deepened: bool,
     /// What is added to each row's embedding, where a step brings that
     /// (`add_to_embeddings`).
     added: Option<B::Buffer>,
@@ -519,6 +526,10 @@ pub struct Llama<B: Backend> {
     // One step's indices on the backend.
     ids: B::Indices,
     positions: B::Indices,
+    /// Three positions a row, for steps with tokens of a picture that takes
+    /// places (`config.axes`); whether this step is one.
+    axis_positions: Option<B::Indices>,
+    placed: bool,
     slots: B::Indices,
     table: B::Indices,
     lens: B::Indices,
@@ -1546,6 +1557,10 @@ impl<B: Backend> Llama<B> {
         let max_pages = (max_context + block).div_ceil(layout.page_size);
         let ids = b.alloc_indices(rows)?;
         let positions = b.alloc_indices(rows)?;
+        let axis_positions = match config.axes {
+            Some(_) => Some(b.alloc_indices(3 * rows)?),
+            None => None,
+        };
         let table = b.alloc_indices(rows * max_pages)?;
         let lens = b.alloc_indices(rows)?;
         let ranged = config.both_ways || blocks.is_some() || config.source.is_some();
@@ -1617,6 +1632,9 @@ impl<B: Backend> Llama<B> {
             inv_freq,
             latent,
             added: None,
+            deep: Vec::new(),
+            nothing: None,
+            deepened: false,
             linear,
             ple_in,
             ple_tmp,
@@ -1635,6 +1653,8 @@ impl<B: Backend> Llama<B> {
             logits,
             ids,
             positions,
+            axis_positions,
+            placed: false,
             slots: slots_of_rows,
             table,
             lens,
@@ -2023,6 +2043,27 @@ impl<B: Backend> Llama<B> {
             h.last_rows.extend(end - c.outs as u32..end);
         }
         let b = &self.backend;
+        self.placed = false;
+        let places = |c: &SeqChunk<'_>| c.media.is_some_and(|m| m.places > 0);
+        if let Some(places) = self
+            .axis_positions
+            .as_mut()
+            .filter(|_| chunks.iter().any(places))
+        {
+            h.places.clear();
+            for c in chunks {
+                let end = c.pos + c.tokens.len();
+                match c.media {
+                    Some(m) => self.placed |= m.place(c.pos, end, &mut h.places),
+                    None => h.places.extend((c.pos..end).flat_map(|p| [p as u32; 3])),
+                }
+            }
+            let time = h.places.iter().step_by(3);
+            h.positions.iter_mut().zip(time).for_each(|(p, t)| *p = *t);
+            if self.placed {
+                b.write_indices(&h.places, longest_text as u32, places)?;
+            }
+        }
         b.write_indices(&h.ids, vocab as u32, &mut self.ids)?;
         b.write_indices(&h.positions, longest_text as u32, &mut self.positions)?;
         b.write_indices(&h.slots, self.cache.slots() as u32, &mut self.slots)?;
@@ -2180,7 +2221,17 @@ impl<B: Backend> Llama<B> {
             rows: tower.rows(),
             at: tower.at(),
         };
-        self.compute(rows, outs, attn, Some(inject))?;
+        let (b, d) = (&self.backend, self.config.hidden_size);
+        for (from, to) in tower.deep().iter().zip(&mut self.deep) {
+            if let Some(nothing) = &self.nothing {
+                b.copy(nothing, 0, to, 0, rows * d)?;
+            }
+            b.scatter_rows(from, d, tower.at(), to)?;
+        }
+        self.deepened = !self.deep.is_empty();
+        let ran = self.compute(rows, outs, attn, Some(inject));
+        self.deepened = false;
+        ran?;
         Ok(outs)
     }
 
@@ -2470,12 +2521,17 @@ impl<B: Backend> Llama<B> {
                         rope_pairs,
                         v_norm: c.v_norm && layout.n_kv_heads > 0,
                         rope_factor: c.rope_factor_of(l),
+                        axes: c.axes.filter(|_| self.placed),
+                    };
+                    let positions = match (&self.axis_positions, self.placed) {
+                        (Some(places), true) => places,
+                        _ => &self.positions,
                     };
                     b.rope_write_kv(
                         &self.qkv,
                         layout,
                         prep,
-                        &self.positions,
+                        positions,
                         c.theta(l),
                         slots,
                         &mut self.q,
@@ -2796,6 +2852,9 @@ impl<B: Backend> Llama<B> {
                     b.add_in_place(&mut self.proj, &self.xb, n * d)?;
                 }
             }
+            if let Some(more) = self.deep.get(l).filter(|_| self.deepened) {
+                b.add_in_place(&mut self.proj, more, n * d)?;
+            }
             let out = match (&layer.post_mlp_norm, &mut self.post) {
                 (Some(w), Some(post)) => {
                     b.rms_norm(&self.proj, w, eps, n, post)?;
@@ -2977,6 +3036,12 @@ impl<B: Backend> Llama<B> {
         }
         if self.ranges.capacity() < 2 * self.max_tokens {
             self.ranges = self.backend.alloc_indices(2 * self.max_tokens)?;
+        }
+        if !tower.deep().is_empty() {
+            let values = self.max_tokens * self.config.hidden_size;
+            let alloc = |_: &B::Buffer| self.backend.alloc(values);
+            self.deep = tower.deep().iter().map(alloc).collect::<Result<_, _>>()?;
+            self.nothing = Some(self.backend.upload(&vec![0.0; values])?);
         }
         self.tower = Some(tower);
         Ok(())

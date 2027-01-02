@@ -595,6 +595,33 @@ pub struct QkvPrep<'a, B> {
     /// Linear RoPE scaling: every frequency divided by this (Gemma 3 4B's
     /// global layers: 8); 0 or 1 means none.
     pub rope_factor: f32,
+    /// Three positions a row, and which of them each pair turns by (Qwen's
+    /// pictures): a patch has a place in time, down and across.
+    pub axes: Option<RopeAxes>,
+}
+
+/// Which of a row's three positions each pair of a head turns by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RopeAxes {
+    /// How many pairs turn by each: time, down, across.
+    pub sections: [usize; 3],
+    /// The pairs of the three in turns, as long as the last two have any left,
+    /// and not one section after another.
+    pub interleaved: bool,
+}
+
+impl RopeAxes {
+    /// The position pair `i` turns by.
+    pub fn of(&self, i: usize) -> usize {
+        let [time, down, _] = self.sections;
+        match (self.interleaved, i % 3) {
+            (true, axis) if i < 3 * self.sections[axis] => axis,
+            (true, _) => 0,
+            (false, _) if i < time => 0,
+            (false, _) if i < time + down => 1,
+            (false, _) => 2,
+        }
+    }
 }
 
 impl<B> QkvPrep<'_, B> {
@@ -612,6 +639,7 @@ impl<B> QkvPrep<'_, B> {
             rope_pairs: 0,
             v_norm: false,
             rope_factor: 0.0,
+            axes: None,
         }
     }
 
@@ -2413,10 +2441,11 @@ pub fn check_rope_write_kv(
             format!("head_dim {} is odd or 0", layout.head_dim),
         ));
     }
-    if positions != slots {
+    let each = if prep.axes.is_some() { 3 } else { 1 };
+    if positions != each * slots {
         return Err(shape(
             op,
-            format!("{positions} positions for {slots} slots"),
+            format!("{positions} positions, {each} a row, for {slots} slots"),
         ));
     }
     let rotary = prep.rotary(layout.head_dim);

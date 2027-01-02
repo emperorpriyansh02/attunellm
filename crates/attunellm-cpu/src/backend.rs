@@ -407,6 +407,7 @@ impl Backend for CpuBackend {
             rope_pairs: prep.rope_pairs,
             v_norm: prep.v_norm,
             rope_factor: prep.rope_factor,
+            axes: prep.axes,
         };
         check_rope_write_kv(
             qkv.len(),
@@ -442,10 +443,17 @@ impl Backend for CpuBackend {
             }
         };
         let rows = qkv.chunks_exact(layout.width());
-        for (r, (row, (&pos, &slot))) in rows
-            .zip(positions.values().iter().zip(slots.values()))
-            .enumerate()
-        {
+        let each = if prep.axes.is_some() { 3 } else { 1 };
+        let positions = positions.values().chunks_exact(each);
+        let mut angles = Vec::with_capacity(freqs.len());
+        for (r, (row, (at, &slot))) in rows.zip(positions.zip(slots.values())).enumerate() {
+            let pos = at[0];
+            // Every pair's angle, by the position it turns with.
+            angles.clear();
+            angles.extend(freqs.iter().enumerate().map(|(i, f)| {
+                let axis = prep.axes.map_or(0, |a| a.of(i));
+                at[axis] as f32 * f
+            }));
             let row = match prep.bias {
                 Some(bias) => {
                     for ((o, x), b) in biased.iter_mut().zip(row).zip(bias) {
@@ -458,15 +466,7 @@ impl Backend for CpuBackend {
             let qr = &mut q[r * qd..(r + 1) * qd];
             qr.copy_from_slice(&row[..qd]);
             norm_heads(qr, prep.q_norm);
-            rope_table(
-                qr,
-                layout.n_heads,
-                hd,
-                rotary,
-                pos as usize,
-                &freqs,
-                prep.rope_scale,
-            );
+            rope_table(qr, layout.n_heads, hd, rotary, 1, &angles, prep.rope_scale);
             if let Some((beta, original)) = prep.query_scale {
                 let s = query_scale(pos as usize, beta, original);
                 qr.iter_mut().for_each(|x| *x *= s);
@@ -480,8 +480,8 @@ impl Backend for CpuBackend {
                 layout.n_kv_heads,
                 hd,
                 rotary,
-                pos as usize,
-                &freqs,
+                1,
+                &angles,
                 prep.rope_scale,
             );
             let v = &mut v_cache[at];

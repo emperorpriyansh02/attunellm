@@ -23,7 +23,8 @@ import urllib.request
 import wave
 
 HUB = "https://huggingface.co"
-PARTS = ("vision_tower", "multi_modal_projector", "embed_vision", "audio_tower", "embed_audio", "vision_embedder")
+PARTS = ("vision_tower", "multi_modal_projector", "embed_vision", "audio_tower", "embed_audio", "vision_embedder",
+         "visual.")
 CRATES = pathlib.Path(__file__).resolve().parent.parent / "crates"
 MOST = 64 << 20  # bytes a request
 
@@ -146,6 +147,17 @@ def main():
             pixels = (sized(high * side, wide * side) - mean) / std
             rows = inner.get_image_features(pixels[None], image_sizes=torch.tensor([[high * side, wide * side]]))
             keep(dict(picture=[wide, high], line=wide // pool + 1), patches(pixels, side), torch.cat(list(rows.pooler_output)))
+    elif kind.startswith("qwen"):
+        side, old = eye.patch_size, kind == "qwen2_5_vl"
+        mean = torch.tensor([0.48145466, 0.4578275, 0.40821073] if old else [0.5] * 3).view(3, 1, 1)
+        std = torch.tensor([0.26862954, 0.26130258, 0.27577711] if old else [0.5] * 3).view(3, 1, 1)
+        for wide, high in [(28, 18), (6, 20)]:
+            pixels = (sized(high * side, wide * side) - mean) / std
+            # Square by square of 2 x 2 patches, each patch's colours apart and its frame twice.
+            x = pixels.reshape(3, high // 2, 2, side, wide // 2, 2, side).permute(1, 4, 2, 5, 0, 3, 6)
+            x = x.reshape(high * wide, 3, 1, side, side).expand(-1, -1, 2, -1, -1).reshape(high * wide, -1)
+            rows = inner.get_image_features(x, image_grid_thw=torch.tensor([[1, high, wide]])).pooler_output
+            keep(dict(picture=[wide, high]), patches(pixels, side), torch.cat(list(rows)))
     elif kind == "gemma3n":
         pixels = sized(768, 768)
         rows = one(inner.get_image_features(pixels[None]).pooler_output)
