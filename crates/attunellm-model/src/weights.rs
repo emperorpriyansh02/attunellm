@@ -13,7 +13,7 @@ use std::sync::Arc;
 use attunellm_core::{WeightSource, f16_to_f32, f32_to_f16, load_f32};
 use attunellm_quant::{DequantRegistry, NumberFormat};
 
-use crate::config::{Architecture, LayerKind, LlamaConfig, MoeConfig};
+use crate::config::{Architecture, LayerKind, LlamaConfig, MoeConfig, SourceConfig};
 use crate::drafter::Drafter;
 use crate::error::ModelError;
 use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack};
@@ -574,6 +574,19 @@ pub struct Conditioning {
     pub mlp: Mlp<Matrix>,
 }
 
+/// A decoder's attention to an encoder's states, between its attention to its
+/// own text and its feed-forward (the first T5Gemma): the norms before and
+/// after it, and its projections, keys and values from the encoder's width.
+#[derive(Clone, Debug)]
+pub struct CrossWeights {
+    pub norm: Vec<f32>,
+    pub post_norm: Vec<f32>,
+    pub wq: Matrix,
+    pub wk: Matrix,
+    pub wv: Matrix,
+    pub wo: Matrix,
+}
+
 pub struct LlamaWeights<T = Vec<f32>> {
     pub embed: T,
     pub layers: Vec<LayerWeights<T>>,
@@ -592,6 +605,9 @@ pub struct LlamaWeights<T = Vec<f32>> {
     pub ngrams: Vec<Arc<NgramTable>>,
     /// DiffusionGemma's.
     pub conditioning: Option<Conditioning>,
+    /// T5Gemma's encoder, and each layer's attention to it where that is apart.
+    pub encoder: Option<Arc<LlamaWeights>>,
+    pub cross: Vec<CrossWeights>,
 }
 
 /// Loads one tensor after checking its shape.
@@ -711,6 +727,12 @@ fn from_mlx(source: &dyn WeightSource, prefix: &str, c: &LlamaConfig) -> bool {
 }
 
 /// RecurrentGemma's names of a layer's parts for the others'.
+/// T5Gemma's names for a layer's norms before and after its attention.
+const T5_GEMMA: [(&str, &str); 2] = [
+    ("input_layernorm", "pre_self_attn_layernorm"),
+    ("post_attention_layernorm", "post_self_attn_layernorm"),
+];
+
 const RECURRENT_GEMMA: [(&str, &str); 4] = [
     ("input_layernorm", "temporal_pre_norm"),
     ("post_attention_layernorm", "channel_pre_norm"),
@@ -732,6 +754,7 @@ fn reader<'a>(
         zero_centered: c.zero_centered_norms && !from_mlx(source, prefix, c),
         quant: c.quant.clone(),
         names: match c.architecture {
+            _ if c.source.is_some() || c.reach.is_some() => &T5_GEMMA,
             Architecture::RecurrentGemma => &RECURRENT_GEMMA,
             _ => &[],
         },
@@ -740,6 +763,22 @@ fn reader<'a>(
 
 /// The prefix a decoder's tensors sit under in `source`.
 fn decoder_prefix(source: &dyn WeightSource, c: &LlamaConfig) -> &'static str {
+    // T5Gemma's two parts. (The second's decoder has no table of its own.)
+    let parts: &[&str] = match (&c.source, c.reach) {
+        (Some(_), _) => &["model.decoder.", "decoder."],
+        (None, Some(_)) => &[
+            "model.encoder.text_model.",
+            "model.encoder.",
+            "encoder.text_model.",
+            "encoder.",
+        ],
+        _ => &[],
+    };
+    if let Some(&first) = parts.first() {
+        let norm = |p: &str| format!("{p}layers.0.pre_self_attn_layernorm.weight");
+        let found = parts.iter().find(|p| has_tensor(source, &norm(p)));
+        return found.copied().unwrap_or(first);
+    }
     // A model saved whole has `model.`; one inside a model with another
     // modality has `model.language_model.` (Qwen3.5, Qwen3-ASR),
     // `language_model.model.` (Voxtral, its output layer then
@@ -993,6 +1032,54 @@ fn load_mlp(
     })
 }
 
+/// The embedding table: a decoder's own, or its encoder's where the checkpoint
+/// has one for both.
+fn load_table(r: &Reader<'_>, c: &LlamaConfig) -> Result<Vec<f32>, ModelError> {
+    let shape = [c.vocab_size, c.hidden_size];
+    if let Some(s) = c
+        .source
+        .as_deref()
+        .filter(|_| !has_matrix(r, "embed_tokens"))
+    {
+        let encoder = reader(r.source, r.registry, &s.encoder);
+        return Ok(encoder.matrix("embed_tokens", shape)?.into_dense());
+    }
+    let mut table = r.matrix("embed_tokens", shape)?.into_dense();
+    // A row of its own in place of the table's, which is scaled when it is
+    // looked up and this one is not.
+    if let Some(row) = c.own_row
+        && has(r, "embed_tokens.eoi_embedding")
+    {
+        let own = r.get("embed_tokens.eoi_embedding", &[c.hidden_size])?;
+        let scale = c.embed_scale.unwrap_or(1.0);
+        let at = &mut table[row * c.hidden_size..][..c.hidden_size];
+        at.iter_mut().zip(own).for_each(|(t, v)| *t = v / scale);
+    }
+    Ok(table)
+}
+
+/// Layer `i`'s attention to an encoder's states, where that is apart.
+fn load_cross(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+    i: usize,
+) -> Result<Option<CrossWeights>, ModelError> {
+    let Some(source) = c.source.as_deref().filter(|s| !s.merged) else {
+        return Ok(None);
+    };
+    let (d, from) = (c.hidden_size, source.encoder.hidden_size);
+    let (q, kv) = (c.q_dim(), c.kv_dim());
+    let name = |part: &str| format!("layers.{i}.cross_attn.{part}");
+    Ok(Some(CrossWeights {
+        norm: r.norm(&format!("layers.{i}.pre_cross_attn_layernorm.weight"), d)?,
+        post_norm: r.norm(&format!("layers.{i}.post_cross_attn_layernorm.weight"), d)?,
+        wq: r.matrix(&name("q_proj"), [q, d])?,
+        wk: r.matrix(&name("k_proj"), [kv, from])?,
+        wv: r.matrix(&name("v_proj"), [kv, from])?,
+        wo: r.matrix(&name("o_proj"), [d, q])?,
+    }))
+}
+
 /// What a model that writes blocks has beside its layers. Its layers read
 /// text and blocks with the same weights, which the checkpoint has once but
 /// for the scales of their outputs: two of them, which must be the same too.
@@ -1242,7 +1329,6 @@ impl LlamaWeights {
         c: &LlamaConfig,
     ) -> Result<Self, ModelError> {
         let r = reader(source, registry, c);
-        let d = c.hidden_size;
         let layers = (0..c.layer_kinds.len())
             .map(|i| {
                 let mut layer = load_layer(&r, c, i)?;
@@ -1256,12 +1342,19 @@ impl LlamaWeights {
         let (final_norm, mixer) = load_final(&r, c)?;
         let dense = |m: Matrix| Ok::<_, ModelError>(m.into_dense());
         Ok(Self {
-            embed: r.matrix("embed_tokens", [c.vocab_size, d])?.into_dense(),
+            embed: load_table(&r, c)?,
             layers,
             final_norm,
             mixer: mixer.map(|m| m.map(dense)).transpose()?,
             ngrams: load_ngram_tables(&r, c)?,
             conditioning: load_conditioning(&r, c)?,
+            encoder: match &c.source {
+                Some(s) => Some(Arc::new(Self::load(source, registry, &s.encoder)?)),
+                None => None,
+            },
+            cross: (0..c.n_layers)
+                .filter_map(|i| load_cross(&r, c, i).transpose())
+                .collect::<Result<_, _>>()?,
             lm_head: load_lm_head(&r, c)?.map(Matrix::into_dense),
             ple: load_ple(&r, c)?,
             altup_in,
@@ -1323,6 +1416,14 @@ pub trait LlamaWeightSet {
     fn ngram_tables(&self) -> Result<Vec<Arc<NgramTable>>, ModelError> {
         Ok(Vec::new())
     }
+    /// The encoder whose states the layers attend to, by the config's `source`.
+    fn encoder(&self) -> Result<Option<Part<'_>>, ModelError> {
+        Ok(None)
+    }
+    /// Layer `i`'s attention to them, where that is apart from its own.
+    fn cross(&self, _i: usize) -> Result<Option<CrossWeights>, ModelError> {
+        Ok(None)
+    }
     /// For a model that writes blocks.
     fn conditioning(&self) -> Result<Option<Conditioning>, ModelError> {
         Ok(None)
@@ -1330,6 +1431,21 @@ pub trait LlamaWeightSet {
     /// What drafts for the model, to load beside it (`WithHead`).
     fn head(&self) -> Result<Option<Drafter>, ModelError> {
         Ok(None)
+    }
+}
+
+/// The weights of a model inside another.
+pub enum Part<'a> {
+    Held(&'a dyn LlamaWeightSet),
+    Read(Box<dyn LlamaWeightSet + 'a>),
+}
+
+impl Part<'_> {
+    pub fn set(&self) -> &dyn LlamaWeightSet {
+        match self {
+            Self::Held(w) => *w,
+            Self::Read(w) => w.as_ref(),
+        }
     }
 }
 
@@ -1379,6 +1495,12 @@ impl LlamaWeightSet for WithHead<'_> {
     fn conditioning(&self) -> Result<Option<Conditioning>, ModelError> {
         self.model.conditioning()
     }
+    fn encoder(&self) -> Result<Option<Part<'_>>, ModelError> {
+        self.model.encoder()
+    }
+    fn cross(&self, i: usize) -> Result<Option<CrossWeights>, ModelError> {
+        self.model.cross(i)
+    }
     fn head(&self) -> Result<Option<Drafter>, ModelError> {
         Ok(Some(self.head.clone()))
     }
@@ -1419,6 +1541,12 @@ impl LlamaWeightSet for LlamaWeights {
     }
     fn conditioning(&self) -> Result<Option<Conditioning>, ModelError> {
         Ok(self.conditioning.clone())
+    }
+    fn encoder(&self) -> Result<Option<Part<'_>>, ModelError> {
+        Ok(self.encoder.as_deref().map(|w| Part::Held(w)))
+    }
+    fn cross(&self, i: usize) -> Result<Option<CrossWeights>, ModelError> {
+        Ok(self.cross.get(i).cloned())
     }
     fn values(&self) -> usize {
         LlamaWeights::values(self)
@@ -1469,9 +1597,7 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
         load_experts(&self.reader, &self.config, i)
     }
     fn embed(&self) -> Result<Held<'_, [f32]>, ModelError> {
-        let shape = [self.config.vocab_size, self.config.hidden_size];
-        let table = self.reader.matrix("embed_tokens", shape)?;
-        Ok(Held::Read(table.into_dense()))
+        Ok(Held::Read(load_table(&self.reader, &self.config)?))
     }
     fn final_norm(&self) -> Result<Held<'_, [f32]>, ModelError> {
         Ok(Held::Read(load_final(&self.reader, &self.config)?.0))
@@ -1480,7 +1606,13 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
         load_lm_head(&self.reader, &self.config)
     }
     fn quantized_table(&self) -> Result<Option<Matrix>, ModelError> {
-        let shape = [self.config.vocab_size, self.config.hidden_size];
+        // A table with a row of its own, or its encoder's: `embed` has those.
+        let c = &self.config;
+        if c.own_row.is_some() || (c.source.is_some() && !has_matrix(&self.reader, "embed_tokens"))
+        {
+            return Ok(None);
+        }
+        let shape = [c.vocab_size, c.hidden_size];
         let table = self.reader.matrix("embed_tokens", shape)?;
         Ok(Some(table).filter(|t| matches!(t, Matrix::Quantized(_))))
     }
@@ -1488,13 +1620,16 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
         // The decoder's tensors and its own output layer (a vision tower or
         // audio encoder in the same file is not counted).
         let prefix = self.reader.prefix;
-        self.reader
+        let own: usize = self
+            .reader
             .source
             .tensors()
             .iter()
             .filter(|t| t.name.starts_with(prefix) || t.name.ends_with("lm_head.weight"))
             .map(|t| t.n_values())
-            .sum()
+            .sum();
+        let encoder = self.encoder().ok().flatten();
+        own + encoder.map_or(0, |e| e.set().values())
     }
     fn ple(&self) -> Result<Option<PleWeights>, ModelError> {
         load_ple(&self.reader, &self.config)
@@ -1510,6 +1645,15 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
     }
     fn conditioning(&self) -> Result<Option<Conditioning>, ModelError> {
         load_conditioning(&self.reader, &self.config)
+    }
+    fn encoder(&self) -> Result<Option<Part<'_>>, ModelError> {
+        let r = &self.reader;
+        let of = |s: &SourceConfig| LazyLlamaWeights::new(r.source, r.registry, &s.encoder);
+        let encoder = self.config.source.as_deref().map(of);
+        Ok(encoder.map(|w| Part::Read(Box::new(w))))
+    }
+    fn cross(&self, i: usize) -> Result<Option<CrossWeights>, ModelError> {
+        load_cross(&self.reader, &self.config, i)
     }
 }
 
@@ -1920,6 +2064,8 @@ impl<T> LlamaWeights<T> {
             mixer,
             ngrams: self.ngrams.clone(),
             conditioning: self.conditioning.clone(),
+            encoder: self.encoder.clone(),
+            cross: self.cross.clone(),
             embed: f(&self.embed, Embedding)?,
             layers,
             final_norm: f(&self.final_norm, Norm)?,
@@ -2018,6 +2164,8 @@ mod tests {
             mixer: None,
             ngrams: Vec::new(),
             conditioning: None,
+            encoder: None,
+            cross: Vec::new(),
         };
         let sums = w.map(|t| Ok::<f32, ()>(t.iter().sum())).unwrap();
         assert_eq!(sums.embed, 6.0);
@@ -2045,6 +2193,8 @@ mod tests {
             mixer: None,
             ngrams: Vec::new(),
             conditioning: None,
+            encoder: None,
+            cross: Vec::new(),
         };
         // An attention test layer has 14 one-value tensors, a linear one 14.
         assert_eq!(w.values(), 10 + 2 + 3 * 14);
@@ -2063,6 +2213,8 @@ mod tests {
             mixer: None,
             ngrams: Vec::new(),
             conditioning: None,
+            encoder: None,
+            cross: Vec::new(),
         };
         let kinds = w.map_kinds(|_, kind| Ok::<_, ()>(kind)).unwrap();
         assert_eq!(kinds.embed, TensorKind::Embedding);

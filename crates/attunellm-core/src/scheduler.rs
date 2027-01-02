@@ -131,6 +131,10 @@ pub struct SchedulerConfig {
     pub drafts: Option<Drafts>,
     /// `BatchLanguageModel::writes_blocks`.
     pub blocks: bool,
+    /// `BatchLanguageModel::starts_answer`. Such a model's sequences keep their
+    /// prompts to themselves, and one joins only if it can finish: what it read
+    /// of a prompt is not read again.
+    pub starts_answer: Option<u32>,
 }
 
 /// When a generating sequence feeds a draft of its next tokens too, for the
@@ -307,9 +311,13 @@ impl SchedulerConfig {
                 model.host_pages()
             },
             near: model.near_pages(),
-            room_to_grow: ROOM_TO_GROW,
+            room_to_grow: match model.starts_answer() {
+                Some(_) => usize::MAX,
+                None => ROOM_TO_GROW,
+            },
             drafts: None,
             blocks: model.writes_blocks(),
+            starts_answer: model.starts_answer(),
         }
     }
 }
@@ -933,10 +941,15 @@ impl Scheduler {
     }
 
     /// Queues a request, after checking that it can ever be served.
-    pub fn submit(&mut self, r: Request) -> Result<(), GenerateError> {
+    pub fn submit(&mut self, mut r: Request) -> Result<(), GenerateError> {
         let c = &self.config;
         if r.prompt.is_empty() {
             return Err(GenerateError::EmptyPrompt);
+        }
+        if let Some(start) = c.starts_answer {
+            r.prompt.push(start);
+            r.media
+                .get_or_insert_with(|| Arc::new(Media::whole_prompt()));
         }
         if r.max_new == 0 {
             return Err(GenerateError::Model(format!(
@@ -963,6 +976,7 @@ impl Scheduler {
                     "request {}: {} is read in one step, and {longest} tokens do not fit in {room}",
                     r.id,
                     match m.private() {
+                        true if m.pieces.is_empty() => "the whole prompt",
                         true => "a prompt with media",
                         false => "a picture or clip",
                     },

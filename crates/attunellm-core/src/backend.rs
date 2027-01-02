@@ -914,7 +914,7 @@ impl<T> Copy for RgLruWeights<'_, T> {}
 pub const SPAN: usize = 4;
 
 /// The port. One implementation per device.
-pub trait Backend {
+pub trait Backend: Clone {
     type Buffer: DeviceBuffer;
     type Indices: DeviceIndices;
     /// A recorded sequence of operations that can be replayed with one launch

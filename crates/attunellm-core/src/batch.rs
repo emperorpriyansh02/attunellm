@@ -67,6 +67,17 @@ impl Piece {
 }
 
 impl Media {
+    /// None, for a prompt that is read whole and kept to itself all the same.
+    pub fn whole_prompt() -> Self {
+        Self {
+            features: Vec::new(),
+            frames: 0,
+            bins: 0,
+            pieces: Vec::new(),
+            whole_prompt: true,
+        }
+    }
+
     /// Whether the whole prompt is read in one step and kept to itself.
     pub fn private(&self) -> bool {
         self.whole_prompt || self.pieces.is_empty()
@@ -256,6 +267,12 @@ pub trait BatchLanguageModel {
         Err(GenerateError::Model(
             "this model has no head that drafts".to_string(),
         ))
+    }
+
+    /// For a model whose prompt is read by an encoder, in one step: the token
+    /// its answer begins after. It follows the prompt, as its last token.
+    fn starts_answer(&self) -> Option<u32> {
+        None
     }
 
     /// Whether the model writes its text a block of tokens at a time, not one

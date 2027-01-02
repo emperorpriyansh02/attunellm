@@ -169,6 +169,30 @@ fn diffusiongemma_blocks_on_the_gpu_match_transformers() {
     }
 }
 
+/// T5Gemma, both of them (make_t5gemma_fixtures.py): transformers' tokens in
+/// f32, three at once, whose answers are longer than the window; and f16
+/// against f16 on the CPU.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn t5gemma_answers_on_the_gpu_match_transformers() {
+    let text = std::fs::read_to_string(fixture("tiny_t5gemma_ref.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let of = |key: &str| serde_json::from_value::<Vec<Vec<u32>>>(json[key].clone()).unwrap();
+    let prompts = of("prompts");
+    let layout = KvLayout::for_batch(3, 64, 8);
+    let half = Precision::all(Dtype::F16);
+    for name in ["t5gemma", "t5gemma2"] {
+        let folder = format!("tiny_{name}");
+        let mut on_cpu = tiny_as(CpuBackend, &folder, half, layout);
+        let on_cpu = generate_batch(&mut on_cpu, &prompts, 24, &[]).unwrap();
+        for (precision, want) in [(Precision::default(), of(name)), (half, on_cpu)] {
+            let mut gpu = tiny_as(CudaBackend::new().unwrap(), &folder, precision, layout);
+            let got = generate_batch(&mut gpu, &prompts, 24, &[]).unwrap();
+            assert_eq!(got, want, "{name}, {precision:?}");
+        }
+    }
+}
+
 /// `tiny` for a model that writes blocks, with its settings.
 fn tiny_blocks<B: Backend>(backend: B, name: &str, precision: Precision) -> Llama<B> {
     let read = |file: &str| std::fs::read_to_string(fixture(&format!("{name}/{file}"))).unwrap();
