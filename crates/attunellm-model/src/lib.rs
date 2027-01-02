@@ -63,7 +63,7 @@ pub use qwen3_asr::{
 };
 pub use siglip::{Siglip, SiglipConfig, SiglipWeights, VisionProjector};
 pub use transducer::{Transducer, TransducerConfig, TransducerWeights};
-pub use voxtral::{Voxtral, VoxtralConfig, VoxtralWeights};
+pub use voxtral::{VoxtralConfig, VoxtralEar, VoxtralEarWeights};
 pub use wav2vec2::{Wav2Vec2, Wav2Vec2Config, Wav2Vec2Weights, normalize_samples};
 pub use weights::{
     AttentionWeights, Conditioning, CrossWeights, Held, HyperWeights, IndexWeights, LayerWeights,

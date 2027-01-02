@@ -64,7 +64,8 @@ fn serve_steps(name: &str, pictures: bool, max_tokens: usize) -> Running {
     let dir = gguf_folder(&model(name)).unwrap();
     let limits = Limits {
         max_batch: 4,
-        max_context: 128,
+        // A window of Voxtral's is 375 tokens.
+        max_context: if name.contains("voxtral") { 512 } else { 128 },
         max_tokens,
         page_size: 8,
         pictures,
@@ -260,8 +261,8 @@ fn gemmas_hear_and_see_files_as_transformers_does() {
 }
 
 /// Mistral's: lines of a picture that end with tokens of the text, more of
-/// them than a step takes, in a model stored as values, in 8 bits, and as GGUF
-/// with the eye in a file beside.
+/// them than a step takes, in a model stored as values, in 8 bits, as GGUF with
+/// the eye in a file beside, and in Mistral's own format.
 #[test]
 fn mistrals_see_files_as_transformers_does() {
     let url = format!("data:image/png;base64,{}", scene());
@@ -271,8 +272,10 @@ fn mistrals_see_files_as_transformers_does() {
         ("tiny_mistral3_sight", 7),
         ("tiny_mistral3_sight_fp8", 96),
         ("tiny_mistral3_sight_gguf", 96),
+        ("tiny_mistral3_sight_native", 96),
     ] {
-        let file = format!("{}_ref.json", name.trim_end_matches("_gguf"));
+        let of = name.trim_end_matches("_gguf").trim_end_matches("_native");
+        let file = format!("{of}_ref.json");
         let text = std::fs::read_to_string(model(&file)).unwrap();
         let want = &serde_json::from_str::<Value>(&text).unwrap()["picture"];
         let s = serve_steps(name, true, tokens);
@@ -287,6 +290,34 @@ fn mistrals_see_files_as_transformers_does() {
             assert_eq!(status, 200, "{got}");
             let said = &got["choices"][0]["message"]["content"];
             assert_eq!(*said, want["text"], "{name}, steps of {tokens}, {again}");
+        }
+    }
+}
+
+/// Voxtral's: a clip of any length up to 20 minutes, in whole windows of 30 s,
+/// read over as many steps as it takes.
+#[test]
+fn voxtral_hears_a_clip_in_a_chat_as_transformers_does() {
+    let text = std::fs::read_to_string(model("tiny_voxtral_ref.json")).unwrap();
+    let want = &serde_json::from_str::<Value>(&text).unwrap()["a"]["chat"];
+    let wav = crate_dir("attunellm-audio").join("tests/fixtures/speech.wav");
+    let data = base64(&std::fs::read(wav).unwrap());
+    let sound = json!({"type": "input_audio", "input_audio": {"data": data, "format": "wav"}});
+    let messages =
+        json!([{"role": "user", "content": [sound, {"type": "text", "text": "w70 w71"}]}]);
+    for steps in [512, 96] {
+        let s = serve_steps("tiny_voxtral", true, steps);
+        let (_, all) = post(&s, "/tokenize", &json!({"messages": messages}));
+        assert!(all["tokens"] == want["prompt"], "another prompt: {all}");
+        let chat = json!({"messages": messages, "max_tokens": 8, "temperature": 0});
+        for again in 0..2 {
+            let (status, got) = post(&s, "/v1/chat/completions", &chat);
+            assert_eq!(status, 200, "{got}");
+            let words = want["tokens"].as_array().unwrap().iter();
+            let words: Vec<_> = words.map(|t| format!("w{t}")).collect();
+            let said = &got["choices"][0]["message"]["content"];
+            let said = said.as_str().unwrap().trim_start();
+            assert_eq!(said, words.join(" "), "steps of {steps}, {again}");
         }
     }
 }

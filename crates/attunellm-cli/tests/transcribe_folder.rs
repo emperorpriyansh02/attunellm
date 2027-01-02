@@ -240,7 +240,7 @@ fn a_hima_folder_writes_what_hima_writes() {
 /// own, and with the reference's 12 tokens it writes what transformers wrote.
 #[test]
 fn a_voxtral_folder_writes_what_transformers_writes() {
-    use attunellm_core::{Event, Scheduler, SchedulerConfig};
+    use attunellm_core::{Event, Scheduler, SchedulerConfig, is_media_token};
     let dir = crate_dir(&["attunellm-model", "tests", "fixtures", "tiny_voxtral"]);
     assert!(is_speech_model(&dir));
     let reference: serde_json::Value = serde_json::from_str(
@@ -273,7 +273,10 @@ fn a_voxtral_folder_writes_what_transformers_writes() {
         .unwrap();
     assert_eq!(requests.len(), 1);
     let want: Vec<u32> = serde_json::from_value(reference["a"]["prompt"].clone()).unwrap();
-    assert_eq!(requests[0].prompt, want);
+    // The clip's tokens are known by its content, and stand where [AUDIO] does.
+    let audio = |t: &u32| if is_media_token(*t) { 24 } else { *t };
+    let prompt: Vec<u32> = requests[0].prompt.iter().map(audio).collect();
+    assert_eq!(prompt, want);
     // Without a language, no `lang:` tokens.
     let auto = front
         .requests(

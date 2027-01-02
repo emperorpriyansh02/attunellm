@@ -13,7 +13,8 @@ use std::path::Path;
 
 use attunellm_core::{RawTensor, SharedBytes, TensorInfo, WeightError, WeightSource};
 use attunellm_loader::{
-    GgufWeights, MmprojWeights, find_mmproj, hf_files, is_mmproj, open_model_weights,
+    GgufWeights, MmprojWeights, find_mmproj, hf_files, is_mmproj, is_native, native_files,
+    open_model_weights,
 };
 use attunellm_model::{
     AssistantConfig, Drafter, LazyLlamaWeights, LlamaConfig, LlamaWeightSet, LoadedLayer, Matrix,
@@ -71,7 +72,10 @@ fn open(dir: &Path) -> Result<(LlamaConfig, String, Noting), ModelError> {
             (hf_files(&weights)?.config.to_string(), Box::new(weights))
         }
         None => (
-            std::fs::read_to_string(dir.join("config.json")).unwrap(),
+            match is_native(dir) {
+                true => native_files(dir)?.config.to_string(),
+                false => std::fs::read_to_string(dir.join("config.json")).unwrap(),
+            },
             open_model_weights(dir)?,
         ),
     };

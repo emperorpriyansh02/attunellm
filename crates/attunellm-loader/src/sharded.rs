@@ -15,6 +15,9 @@ use crate::file::WeightFile;
 pub const INDEX: &str = "model.safetensors.index.json";
 pub const SINGLE: &str = "model.safetensors";
 
+/// A link to the folder of a model in Mistral's format, in the one made for it.
+pub const NATIVE: &str = "mistral-format";
+
 pub struct ShardedWeights {
     shards: Vec<WeightFile>,
     infos: Vec<TensorInfo>,
@@ -26,12 +29,17 @@ impl ShardedWeights {
     /// Opens every shard the index in `dir` names. A tensor named in two
     /// shards, or one the index names but its shard lacks, is an error.
     pub fn open(dir: &Path) -> Result<Self, WeightError> {
-        let text = std::fs::read_to_string(dir.join(INDEX))?;
+        Self::open_index(dir, INDEX)
+    }
+
+    /// `open`, by the index called `named`.
+    pub(crate) fn open_index(dir: &Path, named: &str) -> Result<Self, WeightError> {
+        let text = std::fs::read_to_string(dir.join(named))?;
         let index: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| WeightError::Malformed(format!("{INDEX}: {e}")))?;
+            .map_err(|e| WeightError::Malformed(format!("{named}: {e}")))?;
         let map = index["weight_map"]
             .as_object()
-            .ok_or_else(|| WeightError::Malformed(format!("{INDEX} has no weight_map")))?;
+            .ok_or_else(|| WeightError::Malformed(format!("{named} has no weight_map")))?;
         let mut files: Vec<&str> = map.values().filter_map(|v| v.as_str()).collect();
         files.sort_unstable();
         files.dedup();
@@ -67,7 +75,7 @@ impl ShardedWeights {
         for name in map.keys() {
             if !owner.contains_key(name) {
                 return Err(WeightError::Malformed(format!(
-                    "{INDEX} names `{name}`, which its shard does not hold"
+                    "{named} names `{name}`, which its shard does not hold"
                 )));
             }
         }
@@ -76,6 +84,11 @@ impl ShardedWeights {
             infos,
             owner,
         })
+    }
+
+    /// Every tensor's name.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.owner.keys().map(String::as_str)
     }
 
     pub fn shards(&self) -> usize {
@@ -138,6 +151,14 @@ pub fn open_model_weights(dir: &Path) -> Result<Box<dyn WeightSource>, WeightErr
         .find(|n| n == "model.gguf" || (n.starts_with("model-00001-of-") && n.ends_with(".gguf")));
     if let Some(first) = first {
         return Ok(Box::new(crate::GgufWeights::open(dir.join(first))?));
+    }
+    // A model in Mistral's format, as `native_folder` lays it out, or as it is.
+    let native = dir.join(NATIVE);
+    if native.exists() {
+        return Ok(Box::new(crate::MistralWeights::open(&native)?));
+    }
+    if crate::is_native(dir) {
+        return Ok(Box::new(crate::MistralWeights::open(dir)?));
     }
     if dir.join(INDEX).exists() {
         Ok(Box::new(ShardedWeights::open(dir)?))

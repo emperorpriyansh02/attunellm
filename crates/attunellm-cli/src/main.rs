@@ -1206,7 +1206,9 @@ fn serve(a: &Args) -> Result<(), EngineError> {
     if attunellm_cli::embed::is_embedding_model(&dir) {
         return serve_embeddings(a);
     }
-    if attunellm_cli::speech::is_speech_model(&dir) {
+    let speaks = attunellm_cli::speech::is_speech_model(&dir);
+    let chats = attunellm_cli::speech::chats(&dir);
+    if speaks && !chats {
         return serve_speech(a);
     }
     let fail = |e: String| EngineError::Server(e);
@@ -1241,6 +1243,7 @@ fn serve(a: &Args) -> Result<(), EngineError> {
             "ChatML (the model has none)"
         }
     );
+    let audio_name = name.clone();
     let served = Served {
         name,
         tokenizer: std::sync::Arc::new(tokenizer),
@@ -1251,7 +1254,12 @@ fn serve(a: &Args) -> Result<(), EngineError> {
         defaults: server::openai::Defaults::of_dir(&dir).map_err(fail)?,
         sight,
     };
-    let router = server::router(served, &engine);
+    let mut router = server::router(served, &engine);
+    if chats {
+        // What writes down speech, for the same model.
+        let front = std::sync::Arc::new(attunellm_cli::speech::SpeechFront::open(&dir)?);
+        router = router.merge(server::speech::beside_chats(audio_name, front, &engine));
+    }
     let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(e.to_string()))?;
     let result = runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind((a.host.as_str(), a.port)).await?;

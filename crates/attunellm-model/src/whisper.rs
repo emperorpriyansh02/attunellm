@@ -331,6 +331,17 @@ pub struct WhisperEncoderWeights {
 }
 
 impl WhisperEncoderWeights {
+    /// How many values they are.
+    pub fn values(&self) -> usize {
+        let pair = |(a, b): &(Vec<f32>, Vec<f32>)| a.len() + b.len();
+        let layer = |l: &EncoderLayer<Vec<f32>>| {
+            let singles = [&l.wqkv, &l.bqkv, &l.wo, &l.bo, &l.fc1, &l.b1, &l.fc2, &l.b2];
+            pair(&l.ln1) + pair(&l.ln2) + singles.iter().map(|w| w.len()).sum::<usize>()
+        };
+        let stem = pair(&self.conv1) + pair(&self.conv2) + self.positions.len();
+        stem + self.layers.iter().map(layer).sum::<usize>() + pair(&self.ln)
+    }
+
     /// The encoder under `prefix` (Voxtral's is `audio_tower.`).
     pub fn load(
         source: &dyn WeightSource,

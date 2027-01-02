@@ -6,13 +6,15 @@ encoder rows, a 2-layer Llama decoder) and what transformers computes for it.
                                word-level tokenizer with Mistral's special tokens
   tiny_voxtral_ref.safetensors the features of speech.wav (one window) and of a
                                40 s clip (two windows), and the projected rows
-  tiny_voxtral_ref.json        the prompts and the greedy tokens for both
+  tiny_voxtral_ref.json        the prompts and the greedy tokens for both, to
+                               write them down and in a chat
 
 Run with any Python that has torch, transformers and safetensors:
     python make_voxtral_fixtures.py
 """
 import json
 import os
+import shutil
 import wave
 
 import numpy as np
@@ -64,6 +66,10 @@ tok = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
 tok.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
 tok.add_special_tokens(list(special.values()))
 tok.save(os.path.join(folder, "tokenizer.json"))
+# What the engine gives a Voxtral, which comes without a template.
+shutil.copy(os.path.join(HERE, "..", "..", "..", "attunellm-loader", "src", "templates", "tekken_v7.jinja"),
+            os.path.join(folder, "chat_template.jinja"))
+json.dump({"bos_token": "<s>", "eos_token": "</s>"}, open(os.path.join(folder, "tokenizer_config.json"), "w"))
 json.dump({"feature_size": 128, "sampling_rate": RATE, "hop_length": 160, "chunk_length": 30, "n_fft": 400,
            "padding_value": 0.0, "feature_extractor_type": "WhisperFeatureExtractor"},
           open(os.path.join(folder, "preprocessor_config.json"), "w"), indent=1)
@@ -89,6 +95,11 @@ for key, audio in [("a", speech), ("b", long)]:
     out[f"audio_{key}"] = rows.numpy().astype(np.float32)
     meta[key] = {"samples": int(len(audio)), "windows": int(windows), "frames": int(feats.shape[-1]),
                  "prompt": prompt, "tokens": gen[0, len(prompt):].tolist()}
+    # The same clip in a chat, with the words after it.
+    chat = [1, 3, 25] + [24] * rows.shape[0] + [70, 71, 4]
+    gen = model.generate(input_ids=torch.tensor([chat]), input_features=chunks, max_new_tokens=8, do_sample=False,
+                         eos_token_id=2, pad_token_id=2)
+    meta[key]["chat"] = {"prompt": chat, "tokens": gen[0, len(chat):].tolist()}
 save_file(out, os.path.join(HERE, "tiny_voxtral_ref.safetensors"))
 with open(os.path.join(HERE, "tiny_voxtral_ref.json"), "w") as fh:
     json.dump(meta, fh, indent=1)

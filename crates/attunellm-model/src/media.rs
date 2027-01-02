@@ -13,6 +13,7 @@ use crate::gemma3n_sight::{Gemma3nSight, Gemma3nSightConfig, Gemma3nSightWeights
 use crate::gemma4_sight::{Gemma4Sight, Gemma4SightConfig, Gemma4SightWeights};
 use crate::pixtral::{Pixtral, PixtralConfig, PixtralWeights};
 use crate::siglip::{Siglip, SiglipConfig, SiglipWeights};
+use crate::voxtral::{VoxtralConfig, VoxtralEar, VoxtralEarWeights};
 
 /// Which tokens a token of a picture or clip sees in the decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +173,7 @@ pub enum TowerWeights {
     Gemma4(Box<(Gemma4SightConfig, Gemma4SightWeights)>),
     Gemma3n(Box<(Gemma3nSightConfig, Gemma3nSightWeights)>),
     Pixtral(Box<(PixtralConfig, PixtralWeights)>),
+    Voxtral(Box<(VoxtralConfig, VoxtralEarWeights)>),
 }
 
 impl TowerWeights {
@@ -207,6 +209,11 @@ impl TowerWeights {
             let weights = PixtralWeights::load(source, registry, &c)?;
             return Ok(Some(Self::Pixtral(Box::new((c, weights)))));
         }
+        if VoxtralConfig::is_voxtral(config) && VoxtralEarWeights::there(source) {
+            let c = VoxtralConfig::from_json(config)?;
+            let weights = VoxtralEarWeights::load(source, registry, &c)?;
+            return Ok(Some(Self::Voxtral(Box::new((c, weights)))));
+        }
         Ok(None)
     }
 
@@ -217,6 +224,7 @@ impl TowerWeights {
             Self::Gemma4(both) => both.1.values(),
             Self::Gemma3n(both) => both.1.values(),
             Self::Pixtral(both) => both.1.values(),
+            Self::Voxtral(both) => both.1.values(),
         }
     }
 
@@ -247,6 +255,11 @@ impl TowerWeights {
                 let (c, w) = both.as_ref();
                 let eye = Pixtral::new(b, c.clone(), w, precision)?;
                 Tower::new(b, Box::new(eye), tokens, c.out)
+            }
+            Self::Voxtral(both) => {
+                let (c, w) = both.as_ref();
+                let ear = VoxtralEar::new(b, c.clone(), w, precision)?;
+                Tower::new(b, Box::new(ear), tokens, c.text.hidden_size)
             }
         }
     }

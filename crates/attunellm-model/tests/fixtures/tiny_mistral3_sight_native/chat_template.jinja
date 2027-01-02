@@ -1,0 +1,1 @@
+{{ bos_token }}{% for m in messages %}{% if m.role == 'user' %}[INST]{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type in ['image', 'image_url'] %}[IMG]{% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}[/INST]{% else %}{{ m.content }}{{ eos_token }}{% endif %}{% endfor %}

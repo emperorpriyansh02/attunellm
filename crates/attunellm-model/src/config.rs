@@ -357,6 +357,9 @@ pub struct LlamaConfig {
     /// Mixture-of-experts layers, when there are any...
     pub moe: Option<MoeConfig>,
     pub latent: Option<LatentAttention>,
+    /// The checkpoint's query and key projections have the two values rotary
+    /// turns together in rows beside each other, and not half a head apart.
+    pub interleaved_rotary: bool,
     /// ...and which layers are, `n_layers` of them. In one, the feed-forward
     /// width is that of the shared expert (0: none).
     pub moe_layers: Vec<bool>,
@@ -409,6 +412,9 @@ struct RawConfig {
     /// A GGUF model's norms, stored with the 1 a zero-centred norm adds.
     #[serde(default)]
     gguf_norms_offset: bool,
+    /// Query and key rows in the order of Mistral's own format.
+    #[serde(default)]
+    interleaved_rotary: bool,
     /// A GGUF model's value heads, in llama.cpp's order: `DeltaNet::tiled`.
     #[serde(default)]
     gguf_tiled_value_heads: bool,
@@ -1319,6 +1325,7 @@ impl LlamaConfig {
             moe,
             moe_layers,
             latent,
+            interleaved_rotary: raw.interleaved_rotary,
             architecture,
             quant,
             attention_bias,

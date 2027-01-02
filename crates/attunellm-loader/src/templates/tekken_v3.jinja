@@ -1,0 +1,28 @@
+{#- Mistral's instructions for tokenizers up to v3 (Nemo, Pixtral 12B): the system's words in front of the last question's -#}
+{%- macro words(content) -%}
+    {%- if content is string -%}{{ content }}{%- else -%}
+        {%- for part in content -%}
+            {%- if part.type == "text" -%}{{ part.text }}{%- elif part.type in ["image", "image_url"] -%}[IMG]{%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(system="", last=-1) -%}
+{%- for m in messages -%}
+    {%- if m.role == "system" -%}{%- set ns.system = words(m.content) -%}{%- elif m.role == "user" -%}{%- set ns.last = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{{- bos_token -}}
+{%- for m in messages -%}
+    {%- if m.role == "user" -%}
+        {%- if loop.index0 == ns.last and tools -%}[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]{%- endif -%}
+        [INST]{%- if loop.index0 == ns.last and ns.system -%}{{ ns.system + "\n\n" }}{%- endif -%}{{ words(m.content) }}[/INST]
+    {%- elif m.role == "assistant" -%}
+        {%- if m.tool_calls -%}
+            [TOOL_CALLS][{%- for call in m.tool_calls -%}
+                {"name": {{ call.function.name | tojson }}, "arguments": {{ call.function.arguments if call.function.arguments is string else call.function.arguments | tojson }}, "id": {{ call.id | tojson }}}{%- if not loop.last -%}{{ ", " }}{%- endif -%}
+            {%- endfor -%}]
+        {%- else -%}{{ words(m.content) }}{%- endif -%}
+        {{- eos_token -}}
+    {%- elif m.role == "tool" -%}
+        [TOOL_RESULTS]{"content": {{ words(m.content) | tojson }}, "call_id": {{ m.tool_call_id | tojson }}}[/TOOL_RESULTS]
+    {%- endif -%}
+{%- endfor -%}

@@ -1,0 +1,29 @@
+{#- Mistral's instructions for tokenizers of v7 (Pixtral Large, Voxtral): the system's words apart -#}
+{%- macro words(content) -%}
+    {%- if content is string -%}{{ content }}{%- else -%}
+        {%- for part in content -%}
+            {%- if part.type == "text" -%}{{ part.text }}{%- elif part.type in ["image", "image_url"] -%}[IMG]{%- elif part.type in ["audio", "input_audio"] -%}[BEGIN_AUDIO][AUDIO]{%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(last=-1) -%}
+{%- for m in messages -%}
+    {%- if m.role == "user" -%}{%- set ns.last = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{{- bos_token -}}
+{%- for m in messages -%}
+    {%- if m.role == "system" -%}[SYSTEM_PROMPT]{{ words(m.content) }}[/SYSTEM_PROMPT]
+    {%- elif m.role == "user" -%}
+        {%- if loop.index0 == ns.last and tools -%}[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]{%- endif -%}
+        [INST]{{ words(m.content) }}[/INST]
+    {%- elif m.role == "assistant" -%}
+        {%- if m.tool_calls -%}
+            [TOOL_CALLS][{%- for call in m.tool_calls -%}
+                {"name": {{ call.function.name | tojson }}, "arguments": {{ call.function.arguments if call.function.arguments is string else call.function.arguments | tojson }}, "id": {{ call.id | tojson }}}{%- if not loop.last -%}{{ ", " }}{%- endif -%}
+            {%- endfor -%}]
+        {%- else -%}{{ words(m.content) }}{%- endif -%}
+        {{- eos_token -}}
+    {%- elif m.role == "tool" -%}
+        [TOOL_RESULTS]{{ m.tool_call_id }}[TOOL_CONTENT]{{ words(m.content) }}[/TOOL_RESULTS]
+    {%- endif -%}
+{%- endfor -%}

@@ -159,6 +159,17 @@ class Package(unittest.TestCase):
         self.assertEqual(hub.gguf_parts(first), [first, first.replace("00001", "00002")])
         self.assertEqual(hub.gguf_parts("m-Q8_0.gguf"), ["m-Q8_0.gguf"])
 
+    def test_a_download_in_mistral_s_format_is_whole_with_every_file(self):
+        folder = tempfile.mkdtemp()
+        for name in ("params.json", "tekken.json"):
+            open(os.path.join(folder, name), "w").close()
+        self.assertFalse(hub._whole_mistral(folder))
+        with open(os.path.join(folder, "consolidated.safetensors.index.json"), "w") as f:
+            json.dump({"weight_map": {"a": "consolidated-1.safetensors"}}, f)
+        self.assertFalse(hub._whole_mistral(folder))
+        open(os.path.join(folder, "consolidated-1.safetensors"), "w").close()
+        self.assertTrue(hub._whole_mistral(folder))
+
     def test_a_half_download_is_not_whole(self):
         folder = Path(self.model)
         self.assertFalse(hub._whole(folder))

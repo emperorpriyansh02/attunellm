@@ -571,7 +571,12 @@ fn stop_tokens(config: &serde_json::Value) -> Vec<u32> {
 /// `tokenizer_config.json`) beside the `.gguf` is used in place of the one
 /// built from its metadata: needed when that one cannot be built (an
 /// unknown pre-tokenizer).
+///
+/// A folder in Mistral's own format (`params.json`) becomes one likewise.
 pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
+    if attunellm_loader::is_native(path) {
+        return native_folder(path);
+    }
     let file = if path.is_file() && path.extension().is_some_and(|e| e == "gguf") {
         path.to_path_buf()
     } else if path.is_dir() && !path.join("config.json").exists() {
@@ -713,6 +718,111 @@ pub fn gguf_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
     Ok(dir)
 }
 
+/// A folder under the system's temporary one for what is made of `source`,
+/// a file of a model in Mistral's format: named by where that is and when it
+/// was written, so that another model never finds these files.
+fn made_folder(source: &Path) -> Result<std::path::PathBuf, EngineError> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let io = |e| EngineError::Read {
+        path: source.display().to_string(),
+        source: e,
+    };
+    let real = source.canonicalize().map_err(io)?;
+    let written = std::fs::metadata(&real).and_then(|m| m.modified());
+    let mut hash = DefaultHasher::new();
+    (&real, written.map_err(io)?, env!("CARGO_PKG_VERSION")).hash(&mut hash);
+    Ok(std::env::temp_dir().join(format!("attunellm-mistral-{:016x}", hash.finish())))
+}
+
+/// Writes `name` in `dir` at once: another engine at the same work never
+/// reads a file half written.
+fn write_whole(dir: &Path, name: &str, text: &str) -> Result<(), EngineError> {
+    let io = |path: &Path| {
+        let path = path.display().to_string();
+        move |source| EngineError::Read { path, source }
+    };
+    let own = dir.join(format!(".{name}.{}", std::process::id()));
+    std::fs::write(&own, text).map_err(io(&own))?;
+    std::fs::rename(&own, dir.join(name)).map_err(io(&dir.join(name)))
+}
+
+/// A folder for a model in Mistral's own format, with the files of Hugging
+/// Face's made of its own, those it has of them, and a link to it.
+fn native_folder(path: &Path) -> Result<std::path::PathBuf, EngineError> {
+    let io = |path: &Path| {
+        let path = path.display().to_string();
+        move |source| EngineError::Read { path, source }
+    };
+    let dir = made_folder(&path.join(attunellm_loader::mistral_model::PARAMS))?;
+    let link = dir.join(attunellm_loader::sharded::NATIVE);
+    // The link goes in last: with it the folder is whole.
+    if link.exists() {
+        return Ok(dir);
+    }
+    let real = path.canonicalize().map_err(io(path))?;
+    let files = attunellm_loader::native_files(&real)?;
+    std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+    write_whole(&dir, "config.json", &files.config.to_string())?;
+    let generation = files.generation_config.to_string();
+    write_whole(&dir, "generation_config.json", &generation)?;
+    if let Some(settings) = &files.preprocessor {
+        write_whole(&dir, "preprocessor_config.json", &settings.to_string())?;
+    }
+    write_words(&real, &files.words, &dir)?;
+    let own = dir.join(format!(".link.{}", std::process::id()));
+    let _ = std::fs::remove_file(&own);
+    std::os::unix::fs::symlink(&real, &own).map_err(io(&own))?;
+    std::fs::rename(&own, &link).map_err(io(&link))?;
+    Ok(dir)
+}
+
+/// The tokenizer's files of the model in `from`, those it has and those made
+/// of its `tekken.json`, `tokenizer.json` last.
+fn write_words(
+    from: &Path,
+    made: &attunellm_loader::TekkenFiles,
+    dir: &Path,
+) -> Result<(), EngineError> {
+    const TOKENIZER: &str = "tokenizer.json";
+    const SETTINGS: &str = "tokenizer_config.json";
+    for name in [
+        "processor_config.json",
+        "chat_template.jinja",
+        "chat_template.json",
+        SETTINGS,
+        TOKENIZER,
+    ] {
+        if from.join(name).exists() {
+            write_whole(dir, name, &read(&from.join(name))?)?;
+        }
+    }
+    if !from.join(SETTINGS).exists() {
+        write_whole(dir, SETTINGS, &made.tokenizer_config.to_string())?;
+    }
+    if let Some(template) = made.chat_template {
+        write_whole(dir, "chat_template.jinja", template)?;
+    }
+    match &made.tokenizer {
+        Some(tokenizer) => write_whole(dir, TOKENIZER, &tokenizer.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// The folder of a tokenizer made of the `tekken.json` in `dir`, which has no
+/// other (Mistral's Voxtrals).
+fn tekken_folder(dir: &Path) -> Result<std::path::PathBuf, EngineError> {
+    let made = made_folder(&dir.join(attunellm_loader::mistral_model::TEKKEN))?;
+    if !made.join("tokenizer.json").exists() {
+        let files = attunellm_loader::tekken_files(dir)?;
+        std::fs::create_dir_all(&made).map_err(|source| EngineError::Read {
+            path: made.display().to_string(),
+            source,
+        })?;
+        write_words(dir, &files, &made)?;
+    }
+    Ok(made)
+}
+
 /// In the folder made for a GGUF model: its towers' file, and the
 /// `config.json` of those.
 const MMPROJ: &str = "mmproj.gguf";
@@ -744,15 +854,25 @@ fn open_tower(
 }
 
 /// The folder of a model's `tokenizer.json`, `tokenizer_config.json` and chat
-/// template: the model's own, or the `tokenizer-compat` in it, where Qwen4
-/// keeps them beside a tokenizer that is a Python program.
+/// template: the model's own, the `tokenizer-compat` in it, where Qwen4 keeps
+/// them beside a tokenizer that is a Python program, or one made of Mistral's
+/// `tekken.json`.
 pub fn tokenizer_dir(dir: &Path) -> std::path::PathBuf {
     let beside = dir.join("tokenizer-compat");
     let has = |dir: &Path| dir.join("tokenizer.json").exists();
-    match !has(dir) && has(&beside) {
-        true => beside,
-        false => dir.to_path_buf(),
+    if has(dir) {
+        return dir.to_path_buf();
     }
+    if has(&beside) {
+        return beside;
+    }
+    if dir.join(attunellm_loader::mistral_model::TEKKEN).exists() {
+        match tekken_folder(dir) {
+            Ok(made) => return made,
+            Err(e) => eprintln!("{}: {e}", dir.display()),
+        }
+    }
+    dir.to_path_buf()
 }
 
 pub(crate) fn read(path: &Path) -> Result<String, EngineError> {

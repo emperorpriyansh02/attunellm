@@ -46,7 +46,7 @@ def _download(repo, quant):
     if not quant:
         try:  # downloaded before: no request at all
             found = snapshot_download(repo, allow_patterns=WANTED, ignore_patterns=UNWANTED, local_files_only=True)
-            if _whole(found):
+            if _whole(found) or _whole_mistral(found):
                 return found
         except LocalEntryNotFoundError:
             pass
@@ -58,7 +58,24 @@ def _download(repo, quant):
         if towers:
             hf_hub_download(repo, towers)
         return found[0]
-    return snapshot_download(repo, allow_patterns=WANTED, ignore_patterns=UNWANTED)
+    # Mistral's own format, for a model that comes in no other.
+    native = "params.json" in files and "config.json" not in files
+    unwanted = [p for p in UNWANTED if not (native and p == "consolidated*")]
+    return snapshot_download(repo, allow_patterns=WANTED, ignore_patterns=unwanted)
+
+
+def _whole_mistral(folder):
+    """The same for a model in Mistral's own format."""
+    import json
+
+    names = set(os.listdir(folder))
+    if "config.json" in names or not {"params.json", "tekken.json"} <= names:
+        return False
+    index = os.path.join(folder, "consolidated.safetensors.index.json")
+    if os.path.exists(index):
+        with open(index) as f:
+            return set(json.load(f)["weight_map"].values()) <= names
+    return "consolidated.safetensors" in names
 
 
 def _whole(folder):
@@ -66,7 +83,7 @@ def _whole(folder):
     import json
 
     names = os.listdir(folder)
-    if "config.json" not in names or not any(n.startswith("tokenizer") for n in names):
+    if "config.json" not in names or not any(n.startswith(("tokenizer", "tekken")) for n in names):
         return False
     if "model.safetensors.index.json" in names:
         with open(os.path.join(folder, "model.safetensors.index.json")) as f:

@@ -1699,6 +1699,17 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
     }
 }
 
+/// `rows` rows, of heads of `each`: of every head the rows 0, 2, 4, … and
+/// then the others, as two rows side by side are a pair that rotary turns in
+/// one order and two half a head apart in the other.
+fn evens_then_odds(rows: usize, each: usize) -> Vec<std::ops::Range<usize>> {
+    let half = (each / 2).max(1);
+    (0..rows)
+        .map(|i| i / each * each + i % each % half * 2 + i % each / half)
+        .map(|i| i..i + 1)
+        .collect()
+}
+
 /// Matrices of `rows × cols` one after another, each turned over.
 fn each_turned(all: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let turn = |m: &[f32]| -> Vec<f32> {
@@ -1722,9 +1733,8 @@ fn latent_attention(
     let (d, heads) = (c.hidden_size, c.n_heads);
     let name = |t: &str| format!("{p}.self_attn.{t}");
     let turned = |at: usize| {
-        let pairs = (0..a.turned).step_by(2).map(move |i| at + i);
-        let both = pairs.clone().chain(pairs.map(|i| i + 1));
-        both.map(|i| i..i + 1).collect::<Vec<_>>()
+        let both = evens_then_odds(a.turned, a.turned).into_iter();
+        both.map(|i| at + i.start..at + i.end).collect::<Vec<_>>()
     };
     let each = a.still + a.turned;
     let (q, width) = match a.query {
@@ -1815,11 +1825,15 @@ fn attention(
     } else {
         (r.matrix(&name("q_proj"), [q, d])?, None)
     };
+    let halves = |m: Matrix| match c.interleaved_rotary {
+        true => pick_rows(&m, &evens_then_odds(m.len() / d, hd), d),
+        false => m,
+    };
     let bias = c.attention_bias;
     Ok(AttentionWeights {
-        wq,
+        wq: halves(wq),
         wk: if own_kv {
-            r.matrix(&name("k_proj"), [kv, d])?
+            halves(r.matrix(&name("k_proj"), [kv, d])?)
         } else {
             Matrix::Dense(Vec::new())
         },

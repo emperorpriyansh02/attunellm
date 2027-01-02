@@ -14,12 +14,12 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use attunellm_audio::UsmMel;
+use attunellm_audio::{LogMel, UsmMel};
 use attunellm_core::{Media, Piece, PieceKind, is_media_token, media_token};
 use attunellm_image::{Filter, PictureReader, Size};
 use attunellm_model::gemma4_sight::{Hearing, MOST_SOUND};
 use attunellm_model::{
-    EarShape, Gemma3nSightConfig, Gemma4SightConfig, PixtralConfig, SiglipConfig,
+    EarShape, Gemma3nSightConfig, Gemma4SightConfig, PixtralConfig, SiglipConfig, VoxtralConfig,
 };
 use serde_json::{Value, json};
 
@@ -152,6 +152,8 @@ enum SoundForm {
     Samples(usize),
     /// Log-mel frames, for a tower that makes rows of them.
     Mel(Arc<UsmMel>, Arc<EarShape>),
+    /// Whisper's log-mel frames of whole windows, each so many tokens.
+    Windows(Arc<LogMel>, usize),
 }
 
 /// Samples a second of sound that is read as it is.
@@ -270,6 +272,11 @@ const GEMMA4_SOUND: Signs = Signs(
     ["<|audio|>", "<|audio><|audio|><audio|>", "<|audio|>"],
     None,
 );
+
+/// Its template writes what stands before a clip.
+const VOXTRAL: Signs = Signs(["[AUDIO]", "[AUDIO]", "[AUDIO]"], None);
+/// The most windows of 30 s in a clip: 20 minutes, 15,000 tokens.
+const MOST_WINDOWS: usize = 40;
 
 impl Signs {
     fn place(&self, encode: &impl Fn(&str) -> Option<Vec<u32>>) -> Result<Place, String> {
@@ -394,6 +401,21 @@ impl Sight {
                 fetches: false,
             }));
         }
+        if VoxtralConfig::is_voxtral(&config) {
+            let c = VoxtralConfig::from_json(&config).map_err(|e| e.to_string())?;
+            let mel = LogMel::whisper(c.encoder.n_mels, crate::speech::WINDOW_SECONDS);
+            return Ok(Some(Self {
+                pictures: None,
+                sounds: Some(Sounds {
+                    form: SoundForm::Windows(Arc::new(mel), c.tokens_per_window()),
+                    always: None,
+                    place: VOXTRAL.place(&encode)?,
+                }),
+                whole_prompt: false,
+                splits: true,
+                fetches: false,
+            }));
+        }
         let Some(c) = Gemma4SightConfig::from_json(&config).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
@@ -483,10 +505,7 @@ impl Sight {
 
     /// The picture or clip in a file, cut for the model.
     pub fn read(&self, kind: Medium, file: &[u8]) -> Result<Shown, String> {
-        // Keyed afresh in every process, so that no client can make a picture
-        // that takes another's place in the prefix cache.
-        static KEY: OnceLock<RandomState> = OnceLock::new();
-        let key = KEY.get_or_init(RandomState::new).hash_one(file);
+        let key = keyed(file);
         match (kind, &self.pictures, &self.sounds) {
             (Medium::Picture, Some(p), _) => {
                 let patches = p.reader.read(file).map_err(|e| e.to_string())?;
@@ -582,12 +601,26 @@ impl Sight {
     }
 }
 
+/// A number the content of a file is known by while this process runs. Keyed
+/// afresh in every one, so that no client can make a picture that takes
+/// another's place in the prefix cache.
+fn keyed(content: impl std::hash::Hash) -> u64 {
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    KEY.get_or_init(RandomState::new).hash_one(content)
+}
+
+/// The same for the samples of a clip.
+pub(crate) fn content_key(samples: &[f32]) -> u64 {
+    keyed(samples.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+}
+
 /// The clip in a file, as the rows the model reads.
 fn hear(s: &Sounds, file: &[u8], key: u64) -> Result<Shown, String> {
     let clip = attunellm_audio::decode(file).map_err(|e| e.to_string())?;
     let rate = match &s.form {
         SoundForm::Samples(_) => RATE,
         SoundForm::Mel(mel, _) => mel.rate,
+        SoundForm::Windows(mel, _) => mel.rate,
     };
     let seconds = clip.seconds();
     let samples = attunellm_audio::resample(&clip.samples, clip.rate, rate);
@@ -602,12 +635,30 @@ fn hear(s: &Sounds, file: &[u8], key: u64) -> Result<Shown, String> {
             let rows = mel.frames(samples.len());
             (mel.features(&samples), rows, mel.n_mels, ear.rows(rows))
         }
+        SoundForm::Windows(mel, tokens) => {
+            // Zeros up to whole windows, as for a transcription.
+            let windows = samples.len().div_ceil(mel.window_samples);
+            if windows > MOST_WINDOWS {
+                return Err(format!(
+                    "a clip of {seconds:.0} s: this model hears at most {} minutes at a time",
+                    MOST_WINDOWS / 2
+                ));
+            }
+            let mut all = samples;
+            all.resize(windows * mel.window_samples, 0.0);
+            let (features, frames) = match windows {
+                0 => (Vec::new(), 0),
+                _ => mel.features_whole(&all, 0, 1),
+            };
+            (features, frames, mel.n_mels, windows * tokens)
+        }
     };
     if heard == 0 {
         return Err("a clip too short to hear".to_string());
     }
     // One of them is the token that closes the clip.
-    if heard > s.always.map_or(MOST_SOUND, |n| n - 1) {
+    let windows = matches!(s.form, SoundForm::Windows(..));
+    if !windows && heard > s.always.map_or(MOST_SOUND, |n| n - 1) {
         return Err(format!(
             "a clip of {seconds:.1} s: this model hears at most 30 s at a time"
         ));

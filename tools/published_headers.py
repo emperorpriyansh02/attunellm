@@ -72,16 +72,23 @@ def copy(folder, model):
             head, size = fetch(f"{base}/{name}", 0, (GGUF_REST if part else GGUF_HEAD) - 1)
             with_a_hole(os.path.join(out, os.path.basename(name)), head, size)
         return len(names)
-    with open(os.path.join(out, "config.json"), "wb") as f:
-        f.write(fetch(f"{base}/config.json")[0])
-    index = "model.safetensors.index.json"
+    try:
+        config, stem, text = "config.json", "model", fetch(f"{base}/config.json")[0]
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        # Mistral's own format.
+        config, stem, text = "params.json", "consolidated", fetch(f"{base}/params.json")[0]
+    with open(os.path.join(out, config), "wb") as f:
+        f.write(text)
+    index = f"{stem}.safetensors.index.json"
     try:
         text, _ = fetch(f"{base}/{index}")
         names = sorted(set(json.loads(text)["weight_map"].values()))
         with open(os.path.join(out, index), "wb") as f:
             f.write(text)
     except urllib.error.HTTPError:
-        names = ["model.safetensors"]
+        names = [f"{stem}.safetensors"]
     for name in names:
         safetensors(f"{base}/{name}", os.path.join(out, name))
     return len(names)

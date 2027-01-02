@@ -72,17 +72,38 @@ struct SpeechState {
 
 /// The routes, on top of a running speech engine.
 pub fn router(name: String, front: Arc<SpeechFront>, engine: &EngineThread) -> Router {
-    let state = Arc::new(SpeechState {
+    let state = state(name, front, engine, 0);
+    let about = Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route("/v1/models", get(models))
+        .with_state(state.clone());
+    about.merge(audio(state))
+}
+
+/// The audio routes alone, beside those of a model that chats too. Its
+/// requests have numbers of their own.
+pub fn beside_chats(name: String, front: Arc<SpeechFront>, engine: &EngineThread) -> Router {
+    audio(state(name, front, engine, usize::MAX / 2))
+}
+
+fn state(
+    name: String,
+    front: Arc<SpeechFront>,
+    engine: &EngineThread,
+    first: usize,
+) -> Arc<SpeechState> {
+    Arc::new(SpeechState {
         name,
         front,
         engine: engine.tx.clone(),
         max_context: engine.facts.max_context,
-        next_id: Arc::new(AtomicUsize::new(0)),
+        next_id: Arc::new(AtomicUsize::new(first)),
         created: now(),
-    });
+    })
+}
+
+fn audio(state: Arc<SpeechState>) -> Router {
     Router::new()
-        .route("/health", get(|| async { StatusCode::OK }))
-        .route("/v1/models", get(models))
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/audio/translations", post(translations))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
@@ -178,7 +199,11 @@ async fn answer(st: Arc<SpeechState>, form: Multipart, task: Task) -> Result<Res
     .map_err(|e| ApiError::internal(e.to_string()))?
     .map_err(|e| ApiError::bad(e.to_string()))?;
     let mut windows = Vec::with_capacity(requests.len());
-    for r in requests {
+    for mut r in requests {
+        // The engine beside a chat may be opened with a shorter context than
+        // the model's own.
+        let room = st.max_context.saturating_sub(r.prompt.len());
+        r.max_new = r.max_new.min(room).max(1);
         let (tx, rx) = unbounded_channel();
         let max_new = r.max_new;
         st.engine
