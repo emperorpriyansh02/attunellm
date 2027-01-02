@@ -1,5 +1,19 @@
 # Changes
 
+## 0.1.2
+
+Every published Gemma.
+
+- **Pictures and sound** in chats, over every API and with `attunellm run MODEL "a question" --image FILE`: Gemma 3, 3n and 4, MedGemma, TranslateGemma, ShieldGemma 2, PaliGemma and T5Gemma 2 see; Gemma 3n and the smaller Gemma 4s hear. GGUF models do with their `mmproj` file beside them (not Gemma 3n).
+- **Drafts by Gemma 4's assistants:** `--draft-model google/gemma-4-31B-it-assistant`.
+- **DiffusionGemma,** which writes 256 tokens at once.
+- **T5Gemma 1 and 2,** which read a prompt by an encoder.
+- **RecurrentGemma,** whose memory does not grow with the chat.
+- **EmbeddingGemma 1 and 2** at `/v1/embeddings`.
+- Google's own 4-bit Gemma 4, VaultGemma, and Gemma 3n from GGUF.
+
+Not in it yet: video, and pictures or sound in EmbeddingGemma 2.
+
 ## 0.1.1
 
 Every published Qwen.
