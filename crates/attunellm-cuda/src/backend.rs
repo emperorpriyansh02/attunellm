@@ -19,6 +19,7 @@ use attunellm_core::backend::{
     check_sigmoid_mul, check_soften, check_swiglu, check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_sizes, check_pick_blocks};
+use attunellm_core::latent::{check_matmul_heads, check_norm_latents};
 use attunellm_core::moe::{check_combine, check_matmul_experts, check_route, check_upload_experts};
 use attunellm_core::streams::{
     check_add_streams, check_causal_conv1d, check_gate_streams, check_mix_streams,
@@ -26,10 +27,10 @@ use attunellm_core::streams::{
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, BlockIndex, CausalConv, Conv1d, Conv2d,
-    DeltaNet, DeviceBuffer, DeviceIndices, Dtype, ExpertPicks, IQ_FORMATS, LISTED, MAX_MIX,
-    MoeRoute, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan,
-    Ranked, RelPosAttention, RgLru, RgLruWeights, RowMix, SPAN, Streams, TILE_FIELDS,
-    check_mix_rows, f32_to_f16, mask_words,
+    DeltaNet, DeviceBuffer, DeviceIndices, Dtype, ExpertPicks, HeadMatmul, IQ_FORMATS, LISTED,
+    LatentPlace, MAX_MIX, MoeRoute, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode,
+    QuantMatrix, RankPlan, Ranked, RelPosAttention, RgLru, RgLruWeights, RowMix, SPAN, Streams,
+    TILE_FIELDS, check_mix_rows, f32_to_f16, mask_words,
 };
 
 use crate::buffer::{CudaBuffer, CudaGraph, CudaIndices, Quant};
@@ -1385,6 +1386,79 @@ impl Backend for CudaBackend {
                 })
             },
         )
+    }
+
+    fn matmul_heads(
+        &self,
+        w: &CudaBuffer,
+        x: &CudaBuffer,
+        rows: usize,
+        shape: &HeadMatmul,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "matmul_heads";
+        check_matmul_heads(w.len(), x.len(), rows, shape, out.len())?;
+        f32s(op, &[w, x, out])?;
+        let [from, to] = shape.each();
+        int(op, rows * shape.row)?;
+        int(op, rows * shape.heads * from)?;
+        let of = |v: usize| int(op, v);
+        let (n, heads, row) = (of(rows)?, of(shape.heads)?, of(shape.row)?);
+        let (skip, kept) = (of(shape.skip)?, of(to - shape.outs)?);
+        let (ins, outs) = (of(shape.ins)?, of(shape.outs)?);
+        let bytes = (w.len() + rows * (shape.heads * (from + to))) * 4;
+        // SAFETY: `w` holds a matrix of ins × outs a head, `x` and `out` `rows` rows of `heads` heads (checked above).
+        self.timed(op, [rows, shape.ins, shape.outs], bytes, || {
+            check(unsafe {
+                ffi::atl_matmul_heads(
+                    w.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    n,
+                    heads,
+                    skip,
+                    kept,
+                    ins,
+                    outs,
+                    row,
+                )
+            })
+        })
+    }
+
+    fn norm_latents(
+        &self,
+        x: &CudaBuffer,
+        weight: &CudaBuffer,
+        eps: f32,
+        rows: usize,
+        place: &LatentPlace,
+        out: &mut CudaBuffer,
+    ) -> Result<(), BackendError> {
+        let op = "norm_latents";
+        check_norm_latents(x.len(), weight.len(), rows, place, out.len())?;
+        f32s(op, &[x, weight, out])?;
+        let of = |v: usize| int(op, v);
+        let (n, turned, latent) = (of(rows)?, of(place.turned)?, of(place.latent)?);
+        let (at, times, row) = (of(place.at)?, of(place.times)?, of(place.row)?);
+        let width = place.turned + place.latent;
+        // SAFETY: `x` holds `rows` rows of turned + latent floats, `weight` one a value of a latent, and a row of `out` every copy (checked above).
+        self.timed(op, [rows, width, 0], rows * width * 12, || {
+            check(unsafe {
+                ffi::atl_norm_latents(
+                    x.as_ptr(),
+                    weight.as_ptr(),
+                    eps,
+                    n,
+                    turned,
+                    latent,
+                    out.as_mut_ptr(),
+                    at,
+                    times,
+                    row,
+                )
+            })
+        })
     }
 
     fn rope_by(

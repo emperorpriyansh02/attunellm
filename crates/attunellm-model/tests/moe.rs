@@ -60,6 +60,7 @@ fn reads_each_family_s_experts() {
             },
             intermediate,
             shared,
+            gated: shared.is_some(),
             normed: false,
         })
     };
@@ -76,7 +77,11 @@ fn reads_each_family_s_experts() {
     assert_eq!(c.moe, moe(4, 2, true, 64, None));
     let c = config("gemma4_moe");
     assert_eq!(c.architecture, Architecture::Gemma4);
-    let normed = moe(8, 3, true, 32, Some(96)).map(|m| MoeConfig { normed: true, ..m });
+    let normed = moe(8, 3, true, 32, Some(96)).map(|m| MoeConfig {
+        normed: true,
+        gated: false,
+        ..m
+    });
     assert_eq!(c.moe, normed);
     assert_eq!((c.kv_heads_of(0), c.kv_heads_of(1)), (2, 1));
     assert_eq!((c.head_dim_of(0), c.head_dim_of(1)), (32, 64));

@@ -742,7 +742,7 @@ static int flash_decode(const float* q, K k_cache, V v_cache,
                         float* scratch, float* out, int n_heads, int n_kv_heads, int head_dim,
                         int page_size, int max_pages, int batch, int max_splits, bool tiles,
                         ScoreRules r) {
-    if (head_dim % WARP != 0 || (head_dim > 8 * WARP && head_dim != 16 * WARP))
+    if (head_dim % WARP != 0 || (head_dim > 8 * WARP && head_dim != 10 * WARP && head_dim != 16 * WARP))
         return static_cast<int>(cudaErrorInvalidValue);
     // A query group larger than a block holds is several blocks' work, each
     // with the KV head to itself: as if there were `parts` times as many.
@@ -777,6 +777,7 @@ static int flash_decode(const float* q, K k_cache, V v_cache,
         FLASH_CASE(6)
         FLASH_CASE(7)
         FLASH_CASE(8)
+        FLASH_CASE(10)
         FLASH_CASE(16)
 #undef FLASH_CASE
         default:
@@ -1245,7 +1246,7 @@ __device__ inline void ldmatrix_x4_trans(unsigned int (&r)[4], const __half* row
 // A head of 256 is more than a warp's registers hold: TP_PARTS warps share 16
 // rows, each with its part of the head's values. They add their scores up in
 // shared memory, work out the same weights, and give their part of the output.
-// With a head of 512 (Gemma 4's full-attention layers) four warps share 16
+// With a head of 512 (Gemma 4's full-attention layers) or 320 four warps share 16
 // rows, and as 64 rows would need more registers than a GPU has for a block,
 // two blocks halve a tile.
 template <typename K, typename V, int HD>
@@ -1275,7 +1276,9 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     // A block of 256 threads has an SM to itself: while it waits for a tile
     // of keys nothing runs. So it loads the next tile while it computes one.
     constexpr bool AHEAD = PARTS > 1;
-    constexpr int CHUNKS = KEYS * (HD / 8) / TP_THREADS<HD>;  // of 8 values, a thread's of a tile
+    constexpr int ALL = KEYS * (HD / 8);  // a tile's chunks of 8 values
+    constexpr bool WHOLE = ALL % TP_THREADS<HD> == 0;  // every thread has as many
+    constexpr int CHUNKS = (ALL + TP_THREADS<HD> - 1) / TP_THREADS<HD>;  // a thread's, at most
     __shared__ float k_unit[UNITS ? KEYS : 1];
     __shared__ float v_unit[UNITS ? KEYS : 1];
     __shared__ int lens_of[WARPS];
@@ -1378,19 +1381,27 @@ __global__ void __launch_bounds__(TP_THREADS<HD>)
     Loaded next[AHEAD ? CHUNKS : 1];
     if constexpr (AHEAD) {
 #pragma unroll
-        for (int i = 0; i < CHUNKS; ++i) next[i] = load(start, threadIdx.x + i * TP_THREADS<HD>);
+        for (int i = 0; i < CHUNKS; ++i) {
+            const int c = threadIdx.x + i * TP_THREADS<HD>;
+            if (WHOLE || c < ALL) next[i] = load(start, c);
+        }
     }
 
     for (int t0 = start; t0 < max_len; t0 += KEYS) {
         __syncthreads();  // every warp is done with the previous tile
         if constexpr (AHEAD) {
 #pragma unroll
-            for (int i = 0; i < CHUNKS; ++i) share(next[i], threadIdx.x + i * TP_THREADS<HD>);
+            for (int i = 0; i < CHUNKS; ++i) {
+                const int c = threadIdx.x + i * TP_THREADS<HD>;
+                if (WHOLE || c < ALL) share(next[i], c);
+            }
 #pragma unroll
-            for (int i = 0; i < CHUNKS; ++i)
-                next[i] = load(t0 + KEYS, threadIdx.x + i * TP_THREADS<HD>);
+            for (int i = 0; i < CHUNKS; ++i) {
+                const int c = threadIdx.x + i * TP_THREADS<HD>;
+                if (WHOLE || c < ALL) next[i] = load(t0 + KEYS, c);
+            }
         } else {
-            for (int c = threadIdx.x; c < KEYS * (HD / 8); c += TP_THREADS<HD>)
+            for (int c = threadIdx.x; c < ALL; c += TP_THREADS<HD>)
                 share(load(t0, c), c);
         }
         __syncthreads();
@@ -1631,6 +1642,16 @@ static int tensor_prefill(const float* q, K k_cache, V v_cache,
                 tensor_prefill_kernel<K, V, 256><<<grid, TP_THREADS<256>, 0, g_stream>>>(
                     q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
                     page_size, max_pages, rows, window, scale);
+                break;
+            case 320:
+                if constexpr (std::is_same<K, Int8Cache>::value)
+                    return static_cast<int>(cudaErrorInvalidValue);  // not a power of two
+                else {
+                    grid.y = n_tiles * (TP_WARPS / TP_ROW_WARPS<320>);
+                    tensor_prefill_kernel<K, V, 320><<<grid, TP_THREADS<320>, 0, g_stream>>>(
+                        q, k_cache, v_cache, page_table, seq_lens, tiles, out, n_heads, n_kv_heads,
+                        page_size, max_pages, rows, window, scale);
+                }
                 break;
             case 512:
                 grid.y = n_tiles * (TP_WARPS / TP_ROW_WARPS<512>);

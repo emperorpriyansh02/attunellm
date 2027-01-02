@@ -7,9 +7,9 @@
 #![cfg(feature = "cuda")]
 
 use attunellm_core::{
-    AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HostIndices,
-    NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, ScoreRules,
-    attention_tiles, round_to_f16,
+    AttentionKernel, Backend, BackendError, DeviceBuffer, DeviceIndices, Dtype, HeadMatmul,
+    HostIndices, LatentPlace, NumberFormat, PagedAttention, QkvLayout, QkvPrep, QuantCode,
+    QuantMatrix, ScoreRules, attention_tiles, round_to_f16,
 };
 use attunellm_cpu::CpuBackend;
 use attunellm_cuda::{CudaBackend, CudaBuffer, CudaIndices};
@@ -222,6 +222,64 @@ fn rope_by_matches_the_cpu() {
             g.rope_by(&mut on_gpu, heads, dim, rows + 1, &turns)
                 .is_err()
         );
+    }
+}
+
+/// Mistral Small 4's shapes, the tiny one's, and some that fill no tile.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn latent_attention_s_products_match_the_cpu() {
+    let (g, c) = (gpu(), CpuBackend);
+    let m = |heads, skip, keep, ins, outs, row| HeadMatmul {
+        heads,
+        skip,
+        keep,
+        ins,
+        outs,
+        row,
+    };
+    for m in [
+        m(32, 64, true, 64, 256, 34 * 320),
+        m(32, 64, false, 256, 128, 32 * 128),
+        m(4, 16, true, 16, 48, 6 * 64),
+        m(3, 2, true, 5, 300, 910),
+    ] {
+        for rows in [1, 15, 16, 70] {
+            let [from, _] = m.each();
+            let w = data(m.heads * m.ins * m.outs, 31);
+            let (x, before) = (data(rows * m.heads * from, 32), data(rows * m.row, 33));
+            let mut on_gpu = up(&g, &before);
+            g.matmul_heads(&up(&g, &w), &up(&g, &x), rows, &m, &mut on_gpu)
+                .unwrap();
+            let mut expected = before.clone();
+            c.matmul_heads(&w, &x, rows, &m, &mut expected).unwrap();
+            let what = format!("matmul_heads, {rows} rows, {m:?}");
+            assert_close(&what, &down(&g, &on_gpu, before.len()), &expected, 1e-4);
+        }
+    }
+    for (turned, latent, at, times, row) in [
+        (64, 256, 10_240, 2, 10_880),
+        (16, 48, 256, 2, 384),
+        (0, 5, 1, 3, 20),
+    ] {
+        let p = LatentPlace {
+            turned,
+            latent,
+            at,
+            times,
+            row,
+        };
+        let rows = 37;
+        let (x, w) = (data(rows * (turned + latent), 34), data(latent, 35));
+        let before = data(rows * row, 36);
+        let mut on_gpu = up(&g, &before);
+        g.norm_latents(&up(&g, &x), &up(&g, &w), 1e-6, rows, &p, &mut on_gpu)
+            .unwrap();
+        let mut expected = before.clone();
+        c.norm_latents(&x, &w, 1e-6, rows, &p, &mut expected)
+            .unwrap();
+        let what = format!("norm_latents, {p:?}");
+        assert_close(&what, &down(&g, &on_gpu, before.len()), &expected, 1e-5);
     }
 }
 

@@ -256,6 +256,7 @@ fn check(dir: &Path) -> Result<String, ModelError> {
         let aside = [
             ".input_scale",
             ".activation_scale",
+            "_activation_scale",
             ".input_global_scale",
             ".k_scale",
             ".v_scale",

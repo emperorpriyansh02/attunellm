@@ -258,6 +258,30 @@ unsafe extern "C" {
         rows: i32,
         theta: f32,
     ) -> i32;
+    pub fn atl_matmul_heads(
+        w: *const f32,
+        x: *const f32,
+        out: *mut f32,
+        rows: i32,
+        heads: i32,
+        skip: i32,
+        kept: i32,
+        ins: i32,
+        outs: i32,
+        row: i32,
+    ) -> i32;
+    pub fn atl_norm_latents(
+        x: *const f32,
+        weight: *const f32,
+        eps: f32,
+        rows: i32,
+        turned: i32,
+        latent: i32,
+        out: *mut f32,
+        at: i32,
+        times: i32,
+        row: i32,
+    ) -> i32;
     pub fn atl_rope_by(
         x: *mut f32,
         n_heads: i32,

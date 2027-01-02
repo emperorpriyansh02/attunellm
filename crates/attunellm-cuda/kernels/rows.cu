@@ -113,6 +113,64 @@ __global__ void rope_kernel(float* x, int n_heads, int head_dim, const unsigned 
 }
 
 // The same pairs, each turned by an angle of its own.
+// Rows a block of matmul_heads multiplies at a time.
+constexpr int HEAD_ROWS = 16;
+
+// A block has one head of up to HEAD_ROWS rows, a thread one output of it. The
+// rows' values stand in shared memory, [ins][HEAD_ROWS], so that a thread
+// reads each of its weights once for all of them; threads side by side read
+// weights side by side.
+__global__ void matmul_heads_kernel(const float* w, const float* x, float* out, int rows, int heads,
+                                    int skip, int kept, int ins, int outs, int row) {
+    extern __shared__ float values[];
+    const int h = blockIdx.x;
+    const int first = blockIdx.y * HEAD_ROWS;
+    const int o = blockIdx.z * blockDim.x + threadIdx.x;
+    const int n = rows - first < HEAD_ROWS ? rows - first : HEAD_ROWS;
+    const int each = skip + ins;
+    const size_t from_row = static_cast<size_t>(heads) * each;
+    const float* from = x + first * from_row + h * each;
+    float* to = out + static_cast<size_t>(first) * row + h * (kept + outs);
+    for (int i = threadIdx.x; i < ins * HEAD_ROWS; i += blockDim.x) {
+        const int r = i % HEAD_ROWS;
+        values[i] = r < n ? from[r * from_row + skip + i / HEAD_ROWS] : 0.0f;
+    }
+    if (blockIdx.z == 0) {
+        for (int i = threadIdx.x; i < n * kept; i += blockDim.x)
+            to[static_cast<size_t>(i / kept) * row + i % kept] = from[i / kept * from_row + i % kept];
+    }
+    __syncthreads();
+    if (o >= outs) return;
+    float sums[HEAD_ROWS];
+#pragma unroll
+    for (int r = 0; r < HEAD_ROWS; ++r) sums[r] = 0.0f;
+    const float* column = w + static_cast<size_t>(h) * ins * outs + o;
+    for (int i = 0; i < ins; ++i) {
+        const float v = column[static_cast<size_t>(i) * outs];
+#pragma unroll
+        for (int r = 0; r < HEAD_ROWS; ++r) sums[r] += v * values[i * HEAD_ROWS + r];
+    }
+#pragma unroll
+    for (int r = 0; r < HEAD_ROWS; ++r) {
+        if (r < n) to[static_cast<size_t>(r) * row + kept + o] = sums[r];
+    }
+}
+
+// One block a row: rms_norm of what follows the row's `turned` values.
+__global__ void norm_latents_kernel(const float* x, const float* weight, float eps, int turned,
+                                    int latent, float* out, int at, int times, int row) {
+    const int width = turned + latent;
+    const float* from = x + static_cast<size_t>(blockIdx.x) * width;
+    float* to = out + static_cast<size_t>(blockIdx.x) * row + at;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < latent; i += blockDim.x) sum += from[turned + i] * from[turned + i];
+    const float scale = 1.0f / sqrtf(block_sum(sum) / latent + eps);
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const float v = i < turned ? from[i] : from[i] * scale * weight[i - turned];
+        for (int t = 0; t < times; ++t) to[t * width + i] = v;
+    }
+}
+
 __global__ void rope_by_kernel(float* x, int n_heads, int head_dim, int rows, const float* angles) {
     int half = head_dim / 2;
     int per_row = n_heads * half;
@@ -619,6 +677,23 @@ int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions,
     if (pairs == 0) return 0;
     rope_kernel<<<(pairs + BLOCK - 1) / BLOCK, BLOCK, 0, g_stream>>>(x, n_heads, head_dim, positions, rows,
                                                         theta);
+    return launch_status();
+}
+
+int atl_matmul_heads(const float* w, const float* x, float* out, int rows, int heads, int skip,
+                     int kept, int ins, int outs, int row) {
+    if (rows == 0 || heads == 0 || outs == 0) return 0;
+    const dim3 grid(heads, (rows + HEAD_ROWS - 1) / HEAD_ROWS, (outs + BLOCK - 1) / BLOCK);
+    const size_t shared = static_cast<size_t>(ins) * HEAD_ROWS * sizeof(float);
+    matmul_heads_kernel<<<grid, BLOCK, shared, g_stream>>>(w, x, out, rows, heads, skip, kept, ins, outs,
+                                                           row);
+    return launch_status();
+}
+
+int atl_norm_latents(const float* x, const float* weight, float eps, int rows, int turned,
+                     int latent, float* out, int at, int times, int row) {
+    if (rows == 0 || latent == 0) return 0;
+    norm_latents_kernel<<<rows, BLOCK, 0, g_stream>>>(x, weight, eps, turned, latent, out, at, times, row);
     return launch_status();
 }
 

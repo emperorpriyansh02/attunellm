@@ -27,9 +27,10 @@ use crate::file::WeightFile;
 
 /// Architectures (`general.architecture`) this adapter maps, with the
 /// `model_type` they become and whether q and k rows are permuted.
-const ARCHITECTURES: [(&str, &str, bool); 16] = [
+const ARCHITECTURES: [(&str, &str, bool); 17] = [
     ("llama", "llama", true),
     (MISTRAL3, "ministral3", true),
+    (MISTRAL4, "mistral4", false),
     ("qwen2", "qwen2", false),
     ("qwen3", "qwen3", false),
     ("qwen2moe", "qwen2_moe", false),
@@ -48,6 +49,9 @@ const ARCHITECTURES: [(&str, &str, bool); 16] = [
 
 /// Ministral 3's, with YaRN and a scale of the queries.
 const MISTRAL3: &str = "mistral3";
+
+/// Mistral Small 4's, with latent attention.
+const MISTRAL4: &str = "mistral4";
 
 /// Gemma 4's layers, for text written a block at a time.
 const DIFFUSION_GEMMA: &str = "diffusion-gemma";
@@ -102,6 +106,7 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
     let (gemma4, gemma3n) = (arch == "gemma4", arch == "gemma3n");
     let late = gemma4 || gemma3n;
     let (hybrid, qwen4) = (is_hybrid(arch), arch == QWEN4);
+    let latent = arch == MISTRAL4;
     let fixed = match name {
         "output_hc_norm.weight" => Some("model.hyper_connection_mixer.hc_norm.weight"),
         "output_hc_down.weight" => {
@@ -192,6 +197,17 @@ fn hf_name(arch: &str, name: &str) -> Option<String> {
         "ple_norm_query" if qwen4 => "ple.norm_query",
         "ple_norm_conv" if qwen4 => "ple.norm_conv",
         "ple_conv1d" if qwen4 => "ple.conv1d",
+        "attn_q_a" if latent => "self_attn.q_a_proj",
+        "attn_q_a_norm" if latent => "self_attn.q_a_layernorm",
+        "attn_q_b" if latent => "self_attn.q_b_proj",
+        "attn_kv_a_mqa" if latent => "self_attn.kv_a_proj_with_mqa",
+        "attn_kv_a_norm" if latent => "self_attn.kv_a_layernorm",
+        // One matrix in a checkpoint, in two here, the keys' turned over.
+        "attn_k_b" if latent => "self_attn.k_b_proj",
+        "attn_v_b" if latent => "self_attn.v_b_proj",
+        "ffn_gate_shexp" if latent => "mlp.shared_experts.gate_proj",
+        "ffn_up_shexp" if latent => "mlp.shared_experts.up_proj",
+        "ffn_down_shexp" if latent => "mlp.shared_experts.down_proj",
         "attn_norm" => "input_layernorm",
         "attn_q" => "self_attn.q_proj",
         "attn_k" => "self_attn.k_proj",
@@ -701,7 +717,7 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
             "rope_type": kind,
             "factor": meta[&key("rope.scaling.factor")].as_f64().unwrap_or(1.0),
         });
-        if arch == MISTRAL3 {
+        if [MISTRAL3, MISTRAL4].contains(&arch.as_str()) {
             let scaling = |k: &str, default: f64| {
                 let v = meta[&key(&format!("rope.scaling.{k}"))].as_f64();
                 Value::from(v.unwrap_or(default))
@@ -712,14 +728,41 @@ pub fn hf_files(weights: &GgufWeights) -> Result<HfFiles, WeightError> {
             // Of the two that `attention_factor` comes from, the file has one;
             // the other is 1 in every Ministral 3.
             rope["mscale"] = 1.0.into();
-            rope["mscale_all_dim"] = scaling("yarn_log_multiplier", 0.0);
+            let all = meta[&key("rope.scaling.yarn_log_multiplier")].as_f64();
+            // Mistral 4's is a tenth of it, as in DeepSeek's.
+            let (times, beta) = if arch == MISTRAL4 {
+                (10.0, 0.1)
+            } else {
+                (1.0, 0.0)
+            };
+            rope["mscale_all_dim"] = (all.unwrap_or(0.0) * times).into();
             rope["original_max_position_embeddings"] =
                 number(meta, &key("rope.scaling.original_context_length"))?.into();
             rope["llama_4_scaling_beta"] = meta[&key("attention.temperature_scale")]
                 .as_f64()
-                .unwrap_or(0.0)
+                // The converter leaves Mistral 4's out; every one has this.
+                .unwrap_or(beta)
                 .into();
         }
+    }
+    if arch == MISTRAL4 {
+        let turned = number(meta, &key("rope.dimension_count"))?;
+        let head = number(meta, &key("attention.key_length_mla"))?;
+        for (name, of) in [
+            ("q_lora_rank", "attention.q_lora_rank"),
+            ("kv_lora_rank", "attention.kv_lora_rank"),
+            ("v_head_dim", "attention.value_length_mla"),
+            ("moe_intermediate_size", "expert_feed_forward_length"),
+            ("n_routed_experts", "expert_count"),
+            ("n_shared_experts", "expert_shared_count"),
+            ("first_k_dense_replace", "leading_dense_block_count"),
+            ("n_group", "expert_group_count"),
+            ("routed_scaling_factor", "expert_weights_scale"),
+        ] {
+            config[name] = meta[&key(of)].clone();
+        }
+        config["qk_rope_head_dim"] = turned.into();
+        config["qk_nope_head_dim"] = head.saturating_sub(turned).into();
     }
     // Experts: Mixtral is a `llama` with them.
     if let Some(experts) = meta[&key("expert_count")].as_u64().filter(|&e| e > 0) {
@@ -1384,6 +1427,11 @@ mod tests {
             hf_name(MISTRAL3, "blk.2.ffn_norm.weight").unwrap(),
             "model.layers.2.post_attention_layernorm.weight"
         );
+        assert_eq!(
+            hf_name(MISTRAL4, "blk.2.attn_kv_a_mqa.weight").unwrap(),
+            "model.layers.2.self_attn.kv_a_proj_with_mqa.weight"
+        );
+        assert!(hf_name(MISTRAL3, "blk.2.attn_kv_a_mqa.weight").is_none());
         assert!(hf_name("llama", "blk.0.post_ffw_norm.weight").is_none());
         assert!(hf_name("llama", "something.else").is_none());
     }

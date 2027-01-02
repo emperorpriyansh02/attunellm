@@ -359,6 +359,37 @@ pub fn load_stack(
     name: &str,
     [count, rows, cols]: [usize; 3],
 ) -> Result<Vec<Matrix>, ModelError> {
+    // Mistral's FP8: a scale for each matrix of the file's.
+    if let Some(w) = raw(source, name).filter(|w| w.kind == "F8_E4M3") {
+        let one = rows * cols;
+        let fits = matches!(*w.shape, [n, each, ins]
+            if ins == cols && n * each == count * rows && n > 0 && count.is_multiple_of(n));
+        if !fits || w.bytes.len() != one * count {
+            return Err(shape_error(name, vec![count, rows, cols], w.shape));
+        }
+        let scales = tensor(
+            source,
+            registry,
+            &format!("{name}_scale_inv"),
+            &[w.shape[0], 1, 1],
+        )?;
+        let parts = w.bytes.chunks_exact(one).enumerate();
+        return Ok(parts
+            .map(|(i, codes)| {
+                Matrix::Quantized(QuantMatrix {
+                    code: QuantCode::F8E4M3,
+                    rows,
+                    cols,
+                    group: cols,
+                    block_rows: 1,
+                    codes: codes.to_vec(),
+                    scales: vec![scales[i * scales.len() / count]; rows],
+                    zeros: Vec::new(),
+                    mins: Vec::new(),
+                })
+            })
+            .collect());
+    }
     let info = source.tensor_info(name)?;
     // The same rows, whether an expert's gate and up are one matrix or two.
     let same = info.shape.len() == 3

@@ -13,10 +13,12 @@ use std::sync::Arc;
 use attunellm_core::{WeightSource, f16_to_f32, f32_to_f16, load_f32};
 use attunellm_quant::{DequantRegistry, NumberFormat};
 
-use crate::config::{Architecture, LayerKind, LlamaConfig, MoeConfig, SourceConfig};
+use crate::config::{
+    Architecture, LatentAttention, LayerKind, LlamaConfig, MoeConfig, SourceConfig,
+};
 use crate::drafter::Drafter;
 use crate::error::ModelError;
-use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack};
+use crate::matrix::{CheckpointQuant, Matrix, load_matrix, load_stack, raw};
 use crate::ngram::{NgramConfig, NgramTable};
 
 /// A layer as `LlamaWeightSet` hands it over: matrices dense or quantized.
@@ -43,6 +45,23 @@ pub struct AttentionWeights<T = Vec<f32>, M = T> {
     pub w_out_gate: Option<M>,
     /// The indexer that picks what a token sees (Qwen4).
     pub index: Option<IndexWeights<T, M>>,
+    /// The other halves of latent attention's projections (Mistral 4).
+    pub latent: Option<LatentWeights<T, M>>,
+}
+
+/// Latent attention's weights beside `AttentionWeights`', whose `wq` then
+/// makes the queries of `query`'s values, whose `wk` makes the values rotary
+/// turns and the latent, and whose `wv` is empty.
+#[derive(Clone)]
+pub struct LatentWeights<T = Vec<f32>, M = T> {
+    /// What makes the values queries are made of, and their norm.
+    pub query: Option<(M, T)>,
+    /// The latents' norm.
+    pub norm: T,
+    /// Each head's matrix of keys and of values, `HeadMatmul`'s: a query's
+    /// still values to a latent's, and a latent's to a value's.
+    pub keys: T,
+    pub values: T,
 }
 
 /// The indexer of a layer's sparse attention (`BlockIndex`).
@@ -305,6 +324,18 @@ impl<T, M> LayerWeights<T, M> {
                         qk: i.qk.into_iter().map(&mut f).collect::<Result<_, _>>()?,
                         q_norm: i.q_norm,
                         k_norm: i.k_norm,
+                    }),
+                    None => None,
+                },
+                latent: match a.latent {
+                    Some(l) => Some(LatentWeights {
+                        query: match l.query {
+                            Some((w, norm)) => Some((f(w)?, norm)),
+                            None => None,
+                        },
+                        norm: l.norm,
+                        keys: l.keys,
+                        values: l.values,
                     }),
                     None => None,
                 },
@@ -874,7 +905,7 @@ fn load_layer(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<LoadedLayer, 
                 Some(ff) if m.normed => Some(load_mlp(r, &format!("{p}.mlp"), QWEN_MLP, ff, d)?),
                 Some(ff) => Some(load_mlp(
                     r,
-                    &format!("{p}.mlp.shared_expert"),
+                    &format!("{p}.mlp.{}", shared_experts(c)),
                     QWEN_MLP,
                     ff,
                     d,
@@ -1143,6 +1174,14 @@ fn moe_names(r: &Reader<'_>, layer: &str) -> (String, [&'static str; 3]) {
     }
 }
 
+/// What the checkpoint calls the expert every token goes to.
+fn shared_experts(c: &LlamaConfig) -> &'static str {
+    match c.architecture {
+        Architecture::Mistral4 => "shared_experts",
+        _ => "shared_expert",
+    }
+}
+
 /// A layer's mixture without its experts.
 fn load_router(
     r: &Reader<'_>,
@@ -1173,7 +1212,7 @@ fn load_router(
         norms: None,
         router: r.get(&format!("{at}.gate.weight"), &[experts, d])?,
         experts: Vec::new(),
-        shared_gate: optional(m.shared.is_some(), || {
+        shared_gate: optional(m.shared.is_some() && m.gated, || {
             let name = format!("{at}.shared_expert_gate.weight");
             // GGUF drops dimensions of 1.
             let flat = r
@@ -1217,7 +1256,10 @@ fn load_experts(r: &Reader<'_>, c: &LlamaConfig, i: usize) -> Result<Vec<Mlp<Mat
     let named = |kind: &str| {
         [kind.to_string(), format!("{kind}.weight")]
             .into_iter()
-            .find(|n| has(r, &format!("{at}.experts.{n}")))
+            .find(|n| {
+                let name = format!("{at}.experts.{n}");
+                has(r, &name) || raw(r.source, &r.full(&name)).is_some()
+            })
     };
     let down = || match named("down_proj") {
         Some(name) => stack(&name, [n, d, ff]),
@@ -1657,12 +1699,104 @@ impl LlamaWeightSet for LazyLlamaWeights<'_> {
     }
 }
 
+/// Matrices of `rows × cols` one after another, each turned over.
+fn each_turned(all: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let turn = |m: &[f32]| -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| m[i % rows * cols + i / rows])
+            .collect()
+    };
+    all.chunks_exact((rows * cols).max(1))
+        .flat_map(turn)
+        .collect()
+}
+
+/// Latent attention's weights. A head's values that rotary turns go in front
+/// of the others, and the first of each pair in front of the second.
+fn latent_attention(
+    r: &Reader<'_>,
+    c: &LlamaConfig,
+    p: &str,
+    a: LatentAttention,
+) -> Result<AttentionWeights<Vec<f32>, Matrix>, ModelError> {
+    let (d, heads) = (c.hidden_size, c.n_heads);
+    let name = |t: &str| format!("{p}.self_attn.{t}");
+    let turned = |at: usize| {
+        let pairs = (0..a.turned).step_by(2).map(move |i| at + i);
+        let both = pairs.clone().chain(pairs.map(|i| i + 1));
+        both.map(|i| i..i + 1).collect::<Vec<_>>()
+    };
+    let each = a.still + a.turned;
+    let (q, width) = match a.query {
+        Some(rank) => (name("q_b_proj"), rank),
+        None => (name("q_proj"), d),
+    };
+    let wq = r.matrix(&q, [heads * each, width])?;
+    let by_head = (0..heads).flat_map(|h| {
+        let still = std::iter::once(h * each..h * each + a.still);
+        turned(h * each + a.still).into_iter().chain(still)
+    });
+    let wk = r.matrix(&name("kv_a_proj_with_mqa"), [a.latent + a.turned, d])?;
+    let key: Vec<_> = turned(a.latent)
+        .into_iter()
+        .chain(std::iter::once(0..a.latent))
+        .collect();
+    let (split, k, v) = (name("k_b_proj.weight"), a.still, a.value);
+    let (keys, values) = if has(r, &split) {
+        // llama.cpp: a tensor of keys, [latent][key] a head, and one of values.
+        let turned = r.get(&split, &[heads, a.latent, k])?;
+        let values = r.get(&name("v_b_proj.weight"), &[heads, v, a.latent])?;
+        (
+            each_turned(&turned, a.latent, k),
+            each_turned(&values, v, a.latent),
+        )
+    } else {
+        // [a head's keys, then its values][latent].
+        let both = r.matrix(&name("kv_b_proj"), [heads * (k + v), a.latent])?;
+        let (mut keys, mut values) = (Vec::new(), Vec::new());
+        for head in both.into_dense().chunks_exact((k + v) * a.latent) {
+            let (k, v) = head.split_at(k * a.latent);
+            keys.extend_from_slice(k);
+            values.extend_from_slice(v);
+        }
+        (keys, each_turned(&values, v, a.latent))
+    };
+    Ok(AttentionWeights {
+        wq: pick_rows(&wq, &by_head.collect::<Vec<_>>(), width),
+        wk: pick_rows(&wk, &key, d),
+        wv: Matrix::Dense(Vec::new()),
+        wo: r.matrix(&name("o_proj"), [d, heads * a.value])?,
+        bq: None,
+        bk: None,
+        bv: None,
+        q_norm: None,
+        k_norm: None,
+        w_out_gate: None,
+        index: None,
+        latent: Some(LatentWeights {
+            query: match a.query {
+                Some(rank) => Some((
+                    r.matrix(&name("q_a_proj"), [rank, d])?,
+                    r.norm(&name("q_a_layernorm.weight"), rank)?,
+                )),
+                None => None,
+            },
+            norm: r.norm(&name("kv_a_layernorm.weight"), a.latent)?,
+            keys,
+            values,
+        }),
+    })
+}
+
 fn attention(
     r: &Reader<'_>,
     c: &LlamaConfig,
     p: &str,
     l: usize,
 ) -> Result<AttentionWeights<Vec<f32>, Matrix>, ModelError> {
+    if let Some(a) = c.latent {
+        return latent_attention(r, c, p, a);
+    }
     let (d, q, kv, hd) = (
         c.hidden_size,
         c.q_dim_of(l),
@@ -1725,6 +1859,7 @@ fn attention(
             }
             None => None,
         },
+        latent: None,
     })
 }
 
@@ -1897,6 +2032,18 @@ impl<T> LlamaWeights<T> {
                                     .collect::<Result<_, _>>()?,
                                 q_norm: f(&i.q_norm, Norm)?,
                                 k_norm: f(&i.k_norm, Norm)?,
+                            }),
+                            None => None,
+                        },
+                        latent: match &a.latent {
+                            Some(l) => Some(LatentWeights {
+                                query: match &l.query {
+                                    Some((w, norm)) => Some((f(w, Matrix)?, f(norm, Norm)?)),
+                                    None => None,
+                                },
+                                norm: f(&l.norm, Norm)?,
+                                keys: f(&l.keys, Small)?,
+                                values: f(&l.values, Small)?,
                             }),
                             None => None,
                         },
@@ -2098,6 +2245,7 @@ mod tests {
                 k_norm: Some(t.clone()),
                 w_out_gate: None,
                 index: None,
+                latent: None,
             }),
             post_attn_norm: None,
             mlp_norm: t.clone(),

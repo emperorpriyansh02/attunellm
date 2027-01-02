@@ -15,6 +15,7 @@
 use crate::blocks::BlockIndex;
 use crate::half::Dtype;
 use crate::kv_int8::{INT4_GROUP, int8_cache_fits};
+use crate::latent::{HeadMatmul, LatentPlace};
 use crate::moe::{ExpertPicks, MoeRoute};
 use crate::quant::{QuantCode, QuantMatrix};
 use crate::rank::{NO_MASK, RankPlan, Ranked, mask_words};
@@ -222,13 +223,18 @@ pub const FLASH_SPLIT_ROWS: usize = 512;
 pub const FLASH_MAX_GROUP: usize = 8;
 
 /// The largest head size the flash-decode kernel holds, 8 values a lane, but
-/// for heads of twice as many (Gemma 4's full-attention layers).
+/// for heads of twice as many (Gemma 4's full-attention layers) and of
+/// `LATENT_HEAD_DIM`.
 pub const FLASH_MAX_HEAD_DIM: usize = 256;
 
 /// The head sizes the tensor-prefill kernel is built for: 16 values a step,
 /// MMS-1B's 80 (1,280 over 16 heads) and the 512 of Gemma 4's full-attention
-/// layers among them.
-pub const TENSOR_PREFILL_HEAD_DIMS: [usize; 6] = [64, 80, 96, 128, 256, 512];
+/// layers among them, and the latents of Mistral Small 4.
+pub const TENSOR_PREFILL_HEAD_DIMS: [usize; 7] = [64, 80, 96, 128, 256, LATENT_HEAD_DIM, 512];
+
+/// Mistral Small 4's one key head: 64 values that rotary turns and 256 of a
+/// latent.
+pub const LATENT_HEAD_DIM: usize = 320;
 /// Head sizes the tensor-core decode kernel runs: Gemma's 256 as well.
 pub const TENSOR_DECODE_HEAD_DIMS: [usize; 3] = [64, 128, 256];
 
@@ -459,7 +465,7 @@ impl PagedAttention {
                 // A larger query group is cut into parts, each a block's.
                 self.head_dim.is_multiple_of(32)
                     && ((32..=FLASH_MAX_HEAD_DIM).contains(&self.head_dim)
-                        || self.head_dim == 2 * FLASH_MAX_HEAD_DIM)
+                        || [LATENT_HEAD_DIM, 2 * FLASH_MAX_HEAD_DIM].contains(&self.head_dim))
             }
             AttentionKernel::TensorDecode => {
                 self.kv_dtype != Dtype::F32
@@ -1215,6 +1221,35 @@ pub trait Backend: Clone {
             op: "rope_by",
             detail: "this backend turns by positions only".to_string(),
         })
+    }
+
+    /// A product with a matrix for every head of a row (`HeadMatmul`). `w` is
+    /// `[heads][ins][outs]`, in f32.
+    fn matmul_heads(
+        &self,
+        w: &Self::Buffer,
+        x: &Self::Buffer,
+        rows: usize,
+        shape: &HeadMatmul,
+        out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        let _ = (w, x, rows, shape, out);
+        Err(no_latents("matmul_heads"))
+    }
+
+    /// Rows of `turned` values and a latent, the latent RMS-normed, to where
+    /// `place` says in the rows of `out`.
+    fn norm_latents(
+        &self,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        eps: f32,
+        rows: usize,
+        place: &LatentPlace,
+        out: &mut Self::Buffer,
+    ) -> Result<(), BackendError> {
+        let _ = (x, weight, eps, rows, place, out);
+        Err(no_latents("norm_latents"))
     }
 
     /// The first `n` values: `out = silu(gate) * up`.
@@ -2196,6 +2231,10 @@ fn no_experts(op: &'static str) -> BackendError {
 fn product(op: &'static str, a: usize, b: usize) -> Result<usize, BackendError> {
     a.checked_mul(b)
         .ok_or_else(|| shape(op, format!("{a} × {b} overflows")))
+}
+
+fn no_latents(op: &'static str) -> BackendError {
+    shape(op, "this backend has no latent attention".to_string())
 }
 
 /// Each buffer must hold at least `rows` rows of `width` values.

@@ -50,6 +50,14 @@ impl<T: DeviceBuffer> Stacked<T> {
         })
     }
 
+    /// No matrix at all.
+    pub fn none() -> Self {
+        Self {
+            parts: Vec::new(),
+            outs: 0,
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         self.parts.iter().map(|(m, _)| m.bytes()).sum()
     }

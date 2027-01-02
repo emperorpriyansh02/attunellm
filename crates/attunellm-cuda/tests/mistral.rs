@@ -52,17 +52,26 @@ fn tiny(folder: &str, precision: Precision) -> Llama<CudaBackend> {
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn tiny_mistral_and_ministral3_on_the_gpu_match_transformers() {
-    let json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(fixture("tiny_mistral_ref.json")).unwrap())
-            .unwrap();
-    let file = WeightFile::open(fixture("tiny_mistral_ref.safetensors")).unwrap();
-    for (folder, name) in [
-        ("tiny_mistral", "mistral"),
-        ("tiny_ministral3", "ministral3"),
-    ] {
-        let prompts: Vec<Vec<u32>> = serde_json::from_value(json[name]["prompts"].clone()).unwrap();
+    match_transformers("tiny_mistral_ref", &["mistral", "ministral3"]);
+}
+
+/// Latent attention and its experts, as values and in Mistral's 8 bits.
+#[test]
+#[ignore = "needs a CUDA GPU"]
+fn tiny_mistral_4_on_the_gpu_matches_transformers() {
+    match_transformers("tiny_mistral4_ref", &["mistral4", "mistral4_fp8"]);
+}
+
+fn match_transformers(refs: &str, names: &[&str]) {
+    let json = std::fs::read_to_string(fixture(&format!("{refs}.json"))).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let file = WeightFile::open(fixture(&format!("{refs}.safetensors"))).unwrap();
+    for name in names {
+        let folder = &format!("tiny_{name}");
+        let prompts: Vec<Vec<u32>> =
+            serde_json::from_value(json[*name]["prompts"].clone()).unwrap();
         let greedy: Vec<Vec<u32>> =
-            serde_json::from_value(json[name]["greedy_12"].clone()).unwrap();
+            serde_json::from_value(json[*name]["greedy_12"].clone()).unwrap();
         let mut worst = 0.0f32;
         for (i, p) in prompts.iter().enumerate() {
             let want = load_f32(

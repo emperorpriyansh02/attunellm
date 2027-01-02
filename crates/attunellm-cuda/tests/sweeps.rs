@@ -424,7 +424,8 @@ fn attention_sweep_matches_the_cpu() {
 
 /// Each workload on the shapes the shipped models run (heads of 64 and 128,
 /// grouped 4:1 and 8:1) with every page size: the paths that serve traffic,
-/// in full. And both kinds of Gemma 4 12B's layers, unscaled as they are.
+/// in full. And both kinds of Gemma 4 12B's layers, unscaled as they are, and
+/// Mistral Small 4's latents.
 #[test]
 #[ignore = "needs a CUDA GPU"]
 fn attention_on_served_shapes_covers_every_workload_and_page_size() {
@@ -437,6 +438,7 @@ fn attention_on_served_shapes_covers_every_workload_and_page_size() {
         (16, 2, 64, None),
         (28, 4, 128, None),
         (16, 1, 512, Some(rules(0, 0.0, 1.0))),
+        (32, 1, 320, Some(rules(0, 0.0, 0.195))),
         (16, 8, 256, Some(rules(1024, 0.0, 1.0))),
     ] {
         for page_size in [8, 16, 32] {

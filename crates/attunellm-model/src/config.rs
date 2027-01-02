@@ -64,6 +64,7 @@ pub enum Architecture {
     Gemma3,
     Mistral,
     Ministral3,
+    Mistral4,
     Gemma3n,
     Gemma4,
     VaultGemma,
@@ -94,6 +95,7 @@ impl Architecture {
             Architecture::Gemma3 => "gemma3",
             Architecture::Mistral => "mistral",
             Architecture::Ministral3 => "ministral3",
+            Architecture::Mistral4 => "mistral4",
             Architecture::Gemma3n => "gemma3n",
             Architecture::Gemma4 => "gemma4",
             Architecture::VaultGemma => "vaultgemma",
@@ -188,6 +190,23 @@ pub enum LayerKind {
     Recurrence,
 }
 
+/// Latent attention (Mistral Small 4, as DeepSeek V3): the matrices that
+/// queries, keys and values are made with are products of two, the first of
+/// which gives few values. `LlamaConfig`'s heads are those the cache has: one
+/// key head of `turned + latent` values for all the queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatentAttention {
+    /// The values queries are made of (`None`: of the hidden state itself).
+    pub query: Option<usize>,
+    /// The values a token's keys and values are made of.
+    pub latent: usize,
+    /// The values of a query and a key that rotary turns, and the others.
+    pub turned: usize,
+    pub still: usize,
+    /// The values of a value head.
+    pub value: usize,
+}
+
 /// A model's mixture-of-experts layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeConfig {
@@ -195,8 +214,9 @@ pub struct MoeConfig {
     /// An expert's feed-forward width.
     pub intermediate: usize,
     /// The width of an expert every token goes to besides, gated by a
-    /// sigmoid (Qwen2 MoE, Qwen3.5 MoE) unless `normed`.
+    /// sigmoid (Qwen2 MoE, Qwen3.5 MoE) if `gated`.
     pub shared: Option<usize>,
+    pub gated: bool,
     /// The router and the experts read norms of their own, and the experts'
     /// sum and the shared feed-forward are normed and added (Gemma 4).
     pub normed: bool,
@@ -336,6 +356,7 @@ pub struct LlamaConfig {
     pub ngrams: Vec<NgramConfig>,
     /// Mixture-of-experts layers, when there are any...
     pub moe: Option<MoeConfig>,
+    pub latent: Option<LatentAttention>,
     /// ...and which layers are, `n_layers` of them. In one, the feed-forward
     /// width is that of the shared expert (0: none).
     pub moe_layers: Vec<bool>,
@@ -424,6 +445,13 @@ struct RawConfig {
     top_k_experts: Option<usize>,
     moe_intermediate_size: Option<usize>,
     shared_expert_intermediate_size: Option<usize>,
+    /// Mistral 4's and DeepSeek's names.
+    first_k_dense_replace: Option<usize>,
+    q_lora_rank: Option<usize>,
+    kv_lora_rank: Option<usize>,
+    qk_rope_head_dim: Option<usize>,
+    qk_nope_head_dim: Option<usize>,
+    v_head_dim: Option<usize>,
     norm_topk_prob: Option<bool>,
     decoder_sparse_step: Option<usize>,
     mlp_only_layers: Option<Vec<usize>>,
@@ -521,6 +549,46 @@ fn fill_mistral(text: &mut serde_json::Value) {
         "max_position_embeddings": 131_072, "rms_norm_eps": 1e-6,
     });
     fill(text, all);
+}
+
+/// Mistral 4's config in the words of the others. Its heads become those of
+/// the cache (`LatentAttention`).
+fn fill_mistral4(text: &mut serde_json::Value) -> Result<(), ModelError> {
+    let number = |name: &str| text[name].as_u64();
+    for (name, one) in [
+        ("n_group", 1.0),
+        ("topk_group", 1.0),
+        ("routed_scaling_factor", 1.0),
+    ] {
+        if text[name].as_f64().is_some_and(|v| v != one) {
+            return Err(ModelError::Unsupported(format!("{name} {}", text[name])));
+        }
+    }
+    let missing = |name: &str| ModelError::Config(format!("`{name}` is missing"));
+    let turned = number("qk_rope_head_dim").ok_or_else(|| missing("qk_rope_head_dim"))?;
+    let latent = number("kv_lora_rank").ok_or_else(|| missing("kv_lora_rank"))?;
+    let each = number("moe_intermediate_size").ok_or_else(|| missing("moe_intermediate_size"))?;
+    let shared = number("n_shared_experts").unwrap_or(0) * each;
+    let experts = number("n_routed_experts").or(number("num_local_experts"));
+    text["head_dim"] = (turned + latent).into();
+    text["num_key_value_heads"] = 1.into();
+    text["num_experts"] = experts.into();
+    text["shared_expert_intermediate_size"] = shared.into();
+    Ok(())
+}
+
+fn latent_attention(raw: &RawConfig) -> Result<LatentAttention, ModelError> {
+    let need = |v: Option<usize>, name: &str| {
+        v.filter(|&v| v > 0)
+            .ok_or_else(|| ModelError::Config(format!("`{name}` is missing")))
+    };
+    Ok(LatentAttention {
+        query: raw.q_lora_rank,
+        latent: need(raw.kv_lora_rank, "kv_lora_rank")?,
+        turned: need(raw.qk_rope_head_dim, "qk_rope_head_dim")?,
+        still: need(raw.qk_nope_head_dim, "qk_nope_head_dim")?,
+        value: need(raw.v_head_dim, "v_head_dim")?,
+    })
 }
 
 /// Puts into `text` what `all` has and it lacks.
@@ -673,6 +741,9 @@ impl LlamaConfig {
         if json["model_type"] == "mistral" {
             fill_mistral(&mut json);
         }
+        if json["model_type"] == "mistral4" {
+            fill_mistral4(&mut json)?;
+        }
         let mut raw: RawConfig = serde_json::from_value(json).map_err(config)?;
         if let Some(tie) = tie_on_top {
             raw.tie_word_embeddings = Some(tie);
@@ -694,6 +765,7 @@ impl LlamaConfig {
             "gemma3_text" => Architecture::Gemma3,
             "mistral" | "ministral" | "mixtral" => Architecture::Mistral,
             "ministral3" => Architecture::Ministral3,
+            "mistral4" => Architecture::Mistral4,
             "gemma4_text" | "gemma4_unified_text" | "embedding_gemma2_text" => Architecture::Gemma4,
             "gemma3n_text" => Architecture::Gemma3n,
             "recurrent_gemma" => Architecture::RecurrentGemma,
@@ -1042,7 +1114,10 @@ impl LlamaConfig {
                 if p.rope_type() == "yarn" {
                     yarn = Some(p.yarn(raw.max_position_embeddings)?);
                 }
-                if architecture == Architecture::Ministral3 {
+                if matches!(
+                    architecture,
+                    Architecture::Ministral3 | Architecture::Mistral4
+                ) {
                     let beta = p.llama_4_scaling_beta.ok_or_else(|| {
                         ModelError::Config("ministral3 without llama_4_scaling_beta".to_string())
                     })?;
@@ -1102,8 +1177,28 @@ impl LlamaConfig {
             Some(q) if q != head_dim as f32 => Some(1.0 / q.sqrt()),
             _ => None,
         };
+        let latent = match architecture {
+            Architecture::Mistral4 => Some(latent_attention(&raw)?),
+            _ => None,
+        };
+        // DeepSeek scales every score, and not only what rotary turns.
+        let attn_scale = match latent {
+            Some(l) => {
+                let all = rope_parameters.as_ref().and_then(|p| {
+                    let of = |name: &str| p[name].as_f64().map(|v| v as f32);
+                    let yarn = p["rope_type"] == "yarn" || p["type"] == "yarn";
+                    let m = of("mscale_all_dim").filter(|&m| yarn && m != 0.0)?;
+                    Some(yarn_mscale(of("factor").unwrap_or(1.0), m))
+                });
+                Some(all.unwrap_or(1.0).powi(2) / ((l.turned + l.still) as f32).sqrt())
+            }
+            None => attn_scale,
+        };
         let cap = |c: Option<f32>| c.filter(|&v| v > 0.0);
-        let rotary_dim = (head_dim as f32 * rotary_factor) as usize;
+        let rotary_dim = match latent {
+            Some(l) => l.turned,
+            None => (head_dim as f32 * rotary_factor) as usize,
+        };
         if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
             return Err(ModelError::Config(format!(
                 "rotary over {rotary_dim} of a head of {head_dim}"
@@ -1223,6 +1318,7 @@ impl LlamaConfig {
             ngrams,
             moe,
             moe_layers,
+            latent,
             architecture,
             quant,
             attention_bias,
@@ -1381,6 +1477,14 @@ impl LlamaConfig {
     /// sizes of a step's scratch.
     pub fn max_head_dim(&self) -> usize {
         self.head_dim.max(self.global_head_dim.unwrap_or(0))
+    }
+
+    /// The values the output projection of layer `l` reads.
+    pub fn mixed_dim_of(&self, l: usize) -> usize {
+        match self.latent {
+            Some(latent) => self.n_heads * latent.value,
+            None => self.q_dim_of(l),
+        }
     }
 
     pub fn max_q_dim(&self) -> usize {
@@ -1661,6 +1765,10 @@ fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError
         }
         // Its shared feed-forward is the layer's own, `intermediate_size`.
         "gemma4_text" if raw.enable_moe_block => (true, true),
+        "mistral4" => (
+            raw.norm_topk_prob.unwrap_or(true),
+            raw.shared_expert_intermediate_size != Some(0),
+        ),
         _ => return Ok((None, vec![false; n])),
     };
     let need = |v: Option<usize>, name: &str| {
@@ -1701,6 +1809,7 @@ fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError
         } else {
             None
         },
+        gated: shared && !normed && kind != "mistral4",
         normed,
     };
     // Some Qwen layers may stay dense.
@@ -1709,6 +1818,8 @@ fn mixture(raw: &RawConfig) -> Result<(Option<MoeConfig>, Vec<bool>), ModelError
     let by_step = matches!(kind, "qwen2_moe" | "qwen3_moe" | "qwen3_next");
     let layers = (0..n)
         .map(|i| !by_step || (!dense.contains(&i) && (i + 1).is_multiple_of(step)))
+        .enumerate()
+        .map(|(i, mixture)| mixture && i >= raw.first_k_dense_replace.unwrap_or(0))
         .collect();
     Ok((Some(moe), layers))
 }

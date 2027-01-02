@@ -157,6 +157,16 @@ int atl_rope(float* x, int n_heads, int head_dim, const unsigned int* positions,
 // Value i of each head of row r turned with value i + head_dim / 2 by
 // angles[r * head_dim / 2 + i].
 int atl_rope_by(float* x, int n_heads, int head_dim, int rows, const float* angles);
+// Latent attention. Each of a row's `heads` heads by its own matrix, w being
+// [heads][ins][outs]: a head of x is `skip` values and then the `ins` it
+// multiplies, a head of out the first `kept` of them and then `outs` sums;
+// rows of out are `row` values apart.
+int atl_matmul_heads(const float* w, const float* x, float* out, int rows, int heads, int skip,
+                     int kept, int ins, int outs, int row);
+// Rows of `turned` values and a latent: the latent RMS-normed, both put `times`
+// times side by side from value `at` of out's rows of `row` values.
+int atl_norm_latents(const float* x, const float* weight, float eps, int rows, int turned,
+                     int latent, float* out, int at, int times, int row);
 int atl_silu_mul(const float* gate, const float* up, float* out, int n);
 int atl_add_in_place(float* x, const float* y, int n);
 // What a KV cache holds: floats, halves, int8 codes with a float scale for

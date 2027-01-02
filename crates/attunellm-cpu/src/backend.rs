@@ -15,6 +15,7 @@ use attunellm_core::backend::{
     check_write_kv, int4_is_a_cache,
 };
 use attunellm_core::blocks::{check_index_keys, check_pick_blocks};
+use attunellm_core::latent::{check_matmul_heads, check_norm_latents};
 use attunellm_core::moe::{
     check_combine, check_matmul_experts, check_route, check_upload_experts, group_experts,
 };
@@ -24,10 +25,10 @@ use attunellm_core::streams::{
 };
 use attunellm_core::{
     Activation, AttentionKernel, Backend, BackendError, BlockIndex, CausalConv, Conv1d, Conv2d,
-    DeltaNet, DeviceIndices, Dtype, ExpertPicks, HostIndices, LISTED, MoeRoute, PagedAttention,
-    QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked, RelPosAttention, RgLru,
-    RgLruWeights, RowMix, Streams, TILE_FIELDS, check_mix_rows, rank_row, round_head_to_int4,
-    round_head_to_int8, round_to_f16, round_to_i8, spread_head,
+    DeltaNet, DeviceIndices, Dtype, ExpertPicks, HeadMatmul, HostIndices, LISTED, LatentPlace,
+    MoeRoute, PagedAttention, QkvLayout, QkvPrep, QuantCode, QuantMatrix, RankPlan, Ranked,
+    RelPosAttention, RgLru, RgLruWeights, RowMix, Streams, TILE_FIELDS, check_mix_rows, rank_row,
+    round_head_to_int4, round_head_to_int8, round_to_f16, round_to_i8, spread_head,
 };
 
 use crate::activation::gelu;
@@ -37,6 +38,7 @@ use crate::conformer;
 use crate::conv;
 use crate::deltanet;
 use crate::griffin;
+use crate::latent;
 use crate::moe;
 use crate::norm::{layer_norm, rms_norm};
 use crate::rope::{frequencies, query_scale, rope_table};
@@ -332,6 +334,33 @@ impl Backend for CpuBackend {
         for (row, angles) in rows_of.zip(angles.chunks_exact((head_dim / 2).max(1))) {
             crate::rope::rope_by(row, head_dim, angles);
         }
+        Ok(())
+    }
+
+    fn matmul_heads(
+        &self,
+        w: &Vec<f32>,
+        x: &Vec<f32>,
+        rows: usize,
+        shape: &HeadMatmul,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_matmul_heads(w.len(), x.len(), rows, shape, out.len())?;
+        latent::matmul_heads(w, x, rows, shape, out);
+        Ok(())
+    }
+
+    fn norm_latents(
+        &self,
+        x: &Vec<f32>,
+        weight: &Vec<f32>,
+        eps: f32,
+        rows: usize,
+        place: &LatentPlace,
+        out: &mut Vec<f32>,
+    ) -> Result<(), BackendError> {
+        check_norm_latents(x.len(), weight.len(), rows, place, out.len())?;
+        latent::norm_latents(x, weight, eps, rows, place, out);
         Ok(())
     }
 

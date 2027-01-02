@@ -16,6 +16,7 @@ pub mod generate;
 pub mod half;
 pub mod kv;
 pub mod kv_int8;
+pub mod latent;
 pub mod live;
 pub mod moe;
 pub mod precision;
@@ -58,6 +59,7 @@ pub use kv::{NearPages, PagePool, PageSource, SeqPages};
 pub use kv_int8::{
     INT4_GROUP, int8_cache_fits, round_head_to_int4, round_head_to_int8, spread_head,
 };
+pub use latent::{HeadMatmul, LatentPlace};
 pub use live::{Command, LiveIo, serve_live};
 pub use moe::{EXPERT_TILE, ExpertPicks, MAX_TOP_K, MoeRoute, TILE_FIELDS};
 pub use precision::{MIN_AGREEMENT, PrecisionCheck, compare_logits, logits_along};

@@ -27,6 +27,7 @@
 mod assistant;
 mod blocks;
 mod head;
+mod latent;
 mod source;
 
 use std::collections::HashMap;
@@ -53,6 +54,7 @@ use crate::ngram::NgramTable;
 use assistant::DeviceAssistant;
 use blocks::{BlockRoom, Blocks, DeviceConditioning};
 use head::{DeviceHead, HeadRoom};
+use latent::{DeviceLatent, LatentScratch};
 use source::{Scratch, Source, SourceSteps, source_len};
 
 use crate::stacked::Stacked;
@@ -174,6 +176,8 @@ enum DeviceMixer<T> {
         w_out_gate: Option<T>,
         /// What picks the blocks a token sees (Qwen4).
         index: Option<DeviceIndex<T>>,
+        /// What makes queries, keys and values in `wqkv`'s place (Mistral 4).
+        latent: Option<DeviceLatent<T>>,
     },
     /// A Gated DeltaNet: its input projections stacked into one matrix
     /// (`DeltaNet::in_width` rows: q, k and v, z, b, a).
@@ -199,6 +203,9 @@ impl<T: DeviceBuffer> DeviceMixer<T> {
     /// Whether every matmul of its input takes f16 activations.
     fn takes_halves<B: Backend<Buffer = T>>(&self, b: &B, rows: usize) -> bool {
         match self {
+            DeviceMixer::Attention {
+                latent: Some(w), ..
+            } => w.takes_halves(b, rows),
             DeviceMixer::Attention {
                 wqkv, w_out_gate, ..
             } => {
@@ -479,6 +486,7 @@ pub struct Llama<B: Backend> {
     inv_freq: Option<B::Buffer>,
     /// Gated DeltaNet scratch (Qwen3.5).
     linear: Option<LinearScratch<B::Buffer>>,
+    latent: Option<LatentScratch<B::Buffer>>,
     /// Gemma 4: each layer's per-layer inputs for this step, and scratch
     /// of one per-layer input per row.
     ple_in: Vec<B::Buffer>,
@@ -769,7 +777,9 @@ impl<B: Backend> Llama<B> {
                         },
                         // A layer that reads another's keys and values
                         // projects queries alone.
-                        wqkv: if own.is_some() {
+                        wqkv: if a.latent.is_some() {
+                            Stacked::none()
+                        } else if own.is_some() {
                             Stacked::upload(b, &[&a.wq], wd, hidden)?
                         } else {
                             Stacked::upload(b, &[&a.wq, &a.wk, &a.wv], wd, hidden)?
@@ -790,6 +800,7 @@ impl<B: Backend> Llama<B> {
                             Some(i) => Some(DeviceIndex::upload(b, i, wd, hidden)?),
                             None => None,
                         },
+                        latent: DeviceLatent::upload(b, c, a, wd)?,
                     }
                 }
                 Mixer::Linear(w) => {
@@ -1286,6 +1297,7 @@ impl<B: Backend> Llama<B> {
             None => None,
         };
         let linear = (n_linear > 0).then_some(linear);
+        let latent = LatentScratch::new(b, c, rows)?;
         let gate = c.attn_output_gate.then_some(gate);
         let room = ScratchRoom {
             page_size: layout.page_size,
@@ -1590,6 +1602,7 @@ impl<B: Backend> Llama<B> {
             post,
             gate,
             inv_freq,
+            latent,
             linear,
             ple_in,
             ple_tmp,
@@ -2388,13 +2401,17 @@ impl<B: Backend> Llama<B> {
                     k_norm,
                     w_out_gate,
                     index,
+                    latent,
                 } => {
                     let layout = *layout;
                     let q_dim = layout.q_dim();
                     let (rotary_dim, rope_pairs) = c.rotary_of(l);
                     // Q, K and V in one matmul; then rotary on Q and K and the
                     // cache write in one kernel.
-                    wqkv.matmul(b, &self.xb, n, d, &mut self.qkv)?;
+                    match (latent, &mut self.latent) {
+                        (Some(w), Some(s)) => w.project(b, &self.xb, n, s, &mut self.qkv)?,
+                        _ => wqkv.matmul(b, &self.xb, n, d, &mut self.qkv)?,
+                    }
                     if let (Some(w), Some(gate)) = (w_out_gate, &mut self.gate) {
                         b.matmul(w, &self.xb, n, d, gate)?;
                     }
@@ -2557,7 +2574,11 @@ impl<B: Backend> Llama<B> {
                     if let (Some(_), Some(gate)) = (w_out_gate, &self.gate) {
                         b.sigmoid_mul(&mut self.att, gate, n * q_dim)?;
                     }
-                    b.matmul(wo, &self.att, n, q_dim, &mut self.proj)?;
+                    let mixed = match (latent, &mut self.latent) {
+                        (Some(w), Some(s)) => w.values(b, &self.att, n, s)?,
+                        _ => &self.att,
+                    };
+                    b.matmul(wo, mixed, n, c.mixed_dim_of(l), &mut self.proj)?;
                 }
                 DeviceMixer::Linear {
                     state,
@@ -2749,6 +2770,9 @@ impl<B: Backend> Llama<B> {
                     shared,
                     &mut self.proj,
                 )?;
+                if let (false, None, Some((beside, _))) = (m.config.gated, &m.norms, &s.shared) {
+                    b.add_in_place(&mut self.proj, beside, n * d)?;
+                }
                 if let (Some(norms), Some((beside, _))) = (&m.norms, &s.shared) {
                     b.rms_norm(&self.proj, &norms.sum, eps, n, &mut self.xb)?;
                     b.rms_norm(beside, &norms.beside, eps, n, &mut self.proj)?;

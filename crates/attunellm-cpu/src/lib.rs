@@ -16,6 +16,7 @@ pub mod conformer;
 pub mod conv;
 pub mod deltanet;
 pub mod griffin;
+pub mod latent;
 pub mod matvec;
 pub mod moe;
 pub mod norm;
