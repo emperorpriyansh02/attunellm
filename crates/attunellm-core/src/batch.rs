@@ -270,7 +270,8 @@ pub trait BatchLanguageModel {
     }
 
     /// For a model whose prompt is read by an encoder, in one step: the token
-    /// its answer begins after. It follows the prompt, as its last token.
+    /// its answer begins after. It follows the prompt, as its last token, and
+    /// `max_context` leaves it out.
     fn starts_answer(&self) -> Option<u32> {
         None
     }
