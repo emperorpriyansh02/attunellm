@@ -196,8 +196,11 @@ def ask(args, prompt):
     return answer["choices"][0]["message"]["content"], answer["usage"]["completion_tokens"]
 
 
-def run(args):
+def run(args, after=None):
+    """`after()` gives what else to keep of each task, once it is answered."""
     ask(args, "Say hello.")
+    if after:
+        after()
     results = {}
     asked = 0  # no task comes twice, nor again with more users
     for users in (int(u) for u in args.users.split(",")):
@@ -214,6 +217,7 @@ def run(args):
                 "tokens": tokens,
                 "seconds": round(seconds, 2),
                 "answers": [a for a, _ in answers],
+                **(after() if after else {}),
             }
             print(f"{kind:>8} {users:>3} users: {tokens / seconds:8.1f} tok/s, {tokens} tokens", flush=True)
         asked += n

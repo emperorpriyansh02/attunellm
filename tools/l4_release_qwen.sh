@@ -32,7 +32,7 @@ drafts() {
         --engine "vllm-eagle3=$vllm --speculative-config '{\"method\":\"eagle3\",\"model\":\"$head\",\"num_speculative_tokens\":5}'" \
         --engine "sglang-eagle3=$sgl --speculative-algorithm EAGLE3 --speculative-draft-model-path $head --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6" \
         --engine "attunellm=$ours --draft-model $head" \
-        --engine "attunellm-text=$ours --draft-tokens 16" \
+        --engine "attunellm-text=$ours --draft-tokens 16 --draft-own-text" \
         --engine "vllm-text=$vllm --speculative-config '{\"method\":\"ngram\",\"num_speculative_tokens\":16,\"prompt_lookup_min\":2,\"prompt_lookup_max\":5}'" \
         --engine "sglang-text=$sgl --speculative-algorithm NGRAM --speculative-num-draft-tokens 16"
     grep -h "^drafts:" "$out".attunellm*.log | tail -3
