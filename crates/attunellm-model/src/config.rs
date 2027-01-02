@@ -512,6 +512,26 @@ fn to_bf16(x: f32) -> f32 {
     f32::from_bits((bits & 0xffff_0000) + (u32::from(up) << 16))
 }
 
+/// What transformers takes for a Mistral whose config leaves it out, as the
+/// first Pixtral's does.
+fn fill_mistral(text: &mut serde_json::Value) {
+    let all = serde_json::json!({
+        "vocab_size": 32_000, "hidden_size": 4096, "intermediate_size": 14_336,
+        "num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8,
+        "max_position_embeddings": 131_072, "rms_norm_eps": 1e-6,
+    });
+    fill(text, all);
+}
+
+/// Puts into `text` what `all` has and it lacks.
+fn fill(text: &mut serde_json::Value, all: serde_json::Value) {
+    if let (Some(text), serde_json::Value::Object(all)) = (text.as_object_mut(), all) {
+        for (key, value) in all {
+            text.entry(key).or_insert(value);
+        }
+    }
+}
+
 /// What transformers' Gemma and Gemma 2 configs say by themselves, where
 /// PaliGemma's `text_config` does not.
 fn fill_gemma(text: &mut serde_json::Value) {
@@ -528,11 +548,7 @@ fn fill_gemma(text: &mut serde_json::Value) {
             all.extend(more);
         }
     }
-    if let (Some(text), serde_json::Value::Object(all)) = (text.as_object_mut(), all) {
-        for (key, value) in all {
-            text.entry(key).or_insert(value);
-        }
-    }
+    fill(text, all);
 }
 
 /// A RecurrentGemma's config in the words of the others, with what
@@ -653,6 +669,9 @@ impl LlamaConfig {
         }
         if json["model_type"] == "recurrent_gemma" {
             fill_recurrent_gemma(&mut json);
+        }
+        if json["model_type"] == "mistral" {
+            fill_mistral(&mut json);
         }
         let mut raw: RawConfig = serde_json::from_value(json).map_err(config)?;
         if let Some(tie) = tie_on_top {
@@ -1820,6 +1839,16 @@ mod tests {
             v[k] = x.clone();
         }
         LlamaConfig::from_json(&v.to_string())
+    }
+
+    #[test]
+    fn the_first_pixtral_s_text_has_transformers_defaults() {
+        let text = r#"{"model_type": "llava", "text_config": {"model_type": "mistral",
+            "hidden_size": 5120, "head_dim": 128, "num_hidden_layers": 40, "rms_norm_eps": 1e-05,
+            "rope_theta": 1e9, "sliding_window": null, "vocab_size": 131072}}"#;
+        let c = LlamaConfig::from_json(text).unwrap();
+        assert_eq!((c.n_heads, c.n_kv_heads, c.head_dim), (32, 8, 128));
+        assert_eq!((c.n_layers, c.intermediate_size), (40, 14_336));
     }
 
     #[test]
