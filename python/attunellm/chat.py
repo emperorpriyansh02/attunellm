@@ -1,5 +1,8 @@
 """`attunellm run`: a chat with a model in the terminal."""
 
+import base64
+import mimetypes
+import os
 import sys
 
 from .server import EngineError, Server
@@ -26,6 +29,33 @@ def options_of(args):
     if not words:
         sys.exit("usage: attunellm run MODEL [PROMPT] [options of serve]")
     return words[0], " ".join(words[1:]), options
+
+
+def files_of(args):
+    """The files of `--image` and `--sound`, as parts of a message in their order,
+    and the other arguments."""
+    parts, rest, i = [], [], 0
+    while i < len(args):
+        if args[i] not in ("--image", "--sound"):
+            rest.append(args[i])
+            i += 1
+            continue
+        if i + 1 == len(args):
+            sys.exit(f"attunellm: {args[i]} needs a file")
+        path = args[i + 1]
+        try:
+            with open(path, "rb") as f:
+                data = base64.b64encode(f.read()).decode()
+        except OSError as e:
+            sys.exit(f"attunellm: {path}: {e.strerror}")
+        if args[i] == "--image":
+            kind = mimetypes.guess_type(path)[0] or "image/png"
+            parts.append({"type": "image_url", "image_url": {"url": f"data:{kind};base64,{data}"}})
+        else:
+            kind = os.path.splitext(path)[1].lstrip(".").lower() or "wav"
+            parts.append({"type": "input_audio", "input_audio": {"data": data, "format": kind}})
+        i += 2
+    return parts, rest
 
 
 def answer(server, messages):
@@ -67,14 +97,18 @@ def read_message():
 
 
 def run(args):
+    files, args = files_of(args)
     model, prompt, options = options_of(args)
     if not prompt and not sys.stdin.isatty():
         prompt = sys.stdin.read().strip()
+    if files and not prompt:
+        sys.exit("attunellm: --image and --sound go with a question: attunellm run MODEL \"a question\" --image FILE")
     print(f"loading {model} ...", file=sys.stderr)
     try:
         with Server(model, **options) as server:
             if prompt:
-                answer(server, [{"role": "user", "content": prompt}])
+                content = [*files, {"type": "text", "text": prompt}] if files else prompt
+                answer(server, [{"role": "user", "content": content}])
                 return 0
             print("Ask away; /help lists the commands.", file=sys.stderr)
             return talk(server)

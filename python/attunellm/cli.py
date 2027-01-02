@@ -8,7 +8,8 @@ from . import binary, hub
 
 HELP = """\
 usage: attunellm serve MODEL [options]    serve MODEL on http://127.0.0.1:8000
-       attunellm run MODEL [PROMPT]       chat with MODEL here
+       attunellm run MODEL [PROMPT]       chat with MODEL here; with a PROMPT also about
+                                          files: --image FILE, --sound FILE
        attunellm pull MODEL               download MODEL
        attunellm COMMAND MODEL [options]  bench, tune, calibrate, profile, embed, transcribe
        attunellm help                     every option
