@@ -100,6 +100,21 @@ class Package(unittest.TestCase):
         got = chat.options_of(["m", "why", "so?", "--max-context", "99", "--no-prefix-cache"])
         self.assertEqual(got, ("m", "why so?", {"max_context": "99", "no_prefix_cache": True}))
 
+    def test_a_question_about_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            photo, talk = Path(d, "a.jpg"), Path(d, "b.wav")
+            photo.write_bytes(b"Man")
+            talk.write_bytes(b"Man")
+            parts, rest = chat.files_of(["m", "what?", "--image", str(photo), "--sound", str(talk), "--max-batch", "1"])
+        self.assertEqual(rest, ["m", "what?", "--max-batch", "1"])
+        self.assertEqual(parts[0], {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,TWFu"}})
+        self.assertEqual(parts[1], {"type": "input_audio", "input_audio": {"data": "TWFu", "format": "wav"}})
+        for bad in (["m", "what?", "--image"], ["m", "what?", "--image", "/no/such/file"], ["m", "--image", __file__]):
+            with self.subTest(bad), mock.patch("sys.stdin") as stdin, self.assertRaises(SystemExit) as stop:
+                stdin.isatty.return_value = True
+                chat.run(bad)
+            self.assertIn("attunellm: ", str(stop.exception.code))
+
     def test_a_name_becomes_a_folder(self):
         with mock.patch("attunellm.hub.resolve", lambda n: f"/models/{n}"), contextlib.redirect_stderr(io.StringIO()):
             got = cli.engine_arguments(["serve", "a/b", "--port", "1", "--draft-model", "c/d"])

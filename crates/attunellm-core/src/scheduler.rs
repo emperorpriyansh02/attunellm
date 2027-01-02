@@ -984,7 +984,7 @@ impl Scheduler {
             }
         }
         let longest = r.prompt.len() + r.max_new;
-        if longest > c.max_context {
+        if longest - usize::from(c.starts_answer.is_some()) > c.max_context {
             return Err(GenerateError::ContextFull { max: c.max_context });
         }
         // The last new token is never fed back, so it needs no KV slot.

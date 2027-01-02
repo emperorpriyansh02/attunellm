@@ -89,6 +89,37 @@ The `model` a client sends is the name you served; `--served-model-name` changes
 
 At the limit the model writes that its time is up, closes its thought and answers. This works for every model that marks its thoughts with one token at each end (Qwen, Gemma 4, Mistral), whether or not its chat template knows such a setting. Where the template knows levels itself, it gets the level and no limit is set.
 
+## Pictures and sound
+
+A model that sees or hears takes files in a chat, as OpenAI's, Anthropic's and Ollama's clients send them. From the command line:
+
+```bash
+attunellm run google/gemma-4-E2B-it "What is in this picture?" --image photo.jpg
+```
+
+```bash
+attunellm run google/gemma-4-E2B-it "Write down what is said." --sound talk.wav
+```
+
+- The server takes files as data. With `--fetch-media` it also fetches links.
+- For a GGUF model, put the `mmproj` file in the same folder.
+- `--no-pictures` leaves out what sees and hears, and saves the memory it takes.
+
+## Gemma, model by model
+
+| Model | Takes | Good to know |
+| --- | --- | --- |
+| Gemma 1 and 2, Gemma 3 270M and 1B, CodeGemma, FunctionGemma, VaultGemma | text | |
+| Gemma 3 4B to 27B, MedGemma, TranslateGemma, ShieldGemma 2 | text, pictures | |
+| PaliGemma | a picture with a text | made to be tuned for one task, not to chat |
+| Gemma 3n | text, pictures, sound | text alone from a GGUF file |
+| Gemma 4 E2B, E4B, 12B | text, pictures, sound | faster for few users with its assistant as `--draft-model` |
+| Gemma 4 26B and 31B | text, pictures | the same |
+| DiffusionGemma | text, pictures | writes 256 tokens at once, so an answer comes in blocks; no JSON schemas, grammars or log-probabilities |
+| T5Gemma, T5Gemma 2 | text; the second pictures too | a prompt must fit in one step (`--max-tokens`, 2,048 unless set); no int8 or int4 KV cache |
+| RecurrentGemma | text | a long chat takes no more memory than a short one |
+| EmbeddingGemma 1 and 2 | text | vectors, at `/v1/embeddings` |
+
 ## Common errors
 
 | Message | What to do |

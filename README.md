@@ -44,7 +44,7 @@ You need Linux on x86-64, Python 3.10 or newer, and an NVIDIA GPU from Turing (T
 - **Thinking levels:** off, low, medium, high or a number of tokens, for any model that thinks.
 - **Tools and structured output:** tool calls, JSON schemas, regular expressions and grammars.
 - **Formats:** safetensors in f32, f16 and bf16; quantized checkpoints in NVFP4, FP8, AWQ, GPTQ, compressed-tensors, ModelOpt and MLX; GGUF files from 2 to 8 bits. [The full list](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/FORMATS.md).
-- **More than chat:** embeddings, and speech to text.
+- **More than chat:** pictures and sound in a chat, embeddings, and speech to text.
 
 ## Speed
 
@@ -86,8 +86,8 @@ One chat of about 129,000 tokens on the same L4, 30 December 2026, against Ollam
 | Qwen | Qwen 1.5, 2, 2.5, 3, 3-Next, 3.5, 3.6, 3.8 and 4 (text), and their mixtures of experts |
 | Llama | Llama 2 and 3, SmolLM2 and other models of `model_type` `llama` (RoPE scaling of Llama 3.1 and later is not supported yet) |
 | Mistral | Mistral 7B, Ministral, Ministral 3, Mixtral |
-| Gemma | Gemma 1, 2, 3, 3n and 4 (text) |
-| Embeddings | BERT, XLM-RoBERTa (bge-m3), NomicBERT, Qwen3-Embedding |
+| Gemma | Every one: Gemma 1 to 4 and 3n, with pictures and sound where they have them, and PaliGemma, MedGemma, CodeGemma, DiffusionGemma, T5Gemma, RecurrentGemma and the rest. [Model by model](https://github.com/priyanshbhatnagar02/attunellm/blob/main/docs/GUIDE.md#gemma-model-by-model) |
+| Embeddings | BERT, XLM-RoBERTa (bge-m3), NomicBERT, Qwen3-Embedding, EmbeddingGemma |
 | Speech | Whisper, Qwen3-ASR, Parakeet, wav2vec 2 |
 
 ## More

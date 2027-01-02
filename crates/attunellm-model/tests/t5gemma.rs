@@ -268,6 +268,34 @@ fn weights_in_memory_and_half_precision_answer_too() {
     }
 }
 
+/// A server lets an answer go on to the end of the context unless told
+/// otherwise: the token it begins after must not be one too many.
+#[test]
+fn an_answer_may_fill_the_context() {
+    for name in NAMES {
+        let [prompts, want] = reference(name);
+        let mut m = model(name, layout(1, 64));
+        let c = SchedulerConfig::for_model(&m);
+        assert_eq!(c.max_context, 63);
+        let mut scheduler = Scheduler::new(c);
+        let mut r = request(0, &prompts[1]);
+        r.max_new = c.max_context - prompts[1].len();
+        scheduler.submit(r.clone()).unwrap();
+        let mut found = Vec::new();
+        while !scheduler.is_idle() {
+            for event in scheduler.step(&mut m).unwrap() {
+                if let Event::Finished { tokens, .. } = event {
+                    found = tokens.clone();
+                }
+            }
+        }
+        assert_eq!(found.len(), 63 - prompts[1].len());
+        assert_eq!(found[..NEW], want[1], "{name}");
+        r.max_new += 1;
+        assert!(scheduler.submit(r).is_err());
+    }
+}
+
 #[test]
 fn a_prompt_is_read_whole_or_not_at_all() {
     for name in NAMES {

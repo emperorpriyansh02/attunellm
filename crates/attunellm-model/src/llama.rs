@@ -3824,7 +3824,8 @@ impl<B: Backend> BatchLanguageModel for Llama<B> {
     }
 
     fn max_context(&self) -> usize {
-        self.max_context
+        // The token an answer begins after is not the caller's.
+        self.max_context - usize::from(self.source.is_some())
     }
 
     fn step(&mut self, chunks: &[SeqChunk<'_>]) -> Result<&[u32], GenerateError> {
