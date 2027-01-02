@@ -3106,7 +3106,12 @@ mod tests {
             (got, m.steps, m.most_outs, s.draft_stats())
         };
         let (plain, slow, _, _) = run(None);
-        let (got, fast, outs, stats) = run(Some(Drafts::default()));
+        // Not by the clock: a pause of this machine in a step with a draft would
+        // count as what drafts cost, and end them.
+        let (got, fast, outs, stats) = run(Some(Drafts {
+            measure: false,
+            ..Drafts::default()
+        }));
         assert_eq!(got, plain);
         // Greedy text of so small a model comes round to a loop.
         assert!(stats.right > 30, "{stats:?}");
