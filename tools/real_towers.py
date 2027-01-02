@@ -138,7 +138,15 @@ def main():
         pieces.append(piece)
 
     eye = config.vision_config
-    if kind == "gemma3n":
+    if kind == "mistral3":
+        mean = torch.tensor([0.48145466, 0.4578275, 0.40821073]).view(3, 1, 1)
+        std = torch.tensor([0.26862954, 0.26130258, 0.27577711]).view(3, 1, 1)
+        side, pool = eye.patch_size, config.spatial_merge_size
+        for wide, high in [(28, 18), (6, 20)]:
+            pixels = (sized(high * side, wide * side) - mean) / std
+            rows = inner.get_image_features(pixels[None], image_sizes=torch.tensor([[high * side, wide * side]]))
+            keep(dict(picture=[wide, high], line=wide // pool + 1), patches(pixels, side), torch.cat(list(rows.pooler_output)))
+    elif kind == "gemma3n":
         pixels = sized(768, 768)
         rows = one(inner.get_image_features(pixels[None]).pooler_output)
         end = inner.embed_vision(torch.tensor([[config.eoi_token_id]]))[0]
